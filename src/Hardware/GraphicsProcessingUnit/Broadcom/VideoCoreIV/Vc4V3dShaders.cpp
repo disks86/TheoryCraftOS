@@ -133,7 +133,40 @@ void emit_constant_color(Program& p, bool depth) {
   p.end(true);
 }
 
-void emit_textured(Program& p, bool depth) {
+// The small-immediate encoding of 1.0 (the MUL unit's colour pack converts the product).
+constexpr uint32_t kSmallOne = 32;
+// The MUL packs that put red, green, blue and alpha into the bytes of a B8G8R8A8 word (blue in byte a, alpha in byte d).
+constexpr uint32_t kChannelPack[kColorVaryings] = {pack_mul::k8c, pack_mul::k8b, pack_mul::k8a, pack_mul::k8d};
+constexpr uint32_t kSource = 0;      // ra0: the packed source colour
+constexpr uint32_t kAlphaRep = 1;    // rb1: the source alpha in every byte
+
+// waddr = a * 1.0 on the MUL unit with a colour pack (PM = 1), into regfile A (`to_a`, WS = 1) or B.
+void pack_color(Program& p, uint32_t waddr, uint32_t source_mux, uint32_t pack, bool to_a) {
+  Alu instruction = mul_only(mul::kFmul, waddr, source_mux, mux::kB, raddr::kNop, kSmallOne);
+  instruction.sig = sig::kSmallImm;
+  instruction.pm = true;
+  instruction.pack = pack;
+  instruction.ws = to_a;
+  p.alu(instruction);
+}
+
+// Source over destination (see the header): ra0 the source word, rb1 its alpha replicated, both written at least two instructions earlier.
+void emit_blend(Program& p) {
+  p.load(waddr::kAcc2, 0xff000000u, false);                                          // r2 = alpha byte 255
+  p.alu(add_only(add::kOr, waddr::kAcc3, mux::kR2, mux::kB, raddr::kNop, kAlphaRep));   // r3 = (a, a, a, 1)
+  Alu factors = add_only(add::kNot, waddr::kAcc2, mux::kB, mux::kB, kSource, kAlphaRep);   // r2 = 1 - a in every byte
+  factors.mul.op = mul::kV8muld;                                                     // r1 = source * (a, a, a, 1)
+  factors.mul.waddr = waddr::kAcc1;
+  factors.mul.cond = cond::kAlways;
+  factors.mul.a = mux::kA;
+  factors.mul.b = mux::kR3;
+  p.alu(factors);
+  p.signal(sig::kColorLoad);                                                         // r4 = the destination
+  p.alu(mul_only(mul::kV8muld, waddr::kAcc3, mux::kR4, mux::kR2));                   // r3 = destination * (1 - a)
+  p.alu(add_only(add::kV8adds, waddr::kTlbColorAll, mux::kR1, mux::kR3));
+}
+
+void emit_textured(Program& p, const BuiltinShaderOptions& options) {
   // s and t: vary * W (ra15) + r5 (the C coefficient the vary read loads).
   p.fmul(waddr::kAcc0, mux::kA, mux::kB, raddr::kFragPayloadZw, raddr::kVary);
   p.fadd(waddr::kAcc0, mux::kR0, mux::kR5);
@@ -141,9 +174,37 @@ void emit_textured(Program& p, bool depth) {
   p.fadd(waddr::kAcc1, mux::kR1, mux::kR5);
   p.move(waddr::kTmu0T, mux::kR1);   // takes P0
   p.move(waddr::kTmu0S, mux::kR0);   // takes P1 and submits the request
-  if (depth) p.move(waddr::kTlbZ, mux::kB, raddr::kNop, raddr::kFragPayloadZw);
+  if (options.depth) p.move(waddr::kTlbZ, mux::kB, raddr::kNop, raddr::kFragPayloadZw);
   p.signal(sig::kLoadTmu0);          // r4 = the texel (RGBA8888)
-  p.move(waddr::kTlbColorAll, mux::kR4);
+  if (options.blend) {
+    p.move(kSource, mux::kR4);                                     // ra0 = the texel
+    Alu alpha = add_only(add::kOr, kAlphaRep, mux::kR4, mux::kR4);   // rb1 = its alpha byte in every byte (r4 unpack 8d_rep, PM = 1)
+    alpha.ws = true;
+    alpha.pm = true;
+    alpha.unpack = unpack::k8dRep;
+    p.alu(alpha);
+    p.nop();                                                       // (ra0 and rb1 settle)
+    emit_blend(p);
+  } else {
+    p.move(waddr::kTlbColorAll, mux::kR4);
+  }
+  p.end(true);
+}
+
+void emit_varying_color(Program& p, const BuiltinShaderOptions& options) {
+  for (uint32_t c = 0; c < kColorVaryings; ++c) {
+    p.fmul(waddr::kAcc0, mux::kA, mux::kB, raddr::kFragPayloadZw, raddr::kVary);   // r0 = vary * W
+    p.fadd(waddr::kAcc1, mux::kR0, mux::kR5);                                      // r1 = r0 + C
+    pack_color(p, kSource, mux::kR1, kChannelPack[c], true);                       // ra0.8x = r1
+    if (options.blend && c == kColorVaryings - 1) pack_color(p, kAlphaRep, mux::kR1, pack_mul::k8888, false);   // rb1 = alpha in every byte
+  }
+  if (options.depth) p.move(waddr::kTlbZ, mux::kB, raddr::kNop, raddr::kFragPayloadZw);
+  else p.nop();   // (ra0 is not readable in the next instruction)
+  if (options.blend) {
+    emit_blend(p);
+  } else {
+    p.move(waddr::kTlbColorAll, mux::kA, kSource);
+  }
   p.end(true);
 }
 
@@ -160,8 +221,9 @@ bool options_valid(BuiltinShader shader, const BuiltinShaderOptions& options) {
   switch (shader) {
     case BuiltinShader::Coordinate: return true;
     case BuiltinShader::Vertex: return options.varyings <= kMaxBuiltinVaryings;
-    case BuiltinShader::ConstantColor:
-    case BuiltinShader::Textured: return true;
+    case BuiltinShader::ConstantColor: return !options.blend;
+    case BuiltinShader::Textured:
+    case BuiltinShader::VaryingColor: return true;
     case BuiltinShader::Clear: return options.stencil || options.depth || options.color;
   }
   return false;
@@ -177,6 +239,7 @@ uint32_t builtin_shader_uniforms(BuiltinShader shader, const BuiltinShaderOption
     case BuiltinShader::ConstantColor: return 1;
     case BuiltinShader::Textured: return 2;
     case BuiltinShader::Clear: return uint32_t{options.stencil} + uint32_t{options.depth} + uint32_t{options.color};
+    case BuiltinShader::VaryingColor: return 0;
   }
   return 0;
 }
@@ -185,6 +248,7 @@ uint32_t builtin_shader_varyings(BuiltinShader shader, const BuiltinShaderOption
   switch (shader) {
     case BuiltinShader::Vertex: return options.varyings <= kMaxBuiltinVaryings ? options.varyings : 0;
     case BuiltinShader::Textured: return kTexturedVaryings;
+    case BuiltinShader::VaryingColor: return kColorVaryings;
     default: return 0;
   }
 }
@@ -196,8 +260,9 @@ bool build_builtin_shader(BuiltinShader shader, const BuiltinShaderOptions& opti
     case BuiltinShader::Coordinate: emit_coordinate(p); break;
     case BuiltinShader::Vertex: emit_vertex(p, options.varyings); break;
     case BuiltinShader::ConstantColor: emit_constant_color(p, options.depth); break;
-    case BuiltinShader::Textured: emit_textured(p, options.depth); break;
+    case BuiltinShader::Textured: emit_textured(p, options); break;
     case BuiltinShader::Clear: emit_clear(p, options); break;
+    case BuiltinShader::VaryingColor: emit_varying_color(p, options); break;
   }
   return p.ok;
 }

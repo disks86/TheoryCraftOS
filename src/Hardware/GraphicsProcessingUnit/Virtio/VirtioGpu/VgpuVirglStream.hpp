@@ -145,6 +145,12 @@ struct VgpuVirglPipeResource {
   uint32_t flags = 0, blob_id = 0;
 };
 
+// The codec of CREATE_VIDEO_CODEC, in host numbers (VgpuVirglVideo.hpp).
+struct VgpuVirglVideoCodec {
+  uint32_t handle = 0, profile = 0, entrypoint = 0, chroma_format = 0, level = 0, width = 0, height = 0;
+  uint32_t max_references = 0;   // sent only to a host whose host_feature_check_version is 14 or newer (section 16)
+};
+
 // Result of the validator.
 struct VgpuVirglCheck {
   bool ok = false;
@@ -253,6 +259,19 @@ class VgpuVirglStream {
   [[nodiscard]] VgpuVirglStatus query_gbm_format_modifier(uint32_t output) {
     return single(wire::virgl::kCcmdQueryGbmFormatModifier, output);
   }
+
+  // Video (section 13; implemented in VgpuVirglVideo.cpp). Host numbers; the host's codec checks and the caps entry are checked first;
+  // CREATE_VIDEO_CODEC carries max_references only for a host of feature-check version 14 or newer.
+  [[nodiscard]] VgpuVirglStatus create_video_codec(const VgpuVirglVideoCodec& codec);
+  [[nodiscard]] VgpuVirglStatus destroy_video_codec(uint32_t handle);
+  [[nodiscard]] VgpuVirglStatus create_video_buffer(uint32_t handle, uint32_t format, uint32_t width, uint32_t height,
+                                                    ArrayView<const uint32_t> planes);
+  [[nodiscard]] VgpuVirglStatus destroy_video_buffer(uint32_t handle);
+  [[nodiscard]] VgpuVirglStatus begin_frame(uint32_t codec, uint32_t buffer);
+  [[nodiscard]] VgpuVirglStatus decode_bitstream(uint32_t codec, uint32_t buffer, uint32_t descriptor, uint32_t bitstream, uint32_t bytes);
+  [[nodiscard]] VgpuVirglStatus encode_bitstream(uint32_t codec, uint32_t source, uint32_t destination, uint32_t descriptor,
+                                                 uint32_t feedback);
+  [[nodiscard]] VgpuVirglStatus end_frame(uint32_t codec, uint32_t buffer);
 
   // TRANSFER3D into the transfer area (needs the TRANSFER capability). Full: the area is full, flush first.
   [[nodiscard]] VgpuVirglStatus queue_transfer(const VgpuVirglTransfer& transfer);

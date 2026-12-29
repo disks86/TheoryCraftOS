@@ -23,12 +23,14 @@
 // The instance: BAR0 sized and mapped, memory decoding and bus mastering on (the command register is put back at stop), the chip read for
 // the BAR rule of section 4 (BAR2 only on Curie), BAR1 and BAR2 mapped, then Nv30Device::start (section 7). Interrupts: MSI where
 // nv30_msi_allowed() lets the board use it and the platform hands out a message line, else the handler polls. The instance offers a
-// probe (identification, VRAM size and the on-die sensor); display, channels and 3D are not offered yet (status file, items I2, K, L2).
+// probe (identification, VRAM size and the on-die sensor) and the shader compiler of section 11 (Nv30ShaderBackend: the Rankine
+// encoding on NV30-NV36, the Curie one on every Curie chip); display, channels and 3D are not offered yet (status file, I2, K2, L2).
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Device.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Pci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30ShaderCompiler.hpp"
 #include "Kernel/Thread.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/Optional.hpp"
@@ -115,6 +117,7 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
     return ok;
   }
   IGpuProbe* probe() override { return device_.running() ? this : nullptr; }
+  gpu::IShaderBackend* shader_backend() override { return device_.running() && shaders_.has_value() ? &shaders_.value() : nullptr; }
 
   // IGpuProbe.
   uint64_t vram_bytes() const override { return device_.running() ? device_.memory().vram_bytes : 0; }
@@ -186,6 +189,8 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
       msi_.reset();
       return refuse_step();
     }
+    shaders_.reset();
+    shaders_.emplace(*services.allocator, device_.chip().rankine ? Nv30ShaderIsa::Rankine : Nv30ShaderIsa::Curie);
     describe();
     return true;
   }
@@ -214,6 +219,7 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
   }
 
   void tear_down() {
+    shaders_.reset();
     device_.stop();
     msi_.reset();
     release_pci();
@@ -224,6 +230,7 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
   Nv30Device device_;
   driver::MmioRegisterSpace bar0_storage_, bar1_storage_, bar2_storage_;
   Optional<Nv30PciMsi> msi_;
+  Optional<Nv30ShaderBackend> shaders_;
   uint16_t command_ = 0;
   bool command_saved_ = false;
   bool suspended_ = false;

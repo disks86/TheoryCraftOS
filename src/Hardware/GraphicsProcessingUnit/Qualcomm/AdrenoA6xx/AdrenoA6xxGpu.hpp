@@ -51,10 +51,12 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxHwInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxMemory.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxSnapshot.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxUbwc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsCp.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsSubmit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsUapi.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuCrashDumper.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuGpuInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuHfiChannel.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuRegisterMap.hpp"
@@ -96,6 +98,8 @@ struct AdrenoA6xxGpuConfig {
   IAdrenoA6xxPower* power_ops = nullptr;
   allocators::IAllocator* allocator = nullptr;
   driver::ITimeSource* time = nullptr;
+  driver::IRegisterSpace* cx_dbgc = nullptr;              // the `cx_dbgc` window (CX debug bus, 6.6); may be null
+  bool capture_on_fault = true;                          // 15.6 step 1: capture the state (6.4-6.6) before the recovery halts the CP
 };
 
 // One submit's command buffers and the address space it runs in (10.2, 10.4).
@@ -173,6 +177,10 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   uint32_t error_interrupts() const { return error_interrupts_; }
   // What the last recovery did.
   const AdrenoA6xxRecoveryResult& last_recovery() const { return last_recovery_; }
+  // The state captured by the last recovery (15.6 step 1, 6.4-6.6) and how the capture went. Read only while no recovery runs (the device's
+  // lock is not taken: a debugger or the fault log reads it after recovery returned).
+  const AdrenoA6xxSnapshot& last_snapshot() const { return snapshot_; }
+  const CaptureReport& last_capture() const { return last_capture_; }
 
   // adreno_cs::uapi::IParamSource (17: TIMESTAMP, FAULTS, SUSPENDS).
   [[nodiscard]] bool read_always_on(uint64_t* value) override;
@@ -216,6 +224,9 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   Inflight inflight_[adreno_cs::kMaxInflightPerRing];
   List<adreno_cs::SubmitCmd> cmds_[adreno_cs::kMaxInflightPerRing];
   HwInitReport last_init_{};
+  adreno_gmu::AdrenoGmuCrashDumper dumper_;   // allocated at the first capture, released by stop()
+  AdrenoA6xxSnapshot snapshot_;
+  CaptureReport last_capture_{};
   InterruptReport last_interrupt_{};
   AdrenoA6xxRecoveryResult last_recovery_{};
   uint64_t next_hang_check_us_ = 0;

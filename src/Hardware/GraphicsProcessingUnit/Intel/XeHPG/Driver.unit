@@ -5,6 +5,7 @@
 #                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py (IntelXeHpgCommandTables.hpp),
 #                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py (IntelXeHpgSurfaceTables.hpp)
 name: IntelXeHpg
+register: hardware::intel_xehpg::register_intel_xehpg
 arch: all
 needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
 
@@ -27,23 +28,28 @@ source: IntelXeHpgSubmission.cpp
 source: IntelXeHpgDefaultContext.cpp
 source: IntelXeHpgRenderState.cpp
 source: IntelXeHpgSurface.cpp
+source: IntelXeHpgDevice.cpp
+source: IntelXeHpgInstance.cpp
+source: IntelXeHpgRegistration.cpp
 
-test: IntelXeHpgPlatformTest tests/IntelXeHpgPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgTopologyTest tests/IntelXeHpgTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgGuTest tests/IntelXeHpgGuTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgMemoryTest tests/IntelXeHpgMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgMocsTest tests/IntelXeHpgMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgWorkaroundsTest tests/IntelXeHpgWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgEnginesTest tests/IntelXeHpgEnginesTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgBlitTest tests/IntelXeHpgBlitTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgAuxTableTest tests/IntelXeHpgAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgGttTest tests/IntelXeHpgGttTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgPciTest tests/IntelXeHpgPciTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgLocalMemoryTest tests/IntelXeHpgLocalMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgInterruptsTest tests/IntelXeHpgInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgPowerTest tests/IntelXeHpgPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgResetTest tests/IntelXeHpgResetTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgSubmissionTest tests/IntelXeHpgSubmissionTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgDefaultContextTest tests/IntelXeHpgDefaultContextTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgRenderStateTest tests/IntelXeHpgRenderStateTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeHpgSurfaceTest tests/IntelXeHpgSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgPlatformTest tests/IntelXeHpgPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgTopologyTest tests/IntelXeHpgTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgGuTest tests/IntelXeHpgGuTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgMemoryTest tests/IntelXeHpgMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgMocsTest tests/IntelXeHpgMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgWorkaroundsTest tests/IntelXeHpgWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgEnginesTest tests/IntelXeHpgEnginesTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgBlitTest tests/IntelXeHpgBlitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgAuxTableTest tests/IntelXeHpgAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgGttTest tests/IntelXeHpgGttTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgPciTest tests/IntelXeHpgPciTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgLocalMemoryTest tests/IntelXeHpgLocalMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgInterruptsTest tests/IntelXeHpgInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgPowerTest tests/IntelXeHpgPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgResetTest tests/IntelXeHpgResetTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgSubmissionTest tests/IntelXeHpgSubmissionTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgDefaultContextTest tests/IntelXeHpgDefaultContextTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgRenderStateTest tests/IntelXeHpgRenderStateTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgSurfaceTest tests/IntelXeHpgSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgDeviceTest tests/IntelXeHpgDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgRegistrationTest tests/IntelXeHpgRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

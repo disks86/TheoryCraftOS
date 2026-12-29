@@ -39,6 +39,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xFirmwareFiles.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPspReset.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/Optional.hpp"
 #include "Utility/FixedString.hpp"
 
 namespace hardware::amd_navi2x {
@@ -128,11 +129,18 @@ class AmdNavi2xPsp final : public IPspMode1Reset {
   const amd_fw::PspLoadInputs& inputs() const { return inputs_; }
 
  private:
+  [[nodiscard]] PspFwStatus init_files(const ChipInfo& chip, const PspFirmwareRequest& request);
   [[nodiscard]] PspFwStatus read(FwFile file, const char* name, bool required, bool* found);
   [[nodiscard]] PspFwStatus parse(const ChipInfo& chip, const PspFirmwareRequest& request);
   [[nodiscard]] PspFwStatus stage(bool virtual_function);
   [[nodiscard]] bool add(amd_fw::UcodeId id, ConstByteView bytes);
-  ConstByteView file(FwFile f) const { return files_[static_cast<uint32_t>(f)].view(); }
+  ConstByteView file(FwFile f) const {
+    const ByteBuffer* b = files_[static_cast<uint32_t>(f)].get();
+    return b ? b->view() : ConstByteView();
+  }
+  // The host-side buffer of a file, created on first use; free_files() gives every one back to the allocator.
+  ByteBuffer& file_buffer(FwFile f);
+  void free_files();
   bool have(FwFile f) const { return file(f).size() != 0; }
   void reset_state();
 
@@ -140,7 +148,8 @@ class AmdNavi2xPsp final : public IPspMode1Reset {
   amd_fw::IAmdFwDevice& device_;
   amd_fw::AmdFwPsp psp_;
   amd_fw::AmdFwPspLoader loader_;
-  ByteBuffer files_[kFwFileCount];
+  allocators::IAllocator& allocator_;
+  Optional<ByteBuffer> files_[kFwFileCount];   // engaged only while a file is held (freed when init() fails)
   FirmwareVersion versions_[kFwFileCount];
   amd_fw::PspContainer sos_;
   amd_fw::TaContainer ta_;

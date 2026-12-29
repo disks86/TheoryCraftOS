@@ -21,6 +21,7 @@
 #   IntelGen8Registers.hpp     every register offset and named bit of Gen8Broadwell.Registers.md
 #   IntelGen8CommandTables.hpp DW0 and length of every command of Gen8Broadwell.Commands.md, .MediaCommands.md and .VideoCommands.md
 #   IntelGen8GoldenState.hpp   the golden render-state batch rebuilt dword by dword from Gen8Broadwell.GoldenState.md
+#   IntelGen8OaMetrics.hpp     the OA metric sets (NOA, OA and FLEX writes, counters) of Gen8Broadwell.OaMetrics.md
 import os
 import re
 import sys
@@ -392,14 +393,169 @@ def generate_golden():
     return '\n'.join(out), rows
 
 
+# ---------------------------------------------------------------- OA metric sets
+
+OA_PLATFORMS = {'BDW': 'false', 'CHV': 'true'}   # the value of MetricSet::cherryview
+OA_GROUP = re.compile(r'^(NOA|OA|FLEX) writes \((\d+)\)(?:, only if `\$(SliceMask|SubsliceMask) (0x[0-9a-fA-F]+|\d+) AND`, priority (\d+))?, in order, address=value:$')
+OA_CONDITION = re.compile(r'^\(only if `(?:\$(SliceMask|SubsliceMask) (0x[0-9a-fA-F]+|\d+) AND|(true \$QueryMode &&))`\)$')
+
+
+def c_string(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def generate_oa():
+    md = read('Gen8Broadwell.OaMetrics.md').split('\n')
+    sets = []
+    platform = None
+    current = None
+    i = 0
+    while i < len(md):
+        line = md[i]
+        m = re.match(r'^## (BDW|CHV) ', line)
+        if m:
+            platform = m.group(1)
+        m = re.match(r'^### (BDW|CHV): (.+)$', line)
+        if m:
+            if m.group(1) != platform:
+                fail('OaMetrics: set %s outside its platform section' % line)
+            current = {'platform': platform, 'name': m.group(2).strip(), 'symbol': None, 'guid': None, 'counters': [], 'noa': [],
+                       'oa': [], 'flex': []}
+            sets.append(current)
+        m = re.match(r'^- Symbol `([^`]+)`, hw_config_guid `([0-9a-f-]+)`\.$', line)
+        if m and current:
+            current['symbol'], current['guid'] = m.group(1), m.group(2)
+        if current and line.startswith('| ') and not line.startswith('| Counter') and not line.startswith('| Platform') \
+                and not line.startswith('| BDW') and not line.startswith('| CHV'):
+            c = cells(line)
+            if len(c) != 4:
+                fail('OaMetrics: counter row with %d cells: %s' % (len(c), line))
+            eq = re.match(r'^`([^`]+)`\s*(.*)$', c[3])
+            if not eq:
+                fail('OaMetrics: equation not in backticks: %s' % line)
+            condition, mask, query = 'Always', 0, False
+            if eq.group(2):
+                cm = OA_CONDITION.match(eq.group(2).strip())
+                if not cm:
+                    fail('OaMetrics: unknown counter condition: %s' % eq.group(2))
+                if cm.group(3):
+                    condition = 'QueryMode'
+                else:
+                    condition, mask = cm.group(1), int(cm.group(2), 0)
+            current['counters'].append((c[0], c[1], c[2], ' '.join(eq.group(1).split()), condition, mask))
+        m = OA_GROUP.match(line)
+        if m:
+            if not current:
+                fail('OaMetrics: writes before a set')
+            count = int(m.group(2))
+            j = i + 1
+            while j < len(md) and not md[j].strip():
+                j += 1
+            if j >= len(md) or md[j].strip() != '```':
+                fail('OaMetrics: no code block after ' + line)
+            j += 1
+            tokens = []
+            while md[j].strip() != '```':
+                tokens += md[j].split()
+                j += 1
+            writes = []
+            for t in tokens:
+                a, v = t.split('=')
+                writes.append((int(a, 16), int(v, 16)))
+            if len(writes) != count:
+                fail('OaMetrics: %s %s: %d writes, header says %d' % (current['name'], m.group(1), len(writes), count))
+            kind = m.group(1)
+            if kind == 'NOA':
+                condition = m.group(3) or 'Always'
+                mask = int(m.group(4), 0) if m.group(4) else 0
+                priority = int(m.group(5)) if m.group(5) else 0
+                current['noa'].append((condition, mask, priority, writes))
+            else:
+                if current[kind.lower()]:
+                    fail('OaMetrics: two %s groups in %s' % (kind, current['name']))
+                current[kind.lower()] = writes
+            i = j
+        i += 1
+    totals = {}
+    for row in md:
+        m = re.match(r'^\| (BDW|CHV) \([^)]*\) \| (\d+) \| (\d+) \| (\d+) \|$', row)
+        if m:
+            totals[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    for p, (nsets, ncounters, nwrites) in totals.items():
+        mine = [x for x in sets if x['platform'] == p]
+        writes = sum(len(x['oa']) + len(x['flex']) + sum(len(g[3]) for g in x['noa']) for x in mine)
+        counters = sum(len(x['counters']) for x in mine)
+        if (len(mine), counters, writes) != (nsets, ncounters, nwrites):
+            fail('OaMetrics: %s has %d sets, %d counters, %d writes; the summary says %d, %d, %d' %
+                 (p, len(mine), counters, writes, nsets, ncounters, nwrites))
+    if len(totals) != 2:
+        fail('OaMetrics: summary table missing')
+    for x in sets:
+        if not x['symbol'] or not x['noa']:
+            fail('OaMetrics: set %s without symbol or NOA writes' % x['name'])
+        for a, _ in x['flex']:
+            if a not in (0xe458, 0xe558, 0xe658, 0xe758, 0xe45c, 0xe55c, 0xe65c):
+                fail('OaMetrics: FLEX write to 0x%x in %s' % (a, x['name']))
+        for a, _ in x['oa']:
+            if not 0x2710 <= a <= 0x27ac:
+                fail('OaMetrics: OA write to 0x%x in %s' % (a, x['name']))
+
+    writes, groups, counters, rows = [], [], [], []
+    for x in sets:
+        group_first = len(groups)
+        for condition, mask, priority, ws in x['noa']:
+            groups.append('    {Condition::%s, 0x%02x, %d, %d, %d},' % (condition, mask, priority, len(writes), len(ws)))
+            writes += ws
+        oa_first = len(writes)
+        writes += x['oa']
+        flex_first = len(writes)
+        writes += x['flex']
+        counter_first = len(counters)
+        for name, symbol, units, equation, condition, mask in x['counters']:
+            counters.append('    {%s, %s, %s, %s, Condition::%s, 0x%02x},' %
+                            (c_string(name), c_string(symbol), c_string(units), c_string(equation), condition, mask))
+        rows.append('    {%s, %s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d},' %
+                    (OA_PLATFORMS[x['platform']], c_string(x['name']), c_string(x['symbol']), c_string(x['guid']), group_first,
+                     len(x['noa']), oa_first, len(x['oa']), flex_first, len(x['flex']), counter_first, len(x['counters'])))
+    out = [LICENSE, '',
+           '// The OA metric sets of docs/Hardware/Intel/Gen8Broadwell.OaMetrics.md (Broadwell and Cherryview): for each set its NOA groups with',
+           '// their availability condition and priority, its OA (B-counter) writes, its FLEX (EU_PERF_CNT_CTL) writes, and its counters with',
+           '// their reverse-Polish equations. Generated by generate_tables.py beside this file, which checks the write and counter totals',
+           '// against the companion\'s summary table and every OA / FLEX address against section 17.1; do not edit.',
+           '#pragma once', '#include <stdint.h>', '', 'namespace hardware::intel_gen8::oa {', '',
+           'struct RegisterWrite {', '  uint32_t address, value;', '};',
+           '// When a NOA group or a counter applies: always, when (slice mask & mask) != 0, when (subslice mask & mask) != 0, or only in',
+           '// Mesa\'s query mode (counters read with MI_STORE_REGISTER_MEM around a batch, not from the OA buffer).',
+           'enum class Condition : uint8_t { Always, SliceMask, SubsliceMask, QueryMode };',
+           'struct NoaGroup {', '  Condition condition;', '  uint8_t mask;', '  uint8_t priority;', '  uint32_t first, count;   // into kWrites', '};',
+           'struct Counter {', '  const char* name;', '  const char* symbol;', '  const char* units;', '  const char* equation;   // RPN, OaMetrics "Reading the equations"',
+           '  Condition condition;', '  uint8_t mask;', '};',
+           'struct MetricSet {', '  bool cherryview;', '  const char* name;', '  const char* symbol;', '  const char* guid;',
+           '  uint32_t noa_first, noa_count;       // into kNoaGroups', '  uint32_t oa_first, oa_count;         // into kWrites',
+           '  uint32_t flex_first, flex_count;     // into kWrites', '  uint32_t counter_first, counter_count;   // into kCounters', '};', '',
+           'inline constexpr RegisterWrite kWrites[] = {']
+    for k in range(0, len(writes), 4):
+        out.append('    ' + ' '.join('{0x%04x, 0x%08x},' % w for w in writes[k:k + 4]))
+    out += ['};', 'inline constexpr uint32_t kWriteCount = %d;' % len(writes), '', 'inline constexpr NoaGroup kNoaGroups[] = {']
+    out += groups
+    out += ['};', 'inline constexpr uint32_t kNoaGroupCount = %d;' % len(groups), '', 'inline constexpr Counter kCounters[] = {']
+    out += counters
+    out += ['};', 'inline constexpr uint32_t kCounterCount = %d;' % len(counters), '', 'inline constexpr MetricSet kSets[] = {']
+    out += rows
+    out += ['};', 'inline constexpr uint32_t kSetCount = %d;' % len(sets), '', '}  // namespace hardware::intel_gen8::oa', '']
+    return '\n'.join(out), len(sets)
+
+
 def main():
     regs, nreg = generate_registers()
     cmds, ncmd = generate_commands()
     gold, ngold = generate_golden()
-    for name, text in (('IntelGen8Registers.hpp', regs), ('IntelGen8CommandTables.hpp', cmds), ('IntelGen8GoldenState.hpp', gold)):
+    oa, noa = generate_oa()
+    for name, text in (('IntelGen8Registers.hpp', regs), ('IntelGen8CommandTables.hpp', cmds), ('IntelGen8GoldenState.hpp', gold),
+                       ('IntelGen8OaMetrics.hpp', oa)):
         with open(os.path.join(HERE, name), 'w', encoding='utf-8') as f:
             f.write(text)
-    print('generate_tables.py: %d registers, %d commands, golden batch of %d commands' % (nreg, ncmd, ngold))
+    print('generate_tables.py: %d registers, %d commands, golden batch of %d commands, %d OA metric sets' % (nreg, ncmd, ngold, noa))
 
 
 if __name__ == '__main__':

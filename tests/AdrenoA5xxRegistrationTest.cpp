@@ -233,6 +233,12 @@ void test_life_cycle() {
     IGpuProbe* probe = instance.probe();
     CHECK(probe && std::string(probe->name()) == "Qualcomm Adreno 505" && probe->start() && probe->resume());
     CHECK(probe && probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1 && std::string(probe->status()) == kRunning);
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+    // The 3D device (J8): offered once started, with the device facts of a GPU.
+    graphics::IGraphicsDevice* gd = instance.graphics_device();
+    CHECK(gd != nullptr);
+    if (gd) CHECK(gd->info().accelerated && gd->info().limits.color_targets == 8);
+#endif
     // A submit completes through the fence interrupt.
     AdrenoA5xxDevice* device = instance.device();
     CHECK(device != nullptr);
@@ -328,6 +334,9 @@ void test_life_cycle() {
     instance.stop();   // (stop_all() would destroy it)
     CHECK(!instance.running() && instance.probe() == nullptr && instance.device() == nullptr);
     CHECK_STR(instance.status(), "stopped");
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+    CHECK(instance.graphics_device() == nullptr);
+#endif
   }
   expect_quiet(board, device0, heap0, __LINE__);
   CHECK(board.gpu.violations().empty());

@@ -27,6 +27,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxResources.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Compiler.hpp"
 
 namespace hardware::adreno_a8xx {
 
@@ -58,6 +59,10 @@ class IAdrenoA8xxSoc {
 void set_adreno_a8xx_soc(IAdrenoA8xxSoc* soc);
 
 void register_adreno_a8xx(driver::DriverRegistry& registry);
+
+// The Ir3 shader backend for an A8xx chip id (with the slice nibble, as AdrenoA8xxDevice::chip_id() gives it); empty when the Ir3 table does
+// not list the chip or it is not an A8xx.
+UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> make_a8xx_shader_backend(allocators::IAllocator& allocator, uint32_t chip_id);
 
 // The device behind an instance this unit's factory made (its state() says whether it runs: Off before start() and after stop()).
 AdrenoA8xxDevice* adreno_a8xx_device(driver::IDriverInstance& instance);

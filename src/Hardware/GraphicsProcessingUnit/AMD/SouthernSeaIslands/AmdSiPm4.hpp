@@ -74,6 +74,13 @@ inline constexpr uint32_t kEventCacheFlushAndInvTs = 0x14;
 // 10.6 events used around a context switch.
 inline constexpr uint32_t kEventVsPartialFlush = 0x0F;
 inline constexpr uint32_t kEventVgtFlush = 0x24;
+// 10.6: CE RAM size (amdgpu, GFX7; the same RAM is used on GFX6).
+inline constexpr uint32_t kCeRamBytes = 0x8000;
+// GFX7 GDS partition registers (byte offsets; not in the Registers companion, taken from AMD's register headers: status file).
+inline constexpr uint32_t kGdsVmid0Base = 0xCC00;     // GDS_VMIDn_BASE = 0xCC00 + 8n, GDS_VMIDn_SIZE = 0xCC04 + 8n
+inline constexpr uint32_t kGdsGwsVmid0 = 0xCC80;      // + 4n
+inline constexpr uint32_t kGdsOaVmid0 = 0xCCC0;       // + 4n
+inline constexpr uint32_t kGdsComputeMaxWaveId = 0xCD20;
 // 10.7: at most this many bytes per CP DMA packet.
 inline constexpr uint32_t kCpDmaMaxBytes = 0x1FFFFF;
 
@@ -182,6 +189,30 @@ class AmdSiPm4Writer {
   // register, on GFX7 with `program_sh_mem` the SH_MEM_* reset of the VMID through SRBM_GFX_CNTL (radeon), the HDP flush, the invalidate
   // request, the short WAIT_REG_MEM delay and, on the graphics ring, PFP_SYNC_ME.
   void vm_flush(RingKind ring, uint32_t vmid, uint64_t directory, bool program_sh_mem = true, uint8_t hdp_requester_bit = 0);
+
+  // --- 10.6 the constant engine and its counters ---
+  // The body words are not in the document; they were resolved from AMD's PM4 definitions for these chips (facts only; status file):
+  // INCREMENT_CE_COUNTER one word with bit 0 = increment the CE counter; INCREMENT_DE_COUNTER one dummy word; WAIT_ON_CE_COUNTER one word,
+  // bit 0 = conditional surface sync (CE buffer wrap), bit 1 = force sync; WAIT_ON_DE_COUNTER_DIFF one word, the allowed difference.
+  void increment_ce_counter();
+  void increment_de_counter();
+  void wait_on_ce_counter(bool conditional_surface_sync = false, bool force_sync = false);
+  void wait_on_de_counter_diff(uint32_t difference);
+  // WRITE_CONST_RAM: `data` into CE RAM at byte `offset` (4-aligned, the data inside kCeRamBytes).
+  void write_const_ram(uint32_t offset, ArrayView<const uint32_t> data);
+  // LOAD_CONST_RAM: `dwords` (a non-zero multiple of 8, below 2^15) from memory at `address` (32-byte aligned) into CE RAM at byte `offset`
+  // (32-byte aligned, inside kCeRamBytes).
+  void load_const_ram(uint64_t address, uint32_t dwords, uint32_t offset);
+  // DUMP_CONST_RAM: `dwords` (1 to 2^15 - 1) of CE RAM from byte `offset` (4-aligned) to memory at `address` (4-aligned).
+  void dump_const_ram(uint32_t offset, uint32_t dwords, uint64_t address);
+  // --- 10.6 GDS, GWS and OA of a VMID (GFX7, amdgpu's set-up when a VMID is assigned) ---
+  // WRITE_DATA (ME) of GDS_VMIDn_BASE = gds_base, GDS_VMIDn_SIZE = gds_size, GDS_GWS_VMIDn = gws_size << 16 | gws_base and
+  // GDS_OA_VMIDn = (1 << (oa_size + oa_base)) - (1 << oa_base). Refused on GFX6 (no per-VMID partition registers), for a VMID above 15,
+  // gws fields above 16 bits or oa_base + oa_size above 16 (the 16 ordered-append units).
+  void gds_switch(uint32_t vmid, uint32_t gds_base, uint32_t gds_size, uint32_t gws_base, uint32_t gws_size, uint32_t oa_base, uint32_t oa_size);
+  // GFX7: GDS_COMPUTE_MAX_WAVE_ID reset to `value` before a compute IB (written with WRITE_DATA: the register lies outside the config range
+  // that SET_CONFIG_REG reaches).
+  void gds_compute_max_wave_id(uint32_t value);
 
  private:
   // Space for `words` more, or a failure.

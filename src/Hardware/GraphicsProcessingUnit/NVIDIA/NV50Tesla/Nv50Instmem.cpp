@@ -65,7 +65,7 @@ uint64_t nv50_instmem_default_bytes(uint64_t bar3_bytes) {
 
 Nv50Instmem::Nv50Instmem(allocators::IAllocator& allocator, const mf::NvMemFifoChip& chip, driver::IRegisterSpace& bar0,
                          driver::ITimeSource& time, INv50VramWindows& windows)
-    : chip_(chip), bar0_(bar0), time_(time), windows_(windows), bar1_(allocator, *this), bar3_(allocator, *this) {}
+    : allocator_(allocator), chip_(chip), bar0_(bar0), time_(time), windows_(windows), bar1_(allocator, *this), bar3_(allocator, *this) {}
 
 Nv50InstmemStatus Nv50Instmem::start(const Nv50InstmemConfig& c) {
   if (started_ || chip_.mmu != mf::NvMemFifoMmuFormat::Nv50) [[unlikely]] return S::BadArgument;
@@ -133,6 +133,17 @@ Nv50InstmemStatus Nv50Instmem::bring_up() {
   const uint32_t pd_end = chip_.nv50_pd_offset + 0x4000;
   bar1_dma_ = pd_end;
   bar3_dma_ = pd_end + kDmaObjectStride;
+  const S written = write_bar_registers();
+  if (written != S::Ok) [[unlikely]] return written;
+
+  bar3_view_ = windows_.bar3();
+  if (bar3_view_.size() < config_.heap_bytes) [[unlikely]] return S::NoWindow;
+  if (!bar1_va_.reset(0, config_.bar1_bytes)) [[unlikely]] return S::BadArgument;
+  ready_ = true;
+  return S::Ok;
+}
+
+Nv50InstmemStatus Nv50Instmem::write_bar_registers() {
   mf::NvMemFifoNv50Bars bars;
   bars.instance_address = block_.address;
   bars.block = block_.view;
@@ -144,13 +155,47 @@ Nv50InstmemStatus Nv50Instmem::bring_up() {
   const S setup = from_wait(mf::nvmf_nv50_bar_setup(chip_, bar0_, time_, bars));
   if (setup != S::Ok) [[unlikely]] return setup;
   // Step 8: the BAR TLB (client 6).
-  const S tlb = from_wait(mf::nvmf_nv50_tlb_flush(chip_, bar0_, time_, mf::kNvmfNv50TlbBar));
-  if (tlb != S::Ok) [[unlikely]] return tlb;
+  return from_wait(mf::nvmf_nv50_tlb_flush(chip_, bar0_, time_, mf::kNvmfNv50TlbBar));
+}
 
-  bar3_view_ = windows_.bar3();
-  if (bar3_view_.size() < config_.heap_bytes) [[unlikely]] return S::NoWindow;
-  if (!bar1_va_.reset(0, config_.bar1_bytes)) [[unlikely]] return S::BadArgument;
+Nv50InstmemStatus Nv50Instmem::suspend() {
+  if (!ready_ || suspended_) [[unlikely]] return S::NotReady;
+  // What the CPU wrote last must be in VRAM before it is read back.
+  const S flushed = from_wait(flush());
+  if (flushed != S::Ok) [[unlikely]] return flushed;
+  ByteView heap;
+  if (!bar3_view_.try_subview(0, config_.heap_bytes, &heap)) [[unlikely]] return S::NoWindow;
+  saved_.emplace(allocator_);
+  if (!saved_.value().append(ConstByteView(heap))) [[unlikely]] {
+    saved_.reset();
+    return S::OutOfMemory;
+  }
+  (void)mf::nvmf_nv50_bar_disable(chip_, bar0_);
+  ready_ = false;
+  suspended_ = true;
+  return S::Ok;
+}
+
+Nv50InstmemStatus Nv50Instmem::resume() {
+  if (!suspended_ || !saved_.has_value() || saved_.value().size() != config_.heap_bytes) [[unlikely]] return S::NotReady;
+  const ConstByteView saved = saved_.value().view();
+  // The windows are those of the start: the BARs keep their bus addresses across the sleep (the PCI configuration is restored first).
+  ByteView boot, rest;
+  if (!pramin_.try_subview(0, kBootBytes, &boot) || !bar3_view_.try_subview(kBootBytes, config_.heap_bytes - kBootBytes, &rest)) [[unlikely]] {
+    return S::NoWindow;
+  }
+  bar0_.write32(kPraminBase, static_cast<uint32_t>(config_.heap_address >> 16));
+  (void)boot.copy_from(saved.first(kBootBytes));
+  const S flushed = from_wait(flush());
+  if (flushed != S::Ok) [[unlikely]] return flushed;
+  const S written = write_bar_registers();
+  if (written != S::Ok) [[unlikely]] return written;
+  (void)rest.copy_from(saved.subview(kBootBytes, config_.heap_bytes - kBootBytes));
+  const S last = from_wait(flush());
+  if (last != S::Ok) [[unlikely]] return last;
+  saved_.reset();
   ready_ = true;
+  suspended_ = false;
   return S::Ok;
 }
 
@@ -169,6 +214,8 @@ void Nv50Instmem::undo() {
   bar1_va_ = RangeAllocator<256>();
   allocations_ = 0;
   bar1_dma_ = bar3_dma_ = 0;
+  saved_.reset();
+  suspended_ = false;
   started_ = false;
 }
 
@@ -187,7 +234,7 @@ Optional<ByteView> Nv50Instmem::view_of(uint64_t address, uint64_t bytes) const 
 }
 
 Optional<Nv50Object> Nv50Instmem::allocate(uint64_t bytes, uint64_t align) {
-  if (!started_ || bytes == 0 || !power_of_two(align) || align < 16 || align > 0x10000 || bytes > config_.heap_bytes) [[unlikely]] return {};
+  if (!started_ || suspended_ || bytes == 0 || !power_of_two(align) || align < 16 || align > 0x10000 || bytes > config_.heap_bytes) [[unlikely]] return {};
   const uint64_t rounded = (bytes + 15) & ~uint64_t{15};
   Optional<uint64_t> address;
   if (ready_) address = heap_.allocate(rounded, align);

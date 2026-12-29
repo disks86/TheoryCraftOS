@@ -181,6 +181,16 @@ void AmdPolarisAccess::sq_read_block(uint32_t se, uint32_t sh, uint32_t cu, uint
   for (uint32_t& word : out) word = read(reg::kSqIndData);
 }
 
+void AmdPolarisAccess::sq_read_many(uint32_t se, uint32_t sh, uint32_t cu, uint32_t simd, uint32_t wave, ArrayView<const uint32_t> indices,
+                                    ArrayView<uint32_t> out) {
+  const uint64_t count = indices.size() < out.size() ? indices.size() : out.size();
+  GrbmSelection selection(*this, se, sh, cu);
+  for (uint64_t i = 0; i < count; ++i) {
+    write(reg::kSqIndIndex, sq_index(indices[i], simd, wave, 0, false, true));
+    out[i] = read(reg::kSqIndData);
+  }
+}
+
 uint32_t AmdPolarisAccess::grbm_index_value(uint32_t se, uint32_t sh, uint32_t instance) {
   uint32_t value = 0;
   value |= instance == kAll ? reg::kGrbmGfxIndex_InstanceBroadcastWrites.mask() : reg::kGrbmGfxIndex_InstanceIndex.place(instance);

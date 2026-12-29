@@ -149,6 +149,17 @@ void test_hang_recovery() {
   CHECK(board.device.recoveries() == 1);
   CHECK(board.device.state() == DeviceState::Running);
   CHECK(board.gpu.peek(reg::gpu::kCpSqeCntl) == 1);   // halted (3) for the reset, then started again by hw_init
+  // Step 2: the state was captured before the reset. The board's CP has no crash dumper, so its first script timed out and the rest went over
+  // AHB; the capture is whole all the same.
+  CHECK(board.device.snapshots() == 1);
+  CHECK(board.device.last_snapshot().ok());
+  CHECK(board.device.last_snapshot().crash_dumper_failed);
+  CHECK(board.device.last_snapshot().crash_dumper_status == AdrenoA8xxCrashDumper::Status::Timeout);
+  CHECK(board.device.snapshot().size() > 1000 && board.device.snapshot()[0] == snapshot_format::kHeader);
+  CHECK(board.device.snapshot()[2] == snapshot_format::kVersion && board.device.snapshot()[3] == board.device.chip_id());
+  // Step 3's report is kept.
+  CHECK(board.device.last_recovery().stop.ok());
+  CHECK(board.device.cx_collapse_failures() == 0);
   // The next submission runs.
   const SubmitResult next = submit(board, 0);
   CHECK(next.status == SubmitStatus::Ok);
@@ -172,10 +183,64 @@ void test_gmu_watchdog_recovery() {
   CHECK(board.device.recoveries() == 1);
   CHECK(board.device.gmu_faults() == 1);
   CHECK(board.firmware.slumbers == slumbers);   // forced off: no PREPARE_SLUMBER to a hung GMU
+  CHECK(board.device.snapshots() == 0);         // a hung GMU cannot grant the GPU vote: no capture
   CHECK(board.device.state() == DeviceState::Running);
   const SubmitResult next = submit(board, 1);
   CHECK(next.status == SubmitStatus::Ok);
   CHECK(board.device.wait(1, next.fence, 1'000'000) == driver::FenceStatus::Done);
+  board.device.stop();
+  check_nothing_left(board, __LINE__);
+}
+
+void test_capture_state() {
+  FakeAdrenoA8xxDeviceBoard board(chip_catalog()[0]);
+  // Not running: refused.
+  CHECK(board.device.capture_state().status == SnapshotStatus::GxOff);
+  CHECK(board.device.start(board.config()) == DeviceStep::None);
+  const SnapshotReport report = board.device.capture_state();
+  CHECK(report.ok() && report.sections > 10 && board.device.snapshots() == 1);
+  CHECK(report.dwords == board.device.snapshot().size());
+  // Automatic captures off: recovery takes none, an explicit request still does.
+  FakeAdrenoA8xxDeviceBoard quiet(chip_catalog()[0]);
+  hardware::adreno_a8xx::DeviceConfig config = quiet.config();
+  config.snapshot_parts = 0;
+  CHECK(quiet.device.start(config) == DeviceStep::None);
+  quiet.cp->broken = true;
+  const SubmitResult hung = submit(quiet, 0);
+  CHECK(hung.status == SubmitStatus::Ok);
+  quiet.cp->broken = false;
+  quiet.time.advance(kSubmitTimeoutUs + 1);
+  quiet.device.poll();
+  CHECK(quiet.device.wait(0, hung.fence, 2'000'000) == driver::FenceStatus::Failed);
+  CHECK(quiet.device.recoveries() == 1 && quiet.device.snapshots() == 0);
+  CHECK(quiet.device.capture_state().ok() && quiet.device.snapshots() == 1);
+  board.device.stop();
+  quiet.device.stop();
+  check_nothing_left(board, __LINE__);
+  check_nothing_left(quiet, __LINE__);
+}
+
+// A stalled SMMU fault the stall policy keeps for a dump: the state is captured over AHB while the transaction is held (no crash dumper), then
+// the transaction is terminated.
+void test_smmu_fault_dump() {
+  FakeAdrenoA8xxDeviceBoard board(chip_catalog()[0]);
+  CHECK(board.device.start(board.config()) == DeviceStep::None);
+  const size_t resumes = board.bank.writes_to(cs::cb::kResume).size();
+  board.bank.poke(cs::cb::kFsr, cs::fsr::kPf | cs::fsr::kSs);
+  CHECK(board.lines.raise(FakeAdrenoA8xxDeviceBoard::kSmmuIrq));
+  for (int i = 0; i < 5000 && board.bank.writes_to(cs::cb::kResume).size() == resumes; ++i) {
+    board.device.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(board.device.smmu_faults() == 1);
+  CHECK(board.device.snapshots() == 1);
+  CHECK(board.device.last_snapshot().ok() && board.device.last_snapshot().scripts == 0);
+  if (!board.device.last_snapshot().ok()) printf("  snapshot: %s\n", snapshot_status_name(board.device.last_snapshot().status));
+  CHECK(board.gpu.peek(reg::gpu::kCpCrashDumpCntl) == 0 && !board.gpu.written(reg::gpu::kCpCrashDumpCntl));
+  // The dump was taken: the held transaction is terminated.
+  CHECK(board.bank.writes_to(cs::cb::kResume).size() == resumes + 1);
+  CHECK(!board.bank.writes_to(cs::cb::kResume).empty() && board.bank.writes_to(cs::cb::kResume).back() == cs::cb::kResumeTerminate);
+  CHECK(board.device.state() == DeviceState::Running);
   board.device.stop();
   check_nothing_left(board, __LINE__);
 }
@@ -383,6 +448,8 @@ int main() {
   test_submit_and_retire();
   test_hang_recovery();
   test_gmu_watchdog_recovery();
+  test_capture_state();
+  test_smmu_fault_dump();
   test_suspend_resume();
   test_start_failures();
   test_polling();

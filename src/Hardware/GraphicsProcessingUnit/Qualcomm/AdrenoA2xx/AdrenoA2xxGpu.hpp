@@ -35,6 +35,13 @@
 // off, CP_WAIT_FOR_IDLE, MH_MMU_PT_BASE and MH_MMU_INVALIDATE by type 0, on A20x the VGT workaround draw pair, CP_INVALIDATE_STATE, protection on.
 // Without a switch an A20x still flushes the TLB from the ring before every job (KGSL's fix for a freeze).
 //
+// Hardware contexts (ContextSwitch companion). A job may run in an AdrenoA2xxContext from create_context(): when the next job's context differs from
+// the CP's, its ring sequence first saves the old context (in the old table, before the page-table switch) and restores the new one after it
+// (emit_context_save / emit_context_restore). A preamble context is never saved or restored (its command buffers re-emit every state), and a job
+// without a context leaves the state as it is (after saving the context it switches away from). Before runtime idle powers the GPU down and before
+// suspend, the current context is saved through the ring; an init (power-up, recovery, resume) starts with no current context, so the next job
+// restores its context from the images. Recovery loses what a context changed since its last save (its shadowed registers and constants excepted).
+//
 // Sequence numbers. The CP writes a 32-bit sequence number to memptrs + 4; the timeline counts in 64 bits. Job n carries sequence number n mod 2^32,
 // and the completed value is widened against the last signalled fence (at most 2^31 jobs are ever in flight: the queue holds kMaxJobsInFlight).
 #pragma once
@@ -45,6 +52,7 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA2xx/AdrenoA2xxChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA2xx/AdrenoA2xxContextSwitch.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA2xx/AdrenoA2xxFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA2xx/AdrenoA2xxMmu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA2xx/AdrenoA2xxSnapshot.hpp"
@@ -132,6 +140,7 @@ enum class GpuError : uint8_t {
   Suspended,
   Power,           // the clocks could not be turned on again after runtime idle
   BadSpace,        // a per-process space that this GPU did not make, or one not ready
+  BadContext,      // a context of another GPU or another address space than the job's
 };
 const char* gpu_error_name(GpuError error);
 
@@ -180,6 +189,48 @@ class IGpuPower {
   ~IGpuPower() = default;
 };
 
+// A hardware context: its state buffer (gpustate) and GMEM shadow, mapped in one address space, and the command buffers built for it.
+struct ContextOptions {
+  bool preamble = false;         // the context's command buffers re-emit every state: never saved or restored
+  bool preserve_gmem = false;    // GMEM is saved and restored with the context (a GMEM shadow of the chip's size)
+  bool save_shaders = true;      // the instruction store is saved when the context ran since its last save
+  bool shadow_writes = true;     // CP_LOAD_CONSTANT_CONTEXT shadowing; false: every register and constant read back at each save
+  uint32_t bin_base_offset = 0;  // A20x: CP_SET_BIN_BASE_OFFSET after every restore
+};
+class AdrenoA2xxGpu;
+class AdrenoA2xxContext {
+ public:
+  AdrenoA2xxContext() = default;
+  // Unmaps the buffers from the space they were mapped in (which must still exist). Call AdrenoA2xxGpu::release_context() first.
+  ~AdrenoA2xxContext();
+  AdrenoA2xxContext(const AdrenoA2xxContext&) = delete;
+  AdrenoA2xxContext& operator=(const AdrenoA2xxContext&) = delete;
+  uint32_t id() const { return id_; }
+  const ContextOptions& options() const { return options_; }
+  const ContextLayout& layout() const { return layout_; }
+  const ContextCommands& commands() const { return commands_; }
+  const ContextSwitchState& state() const { return state_; }
+  uint32_t gpustate_address() const { return gpustate_gpu_; }
+  uint32_t gmem_shadow_address() const { return gmem_gpu_; }
+  // The CPU view of the state buffer (layout().total_bytes from gpustate_address()) and of the GMEM shadow.
+  ByteView gpustate() const { return gpustate_view_; }
+  ByteView gmem_shadow() const { return gmem_.view(); }
+
+ private:
+  friend class AdrenoA2xxGpu;
+  const AdrenoA2xxGpu* gpu_ = nullptr;
+  AdrenoA2xxAddressSpace* space_ = nullptr;   // where the buffers are mapped
+  const AdrenoA2xxAddressSpace* job_space_ = nullptr;   // the space jobs in this context name (null: the shared one)
+  driver::DmaBuffer gpustate_, gmem_;
+  ByteView gpustate_view_;
+  uint32_t gpustate_mapping_ = 0, gpustate_gpu_ = 0, gmem_gpu_ = 0;
+  uint32_t id_ = 0;
+  ContextOptions options_;
+  ContextLayout layout_;
+  ContextCommands commands_;
+  ContextSwitchState state_;
+};
+
 struct GpuOptions {
   Soc soc = Soc::Unknown;                                    // MSM8960: KGSL's clock overrides (7 step 14)
   ClientBehaviour mmu_behaviour = ClientBehaviour::TranslateRange;   // MH_MMU_CONFIG for every client (mainline 1)
@@ -204,8 +255,9 @@ class AdrenoA2xxGpu final : public IMmuInvalidate, public adreno_cs::IRptrReader
   // Writes the job's ring sequence and rings the doorbell. `context_switched` says whether ContextRestore buffers run. `fence_out` gets the job's fence.
   // `space`: the per-process space the buffers live in (from create_space()), or null for the shared table. After runtime idle the GPU is powered and
   // initialised first.
+  // `context`: the hardware context the job runs in (null: none); it must have been made for `space`.
   [[nodiscard]] GpuError submit(ArrayView<const CommandBuffer> buffers, bool context_switched, uint64_t* fence_out,
-                                AdrenoA2xxAddressSpace* space = nullptr);
+                                AdrenoA2xxAddressSpace* space = nullptr, AdrenoA2xxContext* context = nullptr);
   // Waits for a fence: polls the interrupt routine when no line is attached, runs the completion work when there is no thread, and the hang check
   // every 250 ms (with recovery). TimedOut after `timeout_us`.
   [[nodiscard]] driver::FenceStatus wait(uint64_t fence, uint64_t timeout_us);
@@ -225,6 +277,16 @@ class AdrenoA2xxGpu final : public IMmuInvalidate, public adreno_cs::IRptrReader
   uint32_t current_table() const;
   uint32_t table_switches() const { return __atomic_load_n(&table_switches_, __ATOMIC_RELAXED); }
   uint32_t helper_gpu_address() const { return helper_gpu_; }
+
+  // --- Hardware contexts (ContextSwitch companion) ---
+  // A new context whose buffers are mapped in `space` (null: the shared table); jobs in it must name the same space.
+  [[nodiscard]] GpuError create_context(const ContextOptions& options, UniquePointer<AdrenoA2xxContext>& out, AdrenoA2xxAddressSpace* space = nullptr);
+  // Waits (up to `timeout_us`) for the jobs that run in `context` and makes sure the CP no longer treats it as current; only then may the caller
+  // destroy it. Busy when its jobs did not finish.
+  [[nodiscard]] GpuError release_context(AdrenoA2xxContext& context, uint64_t timeout_us);
+  // The id of the context the CP's state belongs to (0: none).
+  uint32_t current_context_id() const;
+  uint32_t context_switches() const { return __atomic_load_n(&context_switches_, __ATOMIC_RELAXED); }
 
   // --- Runtime idle (15) ---
   void set_power(IGpuPower* power) { power_ = power; }
@@ -281,6 +343,7 @@ class AdrenoA2xxGpu final : public IMmuInvalidate, public adreno_cs::IRptrReader
     uint32_t table;                         // MH_MMU_PT_BASE the job runs with
     const AdrenoA2xxAddressSpace* space;    // null: the shared table
     bool context_switched;
+    AdrenoA2xxContext* context;             // the hardware context (null: none)
     CommandBuffer buffers[kMaxBuffersPerJob];
   };
   struct JobQueue {
@@ -298,6 +361,9 @@ class AdrenoA2xxGpu final : public IMmuInvalidate, public adreno_cs::IRptrReader
   [[nodiscard]] GpuError emit_job(const Job& job);
   void emit_table_switch(adreno_cs::StreamWriter& writer, uint32_t table);
   void emit_tlb_flush(adreno_cs::StreamWriter& writer);
+  SwitchEnvironment switch_environment() const;
+  // Saves the current context through the ring (runtime idle, suspend); it is no longer current afterwards.
+  [[nodiscard]] GpuError save_current_context_locked();
   [[nodiscard]] GpuError power_up_locked();   // Idle -> Running: clocks, full init
   void idle_check_locked(uint64_t now);
   void retire_locked(uint64_t completed, bool failed_first);
@@ -326,6 +392,12 @@ class AdrenoA2xxGpu final : public IMmuInvalidate, public adreno_cs::IRptrReader
   uint32_t ring_gpu_ = 0, memptrs_gpu_ = 0, helper_gpu_ = 0;
   uint32_t current_table_ = 0;
   uint32_t table_switches_ = 0;
+  // Hardware contexts.
+  UniquePointer<ContextSwitchPrograms> context_programs_;
+  AdrenoA2xxContext* current_context_ = nullptr;
+  uint32_t next_context_id_ = 0;
+  uint32_t switches_without_draw_ = 0;   // A225 PC-cache workaround
+  uint32_t context_switches_ = 0;
   IGpuPower* power_ = nullptr;
   uint64_t last_activity_us_ = 0;
   uint32_t idle_downs_ = 0;

@@ -26,11 +26,20 @@
 //  - IntelGen8VgpuNotifier: rules 6 and 7, the g2v_notify messages with the page-table roots or the context descriptor written first,
 //    under one lock across the writes and the notification, and display_ready.
 //
-// Rules 2, 4 and 5 (4 KiB GTT pages without the huge-GTT capability; no stolen memory, RC6 or forcewake; no semaphores) are the
-// instance's policy, read from Gen8VgpuInfo.
+//  - IntelGen8GuestBar: rule 4's "do not use forcewake" for the memory-and-submission unit's forcewake code, which the GT runs over
+//    this register space: on a guest the request writes of every well never reach the device (the host traps register access itself)
+//    and the acknowledge registers and GT_THREAD_STATUS are answered from the requests, so a well "wakes" at once. Everything else
+//    passes through. On bare metal it passes everything through.
+//
+// The bring-up policy (IntelGen8Gt::initialize): detection first; on a guest stolen memory is not used, the GGTT outside the guest's
+// share is reserved before anything is placed in it, RC6 is never enabled, forcewake goes through IntelGen8GuestBar, every PPGTT and
+// context the GT creates is announced and its destroy message sent before its memory goes. Rule 2 holds by construction: the unit maps
+// only 4 KiB pages in the GGTT and the PPGTT (IntelGen8AddressSpace::map), with or without the huge-GTT capability. Rule 5: Gen8 in
+// this unit uses no semaphores between engines and no preemption or timeslicing (10.9, F8).
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/RegisterSpace.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStatus.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/ArrayView.hpp"
@@ -119,6 +128,40 @@ class IntelGen8VgpuNotifier {
  private:
   driver::IRegisterSpace& registers_;
   kernel::Mutex lock_;
+};
+
+// Rule 4 for forcewake (see the top of this file). Thread-safe: the shadow requests are atomics.
+class IntelGen8GuestBar final : public driver::IRegisterSpace {
+ public:
+  static constexpr uint32_t kMaxWells = 4;
+
+  explicit IntelGen8GuestBar(driver::IRegisterSpace& bar) : bar_(bar) {}
+  IntelGen8GuestBar(const IntelGen8GuestBar&) = delete;
+  IntelGen8GuestBar& operator=(const IntelGen8GuestBar&) = delete;
+
+  // Guest mode for the wells `wells` (their request and acknowledge registers, IntelMemForcewake::registers_of). Every shadow request
+  // starts clear. BadArgument for more than kMaxWells wells or a well whose registers are the same; nothing changes then.
+  [[nodiscard]] MemStatus set_guest(ArrayView<const intel_mem::ForcewakeRegisters> wells);
+  // Back to plain pass-through (the GT stopped; the next start detects again).
+  void set_bare_metal();
+  bool guest() const { return __atomic_load_n(&guest_, __ATOMIC_ACQUIRE); }
+  // Forcewake writes kept from the device since set_guest().
+  uint64_t dropped_writes() const { return __atomic_load_n(&dropped_, __ATOMIC_RELAXED); }
+
+  uint64_t read(uint64_t offset, uint8_t bytes) override;
+  void write(uint64_t offset, uint8_t bytes, uint64_t value) override;
+  uint64_t length() const override { return bar_.length(); }
+
+ private:
+  // The index of the well whose request (`ack` false) or acknowledge register (`ack` true) is at `offset`; kMaxWells if none.
+  uint32_t well_at(uint64_t offset, bool ack) const;
+
+  driver::IRegisterSpace& bar_;
+  intel_mem::ForcewakeRegisters wells_[kMaxWells] = {};
+  uint32_t shadow_[kMaxWells] = {};   // atomic: the request bits 15:0 as the masked writes left them
+  uint32_t count_ = 0;
+  bool guest_ = false;
+  uint64_t dropped_ = 0;
 };
 
 }  // namespace hardware::intel_gen8

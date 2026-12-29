@@ -71,7 +71,7 @@ class NvMaxwellInterrupts {
   void allow(uint32_t leaf, uint32_t bits);
   // Stops `bits` of `leaf`. Maxwell: the allow mask; Pascal: EN_CLEAR 0x180 + 4*leaf.
   void block(uint32_t leaf, uint32_t bits);
-  uint32_t allowed(uint32_t leaf) const { return leaf < 2 ? __atomic_load_n(&allowed_[leaf], __ATOMIC_ACQUIRE) : 0; }
+  uint32_t allowed(uint32_t leaf) const { return leaf < 2 ? allowed_[leaf].load() : 0; }
 
   // 7.1 step 4: delivery on. Maxwell: 0x140 = 1, 0x144 = 1, read 0x140. Pascal: the allowed masks to EN_SET (the set/clear writes take
   // effect directly, so this only matters after a hold_off()).
@@ -88,10 +88,23 @@ class NvMaxwellInterrupts {
   void publish_mask(uint32_t leaf);   // writes the GK20A-style allow mask until it matches the published value
   void set_pascal(uint32_t leaf);     // writes EN_SET, then corrects for a mask changed meanwhile
 
+  // One allow mask, shared between allow()/block() callers on any core and the interrupt service frame. It is a lock-free word rather
+  // than a Synchronized<T>: end_service() runs in the fast interrupt routine, which must not take a lock that a thread interrupted on the
+  // same core may hold. Only these three operations touch it; the register is written from the published value afterwards.
+  class AtomicMask {
+   public:
+    uint32_t load() const { return __atomic_load_n(&bits_, __ATOMIC_ACQUIRE); }
+    void add(uint32_t bits) { (void)__atomic_fetch_or(&bits_, bits, __ATOMIC_ACQ_REL); }
+    void remove(uint32_t bits) { (void)__atomic_fetch_and(&bits_, ~bits, __ATOMIC_ACQ_REL); }
+
+   private:
+    uint32_t bits_ = 0;
+  };
+
   bool pascal_;
   NvMaxwellChip chip_;
   driver::IRegisterSpace& bar0_;
-  uint32_t allowed_[2] = {0, 0};
+  AtomicMask allowed_[2];
 };
 
 // The units named by the PMC_INTR bits of one leaf (5.1). Engines that PTOP lists (GR, CE, NVDEC, NVENC, SEC2) carry their interrupt bit

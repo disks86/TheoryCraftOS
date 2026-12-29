@@ -2,7 +2,7 @@
 
 The unit `src/Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII` (manifest `Driver.unit`, name `Vc6V3d`, namespace
 `hardware::vc6_v3d`, built for the AArch64 kernel) is written from [docs/Hardware/Broadcom/VideoCoreVIandVII.md](../../Broadcom/VideoCoreVIandVII.md)
-and its companions (Packets, Qpu, Tables). It is **in progress (implementation pass 6 of 6 and an independent review done; item 38 remains)**: the register tables, identification, the
+and its companions (Packets, Qpu, Tables). It is **complete against its models (every checklist item done or an open gap; item 38 added in wave 2, pass 1)**: the register tables, identification, the
 MMU and address space, the non-job register sequences (invariant state, interrupt masks, caches, SMS, bridge, GMP, GCA), the PM-block
 power domain, the V3D clock through the VideoCore mailbox, the image layouts and per-job sizes, shared (scanout) images, the tile and
 compute configuration, the device (`Vc6V3dDevice`: buffers, interrupts, bin/render/TFU/CSD/cache-clean queues with fences, the binner's
@@ -11,9 +11,9 @@ with their checked encoder and validator, the binning and rendering control-list
 VPM/VCM rules, the TFU configuration, the kernel-to-user interface of section 17 as an in-kernel API (`Vc6V3dUapi`: every ioctl, the
 extensions, syncobjs, GEM handles and implicit synchronisation), the registration (`register_vc6_v3d`), and the QPU instruction set of 4.2
 and 7.1 (encoder, decoder, validator) with a TGSI shader compiler behind `gpu::IShaderBackend` are written and tested against register, job,
-mailbox and QPU models. A started 4.2 or 7.1 instance offers the shader compiler through `shader_backend()`. The `graphics::IGraphicsDevice`
-(item 38) is not written yet, so `graphics_device()` returns null and the rest of the device is reached only through the uAPI, which waits
-for a DRM front end (R2). **It has never run on hardware**; everything is
+mailbox and QPU models. A started 4.2 or 7.1 instance offers the shader compiler through `shader_backend()` and a
+`graphics::IGraphicsDevice` (`Vc6V3dGraphicsDevice`, item 38) through `graphics_device()` in host builds; the AArch64 kernel image has no
+3D interface it can compile (R4), and the render node does not yet pick the device (R5). The uAPI waits for a DRM front end (R2). **It has never run on hardware**; everything is
 validated against host models that are a second reading of the same document.
 
 ## Implementation checklist
@@ -144,8 +144,22 @@ In bring-up order. Each item is one sitting: implemented to the document, with r
   (float16, float32 or integer), FS_COLOR0_WRITES_ALL_CBUFS; register allocation over the 64-entry file by live ranges; every program run
   through `validate` before it is returned; the metadata target words of `qpu_target` and the Target uniforms of `Vc6V3dUniform` for the
   shader records of item 34. Tests: Vc6V3dQpuTest, Vc6V3dShaderCompilerTest against the QPU model `tests/FakeVc6V3dQpu.hpp`.)
-- [ ] 38. `graphics::IGraphicsDevice` over the device (offered through `graphics_device()`), building on the existing
-  `Graphics/Graphics3D/V3d` backend.
+- [x] 38. `graphics::IGraphicsDevice` over the device, offered through `graphics_device()` (`Vc6V3dGraphicsDevice.hpp/.cpp`, written
+  from the unit's own parts, not from `Graphics/Graphics3D/V3d`). DeviceInfo "Broadcom V3D 4.2"/"7.1", accelerated, features BlendState,
+  Instancing, Lines, MultipleTargets, IndependentBlend, AddressModes and the blend constant; limits 16 attributes, 16 varyings, 16 texture
+  units, 8 vertex buffers, 4 colour targets. Buffers over `Vc6V3dDevice` buffer objects (vertex and index usage); images B8G8R8A8/R8G8B8A8
+  (colour, present, sampled, with mip levels) and D32Float (depth attachment) laid out by `layout_image` (present images with a UIF level 0),
+  pixels read and written per level at the addresses `block_offset` gives; mip generation in place on the TFU (11.8) where HUB_IDENT1
+  announces it (`Unsupported` otherwise). Shader modules are TGSI compiled by `Vc6V3dShaderBackend` into one code buffer (vertex with its
+  coordinate shader, then fragment), with one varying layout from the vertex outputs for both stages. Command buffers are
+  `CommandRecorder` recordings: each pass becomes binning lists (`BinningListBuilder`: Cfg Bits, clip window = scissor within viewport and
+  target, point size, line width, blend config/enables/constant, colour write masks, viewport, flat-shade flags, the shader state record from
+  `encode_shader_state` with its attribute records and uniform streams, texture and sampler state for every TMU unit the fragment shader
+  uses) and a rendering list (`build_rendering_list`: clears, loads of targets not cleared, stores of every target and depth, early Z when
+  every depth-tested draw compares one way), submitted as one bin+render job with a cache clean and waited for; a pass that fills the
+  arena is split into parts, the later ones loading what the earlier stored. Everything outside these features (stencil, depth bias, fill
+  modes, multisampling, logic ops, other vertex formats, storage, compute, queries, copies, resolves, texture views, several viewports) is
+  refused (`create_*` null, `submit` false with `GdFailure::Unsupported`), never accepted and ignored. Test: Vc6V3dGraphicsDeviceTest.
 
 ### Display, registration, existing code
 
@@ -180,7 +194,8 @@ In bring-up order. Each item is one sitting: implemented to the document, with r
 | Qpu companion: opcode, signal and small-immediate tables | `generate_qpu.py`, `Vc6V3dQpuTables.hpp` (generated) | Vc6V3dQpuTest | complete for 4.2 and 7.1 |
 | Qpu companion: instruction encoding, cond field, branches, restrictions 1-12 | `Vc6V3dQpu.hpp/.cpp` | Vc6V3dQpuTest | complete for 4.2 and 7.1 (3.3/4.1: item 42); umul24_rtop0 not encodable (Open gaps) |
 | Qpu companion and 11.5/11.6 as the shader side sees them: TGSI to QPU code | `Vc6V3dShaderCompiler.hpp/.cpp` | Vc6V3dShaderCompilerTest | complete for vertex (with coordinate) and fragment programs; no compute, geometry or tessellation stage (Open gaps) |
-| 1 compatibles, 4 resources, 7.1 start, 15.3 system sleep; upper interface `shader_backend()` | `Vc6V3dRegistration.cpp` | Vc6V3dRegistrationTest | complete; `graphics_device()` not offered yet (item 38; the uAPI needs R2) |
+| 1 compatibles, 4 resources, 7.1 start, 15.3 system sleep; upper interfaces `shader_backend()`, `graphics_device()` | `Vc6V3dRegistration.cpp` | Vc6V3dRegistrationTest | complete (`graphics_device()` in host builds only: R4; the uAPI needs R2) |
+| 11.3-11.6, 11.8 and 9.5 as `graphics::IGraphicsDevice` (item 38) | `Vc6V3dGraphicsDevice.hpp/.cpp` | Vc6V3dGraphicsDeviceTest | complete for the features it announces against the job and QPU models (see Open gaps) |
 | the register, job, mailbox and QPU models | `tests/FakeVc6V3dHardware.hpp`, `tests/FakeVc6V3dPm.hpp`, `tests/FakeVc6V3dGpu.hpp`, `tests/FakeVc6V3dMailbox.hpp`, `tests/FakeVc6V3dQpu.hpp` | all of the above | - |
 
 ## Gap list against the existing V3D 4.2 driver
@@ -200,8 +215,8 @@ document says otherwise):
 | `V3dFrame` | One frame's BCL prefix/epilogue and RCL for 4.2, raster load/store of one 32-bit colour target and a float depth | 4.2 only; tile size fixed at 64 x 64 (one 32-bpp target, no MSAA) where 11.2 chooses it from the targets, bpp and samples; no supertile configuration within the 256 limits, no GFXH-1742 dummy tiles, no GFXH-1461/1689/1918 rules, no UIF/UB-linear targets, no multiple render targets or layers; the unit's `Vc6V3dTiles`/`Vc6V3dControlLists` (items 32-33) cover these for 4.2 and 7.1 |
 | `V3dDraw` | Per-draw state packets, shader state record and attribute records for 4.2 | 4.2 only; all varyings smooth; no VPM segment sizing or VCM cache size (GFXH-1744), no GFXH-930 attribute workaround beyond the defaults block, no geometry-shader prefix, no 7.1 records or Draw Index record; the unit's `Vc6V3dShaderState` and `BinningListBuilder` (items 33-34) cover these |
 | `V3dRenderer` | Lays out one frame's lists and memory in a block and runs bin then render, polling | Polled on `V3dGpu` (no fences, interrupts, overflow memory through OUTOMEM, hang recovery); one frame at a time; the unit's `Vc6V3dDevice` queues (items 22-27) replace it |
-| `V3dSelfTest` | A clear-and-triangle check on real hardware through the built-in QPU programs | Not a driver part: a boot check for 4.2 on the existing stack; the unit has no equivalent until items 37-38 give it shaders and a device |
-| `Graphics/Graphics3D/V3d` | `V3dGraphicsDevice`: `IGraphicsDevice` on the existing 4.2 stack (one render pass per frame, polled) | 4.2 only, on `V3dGpu` and the VideoCore memory alias (no MMU, no fences, no interrupts); triangle lists only; fixed vertex layout (float3 + float4); the built-in shaders or `V3dTgsiCompiler`'s subset; B8G8R8A8/R8G8B8A8 colour and an optional D32Float depth of the same size only; 64 x 64 tiles; viewport inside the image. Not reusable by the unit as it stands: item 38 builds the unit's device on `Vc6V3dDevice`, `Vc6V3dControlLists`, `Vc6V3dShaderState` and `Vc6V3dShaderBackend` instead |
+| `V3dSelfTest` | A clear-and-triangle check on real hardware through the built-in QPU programs | Not a driver part: a boot check for 4.2 on the existing stack; the unit's equivalent is Vc6V3dGraphicsDeviceTest's triangle pass (on the models; nothing has run on hardware) |
+| `Graphics/Graphics3D/V3d` | `V3dGraphicsDevice`: `IGraphicsDevice` on the existing 4.2 stack (one render pass per frame, polled) | 4.2 only, on `V3dGpu` and the VideoCore memory alias (no MMU, no fences, no interrupts); triangle lists only; fixed vertex layout (float3 + float4); the built-in shaders or `V3dTgsiCompiler`'s subset; B8G8R8A8/R8G8B8A8 colour and an optional D32Float depth of the same size only; 64 x 64 tiles; viewport inside the image. Not reusable by the unit as it stands: the unit's `Vc6V3dGraphicsDevice` (item 38) is built on `Vc6V3dDevice`, `Vc6V3dControlLists`, `Vc6V3dShaderState` and `Vc6V3dShaderBackend` instead, for 4.2 and 7.1 |
 
 ## Never run on hardware
 
@@ -252,6 +267,14 @@ this host. The unit registers itself (`register:` line) but is not in `Units.lis
 | QPU facts taken from Mesa (Qpu companion) | The companion leaves these open; Mesa's `broadcom/compiler` (`nir_to_vir.c`, `v3d_nir_lower_io.c`, `qpu_instr.h`) was consulted for them only (no code taken): the flags that fcmp pushes (N: a < b, Z: a == b, C: a <= b), the C flag of sub (unsigned borrow) and of min (signed a > b); the operand order of stvpmv (index, value); the SFU functions (exp and log base 2, sin of pi * x for x in [-0.5, 0.5]); the VPM order of the system values (instance ID, then vertex ID, then the attributes); a smooth varying as ldvary * W + C, a flat one as C; revf 0 front, 1 back; the fragment payload registers (4.2: W rf0, centroid W rf1, Z rf2; 7.1: W rf3); the float16 TLB specifier with the half-swap bit (the default 0xff for render target 0); the screen-coordinate rounding of 11.6 (4.2 floor then ftoiz, 7.1 ftoin). The QPU model `tests/FakeVc6V3dQpu.hpp` follows the same reading, so these are unverified on hardware |
 | umul24_rtop0, 7.1 vfsub/vfcmp modifiers, ldvpm _out on 7.1 (Qpu companion) | umul24_rtop0 shares opcode 3 with umul24 and the companion gives no field that selects it: `encode` refuses it (BadOp) and `decode` gives umul24. The 7.1 vfsub (112-119) and vfcmp (208-215) rows list opcode ranges without saying what the offset selects: they are encoded with the offset given raw (`AddAlu::raw`) and no modifiers; vfadd/vfmin/vfmax take the A operand's float16 unpack as the offset, as the 4.2 vfmin rows (176-180) do (inferred). 7.1 lists only the `_in` variants of ldvpmv/ldvpmd/ldvpmg: the `_out` ones are refused on 7.1 |
 | Shader compiler scope | Programs run single-threaded (4-way-threadable bits clear) with predication in place of branches: correct but slower than Mesa's threaded code for TMU-heavy shaders; latencies are taken conservatively (ALU +1, signal loads +2, SFU +2, ldvary C +3) where the companion gives no exact numbers. Compute, geometry and tessellation programs are not compiled (`supports()` is false), since the TGSI dialect of `TgsiParse` has no such stages; TXB/TXL on a cube array is `Unsupported` (TGSI puts the layer and the LOD both in .w). The coordinate shader is the vertex program again with the coordinate outputs; it is not pruned of work the coordinates do not need |
+| 3D device: Clockwise Primitives polarity | The Packets companion names the Cfg Bits field without saying which winding (in which y direction) it means; the device sets it when the pipeline's front face is `Clockwise` as seen on screen. Unverified on hardware: a wrong polarity swaps front and back culling |
+| 3D device: Colour Write Masks polarity | The companion gives a 32-bit Mask with no meaning per bit; the device writes 4 bits per render target (bit 0 red) with a set bit disabling the channel (the reading of Mesa's `color_wmasks` users, no code taken). Unverified on hardware |
+| 3D device: load/store Height field | The companion does not say whether Height in Load/Store Tile Buffer General is the image height or the padded one; the device gives the image height and the padded height in UIF blocks (or the raster stride) in Height in UB or Stride |
+| 3D device: depth clipping on 4.2 | 4.2 has no Z Clipping Mode; it clips at the Clipper Z min/max the viewport packet sets. A pipeline with `depth_clip = false` is refused on 4.2 and on 7.1 uses Z Clipping Mode None with Z Clamp |
+| 3D device: mip levels below the base | The TMU is given level 0's address and the image's Max Level; that it finds the smaller levels below it (9.5) is the document's layout rule, unverified on hardware |
+| 3D device: four colour targets on 7.1 | 7.1's tile buffer has eight render targets, but Load Tile Buffer General names render targets 0-3 only, so a pass that must load a target beyond RT3 (a later part, or no clear) cannot be built; `limits.color_targets` is 4 on both versions |
+| 3D device: line rasterization | Lines use the default Line Rasterization (diamond exit) and width 1.0; `LineMode::Aliased` is the only mode offered |
+| 3D device: no AArch64 build | `graphics::IGraphicsDevice` and the structures it takes carry `float` members, and the AArch64 kernel is built with `-mgeneral-regs-only`; `Vc6V3dGraphicsDevice` is compiled only where floats are allowed (`VC6_V3D_GRAPHICS_DEVICE`, host builds), so the kernel image offers no `graphics_device()` until R4 |
 | SMS mode, lock, SVP fields; MMU ADDR_CAP, SHOOT_DOWN, BYPASS, EXCEPTION bits; CT1QCFG MCDIS/ETSFLUSH; TFU SU/CRC; interrupt bits SPILLUSE, TRFB, PCTR, QPU, TFUF, MSO | Section 19: meanings unverified; generated as constants, never written |
 
 ## Integration requests
@@ -282,6 +305,22 @@ this host. The unit registers itself (`register:` line) but is not in `Units.lis
   shader compiler uses, are already in `cmake/aarch64.cmake`
 - Without it: no kernel image contains the unit; every part is covered by the host tests of the manifest.
 
+### R4: a 3D device interface the AArch64 kernel can compile
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` (and the AArch64 flags in `cmake/aarch64.cmake`)
+- Change: either allow floating point in the 3D layer of the AArch64 kernel (save the FP/SIMD registers on kernel entry for the threads that
+  use it, as x86 does), or give the interface's float members (viewport, depth values, blend constants, LOD bias, clear colours) a fixed-point
+  or bit-pattern form there
+- Why: `Vc6V3dGraphicsDevice` needs the interface; today it is built only when `__aarch64__` is not defined, so the Raspberry Pi kernel image
+  has the device and compiler but no `graphics_device()`
+- Without it: the 3D device runs in host builds and tests only; the unit still builds and passes its check
+
+### R5: let the render node use a unit's 3D device
+- File: `src/Graphics/RenderNode` (`build_accelerated`)
+- Change: a branch that takes `GpuNode::unit->graphics_device()` when a driver unit offers one, before the in-tree backends
+- Why: driver units offer their `graphics::IGraphicsDevice` through `IDriverInstance::graphics_device()` (contract 4.3, 8.3); nothing in the
+  render node asks for it yet
+- Without it: the V3D 3D device is reached only by the unit's tests
+
 ## How to check
 
 ```
@@ -303,22 +342,23 @@ python3 -I src/Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/genera
 | Vc6V3dPacketTest | Table facts against the companion; golden bytes worked by hand (Store Tile Buffer General, 7.1 Tile Binning Mode, 4.2 Rendering Mode Common, point size, f187 depth offset, branch); every encode error; a random round trip of every layout on both versions; a sample rendering list with every truncated prefix and every single-bit flip (flips outside all fields rejected, accepted flips re-check); sub-id, version and list rules; the Writer's short buffer |
 | Vc6V3dTfuTest | Hand-worked register words for 4.2 and 7.1 (raster, LT to UIF XOR, UIF to UB-linear, 8- and 10-bit sand, mip counts, coefficients), every refusal, checked against `layout_image` |
 | Vc6V3dScanoutTest | The UIF modifier value; 1080p and 256x256 (no-XOR and XOR), small and mipmapped shared images, raster; every refusal |
-| Vc6V3dRegistrationTest | The registry entry and compatible matching; the firmware clock against the mailbox model (tags, refusal, unknown clock, a clock that stays on, silence with the 1 s timeout, rate bounds); BCM2712 with its own PM block and the mailbox clock through `DriverHost` (start, status text, system suspend/resume, stop with every line detached); the mailbox silent, refusing, or without clock 5 (start undone); no mailbox or clock provider; BCM2711 with a lent resource control and with its own PM block and ASB bridges; `shader_backend()` named "V3D 7.1 QPU" / "V3D 4.2 QPU" when started and null on 3.3; 3.3 and 4.1 left to the board; missing PM node, windows, time source, core window, wrong silicon; allocation failure at every index on 7.1 and 4.2 with nothing left allocated or powered |
+| Vc6V3dRegistrationTest | The registry entry and compatible matching; the firmware clock against the mailbox model (tags, refusal, unknown clock, a clock that stays on, silence with the 1 s timeout, rate bounds); BCM2712 with its own PM block and the mailbox clock through `DriverHost` (start, status text, system suspend/resume, stop with every line detached); the mailbox silent, refusing, or without clock 5 (start undone); no mailbox or clock provider; BCM2711 with a lent resource control and with its own PM block and ASB bridges; `shader_backend()` named "V3D 7.1 QPU" / "V3D 4.2 QPU" and `graphics_device()` offered when started, both null on 3.3; 3.3 and 4.1 left to the board; missing PM node, windows, time source, core window, wrong silicon; allocation failure at every index on 7.1 and 4.2 with nothing left allocated or powered |
 | Vc6V3dShaderStateTest | Hand-worked VPM configurations for 4.2 and 7.1 (shared and separate, GFXH-1744 VCM clamp), the GFXH-930/1602 dummy attribute, default attributes, golden bytes of the 4.2 and 7.1 GL records, the Draw Index record and an attribute record, the geometry prefix, every refusal and every short buffer |
 | Vc6V3dControlListTest | The float helpers against the host's float over 200,000 values; golden bytes of the 4.2 and 7.1 binning prefix; state caching and keyed state; viewport rules (negative centre, 7.1 no-guardband switching); varyings; transform-feedback specs and GFXH-1559; the epilogue; the 4.2 and 7.1 rendering list walked packet by packet (dummy tiles, layers, scissor, double buffer, depth rules, GFXH-1461/1918, Part3 pad); every refusal and every short buffer |
 | Vc6V3dCpuJobTest | Indirect CSD on 4.2, 7.1 before and from revision 6 (CFG0-2, CFG4 minus one or not, the uniform words, a zero count without hardware access, a count above 65535 failing the CSD job, the order behind a CSD job); timestamp query, reset and copy (64/32-bit, partial, availability, the GPU left off); performance query copy (element m*32+j, partial, availability) and reset; every refusal; 3.3 without CSD |
 | Vc6V3dQpuTest | Golden words worked by hand (4.2 and 7.1 nops, thrsw, fadd with registers and with a small immediate, a branch); every cond-field value unpacked and packed back, the combinations that cannot be encoded; every signal value of both versions and the reserved ones; a sweep of every add and mul opcode/selector pair (decode, encode, decode, compare) reaching every operation of both tables; the modifier encodings (fmul pack/unpack, the 4.2 one-operand float alias opcodes, 7.1 selectors, 4.2 mul fmov, fmin/fmax and faddnf by operand order, stvpm by waddr); every refusal; each validator rule broken by a small program; 200,000 random words and bit flips of valid ones: whatever decodes encodes back to an equivalent instruction |
 | Vc6V3dShaderCompilerTest | On the QPU model (its own bit-field decoding; latencies, uniform stream, VPM, varyings, TMU and TLB modelled): 56 float and 27 integer TGSI programs per version compared lane by lane with the host's arithmetic, each with its coordinate shader; nested IF/ELSE and UIF predication; the VPM layout with point size, instance and vertex IDs and sorted varyings; fragment programs with smooth and flat varyings, position and face, explicit depth, float16 and float32 render targets, FS_COLOR0_WRITES_ALL_CBUFS, KILL_IF and KILL inside UIF (sample mask), five texture lookups (P0/P1/P2 words, tmut/tmur/tmui/tmub, tmus/tmuscm); the metadata words; every refusal (revision, stage, parse error with its line, no position, cube-array TXB, unbalanced IF, code limit, register pressure) and an allocation failure at every step; the model's own checks (an SFU read too early, uniforms running out, no thread end) |
+| Vc6V3dGraphicsDeviceTest | On 4.2 and 7.1: DeviceInfo, features and limits; no device before the core starts or with a compiler of another version; buffers (alignment, map, partial clean, read back, refused usage); images in both colour formats checked word by word at the `block_offset` addresses, write_rect bounds, every mip level written and read, depth images without pixel access, eleven refused descriptions; modules (bad TGSI, wrong stage, no text) and pipelines (refused formats, duplicate locations, slots, target counts, stencil, depth bias, fill mode, multisampling, logic ops, stream output, dual-source blend, two blend constants, a geometry stage, swapped stages, 4.2 without depth clip, a varying the vertex shader does not write, allocation failure); a triangle pass: the bin and render jobs started at the lists the device built, both lists and the generic tile list checked packet by packet by the codec, Cfg Bits, clip window and draw fields, the RGBA8 clear word, the store address, format, RB swap and UIF height, no load; the shader and attribute records decoded and the vertex and fragment shaders run on the QPU model with the device's uniform streams (screen coordinates, Z, 1/W, varyings, TLB colour); passes without draws, with and without clears; indexed and instanced draws (index buffer setup, base vertex, instance count, a per-instance attribute moved to first_instance with its divisor and maximum index); depth, cull, front face, custom blend, write masks, blend constant, viewport and scissor in the binning list; a textured draw (texture and sampler state found through the TMU uniforms, the sampled value plus a pushed constant at the TLB); TFU mip generation; a pass split into parts that load what earlier parts stored; present through a display; failure paths (no recording, a foreign recording, draws outside passes, nested and unterminated passes, mismatched targets, no pipeline, no vertex buffer, buffer offsets past the end, index ranges, missing index buffer, unsupported topology and commands, a target sampled in its own pass, an unbound unit, a hung render job then recovery, destroyed objects, allocation failure) |
 | Vc6V3dDeviceThreadTest | Four submitting threads (bin/render, cache cleans, a TFU job waiting on a bin fence, a monitor), a buffer thread and a statistics/poll thread against the interrupt work and housekeeping threads, on 4.2 and 7.1 |
 
 Vc6V3dControlTest, Vc6V3dDeviceThreadTest and Vc6V3dUapiThreadTest were also built with `-fsanitize=thread` (outside the check, with the
 flags of `tests/run_host_tests.sh` minus ASan/UBSan, into `build/hosttmp/Vc6V3d/tsan`, run under `setarch -R`) and passed with no report
 (review pass).
 
-Last run of the unit check (review pass, `--clean`):
+Last run of the unit check (wave 2, pass 1):
 
 ```
-compile aarch64: ok (17 sources, 0 warnings)
+compile aarch64: ok (18 sources, 0 warnings)
 test Vc6V3dChipTest: passed
 test Vc6V3dMmuTest: passed
 test Vc6V3dControlTest: passed
@@ -337,5 +377,6 @@ test Vc6V3dUapiTest: passed
 test Vc6V3dUapiThreadTest: passed
 test Vc6V3dQpuTest: passed
 test Vc6V3dShaderCompilerTest: passed
+test Vc6V3dGraphicsDeviceTest: passed
 driver-unit-check: Vc6V3d passed
 ```

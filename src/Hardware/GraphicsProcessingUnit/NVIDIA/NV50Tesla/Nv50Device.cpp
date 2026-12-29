@@ -39,15 +39,17 @@ constexpr uint32_t kIntrFifo = 1u << 8, kIntrGraph = 1u << 12, kIntrTimer = 1u <
 constexpr uint32_t kIntrMpeg = 1u << 0, kIntrCrypt = 1u << 14;
 constexpr uint32_t kIntrHandled = kIntrFifo | kIntrGraph | kIntrTimer | kIntrGpio | kIntrBus;
 
-// The engines this unit does not drive yet (status file H, I): held in reset after PMC init. PMPEG and PCRYPT are held there too until
-// their init (after PGRAPH, 7.1 step 12) takes them out.
+// The media engines: held in reset after PMC init, until their init after PGRAPH (7.1 step 12) takes those that start out again.
 constexpr E kUndriven[] = {E::Pmpeg, E::Pvp, E::Pbsp, E::Pcrypt, E::Msvld, E::Mspdec, E::Msppp, E::Sec, E::Ce0};
 // The media engines this unit starts (13.2, 13.4, 8.2).
 constexpr Nv50EngineSet kFalconEngines = nv50_engine_bit(E::Msvld) | nv50_engine_bit(E::Mspdec) | nv50_engine_bit(E::Msppp) |
                                          nv50_engine_bit(E::Sec) | nv50_engine_bit(E::Ce0);
-constexpr Nv50EngineSet kMediaEngines = nv50_engine_bit(E::Pmpeg) | nv50_engine_bit(E::Pcrypt) | kFalconEngines;
+constexpr Nv50EngineSet kXtensaEngines = nv50_engine_bit(E::Pvp) | nv50_engine_bit(E::Pbsp);
+constexpr Nv50EngineSet kMediaEngines = nv50_engine_bit(E::Pmpeg) | nv50_engine_bit(E::Pcrypt) | kFalconEngines | kXtensaEngines;
 // INTR_0 bits of the falcon engines (5.1).
 constexpr uint32_t kIntrMsppp = 1u << 0, kIntrSec = 1u << 14, kIntrMsvld = 1u << 15, kIntrMspdec = 1u << 17, kIntrCe0 = 1u << 22;
+// and of the xtensa engines (the same bits on VP2 chips).
+constexpr uint32_t kIntrBsp = 1u << 15, kIntrVp = 1u << 17;
 
 // The engine whose interrupt is INTR_0 bit `bit` on this chip and has PMC.ENABLE bits; Count for none (5.1 tables).
 E engine_of_bit(const Nv50Chip& chip, uint32_t bit) {
@@ -83,7 +85,7 @@ const char* nv50_start_step_name(Nv50StartStep step) {
 
 Nv50Device::Nv50Device(allocators::IAllocator& allocator, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                        INv50VramWindows& windows)
-    : allocator_(allocator), bar0_(bar0), time_(time), windows_(windows), vbios_(allocator), therm_(chip_, bar0, time), initial_image_(allocator) {}
+    : allocator_(allocator), bar0_(bar0), time_(time), windows_(windows), vbios_(allocator), therm_(chip_, bar0, time), tag_ranges_(allocator), initial_image_(allocator) {}
 
 bool Nv50Device::fail(Nv50StartStep step, const char* text) {
   failed_step_ = step;
@@ -96,12 +98,16 @@ void Nv50Device::undo() {
   if (touched_) bar0_.write32(kPmcIntrEn, 0);
   if (touched_) media_stop();
   falcons_.reset();
+  xtensas_.reset();
   touched_ = false;
   if (fifo_) fifo_->stop();
   fifo_.reset();
   if (instmem_) instmem_->stop();
   instmem_.reset();
   flush_page_.release();
+  comptags_ = mf::NvMemFifoTagAllocator{};
+  tag_ranges_.clear();
+  tag_ranges_.shrink_to_fit();
   initial_image_.clear();
   initial_image_.shrink_to_fit();
   if (therm_started_) therm_.stop();
@@ -114,6 +120,7 @@ void Nv50Device::undo() {
 bool Nv50Device::start(const Nv50DeviceConfig& config) {
   kernel::ScopedMutex guard(mutex_);
   if (running_) [[unlikely]] return true;
+  if (suspended_) [[unlikely]] return false;   // resume() or stop() first
   failed_step_ = Nv50StartStep::None;
   stats_ = Nv50InterruptStats{};
   __atomic_store_n(&fast_calls_, 0, __ATOMIC_RELAXED);
@@ -123,6 +130,7 @@ bool Nv50Device::start(const Nv50DeviceConfig& config) {
   mpeg_report_ = Nv50MpegInterrupt{};
   crypt_report_ = Nv50CryptInterrupt{};
   falcon_report_ = Nv50FalconInterrupt{};
+  xtensa_report_ = Nv50XtensaInterrupt{};
   context_lost_[0] = context_lost_[1] = 0;
   for (uint8_t& count : storm_) count = 0;
   polling_ = false;
@@ -165,35 +173,8 @@ bool Nv50Device::bring_up(const Nv50DeviceConfig& config) {
     return fail(Nv50StartStep::Post, nv50_devinit_status_name(devinit));
   }
 
-  // Steps 5-6, then the engines this unit does not drive are held in reset (5.1).
-  touched_ = true;
-  nv50_pmc_init(bar0_);
-  for (E engine : kUndriven) {
-    if (nv50_has(chip_.engines, engine) && chip_.enable_bits(engine) != 0) (void)nv50_engine_enable(chip_, bar0_, engine, false);
-  }
-  if (bar0_.read32(kPmcEnable) == kAllOnes && bar0_.read32(kBoot0) == kAllOnes) [[unlikely]] {
-    return fail(Nv50StartStep::Pmc, "PMC: device stopped answering");
-  }
-  active_ = identity_.engines & (nv50_engine_bit(E::Pgraph) | nv50_engine_bit(E::Pfifo));
-
-  // Step 7.
-  if (!nv50_timer_init(bar0_, identity_.crystal_khz)) [[unlikely]] return fail(Nv50StartStep::Timer, "PTIMER: no usable crystal");
-
-  // PTHERM (I5): the sensor and its alarms from the VBIOS thermal table. A board without a usable sensor or fan runs without them.
-  {
-    nv_vbios::NvVbiosPciIds ids;
-    ids.vendor = 0x10de;
-    ids.device = config.pci_device_id;
-    ids.subsystem_vendor = config.subsystem_vendor;
-    ids.subsystem_device = config.subsystem_device;
-    nv_vbios::NvVbiosThermalSensor sensor;
-    Nv50FanConfig fan;
-    vbios_.thermal_config(chip_, ids, &sensor, &fan);
-    therm_status_ = therm_.start(identity_.crystal_khz, sensor, fan);
-    therm_started_ = true;
-    if (therm_status_ == Nv50ThermStatus::DeviceLost) [[unlikely]] return fail(Nv50StartStep::Pmc, "PMC: device stopped answering");
-    if (fan.tach) (void)therm_.start_tachometer();
-  }
+  // Steps 5-7 and PTHERM.
+  if (!pmc_timer_therm(config)) [[unlikely]] return false;
 
   // Step 8: the flush page (one page of system memory the GPU writes during a flush, 7.2 step 2) lives as long as the device runs.
   if (!flush_page_.allocate(allocator_, 0x1000, 0x1000, driver::DmaZone::Anywhere)) [[unlikely]] {
@@ -202,6 +183,8 @@ bool Nv50Device::bring_up(const Nv50DeviceConfig& config) {
   const Nv50FbStatus fb = nv50_fb_init(chip_, memfifo_, bar0_, flush_page_.bus(), &fb_);
   if (fb != Nv50FbStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Fb, nv50_fb_status_name(fb));
   gddr5_ = fb_.vram.type == mf::NvMemFifoRamType::Gddr5;
+  // 9.2: the compression tag pool (0x100320 + 1 cells; the IGPs have none).
+  if (!comptags_.initialize(memfifo_, bar0_, 0, 0)) [[unlikely]] return fail(Nv50StartStep::Fb, "PFB: compression tag count unreadable");
 
   // Steps 9-10: the instance heap at the top of the first VRAM heap (below nvkm's reserved last MiB), 1 MiB aligned.
   Nv50InstmemConfig im;
@@ -244,6 +227,128 @@ bool Nv50Device::bring_up(const Nv50DeviceConfig& config) {
   return true;
 }
 
+bool Nv50Device::pmc_timer_therm(const Nv50DeviceConfig& config) {
+  // Steps 5-6, then the media engines are held in reset until step 12 (5.1).
+  touched_ = true;
+  nv50_pmc_init(bar0_);
+  for (E engine : kUndriven) {
+    if (nv50_has(chip_.engines, engine) && chip_.enable_bits(engine) != 0) (void)nv50_engine_enable(chip_, bar0_, engine, false);
+  }
+  if (bar0_.read32(kPmcEnable) == kAllOnes && bar0_.read32(kBoot0) == kAllOnes) [[unlikely]] {
+    return fail(Nv50StartStep::Pmc, "PMC: device stopped answering");
+  }
+  active_ = identity_.engines & (nv50_engine_bit(E::Pgraph) | nv50_engine_bit(E::Pfifo));
+
+  // Step 7.
+  if (!nv50_timer_init(bar0_, identity_.crystal_khz)) [[unlikely]] return fail(Nv50StartStep::Timer, "PTIMER: no usable crystal");
+
+  // PTHERM (I5): the sensor and its alarms from the VBIOS thermal table. A board without a usable sensor or fan runs without them.
+  nv_vbios::NvVbiosPciIds ids;
+  ids.vendor = 0x10de;
+  ids.device = config.pci_device_id;
+  ids.subsystem_vendor = config.subsystem_vendor;
+  ids.subsystem_device = config.subsystem_device;
+  nv_vbios::NvVbiosThermalSensor sensor;
+  Nv50FanConfig fan;
+  vbios_.thermal_config(chip_, ids, &sensor, &fan);
+  therm_status_ = therm_.start(identity_.crystal_khz, sensor, fan);
+  therm_started_ = true;
+  if (therm_status_ == Nv50ThermStatus::DeviceLost) [[unlikely]] return fail(Nv50StartStep::Pmc, "PMC: device stopped answering");
+  if (fan.tach) (void)therm_.start_tachometer();
+  return true;
+}
+
+// ---- Suspend and resume (15.5) ----
+
+bool Nv50Device::suspend() {
+  {
+    kernel::ScopedMutex guard(mutex_);
+    if (!running_) [[unlikely]] return false;
+    __atomic_store_n(&armed_, false, __ATOMIC_RELEASE);
+    polling_ = false;
+    bar0_.write32(kPmcIntrEn, 0);
+    (void)bar0_.read32(kPmcIntrEn);
+    // From here every channel call is refused (running_ is false), and the interrupt service runs no more passes.
+    running_ = false;
+    set_status("suspending");
+  }
+  deferred_.stop();
+  if (poll_thread_ != nullptr) {
+    __atomic_store_n(&poll_stop_, true, __ATOMIC_RELEASE);
+    (void)kernel::join(poll_thread_, 0);
+    poll_thread_ = nullptr;
+  }
+  kernel::ScopedMutex guard(mutex_);
+  __atomic_store_n(&messages_, static_cast<INv50MessageTarget*>(nullptr), __ATOMIC_RELEASE);
+  // Steps 3-4: the channels stopped and their contexts saved into their images (a timed-out kick loses that context's last state).
+  if (fifo_->suspend() != S::Ok) [[unlikely]] ++stats_.suspend_kick_timeouts;
+  // The engines' fini: PMPEG, PCRYPT, the falcons and the xtensa engines stopped (their buffers freed; resume loads them again), and
+  // held in reset; PTHERM's alarms off.
+  media_stop();
+  falcons_.reset();
+  xtensas_.reset();
+  for (E engine : kUndriven) {
+    if (nv50_has(active_, engine) && chip_.enable_bits(engine) != 0) (void)nv50_engine_enable(chip_, bar0_, engine, false);
+  }
+  active_ &= nv50_engine_bit(E::Pgraph) | nv50_engine_bit(E::Pfifo);
+  if (therm_started_) therm_.stop();
+  therm_started_ = false;
+  // Step 4: instance memory into system memory, the BARs off.
+  const Nv50InstmemStatus saved = instmem_->suspend();
+  if (saved != Nv50InstmemStatus::Ok) [[unlikely]] {
+    // Nothing to come back to: the device is stopped (every channel lost) and the owner starts it again.
+    failed_step_ = Nv50StartStep::Instmem;
+    set_status(saved == Nv50InstmemStatus::OutOfMemory ? "suspend: out of memory for the instance memory copy" : "suspend: instance memory");
+    undo();
+    return false;
+  }
+  suspended_ = true;
+  set_status("suspended");
+  return true;
+}
+
+bool Nv50Device::resume(const Nv50DeviceConfig& config) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!suspended_) [[unlikely]] return running_;
+  suspended_ = false;
+  failed_step_ = Nv50StartStep::None;
+  for (uint8_t& count : storm_) count = 0;
+  stats_.masked_bits = 0;
+  // Step 1: the same chip must answer (the identification of 1.2 again).
+  Nv50Identity identity;
+  Nv50Chip chip;
+  const Nv50IdentifyStatus identified = nv50_identify(bar0_, config.cpu_big_endian, &identity, &chip);
+  if (identified != Nv50IdentifyStatus::Ok || chip.chipset != chip_.chipset || !identity.endian_switch_works) [[unlikely]] {
+    return fail(Nv50StartStep::Identify, identified == Nv50IdentifyStatus::NoDevice ? "resume: device does not answer"
+                                                                                    : "resume: a different chip answers");
+  }
+  // Steps 2-3: devinit with the VBIOS read at start (the VideoBios resume rule decides force_post).
+  const Nv50DevinitStatus devinit = nv50_devinit(chip_, bar0_, time_, vbios_, config.force_post, &devinit_);
+  if (devinit != Nv50DevinitStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Post, nv50_devinit_status_name(devinit));
+  // Steps 5-7, PTHERM.
+  if (!pmc_timer_therm(config)) [[unlikely]] return false;
+  // Step 8: PFB with the same flush page; the VRAM must be what it was (instance memory goes back where it was).
+  Nv50FbState fb;
+  const Nv50FbStatus fb_status = nv50_fb_init(chip_, memfifo_, bar0_, flush_page_.bus(), &fb);
+  if (fb_status != Nv50FbStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Fb, nv50_fb_status_name(fb_status));
+  if (fb.vram.size != fb_.vram.size) [[unlikely]] return fail(Nv50StartStep::Fb, "resume: VRAM size changed");
+  // Steps 9-10: the instance memory copy back, the BARs as before.
+  const Nv50InstmemStatus instmem = instmem_->resume();
+  if (instmem != Nv50InstmemStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Instmem, nv50_instmem_status_name(instmem));
+  // Step 11: PFIFO and the channels that were running.
+  const S fifo = fifo_->resume_channels();
+  if (fifo != S::Ok && fifo != S::Timeout) [[unlikely]] return fail(Nv50StartStep::Fifo, nv50_fifo_status_name(fifo));
+  // Step 12: PGRAPH with the context program (the channels' images hold what the suspend saved), then the media engines.
+  const Nv50GrStatus gr = nv50_gr_init(chip_, bar0_, identity_.tp_mask, ArrayView<const uint32_t>(ctxprog_.words, ctxprog_.count));
+  if (gr != Nv50GrStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Graph, nv50_gr_status_name(gr));
+  media_start(config);
+  failed_step_ = Nv50StartStep::Done;
+  ++stats_.resumes;
+  running_ = true;
+  set_status("running");
+  return true;
+}
+
 // ---- PMPEG and PCRYPT (13.2, 13.4) ----
 
 void Nv50Device::media_start(const Nv50DeviceConfig& config) {
@@ -280,7 +385,35 @@ void Nv50Device::media_start(const Nv50DeviceConfig& config) {
       if (!shared) (void)nv50_engine_enable(chip_, bar0_, engine, false);
     }
   }
+  // The xtensa engines (8.3): out of reset for the load, back into reset when they have no image (their PMC bits are their own).
+  const Nv50EngineSet xtensas = identity_.engines & kXtensaEngines;
+  if (xtensas != 0) {
+    xtensas_ = UniquePointer<Nv50Xtensas>::make(allocator_, allocator_, chip_, bar0_, *instmem_);
+    for (E engine : kNv50XtensaEngines) {
+      if (nv50_has(xtensas, engine)) (void)nv50_engine_enable(chip_, bar0_, engine, true);
+    }
+    const Nv50EngineSet loaded = xtensas_ ? xtensas_->start(xtensas, config.falcons.source) : 0;
+    active_ |= loaded;
+    for (E engine : kNv50XtensaEngines) {
+      if (nv50_has(xtensas, engine) && !nv50_has(loaded, engine)) (void)nv50_engine_enable(chip_, bar0_, engine, false);
+    }
+  }
   fifo_->set_engines(active_);
+}
+
+void Nv50Device::xtensa_locked(E engine) {
+  if (!xtensas_ || !nv50_has(active_, engine)) return;
+  Nv50XtensaInterrupt read;
+  if (!xtensas_->intr(engine, &read)) return;
+  xtensa_report_ = read;
+  ++stats_.xtensa;
+  stats_.xtensa_booted += read.fifo_opened;
+  stats_.xtensa_watchdogs += read.watchdog;
+  // A VM or limit fault is the work of the channel the engine was running.
+  if (!read.vm_fault && !read.limit_fault) return;
+  ++stats_.xtensa_faults;
+  const Optional<uint32_t> id = fifo_->channel_of_instance(read.instance);
+  if (id.has_value()) ++media_errors_[id.value()];
 }
 
 uint32_t Nv50Device::handled_bits() const {
@@ -290,6 +423,8 @@ uint32_t Nv50Device::handled_bits() const {
   bits |= nv50_has(active_, E::Msvld) ? kIntrMsvld : 0;
   bits |= nv50_has(active_, E::Mspdec) ? kIntrMspdec : 0;
   bits |= nv50_has(active_, E::Ce0) ? kIntrCe0 : 0;
+  bits |= nv50_has(active_, E::Pbsp) ? kIntrBsp : 0;
+  bits |= nv50_has(active_, E::Pvp) ? kIntrVp : 0;
   return bits;
 }
 
@@ -315,6 +450,7 @@ void Nv50Device::media_stop() {
   if (nv50_has(active_, E::Pmpeg)) nv50_mpeg_fini(bar0_);
   if (nv50_has(active_, E::Pcrypt)) nv50_crypt_fini(bar0_);
   if (falcons_) falcons_->stop();
+  if (xtensas_) xtensas_->stop();
 }
 
 void Nv50Device::mpeg_locked() {
@@ -344,7 +480,10 @@ Nv50FifoStatus Nv50Device::attach_media_context(uint32_t id, const Nv50ClassInfo
   if (fifo_->has_context(id, engine)) return S::Ok;
   // 10.8: PMPEG 512 bytes with two words; PCRYPT and the falcon engines 256 zeroed bytes.
   const bool mpeg = info.unit == E::Pmpeg;
-  const uint64_t bytes = mpeg ? kMpegContextBytes : info.unit == E::Pcrypt ? kCryptContextBytes : kNv50FalconContextBytes;
+  // The xtensa engines 0x10000 zeroed bytes (10.8, 13.3).
+  const bool xtensa = info.unit == E::Pvp || info.unit == E::Pbsp;
+  const uint64_t bytes = mpeg ? kMpegContextBytes : info.unit == E::Pcrypt ? kCryptContextBytes : xtensa ? kNv50XtensaContextBytes
+                                                                                                      : kNv50FalconContextBytes;
   Nv50Object image;
   const S status = fifo_->attach_context(id, engine, bytes, &image);
   if (status != S::Ok) [[unlikely]] {
@@ -370,31 +509,50 @@ void Nv50Device::drop_engines_locked(Nv50EngineSet engines) {
       if (nv50_has(active_ & engines, engine)) falcons_->stop_engine(engine);
     }
   }
+  if (xtensas_) {
+    for (E engine : kNv50XtensaEngines) {
+      if (nv50_has(active_ & engines, engine)) xtensas_->stop_engine(engine);
+    }
+  }
   active_ &= ~engines;
   fifo_->set_engines(active_);
 }
 
-void Nv50Device::enable_interrupts(INv50MessageTarget* messages) {
+bool Nv50Device::enable_interrupts(INv50MessageTarget* messages) {
   bool use_messages = false;
   {
     kernel::ScopedMutex guard(mutex_);
-    if (!running_ || armed_ || polling_) [[unlikely]] return;
+    if (!running_ || armed_ || polling_) [[unlikely]] return false;
     use_messages = messages != nullptr;
     __atomic_store_n(&messages_, messages, __ATOMIC_RELEASE);
     polling_ = !use_messages;
   }
+  // Without a scheduler (early boot, the host tests) no thread can exist and the owner runs the service through poll(). With one, a
+  // thread that cannot be started is a failure: the message path falls back to polling, and a poll thread that cannot be started either
+  // leaves the device unarmed with a status that says so, instead of an armed device nobody services.
+  const bool threads = kernel::running();
   if (use_messages) {
-    // The deferred pass runs in its own thread, or from poll() where none can be started.
-    (void)deferred_.start("nv50-interrupt", &deferred_entry, this);
+    if (deferred_.start("nv50-interrupt", &deferred_entry, this) || !threads) {
+      kernel::ScopedMutex guard(mutex_);
+      __atomic_store_n(&armed_, true, __ATOMIC_RELEASE);
+      rearm_locked();
+      return true;
+    }
     kernel::ScopedMutex guard(mutex_);
-    __atomic_store_n(&armed_, true, __ATOMIC_RELEASE);
-    rearm_locked();
-    return;
+    __atomic_store_n(&messages_, static_cast<INv50MessageTarget*>(nullptr), __ATOMIC_RELEASE);
+    polling_ = true;
   }
   // (under the mutex: the storm path of service_locked reads poll_thread_ under it, and the new thread takes it before its first pass)
   kernel::ScopedMutex guard(mutex_);
   __atomic_store_n(&poll_stop_, false, __ATOMIC_RELEASE);
   poll_thread_ = kernel::spawn(&poll_main, this, "nv50-poll");
+  if (poll_thread_ == nullptr && threads) [[unlikely]] {
+    polling_ = false;
+    set_status("running, interrupt service not started (no thread)");
+    return false;
+  }
+  if (use_messages) set_status("running (no interrupt thread: polling)");
+  return true;
 }
 
 void Nv50Device::stop() {
@@ -416,8 +574,9 @@ void Nv50Device::stop() {
   }
   kernel::ScopedMutex guard(mutex_);
   __atomic_store_n(&messages_, static_cast<INv50MessageTarget*>(nullptr), __ATOMIC_RELEASE);
-  if (!running_) return;
+  if (!running_ && !suspended_) return;
   undo();
+  suspended_ = false;
   running_ = false;
   set_status("stopped");
 }
@@ -496,6 +655,8 @@ void Nv50Device::service_locked(bool rearm) {
   if (decode.units & nv50_intr_bit(U::Msppp)) falcon_locked(E::Msppp);
   if (decode.units & nv50_intr_bit(U::Sec)) falcon_locked(E::Sec);
   if (decode.units & nv50_intr_bit(U::Ce0)) falcon_locked(E::Ce0);
+  if (decode.units & nv50_intr_bit(U::Pbsp)) xtensa_locked(E::Pbsp);
+  if (decode.units & nv50_intr_bit(U::Pvp)) xtensa_locked(E::Pvp);
   if (decode.units & nv50_intr_bit(U::Bus)) {
     Nv50PbusReport bus;
     // PBUS bit 16 is PTHERM's on G84-GT200 and MCP7x (15.4); GT215 and later poll.
@@ -567,6 +728,9 @@ void Nv50Device::mask_bit_locked(uint32_t bit) {
       // (stop() joins the deferred work, which is where this runs, before it looks at the poll thread)
       __atomic_store_n(&poll_stop_, false, __ATOMIC_RELEASE);
       poll_thread_ = kernel::spawn(&poll_main, this, "nv50-poll");
+      if (poll_thread_ == nullptr && kernel::running()) [[unlikely]] {
+        set_status("running, interrupt service stopped (interrupt storm, no poll thread)");
+      }
     }
   }
 }
@@ -721,9 +885,45 @@ Nv50FifoStatus Nv50Device::create_object(uint32_t id, uint32_t handle, uint16_t 
   return status;
 }
 
+Optional<uint32_t> Nv50Device::allocate_comptags(uint64_t bytes, uint8_t comp_mode) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return {};
+  const Optional<uint32_t> count = comptags_.tags_for(bytes, comp_mode);
+  if (!count.has_value()) [[unlikely]] return {};
+  const Optional<uint32_t> first = comptags_.allocate(count.value());
+  if (!first.has_value()) return {};
+  if (!tag_ranges_.push_back(TagRange{first.value(), count.value()})) [[unlikely]] {
+    (void)comptags_.release(first.value());
+    return {};
+  }
+  return first;
+}
+
+bool Nv50Device::release_comptags(uint32_t first) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return false;
+  for (uint64_t i = 0; i < tag_ranges_.count(); ++i) {
+    if (tag_ranges_[i].first != first) continue;
+    if (!comptags_.release(first)) [[unlikely]] return false;
+    return tag_ranges_.remove_at(i);
+  }
+  return false;
+}
+
 Nv50FifoStatus Nv50Device::map(uint32_t id, const mf::NvMemFifoMapRequest& request) {
   kernel::ScopedMutex guard(mutex_);
   if (!running_) [[unlikely]] return S::NotReady;
+  if (request.tags) {
+    // 9.2: tags only for VRAM in SINGLE or DOUBLE mode, and only cells this pool handed out for one buffer (the GPU writes them).
+    const Optional<uint32_t> count = comptags_.tags_for(request.bytes, request.nv50_comp);
+    if (!count.has_value() || request.aperture != mf::NvMemFifoAperture::Vram) [[unlikely]] return S::BadArgument;
+    bool inside = false;
+    for (const TagRange& range : tag_ranges_) {
+      inside |= request.comptag_first >= range.first && request.comptag_first - range.first <= range.count &&
+                count.value() <= range.count - (request.comptag_first - range.first);
+    }
+    if (!inside) [[unlikely]] return S::BadArgument;
+  }
   const S status = fifo_->vm_map(id, request);
   if (status != S::Timeout || !fifo_->has_context(id, Nv50FifoEngine::Graph)) return status;
   // 9.3: PGRAPH did not go idle for its TLB flush: a hung PGRAPH. Reset it (the TLB is flushed by the reset) and flush every engine of
@@ -769,6 +969,16 @@ Nv50MpegInterrupt Nv50Device::last_mpeg_interrupt() {
 Nv50FalconState Nv50Device::falcon_state(E engine) {
   kernel::ScopedMutex guard(mutex_);
   return falcons_ ? falcons_->state(engine) : Nv50FalconState::Absent;
+}
+
+Nv50XtensaState Nv50Device::xtensa_state(E engine) {
+  kernel::ScopedMutex guard(mutex_);
+  return xtensas_ ? xtensas_->state(engine) : Nv50XtensaState::Absent;
+}
+
+Nv50XtensaInterrupt Nv50Device::last_xtensa_interrupt() {
+  kernel::ScopedMutex guard(mutex_);
+  return xtensa_report_;
 }
 
 Nv50FalconInterrupt Nv50Device::last_falcon_interrupt() {

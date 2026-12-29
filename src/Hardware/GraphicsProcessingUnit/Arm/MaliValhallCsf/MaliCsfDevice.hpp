@@ -84,6 +84,7 @@ namespace hardware::mali_csf {
 inline constexpr uint64_t kAutosuspendUs = 50'000;          // 7.1 step 11, 15.2
 inline constexpr uint64_t kServiceIdleUs = 10'000;          // the longest the service thread sleeps without a deadline
 inline constexpr uint32_t kMaxVms = 64;
+inline constexpr uint32_t kMaxStaleBuffers = 64;          // retire_buffer(): buffers kept until the next reset
 inline constexpr uint32_t kSyncObjectStride = 64;           // one sync object per line (written by the GPU, read by the CPU)
 inline constexpr uint64_t kPointerPageBytes = 0x2000;       // the ring pointer page (10.2): input half, output half
 inline constexpr uint32_t kMinUserRingBytes = 4096, kMaxUserRingBytes = 65536;   // 17 queue_create
@@ -181,6 +182,14 @@ class MaliCsfDevice final : private IMaliCsfSchedulerHost {
   uint32_t stale_group_count() const {
     kernel::ScopedMutex guard(stale_mutex_);
     return stale_count_;
+  }
+  // Takes `buffer` (it is left empty) and keeps it until the soft reset of the next full reset (15.4) or the teardown: the caller's unmap of it found
+  // the MMU stuck (9.4), so the GPU's TLB may still reach it. Busy when kMaxStaleBuffers are kept already (the caller keeps it); InvalidArgument
+  // for an empty buffer.
+  [[nodiscard]] Status retire_buffer(driver::DmaBuffer& buffer);
+  uint32_t stale_buffer_count() const {
+    kernel::ScopedMutex guard(stale_mutex_);
+    return stale_buffer_count_;
   }
   DeviceState state() const { return static_cast<DeviceState>(__atomic_load_n(&state_, __ATOMIC_ACQUIRE)); }
   StartStep failed_step() const { return failed_step_; }
@@ -348,6 +357,9 @@ class MaliCsfDevice final : private IMaliCsfSchedulerHost {
   // kMaxGroups at most, so retire_group always finds a slot. Under stale_mutex_ (a leaf: taken under objects_mutex_ or power_mutex_).
   UniquePointer<GroupMemory> stale_groups_[kMaxGroups];
   uint32_t stale_count_ = 0;
+  // Buffers of the device's kernel clients (MaliCsfContext) kept the same way (retire_buffer()). Under stale_mutex_.
+  driver::DmaBuffer stale_buffers_[kMaxStaleBuffers];
+  uint32_t stale_buffer_count_ = 0;
   mutable kernel::Mutex stale_mutex_;
 
   bool reset_pending_ = false, reset_on_resume_ = false, autosuspend_ = true, idle_ = true;

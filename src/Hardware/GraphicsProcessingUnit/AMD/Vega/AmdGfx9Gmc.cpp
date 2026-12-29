@@ -105,11 +105,45 @@ GmcStatus AmdGfx9Gart::attach(ArrayView<uint64_t> table, uint64_t table_mc, uint
     return GmcStatus::kBadValue;
   }
   table_ = table.first(pages);
+  vram_ = nullptr;
+  vram_offset_ = 0;
   table_mc_ = table_mc;
   gart_start_ = gart_start;
   pages_ = pages;
   for (uint64_t& e : table_) e = 0;
   return GmcStatus::kOk;
+}
+
+GmcStatus AmdGfx9Gart::attach_vram(AmdGfx9VramAccess& vram, uint64_t table_offset, uint64_t table_mc, uint64_t gart_start,
+                                   uint64_t gart_bytes) {
+  const uint64_t pages = gart_bytes >> 12;
+  const uint64_t bytes = table_bytes(gart_bytes);
+  if (pages == 0 || (gart_bytes & 0xFFF) != 0 || (gart_start & 0xFFF) != 0 || (table_mc & 0xFFF) != 0 ||
+      (table_mc & ~kPteAddressMask) != 0 || (table_offset & 0xFFF) != 0 || bytes > vram.vram_bytes() ||
+      table_offset > vram.vram_bytes() - bytes) [[unlikely]] {
+    return GmcStatus::kBadValue;
+  }
+  if (!vram.fill32(table_offset, bytes, 0)) [[unlikely]] return GmcStatus::kBadValue;
+  table_ = ArrayView<uint64_t>();
+  vram_ = &vram;
+  vram_offset_ = table_offset;
+  table_mc_ = table_mc;
+  gart_start_ = gart_start;
+  pages_ = pages;
+  return GmcStatus::kOk;
+}
+
+bool AmdGfx9Gart::put(uint64_t page, uint64_t value) {
+  if (vram_) return vram_->write64(vram_offset_ + page * 8, value);
+  table_[page] = value;
+  return true;
+}
+
+uint64_t AmdGfx9Gart::entry(uint64_t page) const {
+  if (page >= pages_) [[unlikely]] return 0;
+  if (!vram_) return table_[page];
+  uint64_t value = 0;
+  return vram_->read64(vram_offset_ + page * 8, &value) ? value : 0;
 }
 
 GmcStatus AmdGfx9Gart::bind(uint64_t first_page, ArrayView<const uint64_t> pages, bool system, bool writeable) {
@@ -119,13 +153,30 @@ GmcStatus AmdGfx9Gart::bind(uint64_t first_page, ArrayView<const uint64_t> pages
   }
   const uint64_t flags = gart_pte_flags(system, writeable);
   uint64_t at = first_page;
-  for (const uint64_t address : pages) table_[at++] = address | flags;
+  for (const uint64_t address : pages) {
+    if (!put(at++, address | flags)) [[unlikely]] return GmcStatus::kBadValue;
+  }
+  return GmcStatus::kOk;
+}
+
+GmcStatus AmdGfx9Gart::bind_contiguous(uint64_t first_page, uint64_t first_address, uint64_t count, bool system, bool writeable) {
+  if (first_page > pages_ || count > pages_ - first_page) [[unlikely]] return GmcStatus::kBadValue;
+  // The last page must still fit the PTE address field (count is at most the GART's page count, so the product cannot wrap).
+  if ((first_address & ~kPteAddressMask) != 0 || (count != 0 && ((count - 1) << 12) > kPteAddressMask - first_address)) [[unlikely]] {
+    return GmcStatus::kBadValue;
+  }
+  const uint64_t flags = gart_pte_flags(system, writeable);
+  for (uint64_t i = 0; i < count; ++i) {
+    if (!put(first_page + i, (first_address + (i << 12)) | flags)) [[unlikely]] return GmcStatus::kBadValue;
+  }
   return GmcStatus::kOk;
 }
 
 GmcStatus AmdGfx9Gart::unbind(uint64_t first_page, uint64_t count) {
   if (first_page > pages_ || count > pages_ - first_page) [[unlikely]] return GmcStatus::kBadValue;
-  for (uint64_t& e : table_.subview(first_page, count)) e = 0;
+  for (uint64_t i = 0; i < count; ++i) {
+    if (!put(first_page + i, 0)) [[unlikely]] return GmcStatus::kBadValue;
+  }
   return GmcStatus::kOk;
 }
 

@@ -29,8 +29,10 @@
 #include "FakeNvKeplerCheck.hpp"
 #include "FakeNvKeplerFecs.hpp"
 #include "FakeNvKeplerPtop.hpp"
+#include "FakeNvKeplerVbios.hpp"
 #include "FakeNvKeplerVram.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerUapi.hpp"
 
 using namespace hardware::nv_kepler;
 using drivertest::DmaArena;
@@ -250,8 +252,8 @@ void refusals() {
     b.bar0.poke(0x02240c, 0);
     const uint64_t heap = b.arena.live_heap_allocations();
     NvKeplerDevice dev(b.config(nullptr));
-    CHECK(dev.start() == NvKeplerStatus::Unsupported && !dev.running());
-    CHECK(std::string(dev.status()) == "not posted: devinit needs the VBIOS init scripts");
+    CHECK(dev.start() == NvKeplerStatus::NoFirmware && !dev.running());
+    CHECK(std::string(dev.status()) == "devinit: no VBIOS image: no firmware");
     CHECK(b.bar0.writes_to(0x000200).empty() && b.bar0.writes_to(0x122318).empty());
     b.untouched(heap);
   }
@@ -260,8 +262,15 @@ void refusals() {
     Board b(0xe4);
     b.bar0.poke(0x02240c, 0);
     NvKeplerDevice dev(b.config(nullptr));
-    CHECK(dev.start() == NvKeplerStatus::Unsupported && std::string(dev.status()) == "not posted: devinit needs the VBIOS init scripts");
-    CHECK(b.bar0.read_count(0x6013d5) == 2 && b.bar0.writes_to(0x6013d4) == (std::vector<uint64_t>{0x00, 0x1a}));
+    CHECK(dev.start() == NvKeplerStatus::NoFirmware && std::string(dev.status()) == "devinit: no VBIOS image: no firmware");
+    // The CRTC 0x00 and 0x1a reads of the posted test, between the unlock and the lock of the extended registers.
+    const std::vector<uint64_t> crtc = b.bar0.writes_to(0x6013d4);
+    bool r00 = false, r1a = false;
+    for (uint64_t i = 0; i < crtc.size(); ++i) {
+      r00 |= crtc[i] == 0x00;
+      r1a |= r00 && crtc[i] == 0x1a;
+    }
+    CHECK(r00 && r1a);
     CHECK(b.bar0.writes_to(0x000200).empty() && b.bar0.violations().empty());
   }
   {
@@ -271,14 +280,14 @@ void refusals() {
     b.bar0.poke(0x022500, 0x1);
     b.bar0.poke(0x6013d5, 0x5f);
     NvKeplerDevice dev(b.config(nullptr));
-    CHECK(dev.start() == NvKeplerStatus::Unsupported && b.bar0.writes_to(0x000200).empty());
+    CHECK(dev.start() == NvKeplerStatus::NoFirmware && b.bar0.writes_to(0x000200).empty());
   }
   {
     // A dead board answers all ones in 0x02240c after identification: device lost, never "posted".
     Board b(0xe4);
     b.bar0.define(0x02240c).script({0xffffffffu});
     NvKeplerDevice dev(b.config(nullptr));
-    CHECK(dev.start() == NvKeplerStatus::DeviceLost && std::string(dev.status()) == "posted test: device lost");
+    CHECK(dev.start() == NvKeplerStatus::DeviceLost && std::string(dev.status()) == "devinit: device lost");
   }
   {
     Board b(0xe4);
@@ -321,6 +330,176 @@ void refusals() {
   }
 }
 
+// 7.2 with an image: an unposted board runs its boot scripts before the PRIV ring set-up, then the RAM init of 7.4 step 3.1 before the
+// FB flush page; a resume forces the scripts on a board that still reads posted; a failing boot script refuses the board.
+void with_vbios() {
+  using nvktest::KeplerVbios;
+  {
+    Board b(0xe4);
+    b.bar0.poke(0x02240c, 0);
+    b.bar0.poke(0x10f65c, 0x10);
+    KeplerVbios image;
+    const uint64_t heap = b.arena.live_heap_allocations();
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    const NvKeplerStatus s = dev.start();
+    if (s != NvKeplerStatus::Ok) printf("  start: %s\n", dev.status());
+    CHECK(s == NvKeplerStatus::Ok && dev.running() && dev.vbios_loaded());
+    CHECK(dev.vbios_source() == hardware::nv_vbios::NvVbiosShadowKind::Platform && dev.memory_type() == NvKeplerMemoryType::Gddr5);
+    CHECK(dev.devinit().step == NvKeplerDevinitStep::Done && !dev.devinit().forced);
+    CHECK(dev.ram_init().scripts && dev.ram_init().training == NvKeplerTraining::Uploaded);
+    const auto all = b.bar0.writes();
+    auto first = [&](uint64_t offset) {
+      for (uint64_t i = 0; i < all.size(); ++i)
+        if (all[i].offset == offset) return i;
+      return all.size();
+    };
+    CHECK(first(KeplerVbios::kBootScratch0) < first(0x122318) && first(0x122318) < first(KeplerVbios::kRammapScratch));
+    CHECK(first(KeplerVbios::kRammapScratch) < first(0x10f968) && first(0x10f968) < first(0x100c10));
+    dev.stop();
+    b.untouched(heap);
+  }
+  {
+    // A resume after suspend: posted in 0x02240c, still the boot scripts run.
+    Board b(0xe4);
+    KeplerVbios image;
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    c.resumed = true;
+    NvKeplerDevice dev(c);
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.devinit().forced && dev.devinit().step == NvKeplerDevinitStep::Done);
+    CHECK(b.bar0.writes_to(KeplerVbios::kBootScratch1) == (std::vector<uint64_t>{0x22222222}));
+    dev.stop();
+    // A plain start of the same posted board leaves the scripts alone.
+    c.resumed = false;
+    NvKeplerDevice again(c);
+    CHECK(again.start() == NvKeplerStatus::Ok && again.devinit().step == NvKeplerDevinitStep::Posted);
+    CHECK(b.bar0.writes_to(KeplerVbios::kBootScratch1).size() == 1);
+  }
+  {
+    // A performance level (15.1): level 0 puts hubk07 on 100 MHz, rop on 108 MHz and pmu on 27 MHz (no voltage id, no PCIe speed);
+    // level 1 is unused. The memory clock is kept (K3).
+    Board b(0xe4);
+    KeplerVbios image;
+    image.perf_v40(2, {{0, 100, 108, 0, 0, 0, 0, 27}, {0, 0, 0, 0, 0, 0, 0, 0}}, 0, 1);
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    NvKeplerLevelChange change;
+    CHECK(dev.set_performance_level(0, &change) == NvKeplerStatus::BadState);
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.voltage_mode() == NvKeplerVoltMode::None);
+    b.bar0.clear_log();
+    CHECK(dev.set_performance_level(0, &change) == NvKeplerStatus::Ok);
+    CHECK(change.pstate == 0x0f && !change.voltage && change.memory_kept && !change.pcie);
+    CHECK(change.khz[2] == 100000 && change.khz[1] == 108000 && change.khz[0xc] == 27000 && change.khz[0] == 0);
+    CHECK(b.bar0.writes_to(0x137168) == (std::vector<uint64_t>{2}) && b.bar0.writes_to(0x137164) == (std::vector<uint64_t>{0x00030000}));
+    CHECK(b.bar0.writes_to(0x137160).empty() && !b.bar0.writes_to(0x137280).empty());
+    uint32_t khz = 0;
+    CHECK(dev.clock_khz(NvKeplerClockDomain::Hubk07, &khz) == NvKeplerStatus::Ok && khz == 100000);
+    CHECK(dev.clock_khz(NvKeplerClockDomain::Rop, &khz) == NvKeplerStatus::Ok && khz == 108000);
+    CHECK(dev.set_performance_level(1, &change) == NvKeplerStatus::BadArgument);
+    CHECK(dev.set_performance_level(7, &change) == NvKeplerStatus::BadArgument);
+    uint32_t uv = 0;
+    CHECK(dev.voltage_uv(&uv) == NvKeplerStatus::Unsupported);
+    dev.stop();
+    CHECK(dev.clock_khz(NvKeplerClockDomain::Rop, &khz) == NvKeplerStatus::BadState);
+  }
+  {
+    // A level that names a voltage on a board without a regulator this unit can set: refused, no clock register written.
+    Board b(0xe4);
+    KeplerVbios image;
+    image.perf_v40(3, {{0, 100, 108, 0, 0, 0, 0, 27}}, 5);
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    CHECK(dev.start() == NvKeplerStatus::Ok);
+    b.bar0.clear_log();
+    NvKeplerLevelChange change;
+    CHECK(dev.set_performance_level(0, &change) == NvKeplerStatus::Unsupported && change.voltage);
+    CHECK(b.bar0.writes_to(0x137168).empty() && b.bar0.writes_to(0x137100).empty());
+  }
+  {
+    // No performance table (the default image): NoFirmware; no image at all: NoFirmware too.
+    Board b(0xe4);
+    KeplerVbios image;
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.set_performance_level(0) == NvKeplerStatus::NoFirmware);
+    dev.stop();
+    NvKeplerDevice bare(b.config(nullptr));
+    CHECK(bare.start() == NvKeplerStatus::Ok && !bare.vbios_loaded() && bare.set_performance_level(0) == NvKeplerStatus::NoFirmware);
+  }
+  {
+    // A boot script that fails: refused, nothing left behind, PMC_ENABLE never written.
+    Board b(0xe4);
+    b.bar0.poke(0x02240c, 0);
+    KeplerVbios image;
+    image.b.u8(KeplerVbios::kBootScript0, 0x00);
+    image.seal();
+    const uint64_t heap = b.arena.live_heap_allocations();
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    CHECK(dev.start() == NvKeplerStatus::BadFirmware && std::string(dev.status()) == "devinit: boot scripts: bad firmware");
+    CHECK(b.bar0.writes_to(0x000200).empty());
+    b.untouched(heap);
+  }
+  {
+    // A RAM init that fails (training slot missing on GDDR5): refused at "RAM init", everything undone.
+    Board b(0xe4);
+    KeplerVbios image;
+    image.b.u8(KeplerVbios::kM0205 + 6 + 6 * 2, 0x03);
+    image.seal();
+    const uint64_t heap = b.arena.live_heap_allocations();
+    NvKeplerDeviceConfig c = b.config(nullptr);
+    c.vbios.platform = image.view();
+    NvKeplerDevice dev(c);
+    CHECK(dev.start() == NvKeplerStatus::BadFirmware && std::string(dev.status()) == "RAM init: bad firmware");
+    b.untouched(heap);
+  }
+}
+
+// 17: the GETPARAM values through MemoryAndFifo's uAPI.
+void uapi() {
+  namespace mf = hardware::nv_memfifo;
+  Board b(0xf0);
+  NvKeplerDeviceConfig c = b.config(nullptr);
+  c.pci_device = 0x1024;
+  NvKeplerDevice dev(c);
+  NvKeplerUapiDevice api(dev);
+  uint64_t v = 0;
+  CHECK(api.getparam(3, &v) == mf::NvMemFifoErrno::Enodev);
+  CHECK(dev.start() == NvKeplerStatus::Ok);
+  CHECK(api.getparam(3, &v) == mf::NvMemFifoErrno::Ok && v == 0x10de);
+  CHECK(api.getparam(4, &v) == mf::NvMemFifoErrno::Ok && v == 0x1024);
+  CHECK(api.getparam(5, &v) == mf::NvMemFifoErrno::Ok && v == 2);
+  CHECK(api.getparam(8, &v) == mf::NvMemFifoErrno::Ok && v == 128 * kMiB);
+  CHECK(api.getparam(9, &v) == mf::NvMemFifoErrno::Ok && v == 0);
+  CHECK(api.getparam(11, &v) == mf::NvMemFifoErrno::Ok && v == 0xf0);
+  CHECK(api.getparam(12, &v) == mf::NvMemFifoErrno::Ok && v == 0);
+  // Two GPCs of two TPCs, ROP count from 0x409604 bits 20:16 (2).
+  CHECK(api.getparam(13, &v) == mf::NvMemFifoErrno::Ok && v == (2u | (4u << 8) | (uint64_t{2} << 32)));
+  b.bar0.poke(0x009410, 0x12);
+  b.bar0.poke(0x009400, 0x345660);   // (the low 5 bits do not count, 7.4 step 1)
+  CHECK(api.getparam(14, &v) == mf::NvMemFifoErrno::Ok && v == ((uint64_t{0x12} << 32) | 0x345660));
+  CHECK(api.getparam(15, &v) == mf::NvMemFifoErrno::Ok && v == 1);
+  CHECK(api.getparam(16, &v) == mf::NvMemFifoErrno::Ok && v == 1);
+  CHECK(api.getparam(17, &v) == mf::NvMemFifoErrno::Ok && v == 510);
+  CHECK(api.getparam(18, &v) == mf::NvMemFifoErrno::Ok && v == 64 * kMiB);
+  CHECK(api.getparam(19, &v) == mf::NvMemFifoErrno::Ok && v == dev.instance_heap() + dev.instance_heap_bytes() - dev.tag_ram());
+  CHECK(v >= 16 * kMiB && v < 17 * kMiB);
+  CHECK(api.getparam(20, &v) == mf::NvMemFifoErrno::Ok && v == 1);
+  CHECK(api.getparam(99, &v) == mf::NvMemFifoErrno::Einval);
+  // A PTIMER that reads all ones: the device is gone.
+  b.bar0.poke(0x009410, 0xffffffffu);
+  b.bar0.poke(0x009400, 0xffffffffu);
+  CHECK(api.getparam(14, &v) == mf::NvMemFifoErrno::Enodev);
+  dev.stop();
+  CHECK(api.getparam(8, &v) == mf::NvMemFifoErrno::Enodev && dev.vram_in_use() == 0);
+}
+
 void heap_failures() {
   bool done = false;
   uint32_t failures = 0;
@@ -355,6 +534,8 @@ int main() {
   full_start(0x108, 0x1282, "NVIDIA GeForce GT 640 (GK208, Kepler)");
   without_contexts();
   refusals();
+  with_vbios();
+  uapi();
   heap_failures();
   return nvktest::report("NvKeplerDeviceTest");
 }

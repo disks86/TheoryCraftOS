@@ -92,6 +92,12 @@ void g84_sensor_and_alarms() {
   CHECK(r.bar0.writes_to(kThermFifth).empty());
   int32_t c = 0;
   CHECK(r.therm.temperature(&c) == Nv50ThermStatus::Ok && c == 50);
+  // The whole register is the temperature (15.4): a reading with bits above 13 set is not masked.
+  r.bar0.poke(kThermTemperature, 0x4032);
+  CHECK(r.therm.temperature(&c) == Nv50ThermStatus::Ok && c == 0x4032);
+  r.bar0.poke(kThermTemperature, 0x80000000u);
+  CHECK(r.therm.temperature(&c) == Nv50ThermStatus::NoSensor);
+  r.bar0.poke(kThermTemperature, 50);
 
   // Up through the fan-boost threshold: the register moves to 90 - 3, the state goes high, the status is acknowledged.
   r.bar0.poke(kThermTemperature, 91);

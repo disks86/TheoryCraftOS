@@ -357,6 +357,250 @@ void test_refusals() {
   CHECK(gt->wait(Gen8Engine::Rcs, none, 10) == MemStatus::BadArgument);
 }
 
+// 17.2: a GVT-g guest. The PVINFO page of the model gives 64 MiB of the 256 MiB aperture and 256 MiB of the rest of the 1 GiB GGTT.
+void poke_pvinfo(Board& b, uint32_t capabilities, uint32_t mappable_base = 64u << 20) {
+  b.gpu.regs.poke(0x78000, 0x76544776u);   // "vGTvGTvG", low dword first
+  b.gpu.regs.poke(0x78004, 0x47765447u);
+  b.gpu.regs.poke(0x78008, 1);             // version 1.0
+  b.gpu.regs.poke(0x7800c, 3);             // vGPU 3
+  b.gpu.regs.poke(0x78010, capabilities);
+  b.gpu.regs.poke(0x78040, mappable_base);
+  b.gpu.regs.poke(0x78044, 64u << 20);
+  b.gpu.regs.poke(0x78048, 512u << 20);
+  b.gpu.regs.poke(0x7804c, 256u << 20);
+  b.gpu.regs.poke(0x78050, 4);
+}
+
+bool in_share(uint64_t address, uint64_t bytes) {
+  const bool mappable = address >= (64ull << 20) && address + bytes <= (128ull << 20);
+  const bool unmappable = address >= (512ull << 20) && address + bytes <= (768ull << 20);
+  return mappable || unmappable;
+}
+
+std::vector<uint64_t> notify_messages(Board& b, size_t from = 0) {
+  std::vector<uint64_t> out;
+  const auto w = b.gpu.regs.writes();
+  for (size_t i = from; i < w.size(); ++i)
+    if (w[i].offset == 0x78818) out.push_back(w[i].value);
+  return out;
+}
+
+size_t count_of(const std::vector<uint64_t>& v, uint64_t value) {
+  size_t n = 0;
+  for (uint64_t x : v) n += x == value;
+  return n;
+}
+
+// The register value last written at `offset` before write index `before`.
+uint64_t written_before(Board& b, uint64_t offset, size_t before) {
+  const auto w = b.gpu.regs.writes();
+  uint64_t value = ~uint64_t{0};
+  for (size_t i = 0; i < before && i < w.size(); ++i)
+    if (w[i].offset == offset) value = w[i].value;
+  return value;
+}
+
+void test_guest(uint16_t id) {
+  Board b(id);
+  const bool cherryview = b.gpu.rig.info.platform == Gen8Platform::Cherryview;
+  const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
+  poke_pvinfo(b, (1u << 2) | (1u << 3));
+  UniquePointer<IntelGen8Gt> gt = b.make();
+  CHECK(gt);
+  if (!gt) return;
+  const MemStatus started = gt->initialize();
+  CHECK(started == MemStatus::Ok);
+  if (started != MemStatus::Ok) return;
+  CHECK(gt->guest() && gt->vgpu().vgpu_id == 3 && gt->vgpu().fence_count == 4 && gt->vgpu_notifier() != nullptr);
+  // Rule 4: no stolen memory, no RC6, and not one write to a forcewake request register.
+  CHECK(!gt->stolen().stolen_usable && !gt->rc6_enabled());
+  CHECK(b.first_write(kRcControl) == SIZE_MAX || written_before(b, kRcControl, SIZE_MAX) == 0);
+  for (uint32_t d = 0; d < kDomainCount; ++d) {
+    ForcewakeRegisters r;
+    if (b.gpu.rig.fw.registers_of(static_cast<Domain>(d), &r)) CHECK(b.first_write(r.request) == SIZE_MAX);
+  }
+  // Rule 3: the four balloons, and everything the GT placed in the GGTT inside the shares.
+  CHECK(gt->balloon_count() == 4);
+  CHECK(gt->balloon(0).start == 0 && gt->balloon(0).end == (64ull << 20));
+  CHECK(gt->balloon(1).start == (128ull << 20) && gt->balloon(1).end == (256ull << 20));
+  CHECK(gt->balloon(2).start == (256ull << 20) && gt->balloon(2).end == (512ull << 20));
+  CHECK(gt->balloon(3).start == (768ull << 20) && gt->balloon(3).end == (1ull << 30));
+  CHECK(in_share(gt->batch_ggtt(0), IntelGen8Gt::kBatchPages * 4096));
+  uint32_t engines = 0;
+  for (uint32_t i = 0; i < kGen8EngineCount; ++i) {
+    const Gen8Engine e = static_cast<Gen8Engine>(i);
+    if (!gt->kernel_context(e)) continue;
+    ++engines;
+    CHECK(in_share(gt->engine_status_page(e), 4096));
+    CHECK(in_share(gt->kernel_context(e)->params().image_ggtt, 4096));
+  }
+  CHECK(engines >= 4);
+  // Rule 6: the kernel PPGTT first (its roots written before the message), then per engine the two default-image contexts created and
+  // destroyed, then the kernel contexts.
+  const std::vector<uint64_t> messages = notify_messages(b);
+  CHECK(!messages.empty() && messages[0] == (cherryview ? 2u : 4u));
+  CHECK(count_of(messages, 6) == 3 * engines && count_of(messages, 7) == 2 * engines);
+  uint64_t pdp[4];
+  CHECK(gt->kernel_vm() && gt->kernel_vm()->context_pdps(pdp));
+  const size_t first_message = b.first_write(0x78818);
+  for (uint32_t n = 0; n < (cherryview ? 4u : 1u); ++n) {
+    CHECK(written_before(b, 0x78838 + 8 * n, first_message) == static_cast<uint32_t>(pdp[n]));
+    CHECK(written_before(b, 0x7883c + 8 * n, first_message) == static_cast<uint32_t>(pdp[n] >> 32));
+  }
+  if (!cherryview) CHECK(b.first_write(0x78840) == SIZE_MAX);   // a 4-level table uses pdp[0] only
+
+  // A user address space and a context in it: created, announced, destroyed, announced.
+  size_t mark = b.gpu.regs.writes().size();
+  UniquePointer<IntelGen8AddressSpace> vm = gt->create_address_space();
+  CHECK(vm && vm->ready());
+  CHECK(notify_messages(b, mark) == std::vector<uint64_t>{cherryview ? 2u : 4u});
+  UniquePointer<IntelGen8Context> context = gt->create_context(Gen8Engine::Bcs, vm.get());
+  CHECK(context);
+  if (context) {
+    const size_t message = b.last_write(0x78818);
+    CHECK(written_before(b, 0x78818, message + 1) == 6);
+    const uint64_t low = written_before(b, 0x78858, message);
+    CHECK((low & ~uint64_t{0xFFF}) == context->params().image_ggtt && (low & 1) != 0);   // the image and the valid bit
+    CHECK(written_before(b, 0x7885c, message) == 0);
+    mark = b.gpu.regs.writes().size();
+    gt->destroy_context(context);
+    CHECK(notify_messages(b, mark) == std::vector<uint64_t>{7});
+  }
+  mark = b.gpu.regs.writes().size();
+  gt->destroy_address_space(vm);
+  CHECK(!vm && notify_messages(b, mark) == std::vector<uint64_t>{cherryview ? 3u : 5u});
+  // stop(): every kernel context's destroy message, then the kernel PPGTT's.
+  mark = b.gpu.regs.writes().size();
+  CHECK(gt->stop() == MemStatus::Ok);
+  const std::vector<uint64_t> last = notify_messages(b, mark);
+  CHECK(last.size() == engines + 1 && count_of(last, 7) == engines && last.back() == (cherryview ? 3u : 5u));
+  gt = UniquePointer<IntelGen8Gt>();
+  CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device);
+}
+
+void test_guest_refused() {
+  // Rule 1: a host without HWSP emulation (or full PPGTT) is refused before anything is touched.
+  for (uint32_t caps : {1u << 2, 1u << 3, 0u}) {
+    Board b(0x1616);
+    poke_pvinfo(b, caps);
+    UniquePointer<IntelGen8Gt> gt = b.make();
+    CHECK(gt && gt->initialize() == MemStatus::Unsupported);
+    CHECK(gt->failure() == Gen8GtFailure::Guest && !gt->running() && gt->guest() == false);
+    CHECK(b.first_write(kRcsElsp) == SIZE_MAX && b.gpu.gtt.writes() == 0);
+  }
+  // Rule 3: a mappable share outside the aperture fails the bring-up with nothing left behind.
+  Board b(0x1616);
+  const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
+  poke_pvinfo(b, (1u << 2) | (1u << 3), 224u << 20);   // [224 MiB, 288 MiB): crosses the 256 MiB aperture
+  UniquePointer<IntelGen8Gt> gt = b.make();
+  CHECK(gt && gt->initialize() == MemStatus::Invalid);
+  CHECK(gt->failure() == Gen8GtFailure::Guest && !gt->running());
+  CHECK(b.first_write(kRcsElsp) == SIZE_MAX);
+  gt = UniquePointer<IntelGen8Gt>();
+  CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device);
+  // Bare metal: the PVINFO page reads 0, nothing changes (the bring-up tests above), and no message is ever written.
+  Board bare(0x1616);
+  UniquePointer<IntelGen8Gt> metal = bare.make();
+  CHECK(metal && metal->initialize() == MemStatus::Ok && !metal->guest() && metal->vgpu_notifier() == nullptr);
+  CHECK(metal->balloon_count() == 0 && bare.first_write(0x78818) == SIZE_MAX);
+  UniquePointer<IntelGen8AddressSpace> vm = metal->create_address_space();
+  CHECK(vm && bare.first_write(0x78818) == SIZE_MAX);
+  metal->destroy_address_space(vm);
+}
+
+// 17.1: an OA session on the whole GT.
+void test_oa_session(uint16_t id) {
+  Board b(id);
+  const bool cherryview = b.gpu.rig.info.platform == Gen8Platform::Cherryview;
+  const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
+  UniquePointer<IntelGen8Gt> gt = b.make();
+  CHECK(gt && gt->initialize() == MemStatus::Ok);
+  if (!gt || !gt->running()) return;
+  const bool rc6_before = gt->rc6_enabled();
+  UniquePointer<IntelGen8Context> before = gt->create_context(Gen8Engine::Rcs);
+  CHECK(before);
+  const oa::MetricSet* set = gen8_oa_find_set(cherryview ? Gen8Platform::Cherryview : Gen8Platform::Broadwell, "RenderBasic");
+  CHECK(set != nullptr);
+  if (!set || !before) return;
+
+  // Refusals first: a set of the other platform, a bad size, a bad exponent, a format that does not exist.
+  Gen8OaOptions options;
+  options.set = gen8_oa_find_set(cherryview ? Gen8Platform::Broadwell : Gen8Platform::Cherryview, "RenderBasic");
+  options.buffer_bytes = 128 * 1024;
+  CHECK(gt->open_oa(options) == MemStatus::BadArgument);
+  options.set = set;
+  options.buffer_bytes = 100 * 1024;
+  CHECK(gt->open_oa(options) == MemStatus::BadArgument);
+  options.buffer_bytes = 128 * 1024;
+  options.exponent = 32;
+  CHECK(gt->open_oa(options) == MemStatus::BadArgument);
+  options.exponent = 16;
+  options.format = static_cast<Gen8OaFormat>(1);
+  CHECK(gt->open_oa(options) == MemStatus::BadArgument);
+  options.format = Gen8OaFormat::A32u40A4u32B8C8;
+  CHECK(!gt->oa_open());
+  Gen8OaReadResult result;
+  CHECK(gt->read_oa(ByteView(), &result) == MemStatus::NotReady && gt->close_oa() == MemStatus::Ok);
+
+  const uint32_t rcs_runs = b.gpu.engine(Gen8Engine::Rcs)->contexts_run;
+  CHECK(gt->open_oa(options) == MemStatus::Ok && gt->oa_open());
+  CHECK(gt->open_oa(options) == MemStatus::Busy);
+  CHECK(!gt->rc6_enabled());   // step 1
+  CHECK((gt->oa_buffer_ggtt() & (128 * 1024 - 1)) == 0);   // step 2: aligned to its size
+  // Steps 3 and 4: the kernel context ran one batch: the context registers, then the set.
+  FakeIntelGen8Gpu::EngineModel* rcs = b.gpu.engine(Gen8Engine::Rcs);
+  CHECK(rcs->contexts_run == rcs_runs + 1 && rcs->lrcas.back() == gt->kernel_context(Gen8Engine::Rcs)->params().image_ggtt);
+  const uint64_t batch = rcs->batches.back();
+  uint32_t value = 0;
+  CHECK(b.gpu.read32(batch, &value) && value == (0x11000000u | 15));
+  CHECK(b.gpu.read32(batch + 4, &value) && value == 0x2360);
+  CHECK(b.gpu.read32(batch + 8, &value) && value == gen8_oa_context_control(16, true));
+  CHECK(b.gpu.read32(batch + 16, &value) && value == 0x5004u);   // EU_PERF_CNT_CTL0 (both platforms' Render Basic)
+  CHECK(b.gpu.read32(batch + 17 * 4, &value) && (value & 0xff000000u) == 0x11000000u);   // the set's first LRI
+  CHECK(b.gpu.read32(batch + 18 * 4, &value) && value == 0x9840);
+  CHECK(b.gpu.read32(batch + 19 * 4, &value) && value == 0xa0);
+  // Every render context image carries the values (OACTXCONTROL at 0x121 of the register-state page), and so does a new one.
+  UniquePointer<IntelGen8Context> during = gt->create_context(Gen8Engine::Rcs);
+  CHECK(during);
+  for (IntelGen8Context* c : {before.get(), during.get(), gt->kernel_context(Gen8Engine::Rcs)}) {
+    if (!c) continue;
+    CHECK(b.gpu.read32(c->params().image_ggtt + 4096 + 0x121 * 4, &value) && value == gen8_oa_context_control(16, true));
+    CHECK(b.gpu.read32(c->params().image_ggtt + 4096 + 0x2cf * 4, &value) && value == 0x5004u);
+  }
+  // Steps 5 and 6.
+  CHECK(b.gpu.regs.peek(0x2b14) == (gt->oa_buffer_ggtt() | 1u) && b.gpu.regs.peek(0x2b0c) == gt->oa_buffer_ggtt());
+  CHECK(b.gpu.regs.peek(0x2b00) == ((5u << 2) | 1u));
+  CHECK(gt->suspend() == MemStatus::Busy);
+
+  // A report written by the "hardware", then read.
+  for (uint32_t i = 0; i < 64; ++i) CHECK(b.gpu.write32(gt->oa_buffer_ggtt() + 4 * i, i == 0 ? kOaIdReasonTimer : 0x500 + i));
+  b.gpu.regs.poke(0x2b10, gt->oa_buffer_ggtt() + 256);
+  std::vector<uint8_t> out(1024);
+  CHECK(gt->read_oa(ByteView(out.data(), out.size()), &result) == MemStatus::Ok && result.reports == 1);
+  Gen8OaReport report;
+  CHECK(gen8_oa_decode(Gen8OaFormat::A32u40A4u32B8C8, ConstByteView(out.data(), 256), &report) && report.timestamp == 0x501);
+  CHECK(b.gpu.read32(gt->oa_buffer_ggtt(), &value) && value == 0);   // the consumed report's ID zeroed in memory
+
+  // Disabling.
+  b.gpu.regs.poke(0x9840, 0xa0);
+  CHECK(gt->close_oa() == MemStatus::Ok && !gt->oa_open());
+  CHECK(b.gpu.regs.peek(0x2b00) == 0 && b.gpu.regs.peek(0x9840) == 0x20);
+  for (IntelGen8Context* c : {before.get(), during.get(), gt->kernel_context(Gen8Engine::Rcs)}) {
+    if (!c) continue;
+    CHECK(b.gpu.read32(c->params().image_ggtt + 4096 + 0x121 * 4, &value) && value == 0);
+    CHECK(b.gpu.read32(c->params().image_ggtt + 4096 + 0x2cf * 4, &value) && value == 0);
+  }
+  CHECK(gt->rc6_enabled() == rc6_before);
+  // A second session works, and stop() ends an open one.
+  CHECK(gt->open_oa(options) == MemStatus::Ok);
+  gt->destroy_context(during);
+  gt->destroy_context(before);
+  CHECK(gt->stop() == MemStatus::Ok && !gt->oa_open());
+  gt = UniquePointer<IntelGen8Gt>();
+  CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device);
+  CHECK(b.gpu.violations_copy().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -374,6 +618,11 @@ int main() {
   test_suspend_resume();
   test_hang_recovery();
   test_refusals();
+  test_guest(0x1616);
+  test_guest(0x22b0);
+  test_guest_refused();
+  test_oa_session(0x1616);
+  test_oa_session(0x22b0);
   if (g_failed) {
     printf("IntelGen8GtTest: %d failed\n", g_failed);
     return 1;

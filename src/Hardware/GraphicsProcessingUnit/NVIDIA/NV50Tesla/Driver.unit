@@ -28,6 +28,7 @@ source: Nv50Vbios.cpp
 source: Nv50Media.cpp
 source: Nv50MethodTable.cpp
 source: Nv50Falcon.cpp
+source: Nv50Xtensa.cpp
 source: Nv50CopyEngine.cpp
 source: Nv50Device.cpp
 source: Nv50Registration.cpp

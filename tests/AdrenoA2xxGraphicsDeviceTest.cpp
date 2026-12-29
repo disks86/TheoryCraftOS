@@ -74,6 +74,9 @@ constexpr const char* kFlat = "FRAG\nDCL IN[0], GENERIC[0], CONSTANT\nDCL OUT[0]
 constexpr const char* kVsSampler =
     "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n0: MOV OUT[0], IN[0]\n"
     "1: TXL OUT[1], IN[0], SAMP[0], 2D\n2: END\n";
+constexpr const char* kFragCoord =
+    "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL IN[1], POSITION\nDCL IN[2], FACE\nDCL OUT[0], COLOR\nDCL TEMP[0]\n"
+    "0: MUL TEMP[0].xy, IN[1], IN[2].xxxx\n1: MOV TEMP[0].zw, IN[0]\n2: MOV OUT[0], TEMP[0]\n3: END\n";
 constexpr const char* kVsOneOutput = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n0: MOV OUT[0], IN[0]\n1: END\n";
 
 // One GPU, started, with its compiler and the 3D device.
@@ -490,6 +493,43 @@ void record_indexed(graphics::ICommandBuffer& cb, const void* c) {
   cb.bind_index_buffer(b.indices, graphics::IndexType::Uint16);
   cb.draw_indexed(3, 0, b.vertex_offset);
   cb.end_render_pass();
+}
+
+// A pixel shader reading gl_FragCoord and FACE: the pipeline sets PARAM_GEN and SC_OUTPUT_SCREEN_XY, PARAM_GEN_POS = the interpolated inputs (R3
+// after GENERIC[0] at location 2); a pipeline without them sets neither. On A20x every tile writes PS C64 = the tile origin the program adds.
+void test_param_input(DmaArena& arena, uint32_t dt_id) {
+  Rig rig(arena, dt_id);
+  AdrenoA2xxGraphicsDevice& dev = rig.dev();
+  CHECK(dev.initialize());
+  Scene s = make_scene(rig, 640, 480);
+  graphics::IShaderModule* ps = module(dev, graphics::ShaderStage::Fragment, kFragCoord);
+  CHECK(ps != nullptr);
+  if (!ps) return;
+  s.pipeline = dev.create_graphics_pipeline(pipeline_desc(s.vs, ps));
+  CHECK(s.pipeline != nullptr);
+  if (!s.pipeline) return;
+  const PassContext ctx{&s, 1, true};
+  CHECK(run(rig, record_scene, &ctx));
+  const Packets& pk = rig.gpu.packets;
+  bool cntl = false, misc = false;
+  for (uint32_t v : reg_writes(pk, reg::kSqProgramCntl)) cntl |= reg::kSqProgramCntl_ParamGen.take(v) == 1 && reg::kSqProgramCntl_PsExportMode.take(v) == 2;
+  for (uint32_t v : reg_writes(pk, reg::kSqContextMisc))
+    misc |= reg::kSqContextMisc_ScOutputScreenXy.take(v) == 1 && reg::kSqContextMisc_ParamGenPos.take(v) == 3;
+  CHECK(cntl && misc);
+  // The tile origin for the A20x fragment position: PS C64 per tile (the GMEM path of a 640 x 480 frame has several tiles).
+  const auto c64 = constant_writes(pk, ConstantSpace::Alu, alu_constant_offset(kPsConstantBase, kPsTileOffsetRow));
+  if (rig.chip().a20x) CHECK(c64.size() > 1);
+  else CHECK(c64.empty());
+
+  // The plain pipeline: neither bit.
+  rig.gpu.packets.clear();
+  Scene plain = make_scene(rig, 64, 32);
+  const PassContext plain_ctx{&plain, 1, true};
+  CHECK(run(rig, record_scene, &plain_ctx));
+  bool any = false;
+  for (uint32_t v : reg_writes(rig.gpu.packets, reg::kSqProgramCntl)) any |= reg::kSqProgramCntl_ParamGen.take(v) == 1;
+  for (uint32_t v : reg_writes(rig.gpu.packets, reg::kSqContextMisc)) any |= reg::kSqContextMisc_ScOutputScreenXy.take(v) == 1;
+  CHECK(!any);
 }
 
 void test_indexed_and_states(DmaArena& arena) {
@@ -1076,6 +1116,8 @@ int main() {
   test_cleared_pass(arena, kA200, 64, 32);
   test_cleared_pass(arena, kA220, 640, 480);
   test_cleared_pass(arena, kA200, 640, 480);
+  test_param_input(arena, kA220);
+  test_param_input(arena, kA200);
   test_indexed_and_states(arena);
   test_textures_and_depth_only(arena);
   test_frames_and_jobs(arena);

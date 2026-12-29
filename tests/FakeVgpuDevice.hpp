@@ -58,6 +58,8 @@
 //     add blob_ids to the context's allocations; on_blob_created sees every new HOST3D / HOST3D_GUEST blob and refuses it by returning false
 //     (ERR_INVALID_PARAMETER). blob_storage_locked() is a host blob's memory as the host sees it (the window while mapped). mapper() also maps
 //     the window (map_registers, map_cached, map_uncached) to the test's memory and records which kind was asked for (last_window_map).
+//     write_blob_locked() writes into any blob as the host does (a GUEST blob through its entries: the cross-domain rings), and an on_submit
+//     that sets refuse_this_submit has that SUBMIT_3D answered ERR_UNSPEC (crosvm reports a context's failure; QEMU does not).
 // 12. MSI-X (section 4 "Interrupts", 14): the PCI function has an MSI-X capability (id 0x11) whose table of `msix_entries` entries lies at
 //     the start of BAR 1 (QEMU's layout), reached through mapper(). config_msix_vector and queue_msix_vector take an entry number only while
 //     MSI-X is enabled in the capability and the number is below the table size; otherwise they read back 0xffff (the device could not use
@@ -181,6 +183,34 @@ class FakeVgpuDevice {
     if (it == resources_.end() || !it->second.blob || it->second.blob_mem == 1) return nullptr;
     *size = it->second.blob_size;
     return it->second.mapped ? at(shm_base + it->second.map_offset) : it->second.blob_host.data();
+  }
+  // Set by on_submit (device lock held): this SUBMIT_3D is answered ERR_UNSPEC, as crosvm does when the context refuses the stream.
+  bool refuse_this_submit = false;
+  // Writes `n` bytes at `offset` of blob `id` as the host does: a GUEST blob through its backing entries, a host blob into its memory (the
+  // window while mapped). False if the blob does not exist or the range is not inside it. Device lock held (hooks only).
+  bool write_blob_locked(uint32_t id, uint64_t offset, const uint8_t* data, size_t n) {
+    auto it = resources_.find(id);
+    if (it == resources_.end() || !it->second.blob || offset > it->second.blob_size || n > it->second.blob_size - offset) return false;
+    Resource& res = it->second;
+    if (res.blob_mem == 1) {
+      for (size_t i = 0; i < n; ++i)
+        if (!write_backing_byte(res, offset + i, data[i])) return false;
+      return true;
+    }
+    uint8_t* base = res.mapped ? at(shm_base + res.map_offset) : res.blob_host.data();
+    memcpy(base + offset, data, n);
+    return true;
+  }
+  // Whether resource `id` is attached to context `ctx`. Device lock held (hooks only).
+  bool attached_locked(uint32_t ctx, uint32_t id) {
+    auto it = contexts_.find(ctx);
+    if (it == contexts_.end()) return false;
+    return std::find(it->second.attached.begin(), it->second.attached.end(), id) != it->second.attached.end();
+  }
+  // A resource as the device knows it (nullptr if none). Device lock held (hooks only).
+  const Resource* resource_locked(uint32_t id) {
+    auto it = resources_.find(id);
+    return it == resources_.end() ? nullptr : &it->second;
   }
   uint32_t msix_entries = 3;              // MSI-X table size (0: no MSI-X capability)
   bool refuse_queue_vectors = false;      // queue_msix_vector always reads back 0xffff (a device out of vectors)
@@ -952,6 +982,10 @@ class FakeVgpuDevice {
         if (size == 12 && le32(r, 32) == 0xB10B) it->second.allocations.push_back(le64(r, 36));
         if (on_submit) on_submit(ctx, it->second.capset, sub, it->second.allocations);
         submits_.push_back(std::move(sub));
+        if (refuse_this_submit) {   // a host that reports the renderer's failure (crosvm, section 6)
+          refuse_this_submit = false;
+          return header(kErrUnspec, r);
+        }
         return header(kOkNoData, r);   // QEMU ignores the renderer's result (section 6)
       }
     }

@@ -204,6 +204,65 @@ void Nv50Fifo::stop() {
   ready_ = false;
 }
 
+Nv50FifoStatus Nv50Fifo::suspend() {
+  if (!ready_ || suspended_) [[unlikely]] return S::NotReady;
+  S result = S::Ok;
+  bool any_running = false;
+  for (uint32_t id = 0; id < kNv50Channels; ++id) {
+    const Channel* c = channels_[id].get();
+    if (c == nullptr || !c->running) continue;
+    any_running = true;
+    bar0_.write32(kFifoChannelTable + 4 * id, c->table_value);   // stop (bit 31 cleared)
+  }
+  // Off the runlist (the running flags stay: they say what resume starts again).
+  if (any_running) {
+    const S committed = from_wait(runlist_->commit(bar0_, time_, ArrayView<const mf::NvMemFifoRunlistItem>()));
+    if (committed != S::Ok) [[unlikely]] result = committed;
+  }
+  for (uint32_t id = 0; id < kNv50Channels; ++id) {
+    Channel* c = channels_[id].get();
+    if (c == nullptr) continue;
+    for (uint8_t e = 1; e < kEngineCount; ++e) {
+      if (!c->contexts[e].valid()) continue;
+      const Optional<uint32_t> slot = mf::nvmf_nv50_engine_slot(memfifo_, e);
+      ByteView record;
+      if (!slot.has_value() || !c->block.view.try_subview(slot.value(), kDmaObjectBytes, &record)) [[unlikely]] continue;
+      uint8_t words[kDmaObjectBytes];
+      (void)ByteView(words, sizeof(words)).copy_from(record);
+      const bool kicked = mf::nvmf_nv50_engine_unbind(memfifo_, bar0_, time_, e, c->block.address, record);
+      (void)record.copy_from(ConstByteView(words, sizeof(words)));
+      if (!kicked && result == S::Ok) [[unlikely]] result = S::Timeout;
+    }
+    if (c->running) bar0_.write32(kFifoChannelTable + 4 * id, 0);   // unbind
+  }
+  const S flushed = from_wait(instmem_.flush());
+  if (flushed != S::Ok && result == S::Ok) [[unlikely]] result = flushed;
+  suspended_ = true;
+  return result;
+}
+
+Nv50FifoStatus Nv50Fifo::resume_channels() {
+  if (!ready_ || !suspended_) [[unlikely]] return S::NotReady;
+  // A runlist state that starts again from the second buffer (10.5 step 1), as at start.
+  mf::NvMemFifoRunlist::Buffer first{runlist_buffers_[0].view, runlist_buffers_[0].address, mf::NvMemFifoAperture::Vram};
+  mf::NvMemFifoRunlist::Buffer second{runlist_buffers_[1].view, runlist_buffers_[1].address, mf::NvMemFifoAperture::Vram};
+  UniquePointer<mf::NvMemFifoRunlist> runlist = UniquePointer<mf::NvMemFifoRunlist>::make(allocator_, memfifo_, first, second);
+  if (!runlist) [[unlikely]] return S::OutOfMemory;
+  runlist_ = util::move(runlist);
+  const S init = from_wait(mf::nvmf_nv50_fifo_init(memfifo_, bar0_, time_, runlist_buffers_[1].address));
+  if (init != S::Ok) [[unlikely]] return init;
+  suspended_ = false;
+  bool any_running = false;
+  for (uint32_t id = 0; id < kNv50Channels; ++id) {
+    const Channel* c = channels_[id].get();
+    if (c == nullptr || !c->running) continue;
+    any_running = true;
+    bar0_.write32(kFifoChannelTable + 4 * id, c->table_value);
+    bar0_.write32(kFifoChannelTable + 4 * id, c->table_value | kChannelEnable);
+  }
+  return any_running ? commit_runlist() : S::Ok;
+}
+
 Nv50FifoStatus Nv50Fifo::commit_runlist() {
   uint32_t count = 0;
   for (uint32_t id = 0; id < kNv50Channels; ++id) {

@@ -40,15 +40,17 @@
 #include <stdint.h>
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxCatalog.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsInit.hpp"
 #include "Kernel/Sync.hpp"
 
 namespace hardware::adreno_a8xx {
 
-// The CP_APERTURE_CNTL_HOST / _GMU / _CD value (section 5, "Field layouts used by the kernel").
+// The CP_APERTURE_CNTL_HOST / _GMU / _CD value (section 5, "Field layouts used by the kernel"), from the generated shared field layout.
 constexpr uint32_t aperture_value(Pipe pipe, uint32_t slice, bool use_slice, uint32_t cluster = 0, uint32_t context = 0) {
-  return ((context & 0x3u) << 4) | ((cluster & 0xfu) << 8) | ((static_cast<uint32_t>(pipe) & 0xfu) << 12) | ((slice & 0x7u) << 16) |
-         (use_slice ? (1u << 23) : 0u);
+  return reg::kApertureContextid3d.place(context) | reg::kApertureClusterid.place(cluster) |
+         reg::kAperturePipeid.place(static_cast<uint32_t>(pipe)) | reg::kApertureSliceid.place(slice) |
+         (use_slice ? reg::kApertureUsesliceid : 0u);
 }
 // The pipe of AdrenoCommandStream's numbering (CpPipe: BR, BV, LPAC, AQE0, AQE1, DDE0, DDE1) as an A8xx pipe id.
 constexpr Pipe pipe_of(adreno_cs::CpPipe pipe) { return static_cast<Pipe>(static_cast<uint32_t>(pipe) + 1u); }
@@ -86,6 +88,11 @@ class AdrenoA8xxAperture {
     void select_for_read(Pipe pipe);
     // One slice's copy of a per-slice register (USESLICEID 1). False (nothing written) for a slice that is not enabled.
     [[nodiscard]] bool select_slice(Pipe pipe, uint32_t slice);
+    // The state capture's selections (section 15, "GPU state capture"): an unsliced register group of `cluster` (bits 11:8) and `context`
+    // (CONTEXTID3D, bits 5:4) through `pipe` (SLICEID 0, USESLICEID 0), and one slice's copy of such a group (USESLICEID 1; false, nothing
+    // written, for a slice that is not enabled).
+    void select_cluster(Pipe pipe, uint32_t cluster, uint32_t context);
+    [[nodiscard]] bool select_slice_cluster(Pipe pipe, uint32_t slice, uint32_t cluster, uint32_t context);
     // The global view (pipe NONE, first enabled slice).
     void clear();
     // Someone wrote CP_APERTURE_CNTL_HOST behind this object's back while the scope held the lock (AdrenoGmu's power-up-list fill selects the

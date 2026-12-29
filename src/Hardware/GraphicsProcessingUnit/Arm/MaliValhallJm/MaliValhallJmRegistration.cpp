@@ -19,9 +19,12 @@
 // The Mali Valhall JM unit's entry in the driver registry (docs/Hardware/DriverArchitecture.md 3.14; docs/Hardware/Arm/MaliValhallJm.md 1, 4, 7.1,
 // 15.2). One devicetree node is one GPU: the instance switches the platform's resources on in the probe order of 7.1, maps the register window,
 // starts the device (MaliValhallJmDevice) with the three named lines, and offers an IGpuProbe with what it found. System suspend is the runtime
-// suspend of 15.2, followed on the MediaTek variants by the clocks and the regulator going off.
+// suspend of 15.2, followed on the MediaTek variants by the clocks and the regulator going off. Once started it offers the 3D device
+// (MaliValhallJmGraphicsDevice) as graphics_device(). The 3D interface has float members the AArch64 kernel cannot compile, so the AArch64 image
+// offers no graphics_device() (status file, integration request R2).
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
@@ -75,6 +78,9 @@ class MaliValhallJmInstance final : public driver::IDriverInstance {
   void stop() override {
     if (!started_) return;
     started_ = false;
+#if defined(MALI_VALHALL_JM_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<MaliValhallJmGraphicsDevice>();   // (its memory leaves the GPU context while the GPU still runs)
+#endif
     device_.stop();
     power_ = UniquePointer<MaliValhallJmPlatformPower>();
     (void)status_.assign("stopped");
@@ -111,6 +117,9 @@ class MaliValhallJmInstance final : public driver::IDriverInstance {
   }
 
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+#if defined(MALI_VALHALL_JM_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   bool running() const { return started_ && !device_.device_lost(); }
   const MaliValhallJmDevice& device() const { return device_; }
@@ -175,6 +184,12 @@ class MaliValhallJmInstance final : public driver::IDriverInstance {
     (void)status_.append(all ? ", interrupts" : none ? ", polled" : ", some lines polled");
     if (device_.workaround_loaded()) (void)status_.append(", TTRX_3485 workaround");
     if (power_->firmware_owned() != 0) (void)status_.append(", clocks and power left to the firmware");
+#if defined(MALI_VALHALL_JM_GRAPHICS_DEVICE)
+    // The 3D device (D11). Without it the GPU still runs for the probe; graphics_device() is then null.
+    graphics_ = UniquePointer<MaliValhallJmGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_);
+    if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<MaliValhallJmGraphicsDevice>();
+    if (!graphics_) [[unlikely]] (void)status_.append(", no 3D device");
+#endif
     return true;
   }
 
@@ -184,6 +199,9 @@ class MaliValhallJmInstance final : public driver::IDriverInstance {
   UniquePointer<MaliValhallJmPlatformPower> power_;   // (declared before the device: switched off after the device has stopped)
   MaliValhallJmDevice device_;
   MaliValhallJmProbe probe_;
+#if defined(MALI_VALHALL_JM_GRAPHICS_DEVICE)
+  UniquePointer<MaliValhallJmGraphicsDevice> graphics_;   // (declared after the device it uses)
+#endif
   FixedString<48> name_;
   FixedString<48> gpu_name_;
   FixedString<128> status_;

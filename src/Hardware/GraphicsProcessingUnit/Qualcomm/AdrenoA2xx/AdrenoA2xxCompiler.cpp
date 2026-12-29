@@ -76,6 +76,9 @@ class Compiler {
   ShaderError layout();
   bool scan_inputs_outputs();
   void prologue();
+  void param_prologue();
+  // A source of a pixel-shader POSITION input reads its z or w component (refused: the document does not give their source).
+  bool reads_frag_coord_zw(const gcn::TgsiInst& inst, uint32_t k) const;
   void instruction(const gcn::TgsiInst& inst);
   void epilogue();
   void binning_exports(uint8_t position);
@@ -131,11 +134,15 @@ class Compiler {
   uint32_t input_base_ = 1, temp_base_ = 0, out_base_ = 0, scratch_base_ = 0, mask_base_ = 0, register_count_ = 0;
   uint32_t imm_logical_ = 0, internal_row_ = 0, constant_rows_ = 0;
   uint16_t input_location_[gcn::TgsiShader::kMaxInputs] = {};
+  uint8_t input_register_[gcn::TgsiShader::kMaxInputs] = {};   // PS: the register IN[i] is read from (its location, or a param-input register)
   uint16_t output_location_[gcn::TgsiShader::kMaxOutputs] = {};
   bool input_used_[gcn::TgsiShader::kMaxInputs] = {};
   uint32_t fetch_ordinal_[gcn::TgsiShader::kMaxInputs] = {};
   int32_t position_out_ = -1, point_size_out_ = -1, color_out_ = -1, depth_out_ = -1;
   uint32_t parameters_ = 0;
+  // PS: the interpolated inputs (R0..R(n-1), n = PARAM_GEN_POS), the TGSI inputs that are POSITION and FACE, and their registers.
+  uint32_t interpolated_ = 0, sysval_base_ = 0, sysvals_ = 0;
+  int32_t frag_coord_in_ = -1, face_in_ = -1;
   uint32_t depth_ = 0, max_depth_ = 0;
   bool predicated_ = false;
   bool ended_ = false;
@@ -155,7 +162,7 @@ bool Compiler::register_of(gcn::TgsiFile file, uint32_t index, uint8_t& reg, uin
       return true;
     case TgsiFile::In:
       if (index >= s_.inputs) [[unlikely]] break;
-      reg = static_cast<uint8_t>(fragment_ ? input_location_[index] : input_base_ + index);
+      reg = static_cast<uint8_t>(fragment_ ? input_register_[index] : input_base_ + index);
       return true;
     default:
       break;
@@ -281,7 +288,13 @@ ShaderError Compiler::layout() {
   out_base_ = temp_base_ + s_.temps;
   scratch_base_ = out_base_ + s_.outputs;
   mask_base_ = scratch_base_ + kOperandScratch + kExpansionScratch;
-  register_count_ = mask_base_ + max_depth_;
+  // PS: one register each for gl_FragCoord and the facing value, computed from the param input by the prologue.
+  sysval_base_ = mask_base_ + max_depth_;
+  sysvals_ = 0;
+  for (uint32_t i = 0; fragment_ && i < s_.inputs; ++i) {
+    sysvals_ += s_.input_semantic[i] == TgsiSemantic::Position || s_.input_semantic[i] == TgsiSemantic::Face ? 1u : 0u;
+  }
+  register_count_ = sysval_base_ + sysvals_;
   if (register_count_ > isa::kRegisters) [[unlikely]] return fail(ShaderError::TooLarge, "more than 64 registers");
   // Constant rows: CONST, the immediates, the internal row.
   imm_logical_ = s_.consts;
@@ -299,9 +312,14 @@ bool Compiler::scan_inputs_outputs() {
     input_location_[i] = gpu::ShaderLink::kNoLocation;
     if (!fragment_) continue;
     const TgsiSemantic sem = s_.input_semantic[i];
-    if (sem == TgsiSemantic::Position || sem == TgsiSemantic::Face) [[unlikely]] {
-      fail(ShaderError::Unsupported, "pixel-shader POSITION and FACE inputs are not compiled");
-      return false;
+    if (sem == TgsiSemantic::Position || sem == TgsiSemantic::Face) {
+      int32_t& which = sem == TgsiSemantic::Position ? frag_coord_in_ : face_in_;
+      if (s_.input_semantic_index[i] != 0 || which >= 0) [[unlikely]] {
+        fail(ShaderError::Unsupported, "a second pixel-shader POSITION or FACE input");
+        return false;
+      }
+      which = static_cast<int32_t>(i);
+      continue;
     }
     const uint16_t loc = location_or_none(sem, s_.input_semantic_index[i]);
     if (loc == gpu::ShaderLink::kNoLocation) [[unlikely]] {
@@ -309,6 +327,27 @@ bool Compiler::scan_inputs_outputs() {
       return false;
     }
     input_location_[i] = loc;
+    input_register_[i] = static_cast<uint8_t>(loc);
+    interpolated_ = loc + 1u > interpolated_ ? loc + 1u : interpolated_;
+  }
+  if (frag_coord_in_ >= 0 || face_in_ >= 0) {
+    // The param input is R(n) after the n interpolated inputs; PARAM_GEN_POS holds at most 15.
+    if (interpolated_ > kMaxParamGenPos) [[unlikely]] {
+      fail(ShaderError::TooLarge, "16 interpolated inputs leave no register for the param input (POSITION, FACE)");
+      return false;
+    }
+    uint32_t next = sysval_base_;
+    if (frag_coord_in_ >= 0) input_register_[frag_coord_in_] = static_cast<uint8_t>(next++);
+    if (face_in_ >= 0) input_register_[face_in_] = static_cast<uint8_t>(next);
+    for (const gcn::TgsiInst& inst : s_.instructions) {
+      for (uint32_t k = 0; k < inst.src_count && k < 3; ++k) {
+        if (reads_frag_coord_zw(inst, k)) [[unlikely]] {
+          fail(ShaderError::Unsupported, "gl_FragCoord.z and .w: the document does not say where the A2xx param input or any register holds them",
+               inst.line);
+          return false;
+        }
+      }
+    }
   }
   for (uint32_t i = 0; i < s_.outputs; ++i) {
     output_location_[i] = gpu::ShaderLink::kNoLocation;
@@ -353,8 +392,61 @@ bool Compiler::scan_inputs_outputs() {
   return true;
 }
 
+bool Compiler::reads_frag_coord_zw(const gcn::TgsiInst& inst, uint32_t k) const {
+  const gcn::TgsiSrc& src = inst.src[k];
+  if (frag_coord_in_ < 0 || src.file != TgsiFile::In || src.index != static_cast<uint32_t>(frag_coord_in_)) return false;
+  // The TGSI channels the operation reads: per destination component for the component-wise operations, x for the scalar ones and IF, xy / xyz
+  // for DP2 / DP3 / XPD, all four otherwise (DP4, the texture coordinates, KILL_IF).
+  uint8_t channels = 0xF;
+  switch (inst.op) {
+    case TgsiOp::Mov: case TgsiOp::Add: case TgsiOp::Sub: case TgsiOp::Mul: case TgsiOp::Mad: case TgsiOp::Div: case TgsiOp::Lrp:
+    case TgsiOp::Max: case TgsiOp::Min: case TgsiOp::Abs: case TgsiOp::Neg: case TgsiOp::Frc: case TgsiOp::Flr: case TgsiOp::Ceil:
+    case TgsiOp::Trunc: case TgsiOp::Round: case TgsiOp::Ssg: case TgsiOp::Cmp: case TgsiOp::Seq: case TgsiOp::Sne: case TgsiOp::Sge:
+    case TgsiOp::Slt: case TgsiOp::Sgt: case TgsiOp::Sle:
+      channels = static_cast<uint8_t>(inst.dst.mask & 0xFu);
+      break;
+    case TgsiOp::Rcp: case TgsiOp::Rsq: case TgsiOp::Sqrt: case TgsiOp::Ex2: case TgsiOp::Lg2: case TgsiOp::Pow: case TgsiOp::Sin:
+    case TgsiOp::Cos: case TgsiOp::If:
+      channels = 0x1;
+      break;
+    case TgsiOp::Dp2: channels = 0x3; break;
+    case TgsiOp::Dp3: case TgsiOp::Xpd: channels = 0x7; break;
+    default: break;
+  }
+  bool zw = false;
+  for (uint32_t c = 0; c < 4; ++c) zw |= ((channels >> c) & 1u) != 0 && src.swizzle[c] >= 2;
+  return zw;
+}
+
+// gl_FragCoord.xy and the facing value from the param input R(n) (see the header).
+void Compiler::param_prologue() {
+  const uint8_t param = static_cast<uint8_t>(interpolated_);
+  if (frag_coord_in_ >= 0) {
+    const uint8_t fc = input_register_[frag_coord_in_];
+    isa::AluSource window = register_source(param);
+    window.absolute = true;
+    vec(isa::kVecAddv, Dst{fc, 0x3, false, false}, window, internal(2));   // |R(n).xy| + 0.5: the pixel centre
+    if (options_.target_revision == kRevisionA20x) {
+      // A20x: the window offset moved the tile to the origin, and the position does not include it (quirk table): + PS C64 = the tile origin.
+      vec(isa::kVecAddv, Dst{fc, 0x3, false, false}, register_source(fc), constant_source(kPsTileOffsetRow, isa::kAluSwizzleIdentity));
+    }
+  }
+  if (face_in_ >= 0) {
+    const uint8_t f = input_register_[face_in_];
+    // 1 / R(n).x keeps the sign even for a zero (+-0 -> +-infinity); >= 0 is front-facing.
+    sca(isa::kScaRecipIeee, Dst{f, 0x1, false, false}, register_source(param), 0);
+    isa::AluSource minus_one = one();
+    minus_one.negate = true;
+    vec(isa::kVecCndgtev, Dst{f, 0x1, false, false}, register_source(f, isa::alu_swizzle(0, 0, 0, 0)), one(), minus_one);
+    move(Dst{f, 0xE, false, false}, constant_source(internal_row_, isa::alu_swizzle(0, 0, 0, 1)));   // (., 0, 0, 1)
+  }
+}
+
 void Compiler::prologue() {
-  if (fragment_) return;
+  if (fragment_) {
+    param_prologue();
+    return;
+  }
   namespace sf = reg::e::a2xx_sq_surfaceformat;
   for (uint32_t i = 0; i < s_.inputs; ++i) {
     fetch_ordinal_[i] = kNoFetch;
@@ -727,7 +819,8 @@ ShaderError Compiler::finish() {
   m.code_alignment = 4;
   m.input_count = s_.inputs;
   m.output_count = s_.outputs;
-  uint32_t flat = 0, interpolated = 0;
+  uint32_t flat = 0;
+  const uint32_t interpolated = interpolated_;
   for (uint32_t i = 0; i < s_.inputs; ++i) {
     gpu::ShaderLink& l = m.inputs[i];
     l.semantic = s_.input_semantic[i];
@@ -735,8 +828,7 @@ ShaderError Compiler::finish() {
     l.flat = s_.input_flat[i];
     if (fragment_) {
       l.location = input_location_[i];
-      flat |= (l.flat ? 1u : 0u) << input_location_[i];
-      interpolated = input_location_[i] + 1u > interpolated ? input_location_[i] + 1u : interpolated;
+      if (input_location_[i] != gpu::ShaderLink::kNoLocation) flat |= (l.flat ? 1u : 0u) << input_location_[i];
     } else {
       l.location = input_used_[i] ? static_cast<uint16_t>(i) : gpu::ShaderLink::kNoLocation;
       m.attributes_used |= (input_used_[i] ? 1u : 0u) << i;
@@ -759,6 +851,7 @@ ShaderError Compiler::finish() {
   m.target[kTargetSlots] = info.slots;
   m.target[kTargetCfSlots] = info.cf_slots;
   m.target[kTargetBinningCf] = kNoFetch;
+  m.target[kTargetParamGen] = fragment_ && (frag_coord_in_ >= 0 || face_in_ >= 0) ? 1u : 0u;
   if (binning_) {
     m.target[kTargetParameters] = 0;
     m.target[kTargetExportMode] = 0;

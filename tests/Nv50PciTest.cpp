@@ -20,6 +20,7 @@
 // 64-bit BARs skipped) with the sizing sequence (decoding off, all-ones, the BAR and the command register put back), the configuration
 // space over dword accesses (byte and half-word reads, read-modify-write, the status half never written with ones), enabling and
 // restoring the command bits, the MSI re-arm byte and the x86 message address.
+#include "FakeDriverTime.hpp"
 #include "FakeNv50Board.hpp"
 #include "FakeNv50Check.hpp"
 #include "RegisterModel.hpp"
@@ -171,9 +172,70 @@ void config_space() {
 
 }  // namespace
 
+// 15.5 step 5 and resume: the header saved, decoding and bus mastering off, D3hot through PMCSR, 200 us; resume to D0 with the 10 ms
+// recovery, the header back from the top down with the command register last.
+void power() {
+  drivertest::FakeDriverTime time;
+  Config c;
+  c.space.poke(0x00, 0x040010de);
+  c.space.poke(0x04, 0x00100006);
+  c.space.poke(0x0c, 0x00004010);
+  c.space.poke(0x10, 0xf0000000);
+  c.space.poke(0x14, 0xd000000c);
+  c.space.poke(0x3c, 0x0000010b);
+  c.space.poke(0x64, 0x0008);       // PMCSR: D0, No_Soft_Reset
+  Nv50PciSaved saved;
+  const uint64_t t0 = time.now_us();
+  CHECK(nv50_pci_suspend(c.space, time, 0x60, &saved));
+  CHECK(saved.valid && saved.d3 && saved.header[4] == 0xf0000000u && saved.header[15] == 0x10b);
+  CHECK((c.space.peek(0x04) & 0x7) == 0 && (c.space.peek(0x64) & 3) == 3 && (c.space.peek(0x64) & 0x8) == 0x8);
+  CHECK(c.space.wrote_in_order({{0x04, 0x0000}, {0x64, 0x000b}}));
+  CHECK(time.now_us() - t0 == 200);
+  // The sleep: the BARs and the interrupt line are lost.
+  c.space.poke(0x10, 0);
+  c.space.poke(0x14, 0);
+  c.space.poke(0x3c, 0);
+  c.space.clear_log();
+  CHECK(nv50_pci_resume(c.space, time, saved));
+  CHECK((c.space.peek(0x64) & 3) == 0 && time.now_us() - t0 == 200 + 10000);
+  CHECK(c.space.peek(0x10) == 0xf0000000u && c.space.peek(0x14) == 0xd000000cu && c.space.peek(0x3c) == 0x10b);
+  CHECK((c.space.peek(0x04) & 0xffff) == 0x0006);
+  CHECK(c.space.wrote_in_order({{0x64, 0x0008}, {0x3c, 0x10b}, {0x14, 0xd000000cu}, {0x10, 0xf0000000u}, {0x04, 0x0006}}));
+  CHECK(c.space.writes_to(0x0c).empty());   // unchanged words are not written
+
+  // Without a PM capability the function stays in D0 (disabled), and comes back the same way.
+  Config d;
+  d.space.poke(0x00, 0x040010de);
+  d.space.poke(0x04, 0x00000006);
+  CHECK(nv50_pci_suspend(d.space, time, 0, &saved) && !saved.d3 && (d.space.peek(0x04) & 0x6) == 0);
+  CHECK(nv50_pci_resume(d.space, time, saved) && (d.space.peek(0x04) & 0x6) == 0x6);
+
+  // Refusals: a dead function saves nothing; one that stays in D3hot, answers all-ones or comes back as another device is not resumed.
+  Config dead;
+  dead.space.poke(0x00, 0xffffffffu);
+  CHECK(!nv50_pci_suspend(dead.space, time, 0x60, &saved) && !saved.valid);
+  CHECK(!nv50_pci_resume(dead.space, time, saved));
+  Config stuck;
+  stuck.space.poke(0x00, 0x040010de);
+  CHECK(nv50_pci_suspend(stuck.space, time, 0x60, &saved));
+  stuck.space.define(0x64).on_write([&stuck](uint64_t v) { stuck.space.poke(0x64, v | 3); });
+  CHECK(!nv50_pci_resume(stuck.space, time, saved));
+  Config gone;
+  gone.space.poke(0x00, 0x040010de);
+  CHECK(nv50_pci_suspend(gone.space, time, 0x60, &saved));
+  gone.space.poke(0x64, 0xffff);
+  CHECK(!nv50_pci_resume(gone.space, time, saved));
+  Config other;
+  other.space.poke(0x00, 0x040010de);
+  CHECK(nv50_pci_suspend(other.space, time, 0, &saved));
+  other.space.poke(0x00, 0x062210de);
+  CHECK(!nv50_pci_resume(other.space, time, saved));
+}
+
 int main() {
   bar_walk();
   bar_refusals();
   config_space();
+  power();
   return nv50test::report("Nv50PciTest");
 }

@@ -5,7 +5,8 @@ The unit `src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` (manifest `
 [docs/Hardware/Intel/Gen6SandyBridge.md](../../Intel/Gen6SandyBridge.md) and its companions (Commands, State, Formats, GoldenState,
 Video, Blitter, ContextImage). It builds on the wave 1 unit MemoryAndSubmission (`IntelMem`: forcewake, register access, the GT FIFO,
 the pcode mailbox, stolen memory, GGTT, aliasing PPGTT, fences, ring-buffer engines, interrupts, RC6, RPS, reset and the GT bring-up
-order, `IntelMemGt`), and will use DisplayLegacy (the display) and ExecutionUnitIsa (the EU kernels) where the checklist reaches them.
+order, `IntelMemGt`) and DisplayLegacy (the display, `needs:` in the manifest), and will use ExecutionUnitIsa (the EU kernels) where
+the checklist reaches them.
 It is built for the x86-64 image only (`arch: x86_64`: Sandy Bridge is an integrated part of Intel Core processors of 2011).
 **It has never run on hardware**, and no QEMU machine has a Sandy Bridge GPU: everything is checked against register and command
 models written from the document.
@@ -28,10 +29,12 @@ plane kept, the heartbeat thread and `probe()`. Pass 6 added the command and sta
 render batch and its state buffer, STATE_BASE_ADDRESS with its bracketing and the batch set-up, every draw-state item of 11.4 with the
 guard band, URB allocation with the GS-off flush, vertex input with the format fix-ups, depth/stencil/HiZ with the HiZ operations and
 their tracking, stream output, surface and sampler state, queries, and rectangle draws with the W-tile and MSAA transforms. The
-review after pass 6 added the media pipeline of the render engine (I1: the Video companion's section 4). The `IGraphicsDevice` backend
-that drives the 3D encoders (G10), video decode and encode (I2 to I4) and the display (J1) are not done (see the open gaps).
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes: 26 sources compiled with the kernel
-flags, 0 warnings, 24 tests passed under ASan and UBSan (TSan: see the open gaps).
+review after pass 6 added the media pipeline of the render engine (I1: the Video companion's section 4). Round 2, pass 1 added the
+MFX video commands and the MPEG-2, AVC and VC-1 decode batches of the Video companion's section 3 (I2: `IntelGen6Mfx`,
+`IntelGen6Decode`) and the display through DisplayLegacy (J1: `IntelGen6Display`, created by the instance, on the shared interrupt).
+The `IGraphicsDevice` backend that drives the 3D encoders (G10), AVC encode (I3) and the `IVideoCodecDevice` over the decoders (I4) are
+not done yet (see the open gaps). `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes:
+29 sources compiled with the kernel flags, 0 warnings, 26 tests passed under ASan and UBSan (TSan: see the open gaps).
 
 ## Checklist
 
@@ -231,14 +234,35 @@ Derived from section 18 of the document and from every other section, in bring-u
   before objects, no state after objects without a fence, after MEDIA_STATE_FLUSH a VFE change of the scoreboard fields only, the
   CURBE again after a VFE load. Exact dwords, every refusal and every short writer in IntelGen6MediaTest. The 18 item 27 test (a kernel
   that writes its thread position) needs an EU kernel and hardware.
-- [ ] I2 MPEG-2, AVC and VC-1 decode batches (Video 3).
+- [x] I2 MPEG-2, AVC and VC-1 decode batches (Video 3) (`IntelGen6Mfx`, `IntelGen6Decode`). The MFX commands with the production
+  lengths (see the open gaps): MFX_PIPE_MODE_SELECT (decode: one output, no stream-out; encode AVC only), MFX_SURFACE_STATE (NV12,
+  Y-major tiled, the chroma row), MFX_PIPE_BUF_ADDR_STATE, MFX_BSP_BUF_BASE_ADDR_STATE, MFX_IND_OBJ_BASE_ADDR_STATE for decode and
+  encode, the scratch sizes of the 3.2 table, the 16-entry frame-store table of 3.3 (slots kept for surfaces still referenced, free
+  slots lowest first); AVC IMG, QM (4x4 only or with 8x8), DIRECTMODE, REF_IDX (unused 0xFF entries, the no-slot form), WEIGHTOFFSET,
+  SLICE_STATE (the next slice's position, implicit weights, the last slice), MFD_AVC_BSD_OBJECT (the first-bit encoding), the phantom
+  slices before a first slice that does not start at macroblock 0 and after the last; MPEG-2 PIC_STATE (field pictures, top-field-first),
+  QM (zig-zag in, raster out), BSD objects with the macroblock count from the next slice and the field-position fix; VC-1 PIC_STATE
+  (the overlap smoothing rules, the backward reference distance, skipped pictures), PRED_PIPE, DIRECTMODE, the bitplane packing and
+  BSD objects. The three batch builders put the commands in the 3.1 order with the row stores each codec needs (post-deblocking for
+  AVC/VC-1 when the loop filter is on, pre-deblocking for MPEG-2), all or nothing. Exact dwords, every refusal and every short writer
+  in IntelGen6DecodeTest.
 - [ ] I3 AVC encode: VME on the render engine, PAK on the video ring (Video 5).
 - [ ] I4 `IVideoCodecDevice` over the decoders.
 
 ### J. Display (12)
 
-- [ ] J1 Display through DisplayLegacy: scanout constraints (uncached GGTT level, X or linear, 64-byte pitch), the shared master
-      interrupt bit.
+- [x] J1 Display through DisplayLegacy (`IntelGen6Display`, created by `IntelGen6Instance::start` after the GT and the request
+      tracker): the chip from DisplayLegacy's `identify()` and the PCH from the ISA bridge (`detect_pch`); DisplayLegacy's display
+      device with this unit as its host; the scan-out buffer allocated once for the largest picture (2560 x 1600 by default) and bound
+      in the GGTT at the uncached level, mappable, at the primary plane's alignment (256 KiB with an IOMMU in use), linear, with a
+      pitch of a multiple of 64 bytes (`scanout_allowed()`, section 12), below 4 GiB, its CPU view made write-combining through
+      `IRegisterMapper::combine_writes()`; the shared interrupt of 14.4: the GT fast routine calls the display's handler at step 3
+      with the master off (`IIntelGen6DisplayInterrupt::display_interrupt` now reports whether the display bank had an event, so the
+      line is claimed for a display-only interrupt), the handler asks for the thread half (hotplug re-detection in the deferred work);
+      DEIER's master bit turned on again after every path where DisplayLegacy writes DEIER = 0 (failed bring-up, stop, suspend);
+      suspend before the GT's 15.7 and resume after it; `display()` returns the device. A board without a PCH or a monitor leaves
+      the GT running with status "running (no display)". IntelGen6DisplayTest on DisplayLegacy's machine model (a mobile Sandy Bridge
+      with Cougar Point and an HDMI monitor), IntelGen6InstanceTest, IntelGen6InterruptsTest.
 
 ### K. Upper interfaces and registration (17, contract 3.14, 4)
 
@@ -282,6 +306,8 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 11.6, 11.8 vertex input, draws, stream output | `IntelGen6Vertex.hpp/.cpp` | IntelGen6VertexTest | complete |
 | 11.7 depth, stencil, HiZ | `IntelGen6Depth.hpp/.cpp` | IntelGen6DepthTest | complete |
 | 11.7 HiZ operations, 11.11 rectangle draws and transforms | `IntelGen6Blit3d.hpp/.cpp` | IntelGen6Blit3dTest | complete (no pixel shader kernels: ExecutionUnitIsa) |
+| Video companion 3 (MFX commands, scratch sizes, frame stores, MPEG-2/AVC/VC-1 decode batches) | `IntelGen6Mfx.hpp/.cpp`, `IntelGen6Decode.hpp/.cpp` | IntelGen6DecodeTest | complete: exact dwords, every rule, every short writer |
+| 12, 14.4 step 3 display | `IntelGen6Display.hpp/.cpp` (over DisplayLegacy's display device) | IntelGen6DisplayTest, IntelGen6InstanceTest | complete against DisplayLegacy's machine model |
 | Video companion 4, 13.2 media pipeline | `IntelGen6Media.hpp/.cpp` | IntelGen6MediaTest | complete: exact dwords, every rule, every short writer (no kernels: ExecutionUnitIsa) |
 | 1, 4, 7.1, 7.2 step 2, 14 (line), 15.6 (timer), 15.7; contract 3.14 | `IntelGen6Pci.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp`, `IntelGen6Registration.cpp` | IntelGen6InstanceTest | complete against `tests/FakeIntelGen6Pci.hpp` and the GT models |
 | everything else | | | see the checklist |
@@ -318,6 +344,18 @@ Structural decisions:
 - The instance reads the firmware's primary planes itself (DSPCNTR, DSPSTRIDE, DSPSURF, DSPLINOFF/DSPTILEOFF, PIPESRC of pipes A and B,
   offsets from DisplayLegacy's register table) only to keep the lit framebuffer's GGTT range and the firmware swizzle (7.2 step 2,
   9.6); the display itself stays DisplayLegacy's (J1).
+- The display is reached through `IIntelGen6DisplayGt` (bind, unbind, attach, master), implemented over `IntelGen6Gt` by
+  `IntelGen6DisplayGtLink`, so that IntelGen6DisplayTest runs the display half on DisplayLegacy's machine model without a GT. The
+  device's own `DisplayDeviceConfig::gt` stays null: the GT bank is the GT fast routine's, and DisplayLegacy's ILK handler runs nested
+  inside it (it reads DEIER with the master already off and writes that value back, so the GT routine's final write restores it).
+- A display that cannot start is not a start failure of the instance: the GT, the requests and the i915 facts work without it.
+- The unit's tests that do not use the instance link with `-ffunction-sections -fdata-sections -Wl,--gc-sections` and the
+  MemoryAndSubmission sources named one by one instead of `@needs`: `@unit` puts `IntelGen6Display.cpp` in every test, and without
+  the section garbage collection each of them would have to compile DisplayLegacy's 58 sources and their dependencies too. Those
+  tests also build with `-fno-sanitize=vptr`: UBSan's vptr check data names the display device's typeinfo, and ASan registers that
+  data as a global, which keeps it (and the undefined reference) through the garbage collection; ASan and the other UBSan checks
+  stay on. The instance and display tests use `@needs` (DisplayLegacy included) with DisplayLegacy's test dependencies and the full
+  sanitizer set.
 - The heartbeat of 15.6 runs in a thread of the instance (`RequestsConfig::heartbeat_us`, sliced into 10 ms delays so that stop() is
   prompt); with `heartbeat_us = 0` no thread is started and the owner calls `heartbeat()`. Without a thread (early boot) hangs are found
   only by waits that time out.
@@ -354,7 +392,7 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Video status-page register | Section 5.1 and 19 item 3: the unit will write 0x14080 as Linux does (through `IntelMemRingEngine::status_page_register`, which agrees); the PRM names 0x4180. Needs a hardware test. |
 | RPSTAT1 layout | Section 19 item 1: bits 14:8 are used (Linux); Mesa gives 14:7. Needs a hardware test. |
 | Per-context page directories | Section 9.2 and 19 item 5: the unit will use the aliasing PPGTT only, as the document recommends; separate directories need a hardware experiment. |
-| VME message, MFD_IT_OBJECT, interlaced VC-1 | Section 19 "No public source": not described; interlaced VC-1 will be reported unsupported. |
+| VME message, MFD_IT_OBJECT, interlaced VC-1 | Section 19 "No public source": not described. The intra-only (IT) decode path is not written, and `emit_mfx_vc1_pic_state` refuses interlaced VC-1 pictures (Unsupported). |
 | HiZ tile geometry | The 9.7 table gives HiZ tiles as 128 x 32 bytes, while 9.8 counts a tile as 16 x 16 elements of 16 bytes (128 x 64 samples) and gives the pitch formula `align(W, 128) / 8 * 16`. The unit follows 9.8 (a tile is 256 bytes of pitch and 16 element rows, so level starts have no intra-tile remainder, as 9.8 says); only hardware or a reference HiZ dump settles it. |
 | MSAA QPitch +4 rule | 9.8 adds 4 rows "when the surface is multisampled and its height modulo 4 is 1". The physical height of a 4x surface is always even, so the unit applies the rule to the logical height. |
 | Formats the layout refuses | Formats whose bits per block are not whole bytes (MONO8 1 bit, the palette formats) and vertex-only formats (R8G8B8_*, R64G64B64_FLOAT, whose 196 bits in the Formats companion look like a typo for 192) are refused as surfaces; 96-bit formats are linear only (a tile row would not hold whole elements). |
@@ -374,12 +412,17 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Blitter: negative tiled pitch, address bits | Negative pitches are accepted only for linear surfaces (the companion describes them for linear blits); the 29-bit address limit of the companion is not checked beyond the 32-bit GGTT. Commands that depend on XY_SETUP_BLT get bits 21:20 of the setup's depth; a flush is placed between the two copies through a temporary surface. |
 | i915: 40-bit DMA zone | The facts report system memory without a DMA-width zone; GETPARAM has no row for it. |
 | Pre-production blitter | HAS_BLT is 0 on revisions below 8 (section 16), even though BCS exists. |
-| Display through the instance | J1 is not done: the instance does not create DisplayLegacy's display device, so the shared master interrupt has no display handler and the display bank is acknowledged by the GT's fast routine. |
+| Firmware framebuffer reuse | The display gets a new scan-out buffer; the firmware's lit range is only preserved in the GGTT (7.2 step 2). DisplayLegacy's fastboot keeps the firmware's pipe timing and moves the plane to the new buffer, so the picture flips to black once at start instead of keeping the boot screen. Reusing the stolen-memory range needs a CPU mapping of stolen memory through the aperture, which the unit does not have. |
+| Write-back scan-out view | Where `IRegisterMapper::combine_writes()` refuses (or no mapper is given), the CPU view of the scan-out stays write-back, and the display (which reads it uncached, without snooping) sees CPU writes only once they leave the caches. `write_combining()` reports it. |
+| OpRegion ASLE | `DisplayDeviceConfig::asle` stays false: the unit does not map the OpRegion, so the firmware's backlight requests (GSE) are not unmasked. |
+| Scan-out buffer after stop | `stop()` leaves the planes lit (DisplayLegacy's shutdown keeps the picture for the next boot's firmware console); the buffer stays bound until the display object is destroyed, which the instance does right after the GT stops. |
 | G10 `IGraphicsDevice` backend | Not done in the six passes: the pass budget went to the encoders G1 to G9, which the backend needs first. It also needs the EuIsa shader back end (the ExecutionUnitIsa unit's compiler from the device's shader IR to Gen6 kernels, its pixel shader kernels for clears and blits) and a binding of `graphics::IGraphicsDevice` resources to GGTT/PPGTT memory through `IntelGen6Gt`. Until then the unit offers no 3D device; the encoders are tested on their own. |
-| I2 to I4 video | Not done in the six passes (no decode or encode batches, no `IVideoCodecDevice`; the media pipeline I1 is done). The VME message and MFD_IT_OBJECT are not described by any public source (section 19), so I3 and the intra-only decode path would remain partial even then. |
+| I3, I4 video | Not done yet: AVC encode (VME on the render engine, PAK on the video ring, the status registers of 5.5 and the rate control of 5.6) and the `IVideoCodecDevice` over the decode batches of I2 (bitstream parsing into the I2 job structures, GPU buffers bound through `IntelGen6Gt`, submission on the video ring through `IntelGen6Requests`, NV12 readback from the Y-tiled surface). The VME message is not described by any public source (section 19). |
+| MFX command lengths | The generated command table (from Mesa's genxml) gives lengths that disagree with the production driver for four MFX commands: MFX_AVC_SLICE_STATE 11 dwords (table 10), MFX_AVC_WEIGHTOFFSET_STATE 98 (table 50), MFX_MPEG2_PIC_STATE 4 (table 3), MFX_VC1_PRED_PIPE_STATE 7 (table 4); and its MFX_SURFACE_STATE header has pipeline 0 (0x60020004) where the command is 0x70010004. The unit uses the production values; IntelGen6DecodeTest checks the headers against the table where the two agree. |
+| Decode facts from the reference driver | The Video companion leaves these open; they were resolved from intel-vaapi-driver (gen6_mfd.c, i965_decoder_utils.c) and need a hardware run: MFD_AVC_BSD_OBJECT dword 1 is the slice data size minus the slice data offset; MBAFF slice positions shift y left by one and keep the macroblock number unshifted; the VC-1 bitplane packs the even macroblock in the low nibble; the VC-1 overlap smoothing conditions; the MFX_AVC_IMG_STATE layout (checked against the document, which agrees). |
+| Phantom slice height | The document gives the phantom slice after the last slice at the picture height in macroblocks (the field's height for a field picture); the reference driver uses the frame height and `first_mb << mbaff` for the first phantom's next position. The unit follows the document (`avc_mb_position`). |
 | Media URB budget per tier | Video 4.2 gives 1024 registers (32 KiB) and mentions the PRM's 2048 for a 64 KiB URB on GT2; the unit checks against the tier's URB size of section 1 (1024 on GT1, 2048 on GT2). |
 | Media flush and indirect data | The 4.1 flush is MI_FLUSH (the document allows it or a PIPE_CONTROL; MI_FLUSH is also what a full VFE change needs). MEDIA_OBJECT's indirect data offset and length are not checked for alignment or against the indirect object bound: the document gives no rule. |
-| J1 display | Not done in the six passes: see "Display through the instance". |
 | 4x sample positions | 11.4 asks for "the standard 4x positions" without the values; the unit writes (0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875) in 1/16 units with the pixel location at the centre, the Direct3D standard pattern that Mesa uses for this generation. A hardware run settles it. |
 | Border colour swizzles | Which channels of SAMPLER_BORDER_COLOR_STATE the sampler reads for alpha, luminance, intensity and depth formats is not in the document; the unit replicates red for luminance, intensity and depth (the sampler reads the depth border from alpha), zeroes rgb for alpha formats and forces alpha 1 for RGB and luminance, as Mesa does. snorm8 is the snorm16 value shifted right by 8. |
 | VUE layout without a vertex shader | With the VS disabled (rectangle draws) the unit assumes the fetched elements become the VUE as is: slot 0 the header (four zeros), slot 1 the position, then the attributes; the SF reads attributes from slot 2. Rectangle vertices are given in the order (x1, y1), (x0, y1), (x0, y0). |
@@ -423,5 +466,5 @@ Tests: IntelGen6TablesTest, IntelGen6DeviceTest, IntelGen6SetupTest (real thread
 IntelGen6EngineTest (real threads), IntelGen6PowerTest (real threads), IntelGen6InterruptsTest, IntelGen6ResetTest, IntelGen6RpsTest,
 IntelGen6GtTest, IntelGen6ContextTest, IntelGen6RequestsTest (with the command-streamer model and real threads), IntelGen6BlitterTest,
 IntelGen6OaTest, IntelGen6I915Test, IntelGen6InstanceTest (real threads: the deferred work and the heartbeat), IntelGen6RenderTest,
-IntelGen6DrawTest, IntelGen6SurfaceTest, IntelGen6VertexTest, IntelGen6DepthTest, IntelGen6Blit3dTest, IntelGen6MediaTest. TSan: see
-the open gaps.
+IntelGen6DrawTest, IntelGen6SurfaceTest, IntelGen6VertexTest, IntelGen6DepthTest, IntelGen6Blit3dTest, IntelGen6MediaTest,
+IntelGen6DecodeTest, IntelGen6DisplayTest (DisplayLegacy's machine model). TSan: see the open gaps.

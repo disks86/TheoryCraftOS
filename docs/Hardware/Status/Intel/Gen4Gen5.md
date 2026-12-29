@@ -12,8 +12,11 @@ and offers the identification and sensor view `IGpuProbe` through `probe()` (N4)
 interfaces are not offered yet. **It has never run on hardware**; everything is checked against register models written from
 the document.
 
-State: implementation pass 6 of at most 6 and an independent review, ended with items open (see the checklist and "Remaining work").
-The review added `IntelGen4Probe` (N4), switched the energy monitor off again when its initialisation fails after the enable, and ran
+State: wave 2 second round, implementation pass 1, ended with items open (see the checklist and "Remaining work"). This pass worked
+the reviewer's defects: the 3D side of G12 (the setup, decomposition and clip kernels assembled with the EU unit's builder and run on an
+EU model in the tests, the VS and pixel kernels through the EU unit's shader back end with the state glue and the VS-to-pixel link) and
+the DRPS roll-back of MEMMODECTL/MEMINTREN when enable fails after step 7. The unit now needs ExecutionUnitIsa (`needs:` in
+`Driver.unit`). Before that: implementation pass 6 of at most 6 and an independent review. The review added `IntelGen4Probe` (N4), switched the energy monitor off again when its initialisation fails after the enable, and ran
 every threaded test under TSan. Pass 6 added the kernel
 side of the media companion (`IntelGen4Media`, generated `IntelGen4MediaTables.hpp`): the media pipeline state and objects, the
 3D-to-media sequence of 2.2 with quirk 48's CACHE_MODE_1 toggle and loader vertex state, MPEG-2 VLD (refused on the 965G, quirk 49),
@@ -148,7 +151,21 @@ order of section 7 and of the implementation checklist of section 18, whose item
       VF/WM statistics enables, occlusion snapshots, timestamps with the mainline rate per chip).
 - [x] G11 BLT commands (11.17, `IntelGen4Blt`): XY_COLOR_BLT and XY_SRC_COPY_BLT from the generated tables, pitch in dwords when
       tiled, byte mask for 32 bpp, large pixels as units, 16384 chunks from tile-aligned bases, the alpha fix-up, every refusal.
-- [ ] G12 EU kernels through ExecutionUnitIsa (VS, pixel, SF setup, clip, GS decomposition) (18.16).
+- [ ] G12 EU kernels through ExecutionUnitIsa (VS, pixel, SF setup, clip, GS decomposition) (18.16). Partly done (wave 2, pass 1):
+      - [x] G12a fixed-function kernels assembled with the EU unit's builder (`IntelGen4FfKernels`, `IntelGen4KernelCode.hpp`): the
+            setup kernel of 11.9 (z and 1/w copy, perspective premultiply, the math-unit inverse, triangle, line, point and sprite plane
+            equations, flat slots from the provoking vertex in r1.1, one kernel for every class with the topology dispatch, an attribute
+            map from VUE slots to the pixel kernel's input order with a staging copy) and the decomposition kernel of 11.7 (quads, quad
+            strips, flat polygons, line loops; both provoking-vertex conventions; Ironlake FF_SYNC with the primitive count).
+      - [x] G12b the clip kernel of 11.8 (`IntelGen4ClipKernel`): plane mask from the outcodes (user planes from bit 6, every fixed
+            plane on the 965's negative 1/W flag and on BAD), Sutherland-Hodgman over index lists read and written through a0,
+            linear interpolation of every VUE row, the header and NDC of new vertices, flat-shading copy, fan / line strip / point output
+            with allocate-and-complete writes, the empty end, Ironlake FF_SYNC once.
+      - [x] G12c VS and pixel kernels through the EU unit's shader back end (`IntelGen4Shaders`: `compile_gen4_shader`, the VS_STATE and
+            WM_STATE fields from the metadata, one width per state on 965/G4X, the scratch size, `link_setup` matching VS outputs to
+            pixel inputs by semantic into the setup kernel's attribute map).
+      - [ ] G12d the media kernels (MPEG-2 VLD/IS with IDCT and motion compensation, AVC-IT/MC): not written yet (I1c waits for them).
+      - [ ] G12e the fixed-function kernels and shaders put together in a draw (program cache, state and kernel pointers): part of G13.
 - [ ] G13 The upper graphics interface (`IGraphicsDevice` or equivalent) for the user-mode side (18.15).
 
 ### H. Display (12)
@@ -192,7 +209,9 @@ order of section 7 and of the implementation checklist of section 18, whose item
       MEMINTREN bit 4 cleared, MEMINTRSTS bit 4, the slowest point, 1 ms, the kept value with the start bit, 1 ms). The core enables it
       after the GT is up, disables it in `stop_engines` (before suspend and stop) and enables it again from step 1 on resume; the
       interrupt routine only notes the PCU event and `pump()`/`service_power()` run the step in thread context. Invalid MEMMODECTL
-      fields leave DRPS off and the GPU running (`power_status()`).
+      fields leave DRPS off and the GPU running (`power_status()`). A failure from step 7 on (a dead register, a refused set point, the
+      DE interrupt mask of step 12) writes MEMMODECTL and MEMINTREN back to the values found before enable, so software mode is not left
+      programmed with DRPS off (wave 2 review).
 - [x] K4 Ironlake energy monitor (15.4, `IntelGen4Energy`): initialisation steps 1 to 8 (the weights of each frequency point packed four
       per dword, points 14 and 15 zero, the fixed EG values, ECR enabled, the fuse factor), the model coefficients from CSIPLL0 and
       DDRMPLL1 (16-bit reads, the kHz and rounding rules), chipset power with the 10 ms rule, graphics dynamic and static power, the MCH
@@ -248,11 +267,14 @@ order of section 7 and of the implementation checklist of section 18, whose item
 | 15.3 DRPS | `IntelGen4Drps.hpp/.cpp` (with `IntelGen4Interrupts::set_pcu_event`, `IntelGen4Core::service_power`) | `IntelGen4PowerTest` (threads), `IntelGen4CoreTest`, `IntelGen4InterruptsTest` | complete against the register model |
 | 15.4 energy monitor | `IntelGen4Energy.hpp/.cpp` | `IntelGen4PowerTest` | complete (hand-worked numbers) |
 | 16 quirks | `generate_tables.py` -> `IntelGen4QuirkTable.hpp`, `IntelGen4Quirks.hpp`, the paths listed under "Quirks" | `IntelGen4QuirksTest` and the tests listed there | complete |
-| 11 EU kernels, upper interface | - | - | not written (G12, G13) |
+| 11.7, 11.8, 11.9 fixed-function kernels | `IntelGen4FfKernels.hpp/.cpp` (setup, GS), `IntelGen4ClipKernel.hpp/.cpp`, `IntelGen4KernelCode.hpp` | `IntelGen4FfKernelTest`, `IntelGen4ClipKernelTest` (run on `tests/FakeIntelGen4Eu.hpp`) | complete against the EU model: plane equations and clipped vertices compared with float references on 965G, G45, Ironlake |
+| 11.6, 11.10 VS and pixel kernels | `IntelGen4Shaders.hpp/.cpp` (the EU unit's `IntelEuShaderBackend`) | `IntelGen4ShaderTest` | glue complete; the kernels are the EU unit's |
+| 11 draw with kernels, upper interface | - | - | not written (G12d, G12e, G13) |
 | Media companion 1 to 4.8 | `generate_tables.py` -> `IntelGen4MediaTables.hpp`, `IntelGen4Media.hpp/.cpp` | `IntelGen4MediaTest` | complete (hand-worked dwords, BSD errors against the register model); decode needs G12's kernels |
 | 12, 17 | - | - | not written (H1, M1) |
 | Device instance, registration | `IntelGen4Instance.hpp/.cpp` | `IntelGen4RegistrationTest` (through `DriverHost`) | complete against the board model |
 | Upper interface: probe (4.1 of the contract) | `IntelGen4Instance.hpp/.cpp` (`IntelGen4Probe`) | `IntelGen4RegistrationTest` | complete against the board model; display, 3D and video interfaces not offered (H1, G13, I1c) |
+| EU model | `tests/FakeIntelGen4Eu.hpp`: a fixed-function thread on the EU unit's shader machine (`tests/FakeIntelEuShaderMachine.hpp`, written by that unit's agent from ExecutionUnitIsa.md) with the URB write and FF_SYNC rules of 11.11.4 and 11.12.10 (FFTID, NoMask, handle ownership, complete before EOT, at most 14 rows, Ironlake FF_SYNC before the first write), JMPI, and the address register and register-indirect operands the shared machine lacks | the kernel tests | the URB side is written by this unit's agent |
 | Models | `tests/FakeIntelGen4Rig.hpp` (BAR 0 with masked registers and the ring idle bit), `tests/FakeIntelGen4Gpu.hpp` (a command streamer that runs the ring from HEAD to TAIL, written from 10.1 to 10.4 with its assumptions listed), `tests/FakeIntelGen4Board.hpp` (the whole machine: configuration spaces, BARs, flush page, resets, streamers on TAIL) | all | the models are written from the document by the same agent as the driver |
 
 Structural decisions: the unit has its own interrupt object and its own ring bring-up instead of the library's generic ones, because
@@ -375,18 +397,26 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | AVC encryption | AVC_BSD_OBJECT's encrypted mode and AES counter are not offered: there is no protected memory path. The fields stay 0. |
 | Field pictures | The vertical position halving for field pictures (MPEG-2 and AVC) is the caller's; the commands take the positions as given. |
 | GRF register blocks | The companion's interface descriptor text contradicts itself on the block count; the unit takes 8..128 registers in steps of 8 (field = registers / 8 - 1). |
-| Remaining checklist items | G12, G13, H1, I1c, M1: not written (remaining work with causes under "Remaining work"); E4's aperture mapping waits for R6. |
+| Setup kernel attribute order | The pixel kernel's input k is setup slot 2 + k; the vertex kernel's outputs are in its own order. The setup kernel gathers the slots through a staging copy (one per vertex) when the orders differ; an input no output writes is undefined in the APIs and reads the first varying (or zero when the VUE has none). |
+| No noperspective varyings | The TGSI the EU back end reads has no LINEAR qualifier (it is parsed and dropped), so every non-flat input is perspective-correct in the setup kernel and the pixel kernel alike. The clip kernel interpolates in clip space, which is right for those; a screen-linear varying would need its own interpolation there. |
+| Sprite coordinates | The setup kernel has the sprite slots (scaled by 1/w for the pixel kernel's perspective division), but TGSI here has no point-coordinate semantic, so `link_setup` never asks for them; the caller sets `SfInterpolation::SpriteCoord` itself. |
+| Decomposition output | The GS kernel emits TRILIST triangles (two per quad, one per flat polygon triangle) and LINESTRIP for line loops, not POLYGON: the setup kernel then sees ordinary triangles. Quad-strip vertices are taken in the order 0 1 3 2 as the hardware delivers a strip object (11.7); not verified. |
+| Edge flags | Neither the GS nor the clip kernel handles edge flags or unfilled polygons (11.8's unfilled decomposition, polygon offset selection): the caller must draw unfilled polygons another way. |
+| Clip outcodes not trusted | On the 965's negative 1/W flag and on BAD (bit 13) the clip kernel clips against all six fixed planes instead of recomputing the outcodes (11.8): the same result, a little more work. |
+| Line gradients | The setup kernel's line plane is the gradient along the line, `a10 * (dx0, dy0) / (dx0^2 + dy0^2)`; 11.9 does not spell the line formula out. |
+| SF sampler count | VS/WM sampler count fields are left 0 (prefetch hint only), as the document says the reference does. |
+| Remaining checklist items | G12 (media kernels), G13, H1, I1c, M1: not written (remaining work with causes under "Remaining work"); E4's aperture mapping waits for R6. |
 
 ## Remaining work
 
 | Item | Why it is not done |
 |---|---|
 | E4 aperture CPU access | Needs a write-combining BAR mapping (R6). |
-| G12 EU kernels | Needs the ExecutionUnitIsa assembler output for the VS, pixel, SF setup, clip, GS and media kernels; not written in the six passes. |
-| G13 upper interface | Depends on G12 (nothing to draw with) and on the decision of which `IGraphicsDevice` form the user-mode side uses. |
+| G12 media kernels | The VLD/IS (MPEG-2) and AVC-IT/MC kernels of the Media companion: not written yet (wave 2 pass 1 did the 3D kernels). |
+| G13 upper interface | `IntelGen4GraphicsDevice` (DriverArchitecture.md 4.3) putting the kernels, the unit states and the submission together: not written yet; the kernels it needs exist now. |
 | H1 display | DisplayLegacy's `IntelDisplayLegacyDisplayDevice` owns IIR/IMR/IER (965/G4X) and DEIMR/DEIER (Ironlake) and hands GT bits to an `IGtInterrupts`, while this unit's `IntelGen4Interrupts` owns the same registers (user bits masked until a waiter, DEIMR bit 25 for DRPS): two writers of one register. One side needs a mode that leaves the shared registers to the other (R7). Its scanout also expects an uncached or write-combining CPU view; the unit's DMA memory is cacheable and the display device does not clean caches before present (R6/R7). |
-| I1c decode | Needs the media kernels of G12. |
-| M1 i915 uAPI | The GEM, bind, VM and submission backends of MemoryAndSubmission's i915 layers (`IIntelMemI915GemBackend`, `IIntelMemI915BindBackend`, `IIntelMemI915VmBackend`, `IIntelMemI915Submission`) for this device; not written in the six passes. |
+| I1c decode | Needs the media kernels of G12 (G12d). |
+| M1 i915 uAPI | The GEM, bind, VM and submission backends of MemoryAndSubmission's i915 layers (`IIntelMemI915GemBackend`, `IIntelMemI915BindBackend`, `IIntelMemI915VmBackend`, `IIntelMemI915Submission`) for this device: not written yet. |
 
 ## Integration requests
 
@@ -451,13 +481,18 @@ Tests: `IntelGen4DeviceTest`, `IntelGen4SetupTest`, `IntelGen4EngineTest`, `Inte
 memory running out at every allocation, three threads), `IntelGen4RegistrationTest` (through `DriverHost`), `IntelGen4PipelineTest`,
 `IntelGen4VertexFetchTest`, `IntelGen4UnitStateTest`, `IntelGen4SurfaceStateTest` (3D state dwords per generation and every refusal),
 `IntelGen4PowerTest` (DRPS and the energy monitor, threads), `IntelGen4QuirksTest` (section 16 against all devices),
-`IntelGen4MediaTest` (the media companion's commands per generation, quirks 48 and 49, every refusal, BSD errors on the register model).
+`IntelGen4MediaTest` (the media companion's commands per generation, quirks 48 and 49, every refusal, BSD errors on the register model),
+`IntelGen4FfKernelTest` (setup kernels for every class, interpolation mode, slot count and attribute map, and decomposition kernels for
+every kind, run on the EU model of `tests/FakeIntelGen4Eu.hpp` and compared with float references; memory running out at every
+allocation), `IntelGen4ClipKernelTest` (triangles, lines and points against the fixed and up to eight user planes, Direct3D depth, flat
+slots, untrusted outcodes, compared with a reference clipper), `IntelGen4ShaderTest` (TGSI through the back end, the VS_STATE/WM_STATE
+fields, the link).
 The threaded ones were also run under `-fsanitize=thread` (see "Open gaps", TSan).
 
-Last clean check (review after pass 6):
+Last check (wave 2 second round, pass 1):
 
 ```
-compile x86_64: ok (22 sources, 0 warnings)
+compile x86_64: ok (25 sources, 0 warnings)
 test IntelGen4DeviceTest: passed
 test IntelGen4SetupTest: passed
 test IntelGen4EngineTest: passed
@@ -477,6 +512,9 @@ test IntelGen4SurfaceStateTest: passed
 test IntelGen4PowerTest: passed
 test IntelGen4QuirksTest: passed
 test IntelGen4MediaTest: passed
+test IntelGen4FfKernelTest: passed
+test IntelGen4ClipKernelTest: passed
+test IntelGen4ShaderTest: passed
 driver-unit-check: IntelGen4 passed
 ```
 

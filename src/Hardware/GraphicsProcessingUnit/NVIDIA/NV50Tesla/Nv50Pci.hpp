@@ -91,6 +91,24 @@ const char* nv50_pci_status_name(Nv50PciStatus status);
 // Puts the two bits nv50_pci_enable set back as they were in `previous`; every other bit is left as it is now.
 void nv50_pci_restore(driver::IRegisterSpace& config, uint16_t previous);
 
+// 15.5 suspend step 5 and the first steps of resume: the configuration header saved, the function disabled (memory, I/O and bus
+// mastering off) and put in D3hot through its PCI power-management capability at `pm` (0: none, it stays in D0), then 200 us. Resume:
+// D0 with the PCI PM recovery time (10 ms) when it was in D3hot, the header written back from the top down (only words that differ;
+// the command register last). False for a dead function (nothing saved) or one that does not come back to D0 or answer afterwards.
+inline constexpr uint8_t kPciCapPowerManagement = 0x01;
+inline constexpr uint32_t kPciPmControl = 4;             // PMCSR, relative to the capability
+inline constexpr uint16_t kPciPmStateMask = 0x3, kPciPmD3hot = 0x3;
+inline constexpr uint64_t kPciD3EntryUs = 200;           // 15.5 step 5
+inline constexpr uint64_t kPciD3ExitUs = 10000;          // PCI PM: D3hot to D0 recovery
+struct Nv50PciSaved {
+  uint32_t header[16] = {};
+  uint16_t pm = 0;
+  bool d3 = false;
+  bool valid = false;
+};
+[[nodiscard]] bool nv50_pci_suspend(driver::IRegisterSpace& config, driver::ITimeSource& time, uint16_t pm, Nv50PciSaved* out);
+[[nodiscard]] bool nv50_pci_resume(driver::IRegisterSpace& config, driver::ITimeSource& time, const Nv50PciSaved& saved);
+
 // Section 4: the MSI re-arm through the real configuration space (byte 0x68 = 0xff).
 void nv50_pci_msi_rearm(driver::IRegisterSpace& config);
 

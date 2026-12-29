@@ -21,6 +21,9 @@
 #   IntelGen7Layouts.hpp      Commands companion: every enumeration, structure, command and command-visible register with its fields
 #   IntelGen7GoldenState.hpp  GoldenState companion: the golden render state batch, its relocations, the two residual-clear kernels
 #   IntelGen7Formats.hpp      Formats companion: every surface format with its block and what each chip can do with it
+#   IntelGen7MediaLayouts.hpp MediaCommands companion: the MFX decode and encode commands and structures (namespace media)
+#   IntelGen7VideoTables.hpp  Video companion sections 8 and 9: the VEBOX commands and the DN/DI and IECP table defaults
+#   IntelGen7OaMetrics.hpp    PerfCounters companion: the six Haswell OA metric sets (registers, counters, equations)
 #   IntelGen7DocTables.hpp    the main document's tables: PCI IDs (1), execution resources (3), L3 configurations (11), URB entry limits
 #                             (11), residual-clear parameters (10), the Bay Trail S0ix save list (15)
 #
@@ -252,8 +255,8 @@ def gen_registers():
 
 # ---------------------------------------------------------------------------------------------------------------- Commands companion
 
-def gen_layouts():
-    text = read('.Commands.md')
+def parse_layout_entries(text):
+    """The entries of a companion in the Commands notation: enumerations, structures, commands, registers with their fields."""
     lines = text.splitlines()
     kind = None
     entries = []   # (kind, name, gens, info, fields, groups)
@@ -298,24 +301,11 @@ def gen_layouts():
             fname = raw.replace('&nbsp;', '').strip()
             cur['fields'].append({'dw': dw, 'hi': hi, 'lo': lo, 'name': fname, 'type': fm.group(5).strip(), 'values': fm.group(6).strip(),
                                   'group': cur['group'] if in_group else None})
-    out = header(['The layouts of docs/Hardware/Intel/Gen7IvyBridgeHaswell.Commands.md: every enumeration, structure, command and',
-                  'command-visible register, for Ivy Bridge and Bay Trail (namespace gen7) and Haswell (namespace gen75). An entry both',
-                  'generations share is in namespace common and aliased into both.',
-                  '',
-                  'Each entry is a namespace with kDwords (length of a command, size of a structure; 0 when variable), kBias (the number',
-                  'subtracted from the length in DW0), kHeader (the DW0 opcode bits), kMmio (a register\'s offset) and one Field per field:',
-                  '{dword, shift, bits} where dword is the index from the start, shift the low bit inside it, bits the width (a wide field',
-                  'runs on into the next dwords). A field inside a repeated group is relative to the group\'s element; the group is described',
-                  'by kGroup<n>{first dword, count (0: variable), element bits}. Named values of a field are k<Field>_<VALUE>.'])
-    out += ['namespace hardware::intel_gen7::layout {', '',
-            'struct Field {', '  uint16_t dword;', '  uint8_t shift;', '  uint8_t bits;',
-            '  constexpr uint32_t mask() const { return bits >= 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u) << shift; }',
-            '  constexpr uint32_t place(uint32_t value) const { return bits >= 32 ? value : (value << shift) & mask(); }',
-            '  constexpr uint32_t take(uint32_t word) const { return bits >= 32 ? word : (word & mask()) >> shift; }',
-            '  // Whether a value fits the field (fields of 32 bits and more take any 32-bit value).',
-            '  constexpr bool fits(uint32_t value) const { return bits >= 32 || value < (1u << bits); }',
-            '};',
-            'struct Group {', '  uint16_t first_dword;', '  uint16_t count;   // 0: variable', '  uint16_t element_bits;', '};', '']
+    return entries
+
+
+def layout_blocks(entries, wide_as_dwords=False):
+    """The C++ namespaces of the entries, by generation ('common', 'gen7', 'gen75'), and the number of fields emitted."""
     seen_names = {}
     blocks = {'common': [], 'gen7': [], 'gen75': []}
     total_fields = 0
@@ -375,6 +365,12 @@ def gen_layouts():
                     n += 1
             used.add(c)
             width = f['hi'] - f['lo'] + 1
+            if wide_as_dwords and width > 255 and width % 32 == 0 and f['lo'] % 32 == 0 and f['group'] is None:
+                # A block of whole dwords (a quantizer matrix): described as a group of 32-bit elements.
+                b.append('inline constexpr Group %s{%d, %d, 32};   // %d bits as %d dwords' % (c, f['dw'] + f['lo'] // 32, width // 32,
+                                                                                           width, width // 32))
+                total_fields += 1
+                continue
             if width <= 0 or width > 255:
                 fail('field %s.%s width %d' % (e['name'], f['name'], width))
             dword = f['dw'] + f['lo'] // 32
@@ -399,9 +395,12 @@ def gen_layouts():
                     used.add(c + 'Default')
                     b.append('inline constexpr uint32_t %sDefault = %d;' % (c, int(dm.group(1))))
         b.append('}  // namespace %s' % ns)
-    if total_fields != 1910:
-        fail("%d fields" % total_fields)
-    out.append('namespace common {')
+    return blocks, total_fields
+
+
+def layout_generations(entries, blocks):
+    """The common block, then each generation's block with the common entries aliased into it."""
+    out = ['namespace common {']
     out += blocks['common']
     out.append('}  // namespace common')
     out.append('')
@@ -416,6 +415,33 @@ def gen_layouts():
             out.append('namespace %s = common::%s;' % (n, n))
         out.append('}  // namespace %s' % gen)
         out.append('')
+    return out
+
+
+def gen_layouts():
+    entries = parse_layout_entries(read('.Commands.md'))
+    out = header(['The layouts of docs/Hardware/Intel/Gen7IvyBridgeHaswell.Commands.md: every enumeration, structure, command and',
+                  'command-visible register, for Ivy Bridge and Bay Trail (namespace gen7) and Haswell (namespace gen75). An entry both',
+                  'generations share is in namespace common and aliased into both.',
+                  '',
+                  'Each entry is a namespace with kDwords (length of a command, size of a structure; 0 when variable), kBias (the number',
+                  'subtracted from the length in DW0), kHeader (the DW0 opcode bits), kMmio (a register\'s offset) and one Field per field:',
+                  '{dword, shift, bits} where dword is the index from the start, shift the low bit inside it, bits the width (a wide field',
+                  'runs on into the next dwords). A field inside a repeated group is relative to the group\'s element; the group is described',
+                  'by kGroup<n>{first dword, count (0: variable), element bits}. Named values of a field are k<Field>_<VALUE>.'])
+    out += ['namespace hardware::intel_gen7::layout {', '',
+            'struct Field {', '  uint16_t dword;', '  uint8_t shift;', '  uint8_t bits;',
+            '  constexpr uint32_t mask() const { return bits >= 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u) << shift; }',
+            '  constexpr uint32_t place(uint32_t value) const { return bits >= 32 ? value : (value << shift) & mask(); }',
+            '  constexpr uint32_t take(uint32_t word) const { return bits >= 32 ? word : (word & mask()) >> shift; }',
+            '  // Whether a value fits the field (fields of 32 bits and more take any 32-bit value).',
+            '  constexpr bool fits(uint32_t value) const { return bits >= 32 || value < (1u << bits); }',
+            '};',
+            'struct Group {', '  uint16_t first_dword;', '  uint16_t count;   // 0: variable', '  uint16_t element_bits;', '};', '']
+    blocks, total_fields = layout_blocks(entries)
+    if total_fields != 1910:
+        fail("%d fields" % total_fields)
+    out += layout_generations(entries, blocks)
     out.append('inline constexpr uint32_t kGeneratedEntryCount = %d;' % len(entries))
     out.append('inline constexpr uint32_t kGeneratedFieldCount = %d;' % total_fields)
     out += ['', '}  // namespace hardware::intel_gen7::layout']
@@ -742,8 +768,252 @@ def gen_doc_tables():
     write('IntelGen7DocTables.hpp', out)
 
 
+# ---------------------------------------------------------------------------------------------------------------- MediaCommands companion
+
+def gen_media():
+    entries = parse_layout_entries(read('.MediaCommands.md'))
+    if any(e['kind'] not in ('Structures', 'Commands') for e in entries):
+        fail('MediaCommands: unexpected section')
+    blocks, total_fields = layout_blocks(entries, wide_as_dwords=True)
+    if len(entries) != 53 or total_fields != 845:
+        fail('MediaCommands: %d entries, %d fields' % (len(entries), total_fields))
+    out = header(['The MFX (multi-format codec) layouts of docs/Hardware/Intel/Gen7IvyBridgeHaswell.MediaCommands.md: the video engine\'s',
+                  'decode (MFD) and encode (MFC) commands and their inline-data structures, for Ivy Bridge and Bay Trail (namespace gen7)',
+                  'and Haswell (namespace gen75), in the notation of IntelGen7Layouts.hpp (the same Field and Group types). Haswell\'s',
+                  'long forms are in gen75; the short forms Haswell steppings before B0 use are the gen7 entries (Video companion section 1).'])
+    out.insert(out.index('#include <stdint.h>') + 1, '#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Layouts.hpp"')
+    out += ['namespace hardware::intel_gen7::media {', '', 'using layout::Field;', 'using layout::Group;', '']
+    out += layout_generations(entries, blocks)
+    out.append('inline constexpr uint32_t kGeneratedEntryCount = %d;' % len(entries))
+    out.append('inline constexpr uint32_t kGeneratedFieldCount = %d;' % total_fields)
+    out += ['', '}  // namespace hardware::intel_gen7::media']
+    write('IntelGen7MediaLayouts.hpp', out)
+
+
+# ---------------------------------------------------------------------------------------------------------------- Video companion
+
+def field_rows(text, marker, value_columns):
+    """Rows `| DW | Bits | Field | values... |` of the table after `marker`: (dw, hi, lo, name, [values])."""
+    rows = []
+    for cells in table_rows(text, marker):
+        if len(cells) != 3 + value_columns:
+            fail('%s: row %r' % (marker, cells))
+        dw = int(cells[0])
+        bm = re.fullmatch(r'(\d+)(?::(\d+))?', cells[1])
+        if not bm:
+            fail('%s: bits %r' % (marker, cells[1]))
+        hi = int(bm.group(1))
+        lo = int(bm.group(2)) if bm.group(2) else hi
+        rows.append((dw, hi, lo, cells[2], cells[3:]))
+    return rows
+
+
+def check_cover(name, rows, first_dw, dwords):
+    """Every dword of the table is covered by its fields exactly once, bits 31 to 0."""
+    for dw in range(first_dw, first_dw + dwords):
+        bits = sorted(((hi, lo) for d, hi, lo, _, _ in rows if d == dw), reverse=True)
+        expect = 31
+        for hi, lo in bits:
+            if hi != expect or lo > hi:
+                fail('%s DW%d: field %d:%d, expected to start at %d' % (name, dw, hi, lo, expect))
+            expect = lo - 1
+        if expect != -1:
+            fail('%s DW%d: bits below %d not covered' % (name, dw, expect + 1))
+
+
+def field_ident(prefix, name, used):
+    base = prefix + pascal(re.sub(r'\[.*?\]|\(.*?\)', '', name))
+    ident = base
+    n = 2
+    while ident in used:
+        ident = '%s%d' % (base, n)
+        n += 1
+    used.add(ident)
+    return ident
+
+
+def emit_table(out, prefix, rows, first_dw, dwords, column):
+    """Named fields (non-reserved), the field list and the default dwords of one parameter table."""
+    used = set()
+    listed = []
+    words = [0] * dwords
+    for dw, hi, lo, name, values in rows:
+        bits = hi - lo + 1
+        raw = values[column]
+        vm = re.fullmatch(r'\d+', raw)
+        value = int(raw) if vm else 0
+        if value >= (1 << bits):
+            fail('%s DW%d %s: %d does not fit %d bits' % (prefix, dw, name, value, bits))
+        words[dw - first_dw] |= value << lo
+        if name.lower().startswith('reserved'):
+            if value:
+                fail('%s: reserved field with a value' % prefix)
+            continue
+        ident = field_ident('k' + prefix, name, used)
+        out.append('inline constexpr TableField %s{%d, %d, %d, %d};   // %s%s' % (ident, dw - first_dw, lo, bits, value, name,
+                                                                                  '' if vm else ' (set by the driver: %s)' % raw))
+        listed.append(ident)
+    out.append('inline constexpr TableField k%sFields[] = {%s};' % (prefix, ', '.join(listed)))
+    out.append('inline constexpr uint32_t k%sDefaults[%d] = {%s};' % (prefix, dwords, ', '.join('0x%08Xu' % w for w in words)))
+    return words
+
+
+def gen_video():
+    text = read('.Video.md')
+    out = header(['The generated part of docs/Hardware/Intel/Gen7IvyBridgeHaswell.Video.md: the Haswell VEBOX commands (section 8) and the',
+                  'default contents of its DN/DI and IECP state tables (section 9). A TableField is {dword (from the table\'s first dword),',
+                  'shift, bits, default value}; the field widths are the companion\'s (one below the next field\'s start: the main document\'s',
+                  'section 19 lists them as needing a hardware test). k<Table>Defaults are the dwords with every default applied.'])
+    out += ['namespace hardware::intel_gen7::vebox {', '',
+            'struct TableField {', '  uint8_t dword;', '  uint8_t shift;', '  uint8_t bits;', '  uint32_t value;',
+            '  constexpr uint32_t mask() const { return (bits >= 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u)) << shift; }',
+            '  constexpr uint32_t place(uint32_t v) const { return (v << shift) & mask(); }',
+            '  constexpr bool fits(uint32_t v) const { return bits >= 32 || v < (1u << bits); }',
+            '};', '']
+    # Commands (section 8).
+    cmds = table_rows(text, '| Command | DW0 | Length |')
+    if len(cmds) != 3:
+        fail('VEBOX commands')
+    for name, dw0, length in cmds:
+        lm = re.fullmatch(r'(\d+) dwords', length)
+        v = int(dw0, 16)
+        if not lm or (v & 0xFFF) != int(lm.group(1)) - 2 or (v >> 29) != 3 or ((v >> 27) & 3) != 2 or ((v >> 24) & 7) != 4:
+            fail('VEBOX command %s' % name)
+        ident = pascal(name)
+        out.append('inline constexpr uint32_t k%sHeader = 0x%08Xu;   // DW0 with the length' % (ident, v))
+        out.append('inline constexpr uint32_t k%sDwords = %d;' % (ident, int(lm.group(1))))
+    fm = re.search(r'Formats: (0 YCRCB_NORMAL.*?)\. The driver feeds', text, re.S)
+    if not fm:
+        fail('VEBOX formats')
+    out += ['', '// VEB_SURFACE_STATE DW3 bits 31:28.']
+    formats = re.findall(r'(\d+) ([A-Z0-9_]+)', fm.group(1).replace('\n', ' '))
+    if [int(n) for n, _ in formats] != list(range(14)):
+        fail('VEBOX formats %r' % formats)
+    for n, name in formats:
+        out.append('inline constexpr uint32_t kFormat%s = %s;' % (pascal(name), n))
+    # DN/DI table: DW0 reserved, the rows give DW1 to DW9.
+    out += ['', '// DN/DI table (section 9): dword 0 is reserved (written 0), then DW1 to DW9.']
+    dndi = field_rows(text, '### DN/DI table', 1)
+    check_cover('DN/DI', dndi, 1, 9)
+    words = emit_table(out, 'DnDi', [(dw, hi, lo, n, v) for dw, hi, lo, n, v in dndi], 0, 10, 0)
+    if words[0] != 0:
+        fail('DN/DI DW0')
+    # IECP blocks.
+    out += ['', '// IECP table (section 9): 97 dwords, blocks at these byte offsets.', 'struct IecpBlock { uint16_t byte_offset; uint16_t dwords; };']
+    blocks = table_rows(text, '| Byte offset | Dwords | Block | Contents when enabled |')
+    total = 0
+    for off, count, name, contents in blocks:
+        ident = pascal(name.split('(')[0])
+        if int(off) != total * 4:
+            fail('IECP block %s at %s' % (name, off))
+        total += int(count)
+        out.append('inline constexpr IecpBlock kIecp%s{%s, %s};' % (ident, off, count))
+        if ident in ('Ace', 'Tcc', 'Aoi'):
+            values = [int(t, 16) if t.startswith('0x') else int(t) for t in re.findall(r'0x[0-9A-Fa-f]+|\b\d+\b', contents.split(', then')[0])]
+            if ident == 'Ace':
+                zeros = re.search(r'then (\w+) zero dwords', contents)
+                values += [0] * {'six': 6}[zeros.group(1)]
+            if len(values) != int(count):
+                fail('IECP %s: %d values for %s dwords' % (ident, len(values), count))
+            out.append('inline constexpr uint32_t kIecp%sValues[%d] = {%s};' % (ident, len(values), ', '.join('0x%08Xu' % v for v in values)))
+    tm = re.search(r'IECP table is (\d+) dwords', text)
+    if not tm or total > int(tm.group(1)):
+        fail('IECP total %d' % total)
+    out.append('inline constexpr uint32_t kIecpDwords = %s;   // the blocks above use the first %d; the rest stays 0' % (tm.group(1), total))
+    out += ['', '// STD/STE dwords 0 to 14 (the fixed values).']
+    std = field_rows(text, '**STD/STE, dwords 0 to 14**', 1)
+    check_cover('STD/STE 0-14', std, 0, 15)
+    emit_table(out, 'StdSte', std, 0, 15, 0)
+    out += ['', '// STD/STE dwords 15 to 28: the enhancement curve for the skin-tone enhancement factors 0, 3, 6 and 9 (any other: 0).',
+            'inline constexpr uint32_t kSteFactors[4] = {0, 3, 6, 9};']
+    curve = field_rows(text, '**STD/STE, dwords 15 to 28.**', 4)
+    check_cover('STD/STE 15-28', curve, 15, 14)
+    sets = []
+    for column in range(4):
+        sub = []
+        words = emit_table(sub, 'SteCurve%d' % column, curve, 15, 14, column)
+        sets.append(words)
+        if column == 0:
+            out += [l for l in sub if 'Defaults' not in l]
+    out.append('inline constexpr uint32_t kSteCurveDwords[4][14] = {')
+    for words in sets:
+        out.append('    {%s},' % ', '.join('0x%08Xu' % w for w in words))
+    out.append('};')
+    out += ['', '}  // namespace hardware::intel_gen7::vebox']
+    write('IntelGen7VideoTables.hpp', out)
+
+
+# ---------------------------------------------------------------------------------------------------------------- PerfCounters companion
+
+def cstr(text):
+    return '"%s"' % text.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def gen_perf():
+    text = read('.PerfCounters.md')
+    sets = table_rows(text, '| Set | Symbol | Config GUID | Counters | NOA registers | OA registers |')
+    if len(sets) != 6:
+        fail('perf sets')
+    out = header(['The Haswell OA metric sets of docs/Hardware/Intel/Gen7IvyBridgeHaswell.PerfCounters.md: for each set its GUID, the',
+                  'NOA and OA register lists in programming order, and its counters with their reverse-Polish equations (evaluated by',
+                  'IntelGen7Oa.hpp). Units and types are the companion\'s.'])
+    out += ['namespace hardware::intel_gen7::oa {', '',
+            'struct OaRegister { uint32_t address; uint32_t value; };',
+            'enum class CounterType : uint8_t { Uint64, Float };',
+            'struct OaCounter {', '  const char* symbol;', '  const char* name;', '  CounterType type;', '  const char* units;',
+            '  const char* semantic;', '  const char* equation;', '  const char* max;            // empty: none',
+            '  const char* availability;   // empty: always', '};',
+            'struct OaMetricSet {', '  const char* symbol;', '  const char* name;', '  const char* guid;',
+            '  const OaRegister* noa;', '  uint32_t noa_count;', '  const OaRegister* oa;', '  uint32_t oa_count;',
+            '  const OaCounter* counters;', '  uint32_t counter_count;', '};', '']
+    parts = re.split(r'^## (\w+): .*$', text, flags=re.M)
+    sections = dict(zip(parts[1::2], parts[2::2]))
+    for name, symbol, guid, ncount, nnoa, noa in sets:
+        sec = sections.get(symbol)
+        if sec is None:
+            fail('perf set %s' % symbol)
+        guid = guid.strip('`')
+        counters = table_rows(sec, '### Counters')
+        noa_rows = table_rows(sec, '### NOA registers')
+        oa_rows = table_rows(sec, '### OA registers')
+        if (len(counters), len(noa_rows), len(oa_rows)) != (int(ncount), int(nnoa), int(noa)):
+            fail('perf set %s counts' % symbol)
+        for regs, label in ((noa_rows, 'Noa'), (oa_rows, 'Oa')):
+            if [int(r[0]) for r in regs] != list(range(len(regs))):
+                fail('perf set %s %s order' % (symbol, label))
+            out.append('inline constexpr OaRegister k%s%s[] = {' % (symbol, label))
+            for _, address, value in regs:
+                out.append('    {0x%08Xu, 0x%08Xu},' % (int(address, 16), int(value, 16)))
+            out.append('};')
+        out.append('inline constexpr OaCounter k%sCounters[] = {' % symbol)
+        symbols = set()
+        for sym, cname, ctype, units, semantic, eq, mx, avail in counters:
+            if ctype not in ('uint64', 'float') or not eq.startswith('`') or sym in symbols:
+                fail('perf counter %s.%s' % (symbol, sym))
+            symbols.add(sym)
+            out.append('    {%s, %s, CounterType::%s, %s, %s, %s, %s, %s},' % (
+                cstr(sym), cstr(cname), 'Uint64' if ctype == 'uint64' else 'Float', cstr(units), cstr(semantic),
+                cstr(' '.join(eq.strip('`').split())), cstr(' '.join(mx.strip('`').split())), cstr(' '.join(avail.strip('`').split()))))
+        out.append('};')
+        out.append('')
+    out.append('inline constexpr OaMetricSet kMetricSets[] = {')
+    for name, symbol, guid, _, _, _ in sets:
+        out.append('    {%s, %s, %s, k%sNoa, sizeof(k%sNoa) / sizeof(OaRegister), k%sOa, sizeof(k%sOa) / sizeof(OaRegister), k%sCounters,'
+                   ' sizeof(k%sCounters) / sizeof(OaCounter)},' % (cstr(symbol), cstr(name), cstr(guid.strip('`')), symbol, symbol, symbol,
+                                                                  symbol, symbol, symbol))
+    out.append('};')
+    out.append('inline constexpr uint32_t kMetricSetCount = %d;' % len(sets))
+    out += ['', '}  // namespace hardware::intel_gen7::oa']
+    write('IntelGen7OaMetrics.hpp', out)
+
+
+
+
 gen_registers()
 gen_layouts()
 gen_golden()
 gen_formats()
 gen_doc_tables()
+gen_media()
+gen_video()
+gen_perf()

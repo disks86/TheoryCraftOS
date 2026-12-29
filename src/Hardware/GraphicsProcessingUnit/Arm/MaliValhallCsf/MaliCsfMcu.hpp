@@ -149,6 +149,13 @@ class MaliCsfMcu {
   uint32_t boot_mcu_status() const { return boot_mcu_status_; }
   InterfaceError interface_error() const { return interface_error_; }
   const InterfaceLayout& layout() const { return layout_; }
+  // Trace memory kept because its unmap found the MMU stuck (9.4): buffers, and whether the shared pages are kept.
+  uint32_t stale_trace_buffers() const {
+    uint32_t n = 0;
+    for (const Trace& t : traces_) n += t.stale;
+    return n;
+  }
+  bool trace_pages_kept() const { return trace_pages_kept_; }
   bool layout_known() const { return layout_known_; }
   // The interface window (valid from the first boot on).
   driver::IRegisterSpace& window() { return *window_; }
@@ -215,6 +222,7 @@ class MaliCsfMcu {
     driver::DmaBuffer data;
     uint64_t data_va = 0;
     bool used = false;
+    bool stale = false;            // its unmap found the MMU stuck: the buffer is kept, the slot taken, until shutdown()
   };
   [[nodiscard]] Status start_mcu();        // 8.4 steps 1..4
   [[nodiscard]] Status global_init();      // 8.4 steps 6, 7 (and the acks)
@@ -246,6 +254,7 @@ class MaliCsfMcu {
   Trace traces_[kMaxTraceBuffers];
   driver::DmaBuffer extract_page_, insert_page_;
   uint64_t extract_va_ = 0, insert_va_ = 0;
+  bool trace_pages_kept_ = false;   // release_trace_pages() kept them: an unmap found the MMU stuck
 };
 
 }  // namespace hardware::mali_csf

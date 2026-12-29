@@ -25,6 +25,7 @@
 // RENDER_SURFACE_STATE and 3DSTATE_DEPTH_BUFFER fields.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Formats.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Platform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStatus.hpp"
 #include "Utility/ArrayView.hpp"
@@ -77,6 +78,12 @@ struct SurfaceLayout {
   uint32_t level_x[kMaxSurfaceLevels] = {}, level_y[kMaxSurfaceLevels] = {};   // pixel position of each level (slice 0)
   uint32_t mcs_bytes_per_pixel = 0;    // CMS: 1 (4x) or 4 (8x)
 };
+
+// The Formats companion's row of a RENDER_SURFACE_STATE format value (null if there is none), and the chip bit of its use columns.
+const formats::Format* find_surface_format(uint16_t value);
+uint32_t format_chip_bit(const Gen7Variant& variant);
+// Whether the format is used for `use` on the variant's chip.
+bool format_supports(const Gen7Variant& variant, uint16_t value, formats::Use use);
 
 [[nodiscard]] intel_mem::MemStatus plan_surface(const Gen7Variant& variant, const SurfaceDesc& desc, SurfaceLayout* layout);
 

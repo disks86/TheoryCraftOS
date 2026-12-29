@@ -202,7 +202,7 @@ bool IntelXe2PageTable::any_live(const Node& node, uint64_t base, uint64_t va, u
     if (start >= end) break;
     if (!node.is_live(i)) continue;
     const Node* child = node.children ? node.children->at[i] : nullptr;
-    if (!child) return true;   // a leaf in the range
+    if (!child || child->pinned) return true;   // a leaf or a reserved table in the range
     if (any_live(*child, start, va, end)) return true;
   }
   return false;
@@ -391,7 +391,7 @@ void IntelXe2PageTable::unmap_node(Node& node, uint64_t base, UnmapCall& u) {
     Node* child = node.level > 0 ? node.children->at[i] : nullptr;
     if (child) {
       unmap_node(*child, start, u);
-      if (child->live_count != 0) continue;
+      if (child->live_count != 0 || child->pinned) continue;
       node.children->at[i] = nullptr;
       destroy(child);
     } else if (u.reclaim) {
@@ -432,6 +432,64 @@ PtStatus IntelXe2PageTable::unmap(uint64_t va, uint64_t bytes, Xe2PageReclaimLis
   u.reclaim = reclaim;
   unmap_node(*root_, 0, u);
   return PtStatus::Ok;
+}
+
+PtStatus IntelXe2PageTable::reserve_tables(uint64_t va, uint32_t count, ArrayView<uint64_t> tables) {
+  constexpr uint64_t kSpan = uint64_t{1} << 21;
+  if (count == 0 || tables.size() < count) [[unlikely]] return PtStatus::BadRange;
+  const PtStatus range = check_range(va, uint64_t{count} * kSpan);
+  if (range != PtStatus::Ok) [[unlikely]] return range;
+  if (!aligned(va, kSpan)) [[unlikely]] return PtStatus::BadAlignment;
+  const uint64_t end = va + uint64_t{count} * kSpan;
+  if (any_live(*root_, 0, va, end)) [[unlikely]] return PtStatus::AlreadyMapped;
+  for (uint32_t t = 0; t < count; ++t) {
+    const uint64_t at = va + uint64_t{t} * kSpan;
+    Node* node = root_;
+    bool failed = false;
+    while (node->level > 1) {
+      const uint32_t index = static_cast<uint32_t>((at >> pt_shift(node->level)) & (kPtEntries - 1));
+      Node* child = node->children->at[index];
+      if (!child) {
+        child = create(static_cast<uint8_t>(node->level - 1), false);
+        if (!child) [[unlikely]] {
+          failed = true;
+          break;
+        }
+        node->children->at[index] = child;
+        store(*node, index, pte_table(child->table.bus(), options_.table_pat_index, false));
+        node->set_live(index);
+        clean(*node, index, index);
+      }
+      node = child;
+    }
+    Node* table = failed ? nullptr : create(0, false);
+    if (!table) [[unlikely]] {
+      // Unpin what this call made: unmap then frees the tables and every table above them that is left empty.
+      unpin(va, at);
+      (void)unmap(va, at + kSpan - va);
+      return PtStatus::OutOfMemory;
+    }
+    const uint32_t index = static_cast<uint32_t>((at >> pt_shift(1)) & (kPtEntries - 1));
+    table->pinned = true;
+    node->children->at[index] = table;
+    store(*node, index, pte_table(table->table.bus(), options_.table_pat_index, false));
+    node->set_live(index);
+    clean(*node, index, index);
+    tables[t] = table->table.bus();
+  }
+  return PtStatus::Ok;
+}
+
+void IntelXe2PageTable::unpin(uint64_t va, uint64_t end) {
+  constexpr uint64_t kSpan = uint64_t{1} << 21;
+  for (uint64_t at = va; at < end; at += kSpan) {
+    Node* node = root_;
+    while (node && node->level > 0) {
+      const uint32_t index = static_cast<uint32_t>((at >> pt_shift(node->level)) & (kPtEntries - 1));
+      node = node->children->at[index];
+    }
+    if (node) node->pinned = false;
+  }
 }
 
 Xe2PtLookup IntelXe2PageTable::lookup(uint64_t va) const {

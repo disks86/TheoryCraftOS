@@ -65,6 +65,7 @@ void patterns() {
 void bound_through_host(uint16_t chipset, bool msi_allowed) {
   FakeNv50Board board(chipset);
   board.install_prom(nv50test::Nv50VbiosImage().rom);
+  board.pci.power_management = true;
   driver::DriverRegistry registry;
   register_nv50(registry);
   driver::DriverHost host(registry, board.services());
@@ -87,20 +88,32 @@ void bound_through_host(uint16_t chipset, bool msi_allowed) {
   for (uint64_t v : board.bar0.writes_to(0x140)) CHECK(v == 0);
   // The board was posted: no init script ran (C2).
   CHECK(board.bar0.writes_to(0x001580).empty());
-  // Suspend stops the device; resume starts it again and, the devinit state being lost over a sleep (15.5), POSTs it again: the boot
-  // scripts and the output script of the TMDS output (OR 1) run although the board looks posted.
+  // Suspend keeps the device and its channels (15.5): the instance heap is saved, the function disabled and put in D3hot through its PM
+  // capability. Resume brings it back to D0 with its header, and, the devinit state being lost over a sleep (15.5), POSTs it again:
+  // the boot scripts and the output script of the TMDS output (OR 1) run although the board looks posted.
+  const uint32_t bar1_register = board.pci.read32({1, 0, 0}, 0x14);
   CHECK(instance->suspend());
   CHECK(instance->probe() == nullptr && StringView(instance->status()) == StringView("suspended"));
-  CHECK(board.pci.command() == 0 && board.arena.live_device_allocations() == 0);
+  CHECK(board.pci.command() == 0 && board.pci.power_state() == 3 && board.pci.d3_entries == 1);
+  CHECK(board.arena.live_device_allocations() != 0);   // the device and its saved heap
+  board.pci.write32({1, 0, 0}, 0x14, 0);              // the sleep lost the BAR assignment
   CHECK(instance->resume() && StringView(instance->status()) == StringView("running") && instance->probe() != nullptr);
+  CHECK(board.pci.power_state() == 0 && (board.pci.command() & 0x6) == 0x6 && board.pci.read32({1, 0, 0}, 0x14) == bar1_register);
   CHECK(board.bar0.writes_to(0x001580).size() == 1 && board.bar0.writes_to(0x001588).size() == 1);
   CHECK(board.bar0.writes_to(0x612800).size() == 1);
   // A second suspend and resume POSTs again; a plain stop and start does not.
   CHECK(instance->suspend() && instance->resume());
   CHECK(board.bar0.writes_to(0x001580).size() == 2);
+  // A function that does not leave D3hot: resume gives up on the saved state and starts the device from scratch.
+  board.pci.stuck_in_d3 = true;
+  CHECK(instance->suspend());
+  CHECK(instance->resume() && StringView(instance->status()) == StringView("running"));
+  board.pci.stuck_in_d3 = false;
+  board.pci.write32({1, 0, 0}, 0x64, 0);
+  CHECK(board.bar0.writes_to(0x001580).size() == 3);
   instance->stop();
   CHECK(instance->start());
-  CHECK(board.bar0.writes_to(0x001580).size() == 2);
+  CHECK(board.bar0.writes_to(0x001580).size() == 3);
   host.stop_all();
   CHECK(board.pci.command() == 0);   // the two bits the unit set are put back
   CHECK(board.arena.live_device_allocations() == 0);

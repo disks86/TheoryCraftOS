@@ -30,8 +30,11 @@ namespace hardware::amd_si {
 // this; with none given, the step does nothing (gating stays as the reset left it).
 class IAmdSiRlcGating {
  public:
-  virtual ~IAmdSiRlcGating() = default;
   virtual void init_gating() = 0;
+
+ protected:
+  IAmdSiRlcGating() = default;
+  ~IAmdSiRlcGating() = default;   // not virtual and not public: the kernel has no operator delete (DriverArchitecture.md 8)
 };
 
 struct RlcStopResult {

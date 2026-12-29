@@ -9,12 +9,20 @@ written from [docs/Hardware/Qualcomm/AdrenoA5xx.md](../../Qualcomm/AdrenoA5xx.md
 `.Packets.md` and `.Formats.md`. **Nothing in it has run on hardware or in QEMU**: it is checked against host tests on the shared register
 model (`tests/RegisterModel.hpp`), a virtual clock and fake memory, which are a reading of the same document.
 
+State after wave 2, implementation pass 1: the `graphics::IGraphicsDevice` (J8) is done (`AdrenoA5xxGraphicsDevice`, with the rasterizer,
+viewport, scissor, constant and stream-out-buffer helpers in `AdrenoA5xxRaster`), and `AdrenoA5xxRegistration` offers it as
+`graphics_device()` once started. Buffers and images live in the GPU address space (`AdrenoA5xxGpuBuffer`, laid out by `compute_layout`),
+shader modules are compiled by `compile_shader`, pipelines are built from `AdrenoA5xxProgram` and `AdrenoA5xxPipelineState` and checked by
+emitting their state once, and command buffers become one job per frame: a draw IB (clears as draws, then the draws with the state that
+changed) called from the sysmem or GMEM pass of `AdrenoA5xxRender`, submitted with `AdrenoA5xxDevice::submit` and waited for. Every checklist
+item is done or recorded as a gap; the 3D device is not built on AArch64 (R9).
+
 State after implementation pass 6: the shader program state (J3) is done (`AdrenoA5xxProgram`): TGSI compiled by the ir3 backend for the
 chip, the stage facts read from its metadata, the 64 shared instruction units placed (both, the FS alone, the VS alone, neither; compute
 preloaded up to 32 units), the HLSQ/SP stage registers with the constants in units of 4 vec4 (FS after the VS), private memory, the
 CP_LOAD_STATE4 preloads (indirect through ir3, or inline), the varying linkage with the r0.x entries the A3xx-A5xx hang quirk needs, flat and
 point-sprite modes, clip and cull distances, the FS system values and outputs, the vertex fetch, the stream-out programme and the compute
-program with `HLSQ_CS_CNTL_0`. Only the `graphics::IGraphicsDevice` (J8) remains.
+program with `HLSQ_CS_CNTL_0`. Only the `graphics::IGraphicsDevice` (J8) remained.
 
 State after implementation pass 5: the command-stream side of rendering and compute (J1, J2, J4-J7) is done as stream builders over
 `adreno_cs::StreamWriter`: the restore state, the sysmem and GMEM passes with bins, VSC pipes and the binning pass, fast clears, restores and
@@ -30,7 +38,7 @@ and the CP start) and pass 3 (the GPU address space over the `adreno_cs` SMMU ta
 retirement (F4), the preemption state machine with its watchdog (F5), the zap shader with MDT parsing and the PAS calls (D3), the hang
 check (H1), and the device `AdrenoA5xxDevice` that ties them together: start/stop, the interrupt line with deferred work and polling
 (G3), runtime suspend after the idle delay (B5), recovery with blame, soft reset, power cycle, full init and resubmission (H2), system
-suspend and resume, and the debugfs reset) were done. Of the checklist only J8 remains.
+suspend and resume, and the debugfs reset) were done.
 
 ## Checklist
 
@@ -131,7 +139,18 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 - [x] J5 Draws (auto index and DMA, 8/16/32-bit), the two indirect draws, `CP_DRAW_AUTO`, compute dispatch direct and indirect.
 - [x] J6 Depth/stencil and alpha test, LRZ (state machine, buffer, clear), blend, MSAA, fast clears, 2D blits (buffer and same-format image copies).
 - [x] J7 Queries (occlusion, timestamp, time elapsed, primitives, performance counters with the kernel's reserved counter refused).
-- [ ] J8 `graphics::IGraphicsDevice` over J1-J7.
+- [x] J8 `graphics::IGraphicsDevice` over J1-J7 (`AdrenoA5xxGraphicsDevice`, `AdrenoA5xxRaster`): `IBuffer` (vertex, index and
+  stream-output buffers in GPU memory, mapped in place) and `IImage` (B8G8R8A8/R8G8B8A8 with mip levels, D32Float as Z32F with the separate S8
+  plane; linear layout) through `IAdrenoA5xxGpuMap`; `IShaderModule` through `compile_shader`; `IPipeline` from `emit_graphics_program`,
+  `link_varyings`, `emit_vertex_fetch` (step rates, step rate 0 as 0xFFFFFFFF), `emit_stream_out`, `emit_blend` (independent blending, logic
+  ops), `emit_depth_stencil` and the rasterizer state that owns `PC_PRIMITIVE_CNTL` (`STRIDE_IN_VPC`, last provoking vertex, primitive restart)
+  and `GRAS_SU_CNTL` (culling, front face, line width); command buffers recorded as draw IBs inside the sysmem or GMEM pass, with
+  `AdrenoA5xxDescriptors` (textures, samplers, the border-colour table in an upload area), `AdrenoA5xxDraw` and `AdrenoA5xxQuery` (occlusion
+  across frames, timestamps in nanoseconds, frequency, disjoint after `interrupt_clock()` or a recovery/runtime suspend); sysmem (and every)
+  clear done as a draw of a built-in quad program; stream-output buffer base, size (the bound end) and offset per draw, the filled offset kept
+  with the buffer and only whole primitives that fit counted; submission and fences through `AdrenoA5xxDevice::submit`/`wait`; a full draw IB
+  runs the frame and goes on in another that loads the targets; `DeviceInfo` with only the complete features; `graphics_device()` from the
+  registration instance. Host tests AdrenoA5xxGraphicsDeviceTest (on the device, the CP ring model and the stream decoder) and AdrenoA5xxRasterTest.
 
 ### K. Upper interface and registration
 - [x] K1 `AdrenoA5xxRegistration.cpp`: devicetree match `qcom,adreno` (other generations' nodes and unknown A5xx IDs are left to the next
@@ -180,9 +199,10 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 | 11 depth, stencil, alpha test, LRZ, blending | `AdrenoA5xxPipelineState.hpp/.cpp` | AdrenoA5xxPipelineStateTest | complete |
 | 11 queries and performance counters | `AdrenoA5xxQuery.hpp/.cpp` | AdrenoA5xxDrawTest (test_queries) | complete |
 | 11 shader program state through ir3: stages, placement, preloads, linkage, FS system values and outputs, vertex fetch, stream-out, compute | `AdrenoA5xxProgram.hpp/.cpp` | AdrenoA5xxProgramTest (shaders compiled by the ir3 unit for an A530) | complete |
-| 11 `graphics_device()` | - | - | remaining (J8) |
+| 11 viewport, scissors, rasterizer (`GRAS_SU_CNTL`, `PC_PRIMITIVE_CNTL`, `GRAS_CL_CNTL`), constants, stream-out buffer bindings, sampler LOD | `AdrenoA5xxRaster.hpp/.cpp` | AdrenoA5xxRasterTest | complete |
+| 11 `graphics_device()`: the 3D device over J1-J7 | `AdrenoA5xxGraphicsDevice.hpp/.cpp`, `AdrenoA5xxRegistration` | AdrenoA5xxGraphicsDeviceTest (A512 on `FakeAdrenoA5xxRingCp`, IBs decoded with `FakeAdrenoA5xxStream`), AdrenoA5xxRegistrationTest | complete against the models; not on AArch64 (R9) |
 
-The instance owns, in this order of destruction: the parameters, the device (which unmaps its buffers through the address space), the address
+The instance owns, in this order of destruction: the 3D device (its buffers unmapped first), the parameters, the device (which unmaps its buffers through the address space), the address
 space, the context bank and its register windows, then the SMMU's resources. Runtime suspend powers only the GPU down; the SMMU stays powered while
 the device runs and is switched off (and its bank programmed again on resume) only at system suspend.
 
@@ -262,13 +282,23 @@ exists.
 | Each FS-read location no VS output feeds gets its own `r0.x` entry (`adreno_ir3::complete_legacy_output_map`); more than 31 entries (`SP_PRIMITIVE_CNTL.VSOUT` is 5 bits) are refused | Section 11 and the ir3 document (11.4) require the entries; the entry granularity is ir3's. |
 | Point-sprite replacement codes 1 = S, 2 = T, 3 = 1 - T; the sprite's z and w are interpolated ZERO and ONE | Section 11 lists "point sprite S, T, 1-T" without values; taken in that order. |
 | `GRAS_VS_CL_CNTL` gets the clip and cull masks separately, `VPC_CLIP_CNTL` and `PC_CLIP_CNTL` their union | Section 11 says "with the clip and cull distance masks" only. The parsed TGSI form has no clip-distance semantic, so only outputs a caller describes by hand use them. |
-| `PC_PRIMITIVE_CNTL.STRIDE_IN_VPC` is not written by the program state | Not in section 11 (only `VPC_CNTL_0` is); the rasterizer state that owns the register (provoking vertex, primitive restart) is J8's. |
+| `PC_PRIMITIVE_CNTL.STRIDE_IN_VPC` is not written by the program state but by the rasterizer state (`emit_rasterizer`, J8) from `Linkage::stride` | Not in section 11 (only `VPC_CNTL_0` is); the register also holds the provoking vertex and primitive restart. |
 | Stream-out: `CP_CONTEXT_REG_BUNCH` payload taken as (register, value) pairs; `VPC_SO_BUF_CNTL` `BUFn_STREAM` = 1 for an enabled buffer and `STREAM_ENABLE` bit 0; `VPC_SO_BUFFER_STRIDE` in dwords; one `VPC_SO_PROG` entry per two locations from entry 0 | The document names the packet and registers only; the bit meaning follows the older register database (`BUF0`..`BUF3`, `ENABLE`, reference trees), the stride unit is not given. The buffer bases, sizes and offsets are bound with the buffers (J8). |
 | `HLSQ_CS_CNTL_0` `UNK0`/`UNK1` = 0xfc | Unnamed fields (Registers companion). |
 | The compute program writes `HLSQ_CONTROL_0_REG` = 0x880 with the CS thread size (FS thread size TWO_QUADS) and leaves the graphics stage configs as they were | The register holds both thread sizes; section 11 does not say what a compute batch writes for the graphics stages. |
 | `HWSTACKSIZEPERTHREAD` = 0; private memory sized by `adreno_ir3::private_memory` (1024 fibers per SP on A5xx) | The ir3 compiler emits no calls; section 11 gives the 1024-fiber sizing. |
 | `PIXLODENABLE` is set when the FS samples a texture; `VFD_DECODE_STEP_RATE` = 1 for non-instanced elements | Section 11 says "when needed" and "then the instance step rate". |
 | The program state is checked against a decoder of the document and shaders from the ir3 unit, not run | No A5xx hardware or emulator. |
+| The 3D device's viewport is offset (x + w/2, y + h/2, min) and scale (w/2, h/2, max - min) with `GRAS_CL_CNTL.ZERO_GB_SCALE_Z` (depth 0..1); the Z clamp is [min(min, max), max(min, max)]; the guardband registers are not written | Section 11 names the registers but not the transform; Vulkan's convention (the interface's) is assumed for `ZERO_GB_SCALE_Z`. |
+| `GRAS_SU_CNTL.FRONT_CW` is taken as "clockwise as the window shows it (y down)", and `PC_PRIMITIVE_CNTL.PROVOKING_VTX_LAST` alone selects the provoking vertex | The field meanings come from their names only. |
+| `VPC_SO_BUFFER_SIZE` is the end of the bound range in bytes from the base and the GPU stops writing there; the device counts only the primitives that fit every used buffer (`stream_out_fit`) and keeps the filled offset itself | The document names the registers (11) without the unit or the overflow behaviour; the device does not read back the hardware's write pointer (`VPC_SO_FLUSH_BASE` is not used). |
+| `rasterized_stream` -1 (stream output without rasterization) is a scissor at (0x7FFF, 0x7FFF), outside every target, and so is a draw whose scissor or viewport covers no pixel | No "rasterizer discard" bit is named in the document; the stream-out stage still runs. Other streams than 0 are refused. |
+| Missing vertex components are filled as (0, 0, 0, 1) by the fetcher; `Bgrx8Unorm` (no vertex form) is refused, so `kFeatureVertexFormats` is not offered | The Formats companion has no B8G8R8X8 vertex format. |
+| `CP_LOAD_STATE4` `DST_OFF` for constants is the vec4 index from the stage's own constants (VS and FS each from c0); constants are loaded in chunks of 32 vec4 | The document gives the field, not whether it is stage-relative. |
+| The 3D device offers no compute, multisampling, rasterizer state (`kFeature2RasterizerState`: fill modes, depth bias, depth clip off), layered or mipmapped targets, storage or constant buffers, dual-source blending or texel views of other formats; pipelines and commands that use them are refused | Compute: the TGSI parser cannot express compute programs (R7). The others are register paths section 11 describes only partly (MSAA resolve, layered GMEM); they are refused rather than half-done. |
+| Images are linear (no `TILE5_3`, no UBWC) and only B8G8R8A8Unorm, R8G8B8A8Unorm and D32Float(+S8) are created | Tiling is not described (gap above); other formats would need their CPU pixel conversion. |
+| One job per frame, waited for before `submit()` returns; a draw IB of 64 Ki dwords, an upload area of 256 KiB | The interface's `submit()` is synchronous (results read back); the sizes are the unit's choices. |
+| The 3D device is checked on the CP ring model, which records IB calls but does not execute them: nothing draws, and query results stay 0 | No A5xx hardware or emulator. |
 | The stream builders are checked by a decoder of the same document (`FakeAdrenoA5xxStream`), not by a GPU | No A5xx hardware or emulator; whether the GPU renders the result is not known. |
 
 ## Integration requests
@@ -332,7 +362,16 @@ exists.
 - File: src/Graphics/RenderNode.hpp (`RenderNode::build_accelerated`)
 - Change: take `GpuNode::unit->graphics_device()` when a unit offers one (contract 4.3).
 - Why: the only path from the pool to a unit's 3D device.
-- Without it: nothing reaches the A5xx from the desktop; the unit does not offer `graphics_device()` yet (J8 remaining).
+- Without it: nothing reaches the A5xx from the desktop; the unit offers `graphics_device()` (J8, on non-AArch64 builds; see R9) but no caller takes it.
+
+### R9: the 3D device on AArch64 (floating-point registers in the kernel, or an interface without `float`)
+- File: the AArch64 kernel's compile flags (cmake, `-mgeneral-regs-only`) and src/Graphics/Graphics3D/IGraphicsDevice.hpp, CommandRecorder.hpp
+- Change: either let driver units use the FP/SIMD registers with the kernel saving them (as the x86-64 kernel does), or make the interface carry
+  its float fields (viewport, clear values, blend constant, sampler LODs) as bit patterns.
+- Why: the interface headers declare `float` members, which `-mgeneral-regs-only` rejects; the unit itself never computes in floating point
+  (`emulation::softfloat` and bit patterns).
+- Without it: `AdrenoA5xxGraphicsDevice.hpp` is empty on AArch64 (`ADRENO_A5XX_GRAPHICS_DEVICE` undefined) and the registration offers no
+  `graphics_device()` there, which is the only architecture the manifest builds the unit for; the device is checked by the x86-64 host tests.
 
 ## How to check
 
@@ -345,7 +384,8 @@ Tests: AdrenoA5xxChipTest (catalogue, identification and the generated tables), 
 AdrenoA5xxInterruptsTest, AdrenoA5xxLayoutTest, AdrenoA5xxCrashDumpTest, AdrenoA5xxPowerTest, AdrenoA5xxFirmwareTest, AdrenoA5xxRingsTest,
 AdrenoA5xxCpTest, AdrenoA5xxAddressSpaceTest, AdrenoA5xxSubmitTest, AdrenoA5xxHangTest, AdrenoA5xxZapTest, AdrenoA5xxDeviceTest,
 AdrenoA5xxRegistrationTest (through `DriverHost`), AdrenoA5xxFrequencyTest, AdrenoA5xxRenderTest, AdrenoA5xxDescriptorsTest,
-AdrenoA5xxDrawTest (draws, dispatches, queries), AdrenoA5xxPipelineStateTest, AdrenoA5xxProgramTest run single-threaded with
+AdrenoA5xxDrawTest (draws, dispatches, queries), AdrenoA5xxPipelineStateTest, AdrenoA5xxProgramTest, AdrenoA5xxRasterTest,
+AdrenoA5xxGraphicsDeviceTest run single-threaded with
 `tests/KernelStubs.cpp` (the deferred work is pumped). AdrenoA5xxDeviceThreadsTest runs with real threads (`tests/HostThreads.cpp`): four
 submitters, one per ring (preemption under load), an interrupt-line thread, the deferred work's own thread, a housekeeping thread calling
 `poll()`, a reader taking the always-on counter and toggling SYSPROF 2, and a running clock (runtime suspend and power-up race with
@@ -357,13 +397,17 @@ On real hardware look first at the boot-log line of the instance: `running: chip
 left it`, or the failed step (`no firmware: qcom/a530_pm4.fw`, `zap shader: secure monitor not ready (no PAS service)`, `SMMU: ...`,
 `IOMMU not supported ...`, `no GPU frequency: ...`).
 
-Last check (review after pass 6): `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx --clean`:
+Last check (wave 2, implementation pass 1): `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx`:
+`compile aarch64: ok (27 sources, 0 warnings)`, all 25 tests passed (AdrenoA5xxRasterTest, AdrenoA5xxGraphicsDeviceTest and
+AdrenoA5xxDeviceThreadsTest included), `driver-unit-check: AdrenoA5xx passed`. `kMaxRenderTargets`, declared by both `AdrenoA5xxRender.hpp` and
+`AdrenoA5xxProgram.hpp`, moved to `AdrenoA5xxLimits.hpp` so that a file can include both.
+
+Earlier check (review after pass 6): `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx --clean`:
 `compile aarch64: ok (25 sources, 0 warnings)`, all 23 tests passed (AdrenoA5xxDeviceThreadsTest included), `driver-unit-check: AdrenoA5xx
 passed`. The review also fixed the power-down handshake with the fast interrupt routine (`powered_` / `in_routine_` are now sequentially
 consistent on both sides: with release/acquire the store and the following load could be reordered and the routine could touch the registers
 after power-down) and made `interrupt_attached()`, `recoveries()` and `runtime_suspends()` atomic reads, since `poll()`/`wait()` and the
 owner read them without the device mutex.
 
-Remaining: J8 (`AdrenoA5xxGraphicsDevice` over J1-J7: buffers and images in the GPU address space, shader modules through
-`compile_shader`, pipelines from `AdrenoA5xxProgram` and `AdrenoA5xxPipelineState`, command buffers as IBs submitted through
-`AdrenoA5xxDevice`, sysmem clears with draws, the stream-out buffer bindings and `PC_PRIMITIVE_CNTL`). Regenerate the tables with `python3 -I src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/generate_tables.py`.
+Remaining: nothing of the checklist; the open gaps and integration requests R1-R9 above (above all R8, the path from `RenderNode` to
+`graphics_device()`, and R9, the 3D device on AArch64). Regenerate the tables with `python3 -I src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/generate_tables.py`.

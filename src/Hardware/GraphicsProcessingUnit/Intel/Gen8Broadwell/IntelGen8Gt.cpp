@@ -98,12 +98,13 @@ IntelGen8Gt::IntelGen8Gt(const Gen8DeviceInfo& device, const intel_mem::IntelMem
       mem_device_(mem_device),
       platform_(platform),
       options_(options),
-      forcewake_(*platform.registers, *platform.time, forcewake_config(mem_device)),
-      uncore_(*platform.registers, *platform.time, forcewake_, mem_device_),
+      guest_bar_(*platform.registers),
+      forcewake_(guest_bar_, *platform.time, forcewake_config(mem_device)),
+      uncore_(guest_bar_, *platform.time, forcewake_, mem_device_),
       tlb_(uncore_),
       ggtt_(UniquePointer<intel_mem::IntelMemGgtt>::make(*platform.allocator, *platform.gtt, uncore_, tlb_, *platform.allocator)),
       reset_(uncore_, reset_config(device)),
-      pcode_(*platform.registers, *platform.time, mem_device_),
+      pcode_(guest_bar_, *platform.time, mem_device_),
       interrupts_(uncore_, device),
       gt_(mem_device_, gt_parts(), static_cast<intel_mem::IIntelMemGtHooks&>(*this)),
       contexts_(*platform.allocator) {
@@ -133,6 +134,9 @@ MemStatus IntelGen8Gt::initialize() {
   failure_ = Gen8GtFailure::None;
   failed_status_ = MemStatus::Ok;
   if (!ggtt_) [[unlikely]] return fail(Gen8GtFailure::OutOfMemory, MemStatus::OutOfMemory);
+  // 17.2: a GVT-g host first, since it changes forcewake, stolen memory and the GGTT of every step below.
+  MemStatus s = detect_guest();
+  if (s != MemStatus::Ok) [[unlikely]] return fail(Gen8GtFailure::Guest, s);
   // Step 3: the scratch page every unused GGTT entry points at.
   if (!scratch_.allocate(*platform_.allocator, kPage, kPage, driver::DmaZone::Anywhere)) [[unlikely]]
     return fail(Gen8GtFailure::OutOfMemory, MemStatus::OutOfMemory);
@@ -142,17 +146,18 @@ MemStatus IntelGen8Gt::initialize() {
   intel_mem::IntelMemGtConfig config;
   config.stolen.device = platform_.config;
   config.stolen.aperture_bytes = platform_.aperture_bytes;
-  config.stolen.virtualized = platform_.virtualized;
+  config.stolen.virtualized = platform_.virtualized || guest_;   // 17.2 rule 4: a guest does not use stolen memory
   intel_mem::StolenLayout unknown;   // the entry count comes from the probe at step 4 (IntelMemGt fills it in)
   config.ggtt = gen8_ggtt_config(unknown, platform_.aperture_bytes, scratch_.bus(), options_.preserve_start, options_.preserve_bytes);
   config.ggtt.mappable_bytes = platform_.aperture_bytes;
   config.engines = engine_set(engines_mask_);
 
-  MemStatus s = gt_.initialize(config);
+  guest_failed_ = false;
+  s = gt_.initialize(config);
   if (s != MemStatus::Ok) [[unlikely]] {
     release_engines();
     scratch_.release();
-    return fail(Gen8GtFailure::BringUp, s);
+    return fail(guest_failed_ ? Gen8GtFailure::Guest : Gen8GtFailure::BringUp, s);
   }
   s = power_on();
   if (s != MemStatus::Ok) [[unlikely]] {
@@ -189,7 +194,8 @@ MemStatus IntelGen8Gt::power_on() {
   rc6.stolen_bytes = stolen.allocatable_bytes();
   rc6.cz_clock_khz = limits ? rps_.value().cz_khz() : 0;
   rc6_.emplace(uncore_, device_, rc6);
-  s = rc6_.value().enable();
+  // 17.2 rule 4: a guest never enables RC6 (the host owns the power state).
+  s = guest_ ? MemStatus::NotReady : rc6_.value().enable();
   if (s == MemStatus::Ok) {
     rc6_on_ = true;
   } else if (s != MemStatus::NotReady && s != MemStatus::BadArgument) [[unlikely]] {
@@ -214,8 +220,107 @@ void IntelGen8Gt::power_off() {
   rps_on_ = rc6_on_ = false;
 }
 
-MemStatus IntelGen8Gt::load_firmware(bool) {
-  return MemStatus::Ok;   // Section 8: Gen8 runs no GuC, HuC or DMC firmware; submission goes through ELSP.
+// Section 8: Gen8 runs no GuC, HuC or DMC firmware; submission goes through ELSP. This hook is the first place after step 3 set up the
+// GGTT and before anything is placed in it, so a guest reserves the other guests' GGTT here (17.2 rule 3). On resume the GGTT is
+// restored with its reservations.
+MemStatus IntelGen8Gt::load_firmware(bool resume) {
+  if (resume || !guest_) return MemStatus::Ok;
+  const MemStatus s = balloon_ggtt();
+  if (s != MemStatus::Ok) [[unlikely]] guest_failed_ = true;
+  return s;
+}
+
+// ---------------------------------------------------------------- 17.2
+
+MemStatus IntelGen8Gt::detect_guest() {
+  guest_ = false;
+  balloon_count_ = 0;
+  kernel_vm_announced_ = false;
+  vgpu_info_ = Gen8VgpuInfo{};
+  guest_bar_.set_bare_metal();
+  notifier_.reset();
+  bool present = false;
+  Gen8VgpuInfo info;
+  const MemStatus s = gen8_detect_vgpu(*platform_.registers, &present, &info);
+  // A device that reads all-ones is not a guest; step 2 reports it as dead.
+  if (s == MemStatus::Dead) [[unlikely]] return MemStatus::Ok;
+  if (present) vgpu_info_ = info;
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+  if (!present) return MemStatus::Ok;
+  intel_mem::ForcewakeRegisters wells[IntelGen8GuestBar::kMaxWells];
+  uint32_t n = 0;
+  for (uint32_t d = 0; d < intel_mem::kDomainCount && n < IntelGen8GuestBar::kMaxWells; ++d)
+    if (forcewake_.registers_of(static_cast<intel_mem::Domain>(d), &wells[n])) ++n;
+  const MemStatus set = guest_bar_.set_guest(ArrayView<const intel_mem::ForcewakeRegisters>(wells, n));
+  if (set != MemStatus::Ok) [[unlikely]] return set;
+  notifier_.emplace(*platform_.registers);
+  guest_ = true;
+  return MemStatus::Ok;
+}
+
+// Rule 3. The GGTT already holds fixed reservations (two pages at 0, the guard page at the top, the preserved framebuffer, IntelMemGgtt)
+// that may lie inside a balloon: those parts are already out of the allocator's reach, so only the rest of each balloon is reserved.
+MemStatus IntelGen8Gt::balloon_ggtt() {
+  balloon_count_ = 0;
+  Gen8GgttRange ranges[4];
+  uint32_t count = 0;
+  const uint64_t space = ggtt_->address_space();
+  MemStatus s = gen8_vgpu_balloons(vgpu_info_, platform_.aperture_bytes, space, ArrayView<Gen8GgttRange>(ranges), &count);
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+  const uint64_t low = 2 * kPage, high = space - kPage;
+  const uint64_t keep_start = options_.preserve_bytes != 0 ? options_.preserve_start & ~(kPage - 1) : 0;
+  const uint64_t keep_end =
+      options_.preserve_bytes != 0 ? (options_.preserve_start + options_.preserve_bytes + kPage - 1) & ~(kPage - 1) : 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t start = ranges[i].start > low ? ranges[i].start : low;
+    const uint64_t end = ranges[i].end < high ? ranges[i].end : high;
+    // At most two pieces: the parts before and after the preserved range when it overlaps.
+    const bool overlaps = keep_end > keep_start && keep_start < end && keep_end > start;
+    const Gen8GgttRange pieces[2] = {
+        {start, overlaps ? (keep_start > start ? keep_start : start) : end},
+        {overlaps ? (keep_end < end ? keep_end : end) : end, end},
+    };
+    for (const Gen8GgttRange& piece : pieces) {
+      if (piece.end <= piece.start) continue;
+      if ((s = ggtt_->reserve(piece.start, piece.end - piece.start)) != MemStatus::Ok) [[unlikely]] return s;
+    }
+    balloons_[balloon_count_++] = ranges[i];
+  }
+  return MemStatus::Ok;
+}
+
+MemStatus IntelGen8Gt::announce_vm(IntelGen8AddressSpace& vm, bool create) {
+  if (!guest_ || !notifier_.has_value()) return MemStatus::Ok;
+  uint64_t pdp[4];
+  if (!vm.context_pdps(pdp)) [[unlikely]] return MemStatus::NotReady;
+  // A 4-level table (Broadwell) is announced by its PML4 alone, a 3-level one (Cherryview) by its four directories.
+  const ArrayView<const uint64_t> roots(pdp, vm.legacy_32bit() ? 4u : 1u);
+  return notifier_.value().announce_ppgtt(create, roots);
+}
+
+void IntelGen8Gt::announce_context(const IntelGen8Context& context, bool create) {
+  if (!guest_ || !notifier_.has_value() || !context.image().valid()) return;
+  Gen8DescriptorRequest request;
+  request.lrca = context.image().ggtt();
+  request.context_id = IntelGen8ContextIdPool::context_id(0);   // any valid ID: only the lower dword is announced
+  request.legacy_32bit = device_.platform == Gen8Platform::Cherryview;
+  uint64_t descriptor = 0;
+  if (gen8_context_descriptor(mem_device_, request, &descriptor) != MemStatus::Ok) [[unlikely]] return;
+  notifier_.value().announce_context(create, descriptor & 0xFFFFFFFFull);
+}
+
+UniquePointer<IntelGen8AddressSpace> IntelGen8Gt::create_address_space() {
+  if (!running()) [[unlikely]] return UniquePointer<IntelGen8AddressSpace>();
+  UniquePointer<IntelGen8AddressSpace> vm = UniquePointer<IntelGen8AddressSpace>::make(*platform_.allocator, device_, mem_device_, *platform_.allocator);
+  if (!vm) [[unlikely]] return vm;
+  if (vm->initialize() != MemStatus::Ok || announce_vm(*vm, true) != MemStatus::Ok) [[unlikely]] return UniquePointer<IntelGen8AddressSpace>();
+  return vm;
+}
+
+void IntelGen8Gt::destroy_address_space(UniquePointer<IntelGen8AddressSpace>& vm) {
+  if (!vm) return;
+  if (vm->ready()) (void)announce_vm(*vm, false);   // rule 6: the host lets go of the tables before they are freed
+  vm = UniquePointer<IntelGen8AddressSpace>();
 }
 
 void IntelGen8Gt::unload_firmware() {}   // nothing was loaded (section 8)
@@ -334,6 +439,7 @@ void IntelGen8Gt::release_engines() {
   for (Engine& e : engines_) {
     if (e.kernel) {
       forget_context(e.kernel.get());
+      announce_context(*e.kernel, false);
       e.kernel = UniquePointer<IntelGen8Context>();
     }
     if (e.scheduler.has_value()) e.scheduler.value().forget_all();
@@ -346,6 +452,8 @@ void IntelGen8Gt::release_engines() {
     e.present = e.needs_reset = e.reset_at_start = false;
   }
   batches_.release();
+  if (kernel_vm_announced_ && kernel_vm_.has_value()) (void)announce_vm(kernel_vm_.value(), false);
+  kernel_vm_announced_ = false;
   kernel_vm_.reset();
   rps_.reset();
   rc6_.reset();
@@ -401,6 +509,8 @@ MemStatus IntelGen8Gt::write_batches() {
 MemStatus IntelGen8Gt::create_golden_contexts() {
   MemStatus s = kernel_vm_.value().initialize();
   if (s != MemStatus::Ok) [[unlikely]] return s;
+  if ((s = announce_vm(kernel_vm_.value(), true)) != MemStatus::Ok) [[unlikely]] return s;
+  kernel_vm_announced_ = guest_;
   for (uint32_t i = 0; i < kGen8EngineCount; ++i) {
     if (!engines_[i].present) continue;
     if ((s = record_default_image(static_cast<Gen8Engine>(i))) != MemStatus::Ok) [[unlikely]] return s;
@@ -422,9 +532,22 @@ MemStatus IntelGen8Gt::record_default_image(Gen8Engine engine) {
   config.wa_batch_ggtt = render ? e.wa_batch.ggtt() : 0;
   config.wa_batch_bytes = render ? e.wa_bytes : 0;
   IntelGen8Context first(device_, mem_device_), second(device_, mem_device_);
+  // 17.2 rule 6: both contexts are announced while they exist (the destroy messages go before their memory, on every path).
+  struct Announced {
+    IntelGen8Gt& gt;
+    IntelGen8Context& context;
+    bool sent = false;
+    ~Announced() {
+      if (sent) gt.announce_context(context, false);
+    }
+  } announced_first{*this, first}, announced_second{*this, second};
   MemStatus s = first.build(*platform_.allocator, *ggtt_, config, ConstByteView());
   if (s != MemStatus::Ok) [[unlikely]] return s;
+  announce_context(first, true);
+  announced_first.sent = true;
   if ((s = second.build(*platform_.allocator, *ggtt_, config, ConstByteView())) != MemStatus::Ok) [[unlikely]] return s;
+  announce_context(second, true);
+  announced_second.sent = true;
 
   IntelGen8Scheduler& scheduler = e.scheduler.value();
   Gen8Fence a, b;
@@ -504,6 +627,12 @@ UniquePointer<IntelGen8Context> IntelGen8Gt::create_context(Gen8Engine engine, I
   if (context->build(*platform_.allocator, *ggtt_, config, e.golden.value().bytes()) != MemStatus::Ok || !register_context(context.get()))
       [[unlikely]]
     return UniquePointer<IntelGen8Context>();
+  // 17.1 step 3: a render context made during an OA session carries the session's values too.
+  if (oa_.has_value() && engine == Gen8Engine::Rcs && oa_write_image(*context, oa_context_control_, oa_flex_) != MemStatus::Ok) [[unlikely]] {
+    forget_context(context.get());
+    return UniquePointer<IntelGen8Context>();
+  }
+  announce_context(*context, true);
   return context;
 }
 
@@ -525,6 +654,7 @@ void IntelGen8Gt::destroy_context(UniquePointer<IntelGen8Context>& context) {
       if (s != MemStatus::Ok || context->sched().on_hardware()) [[unlikely]] e.scheduler.value().forget_all();
     }
   }
+  announce_context(*context, false);
   context = UniquePointer<IntelGen8Context>();
 }
 
@@ -669,6 +799,7 @@ MemStatus IntelGen8Gt::heartbeat(Gen8EngineMask* hung) {
 
 MemStatus IntelGen8Gt::stop() {
   if (!running()) [[unlikely]] return MemStatus::NotReady;
+  if (oa_.has_value()) (void)close_oa();
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
   power_off();
   MemStatus s = MemStatus::Ok;
@@ -682,6 +813,7 @@ MemStatus IntelGen8Gt::stop() {
 
 MemStatus IntelGen8Gt::suspend() {
   if (!running() || suspended_) [[unlikely]] return MemStatus::NotReady;
+  if (oa_.has_value()) [[unlikely]] return MemStatus::Busy;   // the OA session holds forcewake and keeps RC6 off: close it first
   // 15.3: the engines idle, each switched to its kernel context so that the user contexts' images are saved.
   MemStatus s = wait_idle(options_.default_context_timeout_us);
   for (uint32_t i = 0; s == MemStatus::Ok && i < kGen8EngineCount; ++i) {
@@ -723,6 +855,146 @@ MemStatus IntelGen8Gt::resume() {
     return fail(failure, s);
   }
   return MemStatus::Ok;
+}
+
+// ---------------------------------------------------------------- 17.1 OA
+
+MemStatus IntelGen8Gt::oa_write_image(IntelGen8Context& context, uint32_t context_control, const uint32_t (&flex)[7]) {
+  if (!context.ready() || context.engine() != Gen8Engine::Rcs) return MemStatus::Ok;
+  const MemStatus s = gen8_oa_write_context_image(context.image().dwords().subview(kPageDwords, kPageDwords), context_control, flex);
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+  context.image().clean();
+  context.sched().mark_image_modified();   // restored in full on its next submission, so the hardware loads the new values
+  return MemStatus::Ok;
+}
+
+// Step 3 (and step 4 when `writes` is not empty). The render engine is drained first, so no context is on the hardware while its
+// image is written; then the render engine's kernel context runs one batch: the per-context registers and the set's writes.
+MemStatus IntelGen8Gt::oa_configure_contexts(uint32_t context_control, const uint32_t (&flex)[7], ArrayView<const oa::RegisterWrite> writes) {
+  MemStatus s = wait_engine_idle(Gen8Engine::Rcs, options_.default_context_timeout_us);
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+  {
+    kernel::ScopedMutex lock(contexts_mutex_);
+    for (IntelGen8Context* c : contexts_)
+      if ((s = oa_write_image(*c, context_control, flex)) != MemStatus::Ok) [[unlikely]] return s;
+  }
+  IntelMemCommandWriter w(oa_batch_.dwords());
+  if ((s = gen8_oa_emit_context_registers(w, context_control, flex)) != MemStatus::Ok) [[unlikely]] return s;
+  if ((s = gen8_oa_emit_writes(w, writes)) != MemStatus::Ok) [[unlikely]] return s;
+  if (!w.emit(hw::kMiBatchBufferEnd) || !w.pad_to(2)) [[unlikely]] return MemStatus::NoSpace;
+  oa_batch_.clean();
+  return run_kernel_request(Gen8Engine::Rcs, oa_batch_.ggtt());
+}
+
+void IntelGen8Gt::oa_end_session() {
+  oa_buffer_.release();
+  oa_batch_.release();
+  if (oa_rc6_was_on_ && rc6_.has_value()) {
+    kernel::ScopedMutex lock(service_mutex_);
+    rc6_on_ = rc6_.value().enable() == MemStatus::Ok;
+  }
+  oa_rc6_was_on_ = false;
+  if (oa_forcewake_held_) forcewake_.put(forcewake_.domains());
+  oa_forcewake_held_ = false;
+  oa_context_control_ = 0;
+  for (uint32_t& v : oa_flex_) v = 0;
+  oa_.reset();
+}
+
+MemStatus IntelGen8Gt::open_oa(const Gen8OaOptions& options) {
+  if (!running() || suspended_ || !slot(Gen8Engine::Rcs).present || !slot(Gen8Engine::Rcs).kernel) [[unlikely]] return MemStatus::NotReady;
+  if (oa_.has_value()) [[unlikely]] return MemStatus::Busy;
+  uint32_t code = 0;
+  if (options.set == nullptr || options.set->cherryview != (device_.platform == Gen8Platform::Cherryview) ||
+      gen8_oa_report_bytes(options.format) == 0 || options.exponent > kOaMaxExponent || !gen8_oa_size_code(options.buffer_bytes, &code))
+      [[unlikely]]
+    return MemStatus::BadArgument;
+  // The set's writes for this GT's slices and subslices.
+  const Gen8OaMasks masks = gen8_oa_masks(topology_);
+  uint32_t count = 0;
+  (void)gen8_oa_set_writes(*options.set, masks, ArrayView<oa::RegisterWrite>(), &count);   // NoSpace: only the count
+  List<oa::RegisterWrite> writes(*platform_.allocator);
+  if (!writes.resize(count)) [[unlikely]] return MemStatus::OutOfMemory;
+  MemStatus s = gen8_oa_set_writes(*options.set, masks, writes.view(), &count);
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+
+  oa_.emplace(uncore_, *platform_.time);
+  // Step 1: forcewake for the whole session (a guest has none, 17.2), and no RC6 (the mux state is not in the power context).
+  if (!guest_) {
+    if (forcewake_.get(forcewake_.domains()) != intel_mem::ForcewakeStatus::Ok) [[unlikely]] {
+      oa_end_session();
+      return MemStatus::NoWake;
+    }
+    oa_forcewake_held_ = true;
+  }
+  if (rc6_on_) {
+    {
+      kernel::ScopedMutex lock(service_mutex_);
+      oa_rc6_was_on_ = true;
+      rc6_on_ = false;
+      s = rc6_.value().disable();
+    }
+    if (s != MemStatus::Ok) [[unlikely]] {
+      oa_end_session();
+      return s;
+    }
+  }
+  // Step 2: the buffer, aligned to its size in the GGTT, write-back (Broadwell: LLC coherent).
+  intel_mem::GgttPlacement placement;
+  placement.alignment = options.buffer_bytes;
+  s = oa_buffer_.allocate(*platform_.allocator, *ggtt_, options.buffer_bytes, CacheLevel::Cached, placement);
+  // The batch: the per-context LRI (17 dwords), the set in LRIs of up to kOaLriPairs, the end.
+  const uint64_t batch_dwords = 17 + 2 * uint64_t{count} + (count + kOaLriPairs - 1) / kOaLriPairs + 2;
+  if (s == MemStatus::Ok) s = oa_batch_.allocate(*platform_.allocator, *ggtt_, batch_dwords * 4, CacheLevel::Cached);
+  if (s != MemStatus::Ok) [[unlikely]] {
+    oa_end_session();
+    return s;
+  }
+  // Steps 3 and 4, then the settle delay.
+  oa_context_control_ = gen8_oa_context_control(options.exponent, options.timer);
+  gen8_oa_flex_values(*options.set, oa_flex_);
+  s = oa_configure_contexts(oa_context_control_, oa_flex_, writes.view());
+  if (s == MemStatus::Ok) {
+    platform_.time->delay_us(kOaMuxSettleUs);
+    // Steps 5 and 6.
+    Gen8OaBufferPlacement buffer;
+    buffer.ggtt = oa_buffer_.ggtt();
+    buffer.cpu = oa_buffer_.view();
+    s = oa_.value().start(buffer, options.format);
+    oa_buffer_.clean();
+  }
+  if (s != MemStatus::Ok) [[unlikely]] {
+    // Back to no session: the context values cleared again, NOA off.
+    const uint32_t zero[7] = {};
+    (void)oa_configure_contexts(0, zero, ArrayView<const oa::RegisterWrite>());
+    (void)oa_.value().disable_noa();
+    oa_end_session();
+    return s;
+  }
+  return MemStatus::Ok;
+}
+
+MemStatus IntelGen8Gt::read_oa(ByteView out, Gen8OaReadResult* result) {
+  if (result == nullptr) [[unlikely]] return MemStatus::BadArgument;
+  if (!oa_.has_value()) [[unlikely]] return MemStatus::NotReady;
+  oa_buffer_.invalidate();   // what the GPU wrote (Cherryview has no LLC)
+  const MemStatus s = oa_.value().read(out, result);
+  oa_buffer_.clean();        // the consumed reports' zeroed ID and timestamp dwords
+  return s;
+}
+
+MemStatus IntelGen8Gt::close_oa() {
+  if (!oa_.has_value()) return MemStatus::Ok;
+  MemStatus first = oa_.value().stop();
+  if (running() && !suspended_) {
+    const uint32_t zero[7] = {};
+    const MemStatus s = oa_configure_contexts(0, zero, ArrayView<const oa::RegisterWrite>());
+    if (s != MemStatus::Ok && first == MemStatus::Ok) [[unlikely]] first = s;
+  }
+  const MemStatus s = oa_.value().disable_noa();
+  if (s != MemStatus::Ok && first == MemStatus::Ok) [[unlikely]] first = s;
+  oa_end_session();
+  return first;
 }
 
 bool IntelGen8Gt::engine_reset_at_start(Gen8Engine engine) const {

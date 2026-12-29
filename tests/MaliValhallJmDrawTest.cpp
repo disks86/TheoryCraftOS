@@ -797,6 +797,168 @@ void test_malloc_vertex_failures() {
   }
 }
 
+// --- Fullscreen job (11.5, type 12)
+
+void test_fullscreen_job() {
+  alignas(128) static uint8_t memory[1024];
+  memset(memory, 0xEE, sizeof(memory));
+  MaliValhallJmChainBuilder chain(ByteView(memory, sizeof(memory)), 0x9000'0000ull);
+  state::FullscreenJobDesc job;
+  job.draw = 0x7000'0040ull;
+  job.tiler = 0x7000'1000ull;
+  job.scissor = {2, 3, 39, 23};
+  job.depth_clip = false;
+  uint64_t address = 0;
+  CHECK(state::add_fullscreen_job(chain, job, JobOptions(), &address) == ChainError::None && address == 0x9000'0000ull);
+  const uint8_t* rec = memory;
+  CHECK(get(rec, 32, desc::JobHeader::kType) == desc::JobType::kFullscreen && get(rec, 32, desc::JobHeader::kIndex) == 1);
+  const uint8_t* prim = rec + desc::FullscreenJobLayout::kPrimitiveOffset;
+  CHECK(get(prim, 16, desc::Primitive::kDrawMode) == desc::DrawMode::kTriangleStrip && get(prim, 16, desc::Primitive::kIndexType) == 0);
+  CHECK(get(prim, 16, desc::Primitive::kScissorArrayEnable) == 0 && get(prim, 16, desc::Primitive::kIndexCount) == 4);
+  CHECK(get(prim, 16, desc::Primitive::kLowDepthCull) == 0 && get(prim, 16, desc::Primitive::kHighDepthCull) == 0);
+  CHECK(get(prim, 16, desc::Primitive::kSecondaryShader) == 0 && get(prim, 16, desc::Primitive::kBaseVertexOffset) == 0);
+  CHECK(*pack::get_u64(ConstByteView(rec, 128), desc::FullscreenJobLayout::kDcdOffset) == 0x7000'0040ull);
+  CHECK(*pack::get_u64(ConstByteView(rec, 128), desc::FullscreenJobLayout::kTilerOffset) == 0x7000'1000ull);
+  const uint8_t* sc = rec + desc::FullscreenJobLayout::kScissorOffset;
+  CHECK(get(sc, 8, desc::Scissor::kScissorMinimumX) == 2 && get(sc, 8, desc::Scissor::kScissorMinimumY) == 3);
+  CHECK(get(sc, 8, desc::Scissor::kScissorMaximumX) == 39 && get(sc, 8, desc::Scissor::kScissorMaximumY) == 23);
+  // Bytes 64..103 and 112..127 of the record are not fields of the fullscreen job: zero.
+  bool zero = true;
+  for (uint32_t i = 64; i < 104; ++i) zero &= rec[i] == 0;
+  for (uint32_t i = 112; i < 128; ++i) zero &= rec[i] == 0;
+  CHECK(zero);
+  // A second tiling job depends on the first (Dependency 2).
+  CHECK(state::add_fullscreen_job(chain, job, JobOptions(), &address) == ChainError::None && address == 0x9000'0080ull);
+  CHECK(get(memory + 128, 32, desc::JobHeader::kIndex) == 2 && get(memory + 128, 32, desc::JobHeader::kDependency2) == 1);
+
+  // Refusals leave the chain as it was.
+  uint8_t keep[1024];
+  memcpy(keep, memory, sizeof(memory));
+  auto refused = [&](const state::FullscreenJobDesc& bad) {
+    return state::add_fullscreen_job(chain, bad) == ChainError::BadArguments && memcmp(keep, memory, sizeof(memory)) == 0;
+  };
+  state::FullscreenJobDesc bad = job;
+  bad.draw_mode = 7;   // not in the enumeration
+  CHECK(refused(bad));
+  bad = job;
+  bad.draw_mode = desc::DrawMode::kNone;
+  CHECK(refused(bad));
+  bad = job;
+  bad.vertex_count = 0;
+  CHECK(refused(bad));
+  bad.vertex_count = 65;
+  CHECK(refused(bad));
+  bad = job;
+  bad.draw = 0;
+  CHECK(refused(bad));
+  bad.draw = 0x7000'0020ull;   // 32-byte aligned only
+  CHECK(refused(bad));
+  bad = job;
+  bad.tiler = 0x7000'1010ull;
+  CHECK(refused(bad));
+  bad.tiler = 0;
+  CHECK(refused(bad));
+  bad = job;
+  bad.scissor = {10, 0, 9, 5};
+  CHECK(refused(bad));
+  bad.scissor = {0, 0, 0x10000, 5};
+  CHECK(refused(bad));
+  // A full chain: NoSpace.
+  alignas(128) static uint8_t small[128];
+  MaliValhallJmChainBuilder full(ByteView(small, sizeof(small)), 0x9100'0000ull);
+  CHECK(state::add_fullscreen_job(full, job) == ChainError::None);
+  CHECK(state::add_fullscreen_job(full, job) == ChainError::NoSpace);
+
+  // The vertex array: positions first, texture coordinates from byte 1024, the rest zero.
+  static uint8_t array[2048];
+  memset(array, 0x55, sizeof(array));
+  state::FullscreenVertex vertices[4];
+  for (uint32_t i = 0; i < 4; ++i) {
+    vertices[i].position[0] = 0x100 + i;
+    vertices[i].position[1] = 0x200 + i;
+    vertices[i].texcoord[0] = 0x300 + i;
+    vertices[i].texcoord[3] = 0x400 + i;
+  }
+  CHECK(state::write_fullscreen_vertices(ByteView(array, 2048), ArrayView<const state::FullscreenVertex>(vertices, 4)) == StateError::None);
+  const ConstByteView a(array, 2048);
+  CHECK(*pack::get_u32(a, 0) == 0x100 && *pack::get_u32(a, 4) == 0x200 && *pack::get_u32(a, 8) == 0 && *pack::get_u32(a, 12) == 0x3F800000u);
+  CHECK(*pack::get_u32(a, 48) == 0x103 && *pack::get_u32(a, 52) == 0x203);
+  CHECK(*pack::get_u32(a, 1024) == 0x300 && *pack::get_u32(a, 1036) == 0x400 && *pack::get_u32(a, 1024 + 48) == 0x303);
+  bool rest_zero = true;
+  for (uint32_t i = 64; i < 1024; ++i) rest_zero &= array[i] == 0;
+  for (uint32_t i = 1024 + 64; i < 2048; ++i) rest_zero &= array[i] == 0;
+  CHECK(rest_zero);
+  static state::FullscreenVertex many[65];
+  memset(array, 0x55, sizeof(array));
+  CHECK(state::write_fullscreen_vertices(ByteView(array, 2048), ArrayView<const state::FullscreenVertex>(many, 65)) == StateError::BadArguments);
+  CHECK(state::write_fullscreen_vertices(ByteView(array, 2047), ArrayView<const state::FullscreenVertex>(vertices, 4)) == StateError::BadArguments);
+  CHECK(array[0] == 0x55 && array[2046] == 0x55);
+  CHECK(state::write_fullscreen_vertices(ByteView(array, 2048), ArrayView<const state::FullscreenVertex>(many, 64)) == StateError::None);
+}
+
+constexpr uint64_t kFullscreenDraw = 0x3980, kVertexArray = 0x4000;
+
+// A fullscreen job of a pass on the model: Draw record with the vertex array in memory.
+bool fullscreen_job(Rig& rig, Pass& pass, state::FullscreenJobDesc* out) {
+  state::MallocVertexJobDesc draw = model_job(rig, pass);
+  state::FullscreenVertex vertices[4];
+  vertices[0].position[0] = 0xBF800000u;   // -1.0
+  vertices[0].texcoord[1] = 0x3F000000u;   // 0.5
+  bool ok = state::write_fullscreen_vertices(pass.at(kVertexArray, 2048), ArrayView<const state::FullscreenVertex>(vertices, 4)) == StateError::None;
+  draw.draw.vertex_packet = false;
+  draw.draw.vertex_array = pass.va + kVertexArray;
+  ok &= state::write_draw(pass.at(kFullscreenDraw, 128), draw.draw) == StateError::None;
+  out->draw = pass.va + kFullscreenDraw;
+  out->tiler = draw.tiler;
+  out->scissor = {0, 0, kWidth - 1, kHeight - 1};
+  return ok;
+}
+
+void test_fullscreen_on_model() {
+  {
+    Rig rig;
+    Pass pass(rig);
+    state::FullscreenJobDesc job;
+    CHECK(fullscreen_job(rig, pass, &job));
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_fullscreen_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Done);
+    CHECK(rig.board.gpu.fullscreen_jobs() == 1);
+    const FakeMaliValhallJmGpu::FullscreenSeen seen = rig.board.gpu.last_fullscreen();
+    CHECK(seen.draw_mode == desc::DrawMode::kTriangleStrip && seen.vertex_count == 4 && seen.index_type == 0 && !seen.scissor_array);
+    CHECK(seen.low_cull && seen.high_cull && seen.draw == pass.va + kFullscreenDraw && seen.tiler == pass.va + kTilerContext);
+    CHECK(seen.vertex_array == pass.va + kVertexArray && seen.first_position[0] == 0xBF800000u && seen.first_position[3] == 0x3F800000u);
+    CHECK(seen.first_texcoord[1] == 0x3F000000u && seen.fragment_shader == pass.va + kFragmentProgram);
+    CHECK(seen.depth_stencil == pass.va + kDepthStencil && seen.scissor[2] == kWidth - 1 && seen.scissor[3] == kHeight - 1);
+    CHECK(rig.board.gpu.violations().empty());
+  }
+  {
+    // A Draw record that names the vertex packet: the model refuses it (DATA_INVALID_FAULT).
+    Rig rig;
+    Pass pass(rig);
+    state::FullscreenJobDesc job;
+    CHECK(fullscreen_job(rig, pass, &job));
+    state::MallocVertexJobDesc draw = model_job(rig, pass);
+    CHECK(state::write_draw(pass.at(kFullscreenDraw, 128), draw.draw) == StateError::None);   // vertex_packet true
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_fullscreen_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Failed);
+    CHECK(rig.device.jobs().last_failure().status == 0x58 && rig.board.gpu.violations().size() == 1);
+  }
+  {
+    // A Draw record outside the mappings: a translation fault fails the job.
+    Rig rig;
+    Pass pass(rig);
+    state::FullscreenJobDesc job;
+    CHECK(fullscreen_job(rig, pass, &job));
+    job.draw = pass.colour_va + 16 * 1024;   // just past the colour mapping
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_fullscreen_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Failed);
+    CHECK((rig.device.jobs().last_failure().status & 0xF8u) == 0xC0u);
+  }
+}
+
 // The colour preload: a texture of `modifier` read into render target 0 by the frame shader in `mode`.
 void run_preload(layout::Modifier modifier, uint32_t mode, bool clean_fragment_write, uint64_t expect_written) {
   Rig rig;
@@ -916,6 +1078,8 @@ int main() {
   test_malloc_vertex_on_model();
   test_malloc_vertex_failures();
   test_preload_on_model();
+  test_fullscreen_job();
+  test_fullscreen_on_model();
   if (g_failed) {
     printf("MaliValhallJmDrawTest: %d check(s) FAILED\n", g_failed);
     return 1;

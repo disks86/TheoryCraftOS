@@ -29,10 +29,16 @@
 //    dwords; the read pointer goes to the report address.
 //  - Addresses are GPU (MC) addresses inside the GART window, translated page by page through the driver's AmdPolarisGart.
 //  - Packets: type 2; type 3 NOP (0xFFFF1000 is a one-word NOP); SET_UCONFIG_REG / SET_CONFIG_REG (registers poked into the model);
-//    SET_CONTEXT_REG and SET_SH_REG (recorded); WRITE_DATA to registers or memory; COPY_DATA register to memory; EVENT_WRITE_EOP and
+//    SET_CONTEXT_REG and SET_SH_REG (recorded); WRITE_DATA to registers or memory; COPY_DATA from a register (source select 0, or 4 for
+//    the performance-counter registers, 32 or 64 bits: the register and the next one, read through the GPU model so GRBM-banked
+//    registers answer for the selected SE) or from an immediate (5) to memory (destination 5, or 2 through L2) or to a register
+//    (destination 4, the privileged write of the Debug companion 2.4); DMA_DATA with CP_SYNC and no bytes (the CP DMA wait of the
+//    Debug companion; recorded); EVENT_WRITE (event types recorded in `events()`); EVENT_WRITE_EOS (recorded); EVENT_WRITE_EOP and
 //    RELEASE_MEM (DATA_SEL 1 or 2; INT_SEL 2 calls `on_end_of_pipe` with the ring ID after the model's lock is released);
 //    INDIRECT_BUFFER(_CONST) with VMID 0 (compute rings must set INDIRECT_BUFFER_VALID); SET_RESOURCES, MAP_QUEUES, UNMAP_QUEUES (KIQ
-//    only); WAIT_REG_MEM (memory: evaluated once, a failed compare is counted; register: completes); EVENT_WRITE, CONTEXT_CONTROL,
+//    and the register-committed HIQ only; SET_RESOURCES of queue type 1 is the compute scheduler's, kept apart; UNMAP_QUEUES of all
+//    queues unmaps the run list's queues); QUERY_STATUS (command 1 or 2 writes the 64-bit fence); RUN_LIST (its IB of MAP_PROCESS and
+//    MAP_QUEUES packets recorded in `run_lists()`, the queues mapped); WAIT_REG_MEM (memory: evaluated once, a failed compare is counted; register: completes); EVENT_WRITE, CONTEXT_CONTROL,
 //    PREAMBLE_CNTL, CLEAR_STATE, SET_BASE, SWITCH_BUFFER, SURFACE_SYNC, ACQUIRE_MEM, PFP_SYNC_ME, COND_EXEC (recorded); DISPATCH_DIRECT
 //    (recorded with the SH registers set so far and the shader words read from COMPUTE_PGM_LO / _HI << 8 up to s_endpgm, at most
 //    256 words; nothing is executed). Anything else stops the ring and is counted.
@@ -73,6 +79,21 @@ class FakeAmdPolarisCp {
     uint64_t mqd, wptr;
   };
   uint64_t queue_mask() { std::lock_guard<std::mutex> g(m_); return queue_mask_; }
+  // The compute scheduler (Kfd companion): the HIQ's SET_RESOURCES, its run lists, QUERY_STATUS and UNMAP_QUEUES queue selects.
+  struct RunProcess {
+    uint32_t pasid, queues, page_table, sh_mem_bases, sh_mem_config, ape1_base, ape1_limit;
+  };
+  struct RunList {
+    uint32_t process_count;
+    std::vector<RunProcess> processes;
+    std::vector<uint32_t> doorbells;
+  };
+  uint64_t hws_mask() { std::lock_guard<std::mutex> g(m_); return hws_mask_; }
+  uint32_t hws_vmids() { std::lock_guard<std::mutex> g(m_); return hws_vmids_; }
+  uint32_t hws_set_resources() { std::lock_guard<std::mutex> g(m_); return hws_set_resources_; }
+  std::vector<RunList> run_lists() { std::lock_guard<std::mutex> g(m_); return run_lists_; }
+  uint32_t query_statuses() { std::lock_guard<std::mutex> g(m_); return query_statuses_; }
+  std::vector<uint32_t> unmap_selects() { std::lock_guard<std::mutex> g(m_); return unmap_selects_; }
   uint32_t set_resources() { std::lock_guard<std::mutex> g(m_); return set_resources_; }
   std::vector<Mapped> mapped() {
     std::lock_guard<std::mutex> g(m_);
@@ -89,6 +110,17 @@ class FakeAmdPolarisCp {
   uint32_t ibs() { std::lock_guard<std::mutex> g(m_); return ibs_; }
   uint32_t dropped_doorbells() { std::lock_guard<std::mutex> g(m_); return dropped_; }
   std::vector<uint32_t> opcodes() { std::lock_guard<std::mutex> g(m_); return opcodes_; }
+  std::vector<uint32_t> events() { std::lock_guard<std::mutex> g(m_); return events_; }
+  struct RegisterWrite {
+    uint32_t index, value, grbm;   // the value of GRBM_GFX_INDEX when the ring wrote the register
+  };
+  std::vector<RegisterWrite> register_log() { std::lock_guard<std::mutex> g(m_); return register_log_; }
+  uint32_t dma_syncs() { std::lock_guard<std::mutex> g(m_); return dma_syncs_; }
+  void clear_logs() {
+    std::lock_guard<std::mutex> g(m_);
+    events_.clear();
+    register_log_.clear();
+  }
   uint32_t context_register(uint32_t index) { std::lock_guard<std::mutex> g(m_); return context_[index]; }
   uint32_t context_writes() { std::lock_guard<std::mutex> g(m_); return context_writes_; }
   std::vector<uint32_t> set_base() { std::lock_guard<std::mutex> g(m_); return set_base_; }
@@ -261,7 +293,7 @@ class FakeAmdPolarisCp {
     write_dword(q.rptr_report, q.rptr);
   }
 
-  void map_queue_locked(const uint32_t* b) {
+  void map_queue_locked(const uint32_t* b, bool user = false) {
     const uint32_t doorbell = (b[1] >> 2) & 0xFFFFFF, queue = (b[1] >> 26) & 7, pipe = (b[1] >> 29) & 3, me = (b[1] >> 31) ? 2 : 1;
     Queue q;
     q.me = me;
@@ -280,6 +312,7 @@ class FakeAmdPolarisCp {
     const uint32_t base_lo = word(reg::kCpHqdPqBase), base_hi = word(reg::kCpHqdPqBaseHi), control = word(reg::kCpHqdPqControl);
     const uint32_t rptr_lo = word(reg::kCpHqdPqRptrReportAddr), rptr_hi = word(reg::kCpHqdPqRptrReportAddrHi);
     const uint32_t bell = word(reg::kCpHqdPqDoorbellControl);
+    // Queue select 1 (the firmware chooses the slot, run lists) leaves the slot bits 0.
     if (header != 0xC0310800u || ((bell >> 2) & 0x1FFFFF) != doorbell || (bell & (1u << 30)) == 0 || ((b[0] >> 29) & 7) != 1) {
       ++bad_mqds_;
       return;
@@ -288,6 +321,7 @@ class FakeAmdPolarisCp {
     q.dwords = 2u << (control & 0x3F);
     q.rptr_report = uint64_t{rptr_hi & 0xFFFF} << 32 | (rptr_lo & ~3u);
     mapped_[doorbell] = q;
+    if (user) user_queues_.push_back(doorbell);
   }
 
   // One packet; false stops the ring.
@@ -305,8 +339,19 @@ class FakeAmdPolarisCp {
     for (uint32_t& word : b) word = fetch();
     opcodes_.push_back(op);
     switch (op) {
-      case 0x10:   // NOP
       case 0x46:   // EVENT_WRITE
+        events_.push_back(b[0] & 0x3F);
+        return true;
+      case 0x48:   // EVENT_WRITE_EOS
+        if (count != 4) break;
+        events_.push_back(b[0] & 0x3F);
+        return true;
+      case 0x50: {  // DMA_DATA: only the CP DMA wait (CP_SYNC, no bytes)
+        if (count != 6 || (b[0] & (1u << 31)) == 0 || (b[5] & 0x1FFFFF) != 0) break;
+        ++dma_syncs_;
+        return true;
+      }
+      case 0x10:   // NOP
       case 0x28:   // CONTEXT_CONTROL
       case 0x4A:   // PREAMBLE_CNTL
       case 0x12:   // CLEAR_STATE
@@ -367,9 +412,18 @@ class FakeAmdPolarisCp {
         }
         break;
       }
-      case 0x40: {  // COPY_DATA register -> memory
-        if (count != 5 || (b[0] & 0xF) != 0 || ((b[0] >> 8) & 0xF) != 5) break;
-        write_dword(uint64_t{b[4]} << 32 | (b[3] & ~3u), gpu_.peek(b[1]));
+      case 0x40: {  // COPY_DATA
+        if (count != 5) break;
+        const uint32_t src = b[0] & 0xF, dst = (b[0] >> 8) & 0xF;
+        const bool count64 = (b[0] >> 16) & 1;
+        if (src == 5 && dst == 4) {   // immediate to a (privileged) register
+          write_register(b[3], b[1]);
+          return true;
+        }
+        if ((src != 0 && src != 4) || (dst != 5 && dst != 2)) break;
+        const uint64_t address = uint64_t{b[4]} << 32 | (b[3] & ~3u);
+        write_dword(address, read_register(b[1]));
+        if (count64) write_dword(address + 4, read_register(b[1] + 1));
         return true;
       }
       case 0x47: {  // EVENT_WRITE_EOP
@@ -414,17 +468,64 @@ class FakeAmdPolarisCp {
         }
         return true;
       }
-      case 0xA0:   // SET_RESOURCES
+      case 0xA0:   // SET_RESOURCES: queue type 1 (the HIQ's, Kfd companion 2.1) is kept apart from the KIQ's
         if (kind != Kind::Kiq || count != 7) break;
+        if ((b[0] >> 29) == 1) {
+          hws_mask_ = uint64_t{b[2]} << 32 | b[1];
+          hws_vmids_ = b[0] & 0xFFFF;
+          ++hws_set_resources_;
+          return true;
+        }
         queue_mask_ = uint64_t{b[2]} << 32 | b[1];
         ++set_resources_;
         return true;
+      case 0xA1: {  // MAP_PROCESS (only inside a run list)
+        if (kind != Kind::Kiq || count != 15 || !in_run_list_) break;
+        run_lists_.back().processes.push_back({b[0] & 0xFFFF, b[12] >> 22, b[1], b[3], b[4], b[5], b[6]});
+        return true;
+      }
+      case 0xA4: {  // QUERY_STATUS: command 1 or 2 writes the 64-bit fence
+        if (kind != Kind::Kiq || count != 6) break;
+        const uint32_t command = b[0] >> 30;
+        if (!drop_fences && (command == 1 || command == 2)) {
+          const uint64_t address = uint64_t{b[3]} << 32 | b[2];
+          write_dword(address, b[4]);
+          write_dword(address + 4, b[5]);
+        }
+        ++query_statuses_;
+        return true;
+      }
+      case 0xA5: {  // RUN_LIST: the IB of MAP_PROCESS / MAP_QUEUES packets
+        if (kind != Kind::Kiq || count != 3 || (b[2] & (1u << 23)) == 0 || in_run_list_) break;
+        const uint64_t address = uint64_t{b[1] & 0xFFFF} << 32 | (b[0] & ~3u);
+        const uint32_t length = b[2] & 0xFFFFF;
+        run_lists_.push_back(RunList{(b[2] >> 24) & 0xF, {}, {}});
+        in_run_list_ = true;
+        uint32_t position = 0;
+        auto ib_fetch = [&]() {
+          uint32_t word = 0;
+          read_dword(address + uint64_t{position} * 4, &word);
+          ++position;
+          return word;
+        };
+        bool ok = true;
+        while (ok && position < length) ok = execute(kind, ring_id, ib_fetch, eops);
+        in_run_list_ = false;
+        return ok;
+      }
       case 0xA2:   // MAP_QUEUES
         if (kind != Kind::Kiq || count != 6) break;
-        map_queue_locked(b.data());
+        if (in_run_list_) run_lists_.back().doorbells.push_back((b[1] >> 2) & 0x1FFFFF);
+        map_queue_locked(b.data(), in_run_list_);
         return true;
       case 0xA3: {  // UNMAP_QUEUES
         if (kind != Kind::Kiq || count != 5) break;
+        unmap_selects_.push_back((b[0] >> 4) & 3);
+        if (((b[0] >> 4) & 3) != 0) {   // all queues, or a PASID's: the run list's user queues
+          for (const uint32_t bell : user_queues_) mapped_.erase(bell);
+          user_queues_.clear();
+          return true;
+        }
         const uint32_t doorbell = (b[1] >> 2) & 0xFFFFFF;
         unmapped_.push_back(doorbell);
         mapped_.erase(doorbell);
@@ -452,8 +553,11 @@ class FakeAmdPolarisCp {
 
   void write_register(uint32_t index, uint32_t value) {
     if (ignore_scratch && index == reg::kScratchReg0) return;
+    register_log_.push_back({index, value, gpu_.peek(reg::kGrbmGfxIndex)});
     gpu_.poke(index, value);
   }
+  // Through the model's read path, so GRBM-banked registers answer for the SE that GRBM_GFX_INDEX selects.
+  uint32_t read_register(uint32_t index) { return static_cast<uint32_t>(gpu_.read(uint64_t{index} * 4, 4)); }
 
   void fence(uint64_t address, uint32_t data_sel, uint32_t int_sel, uint32_t lo, uint32_t hi, uint32_t ring_id, std::vector<uint32_t>& eops) {
     if (!drop_fences) {
@@ -469,7 +573,14 @@ class FakeAmdPolarisCp {
   std::map<uint32_t, Queue> committed_, mapped_;
   std::map<uint32_t, uint32_t> context_, runs_;
   std::vector<Dispatch> dispatches_;
-  std::vector<uint32_t> opcodes_, unmapped_, set_base_;
+  std::vector<uint32_t> opcodes_, unmapped_, set_base_, events_;
+  std::vector<RegisterWrite> register_log_;
+  uint32_t dma_syncs_ = 0;
+  uint64_t hws_mask_ = 0;
+  uint32_t hws_vmids_ = 0, hws_set_resources_ = 0, query_statuses_ = 0;
+  std::vector<RunList> run_lists_;
+  std::vector<uint32_t> unmap_selects_, user_queues_;
+  bool in_run_list_ = false;
   uint64_t queue_mask_ = 0;
   uint32_t set_resources_ = 0, unknown_ = 0, bad_mqds_ = 0, bad_addresses_ = 0, failed_waits_ = 0, invalid_ibs_ = 0, ibs_ = 0, dropped_ = 0;
   uint32_t context_writes_ = 0;

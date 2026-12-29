@@ -225,10 +225,10 @@ void refusals() {
     CHECK(b.pci.command() == 0 && b.untouched(1));
   }
   {
-    // Not posted: the device refuses it before touching anything (devinit is open, B1); PCI put back.
+    // Not posted and no VBIOS image to run: the device refuses it before touching anything; PCI put back.
     FakeNvKeplerBoard b(0xe4, 0x1180);
     b.bar0.poke(0x02240c, 0);
-    expect_refusal(b, "not posted: devinit needs the VBIOS init scripts");
+    expect_refusal(b, "devinit: no VBIOS image: no firmware");
     CHECK(b.bar0.writes_to(0x000200).empty());
   }
   {
@@ -394,10 +394,12 @@ void suspend_and_resume() {
   CHECK(b.untouched(1) && b.pci.command() == 0);
   CHECK(instance->resume() && same(instance->status(), "running") && instance->probe() != nullptr);
   CHECK(b.fecs.violations.empty());
-  // A sleep that cut the power: the board comes back unposted (0x02240c bit 1 = 0) and is refused (B1).
+  // A sleep that cut the power: the board comes back unposted (0x02240c bit 1 = 0, the CRTC registers cleared) and, with no VBIOS image
+  // to run, is refused.
   CHECK(instance->suspend());
   b.bar0.poke(0x02240c, 0);
-  CHECK(!instance->resume() && same(instance->status(), "not posted: devinit needs the VBIOS init scripts"));
+  b.bar0.poke(0x6013d5, 0);
+  CHECK(!instance->resume() && same(instance->status(), "devinit: no VBIOS image: no firmware"));
   CHECK(instance->probe() == nullptr && b.untouched(1) && b.pci.command() == 0);
   instance->stop();
 }

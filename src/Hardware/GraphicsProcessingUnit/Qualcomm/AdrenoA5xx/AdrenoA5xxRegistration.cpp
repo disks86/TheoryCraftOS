@@ -217,6 +217,9 @@ bool AdrenoA5xxInstance::attach_smmu() {
 }
 
 void AdrenoA5xxInstance::tear_down() {
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+  graphics_ = UniquePointer<AdrenoA5xxGraphicsDevice>();   // (its memory is the GPU's and its jobs ended in their submits: it goes first)
+#endif
   params_ = UniquePointer<AdrenoA5xxParams>();
   device_ = UniquePointer<AdrenoA5xxDevice>();   // stops the device: its buffers are unmapped through the space (TLB flushed through the bank)
   if (space_) space_->detach();
@@ -276,6 +279,17 @@ bool AdrenoA5xxInstance::bring_up() {
                                                   a5xx_device_info(chip, description_.chip_id, description_.highest_bank_bit, description_.soc_hbb, fast_.hz,
                                                                    device_->ring_count()));
   if (!params_) [[unlikely]] return fail("out of memory");
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+  // The 3D device: a start without it still offers the rest (graphics_device() then gives null).
+  GdConfig gd;
+  gd.allocator = services_.allocator;
+  gd.device = device_.get();
+  gd.map = space_.get();
+  gd.chip = &chip;
+  gd.highest_bank_bit = description_.highest_bank_bit;
+  graphics_ = UniquePointer<AdrenoA5xxGraphicsDevice>::make(*services_.allocator, gd);
+  if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<AdrenoA5xxGraphicsDevice>();
+#endif
   status_.clear();
   (void)status_.append("running: chip ");
   append_hex(status_, description_.chip_id);

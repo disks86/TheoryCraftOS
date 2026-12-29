@@ -71,6 +71,9 @@ class FakeNv50Pci final : public hardware::IPciBus {
 
   bool dead = false;
   bool decode_stuck_off = false;   // the command register drops writes of the memory bit
+  bool power_management = false;   // a PCI PM capability at 0x60 (PMCSR at 0x64): find_capability(1) finds it
+  bool stuck_in_d3 = false;        // PMCSR keeps D3hot whatever is written
+  mutable uint32_t d3_entries = 0;
   mutable uint32_t command_writes = 0;
 
   hardware::PciDeviceInfo info() const {
@@ -114,8 +117,13 @@ class FakeNv50Pci final : public hardware::IPciBus {
       bar_reg_[index] = bar_write(index, value);
       return;
     }
+    if (offset == 0x64 && power_management) {
+      if ((value & 3) == 3) ++d3_entries;
+      if (stuck_in_d3) value |= 3;
+    }
     if (offset / 4 < 64) config_[offset / 4] = value;
   }
+  uint32_t power_state() const { return config_[0x64 / 4] & 3; }
   uint64_t memory_bar(hardware::PciAddress, uint8_t index) const override {
     if (index > 5 || bars_[index].bytes == 0) return 0;
     return bars_[index].base;
@@ -127,7 +135,11 @@ class FakeNv50Pci final : public hardware::IPciBus {
   }
   // The firmware left BAR `index` unassigned (its size answers, its address is 0).
   void unassign_bar(int index) { bar_reg_[index] = bars_[index].type; }
-  uint16_t find_capability(hardware::PciAddress, uint8_t) const override { return 0; }
+  uint16_t find_capability(hardware::PciAddress, uint8_t id) const override {
+    if (!power_management || id != 1) return 0;
+    config_[0x60 / 4] = (config_[0x60 / 4] & 0xffff0000u) | 0x0001;   // capability id 1, no next
+    return 0x60;
+  }
 
  private:
   struct Bar {

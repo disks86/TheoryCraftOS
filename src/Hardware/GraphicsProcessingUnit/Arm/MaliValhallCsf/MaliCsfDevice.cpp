@@ -781,9 +781,25 @@ void MaliCsfDevice::retire_group(UniquePointer<GroupMemory>&& memory, bool stale
 
 void MaliCsfDevice::release_stale_groups() {
   kernel::ScopedMutex guard(stale_mutex_);
+  if (stale_buffer_count_ != 0) {
+    for (driver::DmaBuffer& buffer : stale_buffers_) buffer.release();
+    stale_buffer_count_ = 0;
+  }
   if (stale_count_ == 0) return;
   for (UniquePointer<GroupMemory>& slot : stale_groups_) slot = UniquePointer<GroupMemory>();
   stale_count_ = 0;
+}
+
+Status MaliCsfDevice::retire_buffer(driver::DmaBuffer& buffer) {
+  if (!buffer.valid()) [[unlikely]] return Status::InvalidArgument;
+  kernel::ScopedMutex guard(stale_mutex_);
+  for (driver::DmaBuffer& slot : stale_buffers_) {
+    if (slot.valid()) continue;
+    slot = static_cast<driver::DmaBuffer&&>(buffer);
+    ++stale_buffer_count_;
+    return Status::Ok;
+  }
+  return Status::Busy;
 }
 
 uint32_t MaliCsfDevice::live_group_count() const {

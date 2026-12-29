@@ -30,10 +30,6 @@ using adreno_gmu::PowerControl;
 constexpr uint32_t kGmuCxBusyStatus = 0x23b0c;
 constexpr uint32_t kGmuGpuBusyIgnAhb = 1u << 23;
 
-// CP_LPAC_PROG_FIFO_SIZE: AdrenoA6xx.md 7.2 step 15 names it but the Registers companion does not list it (the database marks it A7XX). The
-// offset is the CP block's 0x00b34 of AdrenoA7xx.Registers.md (status file, open gaps).
-constexpr uint32_t kCpLpacProgFifoSize = 0x00b34;
-
 // Step 5, in the document's order.
 constexpr uint32_t kAddrModeRegisters[] = {
     reg::gpu::kCpAddrModeCntl,  reg::gpu::kVscAddrModeCntl, reg::gpu::kGrasAddrModeCntl, reg::gpu::kRbAddrModeCntl,
@@ -78,7 +74,7 @@ HwInitError program_blocks(const HwInitInputs& in, HwInitReport& report) {
   map.gpu_write(kCpRoqThresholds2, roq.thresholds_2);
   map.gpu_write(kCpRoqThresholds1, roq.thresholds_1);
   // 15, 16, 17.
-  if (is_a660_family(chip)) map.gpu_write(kCpLpacProgFifoSize, kLpacProgFifoSize);
+  if (is_a660_family(chip)) map.gpu_write(reg::gpu::kCpLpacProgFifoSize, kLpacProgFifoSize);
   const MemoryPool pool = memory_pool(chip);
   map.gpu_write(kCpMemPoolSize, pool.size);
   if (pool.has_debug_address) map.gpu_write(kCpMemPoolDbgAddr, pool.debug_address);

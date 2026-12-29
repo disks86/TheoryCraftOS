@@ -314,6 +314,66 @@ struct Variant {
   BuiltinShaderOptions options;
 };
 
+// The varying-colour shader: four varyings, each read once (vary * W + C), packed by the MUL unit (PM = 1) into ra0 in B8G8R8A8 byte order; without
+// blending ra0 goes to tlb_color_all; with blending the alpha is replicated into rb1 by the 8888 pack, COLOR_LOAD reads the destination, the
+// two V8MULD products are added by V8ADDS into tlb_color_all, and nothing else touches the TLB.
+void test_varying_color() {
+  BuiltinShaderOptions plain;
+  const std::vector<uint64_t> program = built(BuiltinShader::VaryingColor, plain);
+  CHECK(builtin_shader_varyings(BuiltinShader::VaryingColor, plain) == kColorVaryings);
+  CHECK(builtin_shader_uniforms(BuiltinShader::VaryingColor, plain) == 0);
+  std::vector<uint32_t> packs;
+  uint32_t varying_reads = 0, color_writes = 0, color_loads = 0;
+  for (uint64_t word : program) {
+    const Instruction i = decode(word);
+    if (i.form != Form::Alu && i.form != Form::SmallImmediate) continue;
+    varying_reads += i.alu.raddr_b == raddr::kVary;
+    if (i.alu.pm && i.alu.mul.op == mul::kFmul) {
+      CHECK(i.alu.sig == sig::kSmallImm && i.alu.raddr_b == 32 && i.alu.ws && i.alu.mul.waddr == 0 && i.alu.mul.a == mux::kR1);
+      packs.push_back(i.alu.pack);
+    }
+    color_writes += i.alu.add.waddr == waddr::kTlbColorAll;
+    color_loads += i.alu.sig == sig::kColorLoad;
+  }
+  CHECK(varying_reads == 4 && color_writes == 1 && color_loads == 0);
+  CHECK((packs == std::vector<uint32_t>{pack_mul::k8c, pack_mul::k8b, pack_mul::k8a, pack_mul::k8d}));
+  const Instruction write = decode(program[program.size() - 4]);
+  CHECK(write.alu.add.waddr == waddr::kTlbColorAll && write.alu.add.a == mux::kA && write.alu.raddr_a == 0);
+
+  BuiltinShaderOptions blend;
+  blend.blend = true;
+  const std::vector<uint64_t> blended = built(BuiltinShader::VaryingColor, blend);
+  uint32_t replicate = 0, v8muld = 0, v8adds = 0;
+  color_writes = color_loads = 0;
+  for (uint64_t word : blended) {
+    const Instruction i = decode(word);
+    if (i.form != Form::Alu && i.form != Form::SmallImmediate) continue;
+    replicate += i.alu.pm && i.alu.pack == pack_mul::k8888 && !i.alu.ws && i.alu.mul.waddr == 1;
+    v8muld += i.alu.mul.op == mul::kV8muld;
+    v8adds += i.alu.add.op == add::kV8adds && i.alu.add.waddr == waddr::kTlbColorAll;
+    color_writes += i.alu.add.waddr == waddr::kTlbColorAll;
+    color_loads += i.alu.sig == sig::kColorLoad;
+  }
+  CHECK(replicate == 1 && v8muld == 2 && v8adds == 1 && color_writes == 1 && color_loads == 1);
+  // The constant 0xff000000 that makes the source factor's alpha byte 1.
+  bool alpha_one = false;
+  for (uint64_t word : blended) {
+    const Instruction i = decode(word);
+    alpha_one |= i.form == Form::LoadImmediate && i.load.value == 0xff000000u && i.load.waddr_add == waddr::kAcc2;
+  }
+  CHECK(alpha_one);
+  // The textured shader with blending takes the texel's alpha with the r4 unpack 8d_rep.
+  const std::vector<uint64_t> textured = built(BuiltinShader::Textured, blend);
+  bool unpacked = false;
+  for (uint64_t word : textured) {
+    const Instruction i = decode(word);
+    unpacked |= i.form == Form::Alu && i.alu.pm && i.alu.unpack == unpack::k8dRep && i.alu.add.a == mux::kR4 && i.alu.ws && i.alu.add.waddr == 1;
+  }
+  CHECK(unpacked);
+  // A constant colour does not blend.
+  CHECK(built(BuiltinShader::ConstantColor, blend).empty());
+}
+
 void test_builtin_shaders() {
   std::vector<Variant> variants;
   variants.push_back({"coordinate", BuiltinShader::Coordinate, {}});
@@ -326,7 +386,11 @@ void test_builtin_shaders() {
     BuiltinShaderOptions options;
     options.depth = depth;
     variants.push_back({"constant colour", BuiltinShader::ConstantColor, options});
-    variants.push_back({"textured", BuiltinShader::Textured, options});
+    for (bool blend : {false, true}) {
+      options.blend = blend;
+      variants.push_back({"textured", BuiltinShader::Textured, options});
+      variants.push_back({"varying colour", BuiltinShader::VaryingColor, options});
+    }
   }
   for (uint32_t mask = 1; mask < 8; ++mask) {
     BuiltinShaderOptions options;
@@ -374,6 +438,11 @@ void test_builtin_shaders() {
   }
   test_fuzz(built(BuiltinShader::Textured, {}));
   test_fuzz(built(BuiltinShader::Coordinate, {}));
+  BuiltinShaderOptions blend_depth;
+  blend_depth.blend = blend_depth.depth = true;
+  test_fuzz(built(BuiltinShader::VaryingColor, blend_depth));
+  test_fuzz(built(BuiltinShader::Textured, blend_depth));
+  test_varying_color();
 
   // The coordinate shader: the VPM read setup asks for four words, the write setup goes to the B side, seven words are written.
   const std::vector<uint64_t> cs = built(BuiltinShader::Coordinate, {});

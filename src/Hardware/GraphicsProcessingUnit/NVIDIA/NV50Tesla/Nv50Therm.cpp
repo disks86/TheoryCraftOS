@@ -117,7 +117,9 @@ Nv50ThermStatus Nv50Therm::temperature(int32_t* celsius) {
   }
   const uint32_t value = bar0_.read32(kThermTemperature);
   if (value == kAllOnes) [[unlikely]] return Nv50ThermStatus::DeviceLost;
-  state_.last_celsius = static_cast<int32_t>(value & 0x3fff);
+  // 15.4: the register holds the temperature in degrees C as it is (no field to mask).
+  if (value > static_cast<uint32_t>(INT32_MAX)) [[unlikely]] return Nv50ThermStatus::NoSensor;
+  state_.last_celsius = static_cast<int32_t>(value);
   *celsius = state_.last_celsius;
   return Nv50ThermStatus::Ok;
 }

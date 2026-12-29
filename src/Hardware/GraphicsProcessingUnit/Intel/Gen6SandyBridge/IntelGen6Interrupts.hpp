@@ -70,10 +70,10 @@ inline constexpr uint32_t kFrequencyEvents = kDownEiExpired | kUpEiExpired | kDo
 inline constexpr uint32_t kDeMasterEnable = 1u << 31;   // DEIER bit 31: all three banks
 
 // The display side's part of the handler (14.4 step 3): reads, acknowledges and handles DEIIR (and the PCH behind it) itself. Called
-// from the fast routine: no lock, no wait.
+// from the fast routine: no lock, no wait. Returns whether the display bank had an event (the interrupt was the display's).
 class IIntelGen6DisplayInterrupt {
  public:
-  virtual void display_interrupt() = 0;
+  virtual bool display_interrupt() = 0;
 
  protected:
   ~IIntelGen6DisplayInterrupt() = default;
@@ -89,8 +89,9 @@ struct InterruptSnapshot {
   uint32_t gt = 0;      // GTIIR as acknowledged
   uint32_t de = 0;      // DEIIR as acknowledged (0 when a display handler is attached: it handled the bank)
   uint32_t pm = 0;      // PMIIR as acknowledged
+  bool display = false; // the attached display handler reported an event of its bank
   bool dead = false;    // DEIER read all-ones: the device is gone (nothing was written)
-  bool pending() const { return (gt | de | pm) != 0; }
+  bool pending() const { return ((gt | de | pm) != 0) | display; }
 };
 
 struct EngineInterrupts {

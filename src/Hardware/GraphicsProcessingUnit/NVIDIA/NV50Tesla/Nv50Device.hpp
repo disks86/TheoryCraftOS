@@ -25,9 +25,9 @@
 // boot and output scripts when needed, the GPIO reset: nv50_devinit, C2), 5-6 PMC
 // and PBUS, 7 PTIMER, 8 PFB with the flush page, 9-10 instance memory and the BARs, 11 PFIFO, 12 PGRAPH with the context program, then
 // the media engines (PMPEG 13.2 and PCRYPT 13.4, which need no microcode; the falcon engines of 8.2 whose images the owner has: MSVLD,
-// MSPDEC, MSPPP, SEC, PCE0). One whose start fails, or that has no images, is held in reset and left out. The engines this unit does
-// not drive yet (the xtensa engines PVP and PBSP, the PMU; status file H3, I3) are held in reset after step 5, so they can neither
-// interrupt nor touch memory, and the display is left as the VBIOS set it (J1). A media engine's context is attached to a channel when
+// MSPDEC, MSPPP, SEC, PCE0; the xtensa engines of 8.3 whose images the owner's firmware source has: PVP, PBSP). One whose start
+// fails, or that has no images, is held in reset and left out. The engines this unit does not drive yet (the PMU; status file I3) are
+// held in reset after step 5, so they can neither interrupt nor touch memory, and the display is left as the VBIOS set it (J1). A media engine's context is attached to a channel when
 // its first object of that engine's class is created (10.8). Step 13 (arming) is
 // enable_interrupts(), called by the owner once its interrupt line (if any) is attached. A start that fails at any step undoes the
 // earlier ones (instance memory freed, the BARs disabled, INTR_EN_0 = 0) and names the step.
@@ -54,6 +54,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFault.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoInterrupt.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoVram.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Ctxprog.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Falcon.hpp"
@@ -65,6 +66,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pci.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Vbios.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Xtensa.hpp"
 #include "Kernel/Sync.hpp"
 #include "Kernel/Thread.hpp"
 #include "ObjectContainer/List.hpp"
@@ -95,7 +97,8 @@ struct Nv50DeviceConfig {
   uint16_t subsystem_vendor = 0, subsystem_device = 0;   // PCI 0x2c (the DCB quirks of the VideoBios unit)
   Nv50VbiosSources vbios;       // copies of the VBIOS other layers have (the PRAMIN copy and the PROM are always tried)
   bool force_post = false;      // run the VBIOS init scripts even on a board that looks posted (resume after a suspend, 15.5)
-  Nv50FalconFirmware falcons;   // the falcon engines' images (8.2); an engine without them is held in reset
+  Nv50FalconFirmware falcons;   // the falcon engines' images (8.2), and in `falcons.source` the xtensa images of 8.3 (nv84_xucYYY);
+                                // an engine without them is held in reset
 };
 
 // What the interrupt service has seen since start().
@@ -113,6 +116,9 @@ struct Nv50InterruptStats {
   uint64_t mpeg = 0, mpeg_binds = 0, mpeg_errors = 0;          // PMPEG interrupts (13.2), first binds answered, error reports
   uint64_t crypt = 0, crypt_queries = 0, crypt_errors = 0;     // PCRYPT interrupts (13.4), QUERY events, error reports
   uint64_t falcon = 0, falcon_method_errors = 0, falcon_queries = 0, falcon_halts = 0;   // falcon engines (13.5)
+  uint64_t xtensa = 0, xtensa_watchdogs = 0, xtensa_faults = 0, xtensa_booted = 0;     // PVP and PBSP (13.3, 8.3 step 8)
+  uint64_t resumes = 0;               // successful resume() calls (15.5)
+  uint64_t suspend_kick_timeouts = 0; // suspends whose runlist update or context kick ran out
   uint32_t masked_bits = 0;       // INTR_0 bits masked after a storm
   uint32_t gpio_rising = 0, gpio_falling = 0;   // lines seen to change, ORed
   bool device_lost = false;       // INTR_0 read all-ones
@@ -131,11 +137,26 @@ class Nv50Device {
   // 7.1 steps 1-12. False: failed_step() says where; everything done before it is undone.
   [[nodiscard]] bool start(const Nv50DeviceConfig& config);
   // Step 13: unit interrupts are on since their init; INTR_EN_0 = 1 now. `messages`: the MSI target when an MSI line is attached (the
-  // device then re-arms it after every pass); null: no interrupt line, the device polls.
-  void enable_interrupts(INv50MessageTarget* messages);
+  // device then re-arms it after every pass); null: no interrupt line, the device polls. With a scheduler, a deferred-work thread that
+  // cannot be started falls back to the poll thread; false when that cannot be started either (the device is then not armed and its
+  // status says so) or when the device is not running or already armed. Without a scheduler the owner calls poll().
+  [[nodiscard]] bool enable_interrupts(INv50MessageTarget* messages);
   // Disarms (INTR_EN_0 = 0), ends the deferred work and the poll thread, closes every channel, stops PFIFO and instance memory.
   void stop();
   bool running() const { return running_; }
+  // 15.5 suspend: disarmed, the deferred work and the poll thread ended, every running channel stopped and off the runlist with its
+  // engine contexts saved into their images, the media engines stopped and held in reset, PTHERM off, the whole instance heap copied
+  // into system memory and the BARs disabled. Channels, objects, mappings and compression tags stay open; every channel call returns
+  // NotReady until resume(). The display (J1) and the owner's own VRAM buffers are the owner's to save first. The PCI side (configuration
+  // save, D3hot) is the instance's. False when not running, or when the copy could not be made: the device is then stopped (as by
+  // stop(), every channel lost) and status() says why.
+  [[nodiscard]] bool suspend();
+  // 15.5 resume, after the PCI side is back in D0: the same chip identified again, devinit (`config.force_post` as the VideoBios resume
+  // rule says), PMC, PTIMER, PTHERM, PFB, the instance heap written back with the BARs, PFIFO with every channel that was running bound
+  // and on the runlist again, PGRAPH with the context program, the media engines loaded again. Then the owner calls enable_interrupts()
+  // as after start(). False: failed_step() says where; the device is then stopped (every channel lost).
+  [[nodiscard]] bool resume(const Nv50DeviceConfig& config);
+  bool suspended() const { return suspended_; }
   Nv50StartStep failed_step() const { return failed_step_; }
   const char* status() const { return __atomic_load_n(&status_, __ATOMIC_ACQUIRE); }
 
@@ -158,6 +179,15 @@ class Nv50Device {
   // again (recover_graph) and the flush repeated.
   [[nodiscard]] Nv50FifoStatus map(uint32_t id, const nv_memfifo::NvMemFifoMapRequest& request);
   [[nodiscard]] Nv50FifoStatus unmap(uint32_t id, uint64_t va, uint64_t bytes);
+  // ---- Compression tags (9.2, D3b) ----
+  // The pool of 0x100320 (+1) tag cells (none on the IGPs). A compressed VRAM buffer needs tags_for(bytes, mode) consecutive cells: one
+  // per 64 KiB in SINGLE mode (1), two in DOUBLE mode (2). The owner allocates them with the buffer and passes the first in every
+  // mapping of it (NvMemFifoMapRequest: tags, comptag_first, nv50_comp); map() refuses a tagged request whose cells do not lie in one
+  // allocation of this pool, or that is not VRAM; compression without tags is refused too (MemoryAndFifo, 9.5: VRAM, 64 KiB pages).
+  // Empty when the pool is exhausted (an ordinary outcome), the chip has none, or the request is malformed.
+  [[nodiscard]] Optional<uint32_t> allocate_comptags(uint64_t bytes, uint8_t comp_mode);
+  [[nodiscard]] bool release_comptags(uint32_t first);
+  uint32_t comptag_cells() const { return comptags_.tags(); }
   bool channel_faulted(uint32_t id);
   // Whether the channel's PGRAPH context was lost to a PGRAPH reset since it was opened (it starts again from the initial values).
   bool graph_context_lost(uint32_t id);
@@ -199,6 +229,9 @@ class Nv50Device {
   nv_memfifo::NvMemFifoNv50Trap last_vm_trap();
   // The state of a falcon engine (8.2: absent, no firmware, failed, running, halted), under the device lock.
   Nv50FalconState falcon_state(Nv50Engine engine);
+  // The state of an xtensa engine (8.3: absent, no firmware, failed, loaded, running, hung), under the device lock.
+  Nv50XtensaState xtensa_state(Nv50Engine engine);
+  Nv50XtensaInterrupt last_xtensa_interrupt();
   // The last PMPEG, PCRYPT and falcon interrupts the service read (under the device lock).
   Nv50FalconInterrupt last_falcon_interrupt();
   Nv50MpegInterrupt last_mpeg_interrupt();
@@ -210,6 +243,7 @@ class Nv50Device {
  private:
   [[nodiscard]] bool fail(Nv50StartStep step, const char* text);
   [[nodiscard]] bool bring_up(const Nv50DeviceConfig& config);
+  [[nodiscard]] bool pmc_timer_therm(const Nv50DeviceConfig& config);
   void undo();
   void service_locked(bool rearm);
   void fb_fault_locked();
@@ -217,6 +251,7 @@ class Nv50Device {
   void graph_locked();
   void media_start(const Nv50DeviceConfig& config);
   void falcon_locked(Nv50Engine engine);
+  void xtensa_locked(Nv50Engine engine);
   uint32_t handled_bits() const;
   void media_stop();
   void mpeg_locked();
@@ -247,6 +282,11 @@ class Nv50Device {
   Nv50ThermStatus therm_status_ = Nv50ThermStatus::NoSensor;
   bool therm_started_ = false;
   nv_memfifo::NvMemFifoChip memfifo_;
+  struct TagRange {
+    uint32_t first = 0, count = 0;
+  };
+  nv_memfifo::NvMemFifoTagAllocator comptags_;
+  List<TagRange> tag_ranges_;
   Nv50EngineSet active_ = 0;     // the engines this unit drives and has started
   bool gddr5_ = false;
   driver::DmaBuffer flush_page_;
@@ -254,6 +294,7 @@ class Nv50Device {
   UniquePointer<Nv50Instmem> instmem_;
   UniquePointer<Nv50Fifo> fifo_;
   UniquePointer<Nv50Falcons> falcons_;
+  UniquePointer<Nv50Xtensas> xtensas_;
   Nv50Ctxprog ctxprog_;
   List<uint32_t> initial_image_;
 
@@ -277,9 +318,11 @@ class Nv50Device {
   Nv50MpegInterrupt mpeg_report_;
   Nv50CryptInterrupt crypt_report_;
   Nv50FalconInterrupt falcon_report_;
+  Nv50XtensaInterrupt xtensa_report_;
   uint64_t context_lost_[2] = {};
 
   bool running_ = false;
+  bool suspended_ = false;
   Nv50StartStep failed_step_ = Nv50StartStep::None;
   const char* status_ = "not started";
 };

@@ -190,4 +190,33 @@ struct MallocVertexJobDesc {
 [[nodiscard]] ChainError add_malloc_vertex_job(MaliValhallJmChainBuilder& chain, const MallocVertexJobDesc& job,
                                                const JobOptions& options = JobOptions(), uint64_t* job_address = nullptr);
 
+// --- 11.5 Fullscreen job (type 12, 128 bytes): a full-screen rectangle. Primitive (scissor array disabled), the address of a Draw record (written
+// with write_draw() and `vertex_packet` false: its vertex array is the fullscreen vertex array below), the Tiler Context and the scissor.
+struct FullscreenJobDesc {
+  // The document names no draw mode or vertex count for the rectangle; the caller gives them (four vertices of a triangle strip by default).
+  uint32_t draw_mode = desc::DrawMode::kTriangleStrip;
+  uint32_t vertex_count = 4;         // 1..64, the vertices of the fullscreen vertex array
+  uint64_t draw = 0;                 // the Draw record (64-byte aligned)
+  uint64_t tiler = 0;                // the Tiler Context (64-byte aligned)
+  ScissorBox scissor{};
+  bool depth_clip = true;            // low and high depth cull
+};
+// Adds the job to `chain` (Dependency 2 on the previous tiling job). BadArguments: a draw mode the enumeration does not have, a vertex count of 0 or
+// above 64, a missing or misaligned Draw record or Tiler Context, a scissor outside 16 bits or upside down.
+[[nodiscard]] ChainError add_fullscreen_job(MaliValhallJmChainBuilder& chain, const FullscreenJobDesc& job, const JobOptions& options = JobOptions(),
+                                            uint64_t* job_address = nullptr);
+
+// The fullscreen vertex array (11.5): 64 vertices of 32 bytes, the 16-byte positions (x, y, z, w) of all 64 first and the 16-byte texture
+// coordinates (s, t, r, q) from byte 1024, 64-byte aligned. Values are IEEE fp32 bit patterns.
+inline constexpr uint32_t kFullscreenVertices = 64;
+inline constexpr uint32_t kFullscreenVertexArrayBytes = 2048;
+inline constexpr uint32_t kFullscreenVertexArrayAlign = 64;
+inline constexpr uint32_t kFullscreenTexcoordOffset = 1024;
+struct FullscreenVertex {
+  uint32_t position[4] = {0, 0, 0, 0x3F800000u};
+  uint32_t texcoord[4] = {0, 0, 0, 0x3F800000u};
+};
+// Writes `vertices` (at most 64) and zeroes the rest of the array. Refused (nothing written): `out` shorter than 2048 bytes, more than 64 vertices.
+[[nodiscard]] StateError write_fullscreen_vertices(ByteView out, ArrayView<const FullscreenVertex> vertices);
+
 }  // namespace hardware::mali_valhall_jm::state

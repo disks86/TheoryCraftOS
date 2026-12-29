@@ -96,11 +96,13 @@ NvKeplerInstance::NvKeplerInstance(const driver::DriverBindContext& context, con
 
 void NvKeplerInstance::set_status(const char* text) { copy_text(status_, sizeof(status_), text); }
 
-bool NvKeplerInstance::start() {
+bool NvKeplerInstance::start() { return start_with(false); }
+
+bool NvKeplerInstance::start_with(bool resumed) {
   {
     kernel::ScopedMutex lock(mutex_);
     if (device_ && device_->running()) return true;
-    if (!bring_up_locked()) [[unlikely]] {
+    if (!bring_up_locked(resumed)) [[unlikely]] {
       release_locked();
       return false;
     }
@@ -109,7 +111,7 @@ bool NvKeplerInstance::start() {
   return true;
 }
 
-bool NvKeplerInstance::bring_up_locked() {
+bool NvKeplerInstance::bring_up_locked(bool resumed) {
   const driver::DriverServices& services = context_.services;
   if (!context_.is_pci() || services.pci == nullptr || services.allocator == nullptr || services.time == nullptr) [[unlikely]] {
     set_status("missing services");
@@ -147,6 +149,7 @@ bool NvKeplerInstance::bring_up_locked() {
   config.subsystem_device = subsystem.device;
   config.clock_gating = options_.clock_gating;
   config.msi = false;
+  config.resumed = resumed;
   device_ = UniquePointer<NvKeplerDevice>::make(*services.allocator, config);
   if (!device_) [[unlikely]] {
     set_status("out of memory");
@@ -277,7 +280,10 @@ bool NvKeplerInstance::suspend() {
   return true;
 }
 
-bool NvKeplerInstance::resume() { return start(); }
+bool NvKeplerInstance::resume() {
+  // 15.8 and VideoBios section 15: after a suspend the devinit state is gone, so the device runs the boot scripts again.
+  return start_with(true);
+}
 
 IGpuProbe* NvKeplerInstance::probe() {
   kernel::ScopedMutex lock(mutex_);

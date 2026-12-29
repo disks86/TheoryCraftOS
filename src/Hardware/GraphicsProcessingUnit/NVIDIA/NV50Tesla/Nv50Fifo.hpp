@@ -114,6 +114,16 @@ class Nv50Fifo final : public nv_memfifo::INvMemFifoSoftwareObjects {
   // Closes every channel (as close_channel does) and frees the runlists.
   void stop();
   bool ready() const { return ready_; }
+  // 15.5 suspend step 3-4 (nvkm's channel fini): every running channel stopped (0x2600 bit 31 cleared) and taken off the runlist, every
+  // engine context of every channel kicked out (10.8 steps 1-3) so that the engines write their state into the images, the six context
+  // words put back (the images stay attached), then each table entry unbound. Every channel, object and image stays as it is, in
+  // instance memory that the caller then saves. Calls other than resume(), stop() and the queries are refused until resume(). Timeout
+  // when the runlist update or a context kick ran out (the suspend still completes: the context's last state may be lost).
+  [[nodiscard]] Nv50FifoStatus suspend();
+  // 15.5 resume (after instance memory is back): the PFIFO init of 10.2 with the empty runlist, then every channel that was running bound
+  // and started again (two steps, 10.3; RAMFC and USERD keep the channel's state) and the runlist submitted.
+  [[nodiscard]] Nv50FifoStatus resume_channels();
+  bool suspended() const { return suspended_; }
   // The engines objects and contexts may be made for from now on (an engine that failed to start or was held in reset after a storm
   // is taken out; what channels already have stays until they close).
   void set_engines(Nv50EngineSet engines) { engines_ = engines; }
@@ -234,6 +244,7 @@ class Nv50Fifo final : public nv_memfifo::INvMemFifoSoftwareObjects {
   nv_memfifo::NvMemFifoRunlistItem runlist_items_[kNv50Channels];
   UniquePointer<Channel> channels_[kNv50Channels];
   bool ready_ = false;
+  bool suspended_ = false;
 };
 
 }  // namespace hardware::nv_nv50

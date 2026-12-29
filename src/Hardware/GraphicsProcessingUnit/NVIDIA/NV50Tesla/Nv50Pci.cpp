@@ -147,6 +147,43 @@ void nv50_pci_restore(driver::IRegisterSpace& config, uint16_t previous) {
   if (restored != current) config.write16(kPciCommand, restored);
 }
 
+bool nv50_pci_suspend(driver::IRegisterSpace& config, driver::ITimeSource& time, uint16_t pm, Nv50PciSaved* out) {
+  *out = Nv50PciSaved{};
+  if (config.read32(kPciId) == 0xffffffffu) [[unlikely]] return false;
+  for (uint32_t i = 0; i < 16; ++i) out->header[i] = config.read32(4 * i);
+  out->pm = pm;
+  out->valid = true;
+  // Disable: no decoding, no bus mastering.
+  constexpr uint16_t kDecode = 0x1 | kPciCommandMemory | kPciCommandBusMaster;
+  const uint16_t command = static_cast<uint16_t>(out->header[1]);
+  if ((command & kDecode) != 0) config.write16(kPciCommand, static_cast<uint16_t>(command & ~kDecode));
+  if (pm != 0 && pm <= 0xfc - kPciPmControl) {
+    const uint16_t control = config.read16(pm + kPciPmControl);
+    config.write16(pm + kPciPmControl, static_cast<uint16_t>((control & ~kPciPmStateMask) | kPciPmD3hot));
+    out->d3 = true;
+  }
+  time.delay_us(kPciD3EntryUs);
+  return true;
+}
+
+bool nv50_pci_resume(driver::IRegisterSpace& config, driver::ITimeSource& time, const Nv50PciSaved& saved) {
+  if (!saved.valid) [[unlikely]] return false;
+  if (saved.d3) {
+    const uint16_t control = config.read16(saved.pm + kPciPmControl);
+    if (control == 0xffff) [[unlikely]] return false;
+    config.write16(saved.pm + kPciPmControl, static_cast<uint16_t>(control & ~kPciPmStateMask));
+    time.delay_us(kPciD3ExitUs);
+    if ((config.read16(saved.pm + kPciPmControl) & kPciPmStateMask) != 0) [[unlikely]] return false;
+  }
+  if (config.read32(kPciId) != saved.header[0]) [[unlikely]] return false;
+  // From the top of the header down to the command word (as Linux restores it: BARs before decoding comes back on).
+  for (uint32_t i = 15; i >= 2; --i) {
+    if (config.read32(4 * i) != saved.header[i]) config.write32(4 * i, saved.header[i]);
+  }
+  config.write16(kPciCommand, static_cast<uint16_t>(saved.header[1]));
+  return true;
+}
+
 void nv50_pci_msi_rearm(driver::IRegisterSpace& config) { config.write8(kPciMsiRearm, kPciMsiRearmValue); }
 
 bool nv50_msi_address(uint64_t apic_id, uint64_t* address) {

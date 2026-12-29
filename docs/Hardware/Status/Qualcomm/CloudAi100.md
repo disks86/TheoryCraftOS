@@ -35,7 +35,7 @@ boots the card from PBL through the SBL image, Sahara and the EE events to ONLIN
 (teardown and re-boot), from SoC resets that RAS or SSR requested and from a card left in SBL, stops in RDDM (collecting the MHI RAM dump
 when given a size), suspends and resumes (D3hot/D0 with a full re-boot) and handles the PCI reset paths; `QcomAicRegistration.cpp`
 registers it for the four device IDs. The compiled-network formats are read (QPC container, network ELF sections, raw metadata) and the
-metadata's DMA list becomes DBC slices with the card addresses of 9.5. The MHI host layer is tested with real threads (TSan clean).
+metadata's DMA list becomes DBC slices with the card addresses of 9.5. The MHI host layer is tested with real threads (TSan clean); since review pass 1 the data path too (QcomAicDataPathThreadTest).
 
 State after pass 6: every checklist item is done or recorded as an open gap. The FlatBuffers metadata (`metadata_fb`, Metadata 4) is read
 into the same record as the raw section, with the FlatBuffers verifier's rules and the runtime's `requiredFields` compatibility check, and
@@ -121,7 +121,7 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 - [x] I2. `INeuralProcessingUnit` adapter `QcomAicNpu` (what the card can serve through it: gap G-NPU). `neural_processing_unit()` of the driver instance while the device is ONLINE; one NNC STATUS through a client of its own after every start and resume gives `compute_units()` (NSPs) and `memory_bytes()` (DDR, KiB x 1024) and the facts `describe()` shows (firmware and NSP firmware versions, image variant, serial numbers, NSPs free, memory free, networks loaded and active, metadata and NNC protocol versions); a STATUS that fails leaves both at 0; suspend and stop forget them. `computes_in_hardware()` and `quantized_in_hardware()` are false and every operation goes to the fallback (`set_fallback`), unchanged; without one every operation is refused (false or 0). QcomAicDeviceTest `test_npu` (through the registry and `DriverHost`, with the NNC firmware model), `test_npu_without_card`, `test_registration`.
 - [x] I3. `QcomAicRegistration.cpp`: `register_qcom_aic` with PCI matches 0x17cb:0xa100/0xa080/0xa110/0xa111, kind NeuralProcessingUnit, a factory that refuses missing services, an `IDriverInstance` forwarding status, stop, suspend and resume, and offering the `QcomAicNpu` adapter (I2) while ONLINE. QcomAicDeviceTest `test_registration` (through `DriverRegistry` and `DriverHost::bind_pci`).
 - [x] I4. Device model for the MHI register block, BHI/BHIe, contexts, rings and channels (`tests/FakeQcomAicMhi.hpp`), PCI model (`tests/FakeQcomAicPci.hpp`).
-- [x] I5. Multithreaded host test (`tests/HostThreads.cpp`): QcomAicMhiThreadTest runs event passes on one thread while two threads queue on the same uplink, one keeps receive buffers posted on the echoing downlink and one starts and resets three other channel pairs; then `power_down()` against a running event pass and a sending device. Every element completes exactly once. Clean under ASan/UBSan (the unit check) and under ThreadSanitizer (built by hand into `build/hosttmp`, `-fsanitize=thread`: no report). The MHI model became thread-safe for it (one recursive mutex; ring and context memory written as atomic words).
+- [x] I5. Multithreaded host test (`tests/HostThreads.cpp`): QcomAicMhiThreadTest runs event passes on one thread while two threads queue on the same uplink, one keeps receive buffers posted on the echoing downlink and one starts and resets three other channel pairs; then `power_down()` against a running event pass and a sending device. Every element completes exactly once. Clean under ASan/UBSan (the unit check) and under ThreadSanitizer (built by hand into `build/hosttmp`, `-fsanitize=thread`: no report). The MHI model became thread-safe for it (one recursive mutex; ring and context memory written as atomic words). Review pass 1: the data path got the same treatment. QcomAicDataPathThreadTest runs the DMA Bridge model on its own thread (a device slower than the host), the shared vector's fast routine (`interrupt()`) from the model's MSI, the thread part (`service()`) and the polled path (`poll()`) on threads of their own, and four submitters on three DBCs (two share a four-element queue and meet TryAgain about a thousand times a run), each sending two BOs in one EXECUTE and reading the data back: 600 round trips, every byte checked, every response matched once (no unmatched, failed or lost one), both sides of every queue empty at the end. Then 24 teardown rounds: two submitters keep a DBC busy while the main thread takes it away at a different moment each round, by DEACTIVATE (disable, the device lets go, release) or by SSR (the device stops, BEFORE_SHUTDOWN); every WAIT ends Ok or with the teardown's own status (NoPermission, Pipe), never a timeout, about 45 waits a run are ended in flight, the queue memory is freed under the consumers, and after AFTER_POWER_UP the DBC is activated again and carries traffic. Clean under ASan/UBSan (25 runs, and 12 at once on a loaded host) and under ThreadSanitizer (built by hand into `build/hosttmp/qcomaic-dpt`, 10 runs: no report; TSan only warns that it does not model `atomic_thread_fence`). The DBC model became thread-safe for it (its mutex now also covers the RSPHP check and the card memory; `deconfigure()` is the device's side of a deactivate or restart, after which late REQTP/RSPHP writes are counted, not violations).
 
 ## Parts
 
@@ -151,6 +151,7 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 | 9.5, 11.6, Metadata 1, 4 and 5 | `QcomAicNetwork.hpp/.cpp`, `QcomAicMetadataFb.hpp` (generated by `generate_tables.py`) | QcomAicNetworkTest | complete |
 | `INeuralProcessingUnit` (contract 4.6) | `QcomAicNpu.hpp/.cpp`, offered by `QcomAicRegistration.cpp` | QcomAicDeviceTest | complete (computes nothing on the card: G-NPU) |
 | the MHI host layer under threads | (`QcomAicMhi`) | QcomAicMhiThreadTest | complete |
+| the data path under threads (6.4 lock rules, 10.2.5, 14.3, 14.4, 15.4) | (`QcomAicDataPath`) | QcomAicDataPathThreadTest | complete against the DMA Bridge model |
 | the device models | `tests/FakeQcomAicSsr.hpp` (SSR device side), `tests/FakeQcomAicNnc.hpp` (the QSM's NNC command side, offsets written from the companion), `tests/FakeQcomAicDbc.hpp` (DMA Bridge), `tests/FakeQcomAicQsm.hpp` (QSM answers to MANAGE), `tests/FakeQcomAicMhi.hpp`, `tests/FakeQcomAicPci.hpp`, `tests/FakeQcomAicSahara.hpp`, `tests/FakeQcomAicControl.hpp`, `tests/FakeQcomAicBench.hpp` (MHI model plus a channel router), `tests/FakeQcomAicBoard.hpp` (the whole card: PCI, MHI, Sahara, control, QSM, DBC and SSR models chained, firmware directory, register-space source, interrupt lines) | (used by the tests above) | - |
 
 ## Never run on hardware
@@ -269,7 +270,7 @@ scripts/driver-unit-check.sh src/Hardware/NeuralProcessingUnit/Qualcomm/CloudAi1
 
 Tests: QcomAicFamilyTest, QcomAicPciTest, QcomAicMhiFormatTest, QcomAicMhiTest, QcomAicSaharaTest, QcomAicServicesTest,
 QcomAicControlWireTest, QcomAicControlTest, QcomAicDataPathTest, QcomAicManageTest, QcomAicCommandsTest, QcomAicSsrTest, QcomAicDeviceTest,
-QcomAicMhiThreadTest (real threads, `tests/HostThreads.cpp`), QcomAicNetworkTest. Last result (pass 6, `--clean`):
+QcomAicMhiThreadTest and QcomAicDataPathThreadTest (real threads, `tests/HostThreads.cpp`), QcomAicNetworkTest. Last result (review pass 1):
 
 ```
 compile x86_64: ok (22 sources, 0 warnings)
@@ -287,6 +288,7 @@ test QcomAicCommandsTest: passed
 test QcomAicSsrTest: passed
 test QcomAicDeviceTest: passed
 test QcomAicMhiThreadTest: passed
+test QcomAicDataPathThreadTest: passed
 test QcomAicNetworkTest: passed
 driver-unit-check: QcomAic passed
 ```

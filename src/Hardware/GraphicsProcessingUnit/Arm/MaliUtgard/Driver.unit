@@ -25,6 +25,7 @@ source: MaliUtgardGpIsa.cpp
 source: MaliUtgardPpIsa.cpp
 source: MaliUtgardPpCompiler.cpp
 source: MaliUtgardGpCompiler.cpp
+source: MaliUtgardGraphicsDevice.cpp
 source: MaliUtgardRegistration.cpp
 
 test: MaliUtgardLayoutTest tests/MaliUtgardLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardLayout.cpp
@@ -41,3 +42,4 @@ test: MaliUtgardGpIsaTest tests/MaliUtgardGpIsaTest.cpp tests/KernelStubs.cpp sr
 test: MaliUtgardPpIsaTest tests/MaliUtgardPpIsaTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp
 test: MaliUtgardPpCompilerTest tests/MaliUtgardPpCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpCompiler.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: MaliUtgardGpCompilerTest tests/MaliUtgardGpCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpCompiler.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliUtgardGraphicsDeviceTest tests/MaliUtgardGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp

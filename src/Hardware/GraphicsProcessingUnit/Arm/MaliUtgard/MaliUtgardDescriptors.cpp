@@ -670,4 +670,54 @@ DrawResult write_reload_draw(const ReloadDesc& d, ByteView scratch, uint32_t scr
   return plbu.ok() ? DrawResult::Written : DrawResult::NoSpace;
 }
 
+DrawResult write_fill_draw(const FillDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu) {
+  constexpr uint32_t kRsw = 0x000, kPositions = 0x040;
+  const FrameGeometry& g = d.geometry;
+  const bool depth_in_range = (d.depth & 0x80000000u) == 0 && d.depth <= kFloatOne;   // +0 .. 1.0 (bit patterns order like the values)
+  if (scratch.size() < kFillScratchBytes || !aligned(scratch_va, 64) || scratch_va > 0xFFFFFFFFu - kFillScratchBytes || !aligned(d.static_va, 64) ||
+      d.w == 0 || d.h == 0 || d.x >= g.width || d.y >= g.height || d.w > g.width - d.x || d.h > g.height - d.y || !depth_in_range) [[unlikely]]
+    return DrawResult::BadDraw;
+  if (plbu.space() < fill_draw_commands() * kCommandBytes) [[unlikely]] return DrawResult::NoSpace;
+
+  RenderStateDesc r;
+  r.shader_va = d.static_va + kClearProgramOffset;
+  r.first_instruction_length = kClearProgram[0] & 0x1F;
+  r.color_mask = 0;
+  r.multisample = d.multisample;
+  if (d.write_depth) r.depth_test = true, r.depth_write = true, r.depth_func = desc::compare_func::kAlways;
+  if (d.write_stencil) {
+    r.stencil = true;
+    r.front.func = desc::compare_func::kAlways;
+    r.front.fail = r.front.depth_fail = r.front.pass = desc::stencil_op::kReplace;
+    r.front.reference = d.stencil;
+    r.front.write_mask = 0xFF;
+  }
+  uint32_t rsw[kRswWords] = {};
+  if (build_render_state(r, ArrayView<uint32_t>(rsw, kRswWords)) != RswError::None) [[unlikely]] return DrawResult::BadDraw;
+  const uint32_t x0 = float_of_int(d.x), y0 = float_of_int(d.y), x1 = float_of_int(int64_t{d.x} + d.w), y1 = float_of_int(int64_t{d.y} + d.h);
+  const uint32_t positions[12] = {x1, y0, d.depth, kFloatOne, x0, y0, d.depth, kFloatOne, x0, y1, d.depth, kFloatOne};
+  ByteView s = scratch.first(kFillScratchBytes);
+  s.fill(0);
+  store_words(s, kRsw, ArrayView<const uint32_t>(rsw, kRswWords));
+  store_words(s, kPositions, ArrayView<const uint32_t>(positions, 12));
+
+  Command scissors;
+  if (!pack_scissor(Scissor{d.x, d.y, d.x + d.w, d.y + d.h}, &scissors)) [[unlikely]] return DrawResult::BadDraw;
+  const auto state = [&](uint32_t reg, uint32_t value) { plbu.put(value, plbu::kStateW1 | reg); };
+  state(plbu::kViewportLeft, kFloatZero);
+  state(plbu::kViewportRight, float_of_int(g.width));
+  state(plbu::kViewportBottom, kFloatZero);
+  state(plbu::kViewportTop, float_of_int(g.height));
+  state(plbu::kDepthRangeNear, kFloatZero);
+  state(plbu::kDepthRangeFar, kFloatOne);
+  plbu.put(scratch_va + kRsw, plbu::kRswVertexArrayW1 | (scratch_va + kPositions) >> 4);
+  plbu.put(scissors);
+  state(plbu::kPrimitiveSetup, plbu::kUnknown2W0);
+  state(plbu::kUnknown1, 0);
+  state(plbu::kIndices, d.static_va + kReloadIndicesOffset);
+  state(plbu::kIndexedDest, scratch_va + kPositions);
+  plbu.put(3u << 24 | 0, plbu::kDrawElementsW1 | static_cast<uint32_t>(PrimitiveMode::Rectangle) << 16);
+  return plbu.ok() ? DrawResult::Written : DrawResult::NoSpace;
+}
+
 }  // namespace hardware::mali_utgard

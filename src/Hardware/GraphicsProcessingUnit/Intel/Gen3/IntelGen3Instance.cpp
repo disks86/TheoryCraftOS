@@ -51,6 +51,7 @@ const char* intel_gen3_start_failure(DeviceStep step) {
 }
 
 bool IntelGen3Instance::fail(const char* status) {
+  graphics_ = UniquePointer<IntelGen3GraphicsDevice>();
   backend_ = UniquePointer<IntelGen3ShaderBackend>();
   gem_ = UniquePointer<IntelGen3Gem>();
   device_ = UniquePointer<IntelGen3Device>();
@@ -150,12 +151,17 @@ bool IntelGen3Instance::start() {
   if (!backend_) [[unlikely]] return fail("start failed: out of memory");
   gem_ = UniquePointer<IntelGen3Gem>::make(*services.allocator, *device_);
   if (!gem_ || !gem_->initialize()) [[unlikely]] return fail("start failed: out of memory");
+  if (chip_.gen3()) {
+    graphics_ = UniquePointer<IntelGen3GraphicsDevice>::make(*services.allocator, *services.allocator, *gem_);
+    if (!graphics_ || !graphics_->initialize()) [[unlikely]] return fail("start failed: out of memory");
+  }
   status_ = "running (polled: no INTx line)";
   return true;
 }
 
 void IntelGen3Instance::stop() {
   if (!device_ && !command_changed_ && !dma_claimed_) return;
+  graphics_ = UniquePointer<IntelGen3GraphicsDevice>();
   backend_ = UniquePointer<IntelGen3ShaderBackend>();
   gem_ = UniquePointer<IntelGen3Gem>();
   device_ = UniquePointer<IntelGen3Device>();   // its destructor drains nothing: shutdown() stops the ring and frees the buffers

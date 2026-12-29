@@ -63,14 +63,22 @@ struct ChipEntry {
   uint32_t gmu_cgc_mode{};
   uint32_t prim_fifo_threshold{};
   ArrayView<const adreno_gmu::SpeedBinEntry> speed_bins;   // empty: the entry has no speed-bin table
+  // The rows only Qualcomm's KGSL driver has (section 1.2 "Parts that the Linux catalog lacks", AdrenoA6xx.Kgsl.md section 1). KGSL matches the
+  // chip id fields core.major.minor.patch with `*` wildcards and, on some rows, the GPU node's compatible:
+  uint32_t match_mask{0xffffffffu};  // the chip-id bits compared: 0xffffff00 for "6.1.6.*", 0 for "*.*.*.*" (any non-zero chip id)
+  const char* gpu_compatible{};      // the GPU node must carry this compatible (KGSL `qcom,adreno-gpu-a662`), or nullptr
+  const adreno_gmu::ChipInfo* gmu{}; // the GMU side of a KGSL-only row (the AdrenoGmu catalog has only Linux rows); nullptr: adreno_gmu::find_chip
 };
 
-// Every entry of section 1.2, in match order (a SoC-limited entry precedes the generic entry of the same chip id).
+// Every entry of section 1.2, in match order (a SoC-limited entry precedes the generic entry of the same chip id; the compatible-limited KGSL
+// A662 row comes first, since it matches any chip id).
 ArrayView<const ChipEntry> catalog();
+// Whether a row comes from KGSL's catalog only (A616, A620, A662).
+inline bool is_kgsl_only(const ChipEntry& chip) { return chip.gmu != nullptr; }
 
-// Section 1.1: the first entry whose chip ids contain `chip_id` and whose machine (if any) is one of `machine`. nullptr: not an A6xx chip of the
-// catalog (an ordinary answer for a probe).
-const ChipEntry* find_entry(uint32_t chip_id, ArrayView<const StringView> machine);
+// Section 1.1: the first entry whose chip ids contain `chip_id` (under its match mask), whose machine (if any) is one of `machine` and whose GPU
+// compatible (if any) is one of `gpu_compatibles`. nullptr: not an A6xx chip of the catalog (an ordinary answer for a probe).
+const ChipEntry* find_entry(uint32_t chip_id, ArrayView<const StringView> machine, ArrayView<const StringView> gpu_compatibles = {});
 
 // The entry with the AdrenoGmu catalog's description of the same chip. `gmu` is never null when find_chip() succeeds.
 struct ChipInfo {
@@ -78,7 +86,8 @@ struct ChipInfo {
   const adreno_gmu::ChipInfo* gmu = nullptr;
   uint32_t chip_id = 0;              // the chip id the device tree gave (A704: 0x07000400 on the A702 entry)
 };
-[[nodiscard]] bool find_chip(uint32_t chip_id, ArrayView<const StringView> machine, ChipInfo* out);
+[[nodiscard]] bool find_chip(uint32_t chip_id, ArrayView<const StringView> machine, ChipInfo* out,
+                             ArrayView<const StringView> gpu_compatibles = {});
 
 // --- family and part tests (section 1.2: the A702 test reads the catalog entry, so an A704 is an A702 everywhere) ---
 bool is_a702(const ChipEntry& chip);

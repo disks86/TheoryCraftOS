@@ -33,8 +33,16 @@
 //               nesting level keeps its active mask in a register (parent x (cond != 0), else parent - that), and PRED_SETNEs of the innermost
 //               mask predicates the block's instructions (pred_select 3, predicated fetches).
 //   refused     (ShaderError::Unsupported) the integer and mask operations (the A2xx ALUs compute in float only: there is no integer data path to
-//               lower them to), UIF, array textures (A2xx has none), pixel-shader POSITION and FACE inputs, outputs and inputs of other
-//               semantics, a vertex shader without POSITION. Over 64 registers, 128 constant rows, 384 slots or max_code_bytes: TooLarge.
+//               lower them to), UIF, array textures (A2xx has none), outputs and inputs of other semantics, a vertex shader without
+//               POSITION, a pixel shader that reads gl_FragCoord.z or .w (no source says where the hardware puts them). Over 64 registers,
+//               128 constant rows, 384 slots or max_code_bytes: TooLarge.
+//   param input pixel-shader POSITION (gl_FragCoord) and FACE come from the generated param input (11 "Shaders and program state"): with
+//               SQ_PROGRAM_CNTL.PARAM_GEN and SQ_CONTEXT_MISC.SC_OUTPUT_SCREEN_XY set, R(n) holds |x|, |y| = the window pixel and the sign of x
+//               = back-facing, n = PARAM_GEN_POS = the interpolated inputs (at most 15). The prologue computes
+//                 POSITION.xy = |R(n).xy| + 0.5 (+ PS C64.xy, the tile origin, on A20x: target_revision kRevisionA20x; quirk table)
+//                 FACE        = (1 / R(n).x >= 0 ? 1 : -1, 0, 0, 1): RECIP_IEEE keeps the sign of a zero (+-0 -> +-infinity), so a
+//                               back-facing pixel in window column 0 (R(n).x = -0) still reads as back-facing.
+//               into registers of their own; ShaderMetadata::target[kTargetParamGen] = 1 tells the device to set the two bits.
 //
 // Texture constants: pixel-shader sampler i reads texture constant i (0-15), vertex-shader sampler i constant 16 + i (at most 4, below the vertex
 // streams at 20). Vertex input i is fetched from stream i (slot 20 + i / 3, sub-slot i % 3) as 32_32_32_32_FLOAT, stride 16; the device rewrites
@@ -55,12 +63,17 @@ inline constexpr uint32_t kTargetFlatInputs = 3;       // PS: bit n when input l
 inline constexpr uint32_t kTargetSlots = 4;            // instruction slots after the CF program
 inline constexpr uint32_t kTargetCfSlots = 5;          // slots the CF program takes
 inline constexpr uint32_t kTargetBinningCf = 6;        // binning variant: the CF index of the first memory-export EXEC (kNoFetch otherwise)
+inline constexpr uint32_t kTargetParamGen = 7;         // PS: 1 when the program reads the param input (PARAM_GEN, SC_OUTPUT_SCREEN_XY)
 inline constexpr uint32_t kTargetFetchSlot = 8;       // VS: + i = the absolute slot of IN[i]'s vertex fetch (kNoFetch when not fetched)
 inline constexpr uint32_t kNoFetch = 0xFFFFFFFFu;
 inline constexpr uint32_t kVsSamplerBase = 16, kMaxVsSamplers = 4;
 inline constexpr uint32_t kMaxParameters = 16;
 inline constexpr uint32_t kMaxConstantRows = 128;
 inline constexpr uint32_t kReservedRowFirst = 64, kReservedRows = 3;
+inline constexpr uint32_t kMaxParamGenPos = 15;        // SQ_CONTEXT_MISC.PARAM_GEN_POS: the param input follows at most 15 interpolated inputs
+inline constexpr uint32_t kPsTileOffsetRow = 64;       // A20x PS C64: the tile origin added to gl_FragCoord.xy
+// ShaderOptions::target_revision: the generation to compile for (A20x is the oldest, 0).
+inline constexpr uint32_t kRevisionA20x = 0, kRevisionA22x = 1;
 
 // The link location of a semantic (COLOR 0-1, GENERIC 0-13), or ShaderLink::kNoLocation.
 uint16_t link_location(gcn::TgsiSemantic semantic, uint32_t index);

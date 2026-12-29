@@ -15,6 +15,7 @@ source: AmdPolarisGmc.cpp
 source: AmdPolarisVm.cpp
 source: AmdPolarisIh.cpp
 source: AmdPolarisPm4.cpp
+source: AmdPolarisBarrier.cpp
 source: AmdPolarisSurface.cpp
 source: AmdPolarisSdmaPackets.cpp
 source: AmdPolarisGartBuffer.cpp
@@ -31,6 +32,9 @@ source: AmdPolarisReset.cpp
 source: AmdPolarisAspm.cpp
 source: AmdPolarisBaco.cpp
 source: AmdPolarisGprInit.cpp
+source: AmdPolarisDebug.cpp
+source: AmdPolarisKfd.cpp
+source: AmdPolarisVirt.cpp
 source: AmdPolarisFirmwareSet.cpp
 source: AmdPolarisEngines.cpp
 source: AmdPolarisBios.cpp
@@ -58,3 +62,6 @@ test: AmdPolarisBacoTest tests/AmdPolarisBacoTest.cpp tests/HostThreads.cpp @uni
 test: AmdPolarisGprInitTest tests/AmdPolarisGprInitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdPolarisEnginesTest tests/AmdPolarisEnginesTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdPolarisDeviceTest tests/AmdPolarisDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdPolarisDebugTest tests/AmdPolarisDebugTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdPolarisKfdTest tests/AmdPolarisKfdTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdPolarisVirtTest tests/AmdPolarisVirtTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

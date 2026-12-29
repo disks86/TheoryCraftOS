@@ -90,14 +90,31 @@ NvKeplerStatus NvKeplerDevice::bring_up() {
            append(name_, sizeof(name_), &at, " (") && append(name_, sizeof(name_), &at, identity_.chip.name) &&
            append(name_, sizeof(name_), &at, ", Kepler)"));
   }
-  // 7.2: a board the firmware did not post is left alone (see the header). All ones is a lost device, not a posted one.
-  const uint32_t posted = bar0.read32(kNvKeplerPostedRegister);
-  if (posted == 0xffffffffu) [[unlikely]] return fail("posted test", S::DeviceLost);
-  nv_vbios::NvVbiosVga vga(bar0, identity_.chip.chipset);
-  if (nv_vbios::posted_state(bar0, vga, identity_.chip.chipset) != nv_vbios::NvVbiosPostState::Posted) [[unlikely]] {
+  // 7.2 step 1 and 3: the image and its tables. Only a lost device or no memory ends the start here; a board without an image is
+  // judged by the posted test below.
+  vbios_ = UniquePointer<NvKeplerVbios>::make(*config_.allocator, *config_.allocator);
+  if (!vbios_) [[unlikely]] return fail("VBIOS", S::OutOfMemory);
+  nv_vbios::NvVbiosPciIds ids;
+  ids.vendor = 0x10de;
+  ids.device = config_.pci_device;
+  ids.subsystem_vendor = config_.subsystem_vendor;
+  ids.subsystem_device = config_.subsystem_device;
+  vbios_status_ = vbios_->load(bar0, identity_.chip, identity_.crystal_khz, ids, config_.vbios);
+  if (vbios_status_ == S::DeviceLost || vbios_status_ == S::OutOfMemory) [[unlikely]] return fail("VBIOS", vbios_status_);
+  vbios_source_ = vbios_->source();
+  memory_type_ = vbios_->memory_type();
+  // 7.2 step 2: devinit when the posted test says so, or after a suspend when there is an image to run (header).
+  const bool force = config_.resumed && vbios_->loaded() &&
+                     nv_vbios::resume_action(identity_.chip.chipset, nv_vbios::NvVbiosSleep::Suspend) == nv_vbios::NvVbiosResumeAction::Post;
+  status = nvk_devinit(identity_.chip, bar0, time, *vbios_, force, &devinit_);
+  if (status == S::DeviceLost) [[unlikely]] return fail("devinit", status);
+  if (status != S::Ok) [[unlikely]] {
+    // "devinit: no VBIOS image: no firmware", "devinit: boot scripts: bad firmware" ...
     teardown();
-    set_status("not posted: devinit needs the VBIOS init scripts");
-    return S::Unsupported;
+    char step[48] = "devinit: ";
+    uint32_t at = 9;
+    (void)append(step, sizeof(step), &at, nvk_devinit_step_name(devinit_.step));
+    return fail(step, status);
   }
   // 7.3.
   nvk_privring_init(bar0);
@@ -133,6 +150,10 @@ NvKeplerStatus NvKeplerDevice::bring_up() {
   }
   // 15.2: the sensor (a board without the sensor fuse reports no temperature, which is not a failure of the device).
   sensor_ = nvk_therm_sensor_init(bar0, time) == S::Ok;
+  // 15.1 and 15.2: the domain PLL limits and the voltage regulator from the VBIOS (a board without them keeps its boot level).
+  nvk_clk_pll_limits(*vbios_, &pll_limits_);
+  volt_.reset();
+  if (nvk_volt_config(*vbios_, ids, &volt_config_) == S::Ok) volt_.emplace(bar0, volt_config_);
   if (graphics_contexts()) set_status("running");
   return S::Ok;
 }
@@ -147,6 +168,12 @@ NvKeplerStatus NvKeplerDevice::memory() {
   if (vram_.heap_count == 0) [[unlikely]] return fail("VRAM", S::BadState);
   // 7.4 step 3: the flush page in system memory, 256-byte aligned, below 2^40.
   if (!flush_page_.allocate(*config_.allocator, 0x1000, 0x1000)) [[unlikely]] return fail("flush page", S::OutOfMemory);
+  // 7.4 step 3.1, with the image (a posted board without one had its RAM initialised by its firmware).
+  ram_init_ = NvKeplerRamInitReport{};
+  if (vbios_ && vbios_->loaded()) {
+    status = nvk_ram_init(chip, bar0, time, *vbios_, &ram_init_);
+    if (status != S::Ok) [[unlikely]] return fail("RAM init", status);
+  }
   NvKeplerFbConfig fb;
   fb.flush_page = flush_page_.bus();
   fb.clock_gating = config_.clock_gating;
@@ -159,6 +186,7 @@ NvKeplerStatus NvKeplerDevice::memory() {
   heap_bytes &= ~uint64_t{0xffff};
   if (heap_bytes < kNvKeplerMinInstanceHeap || heap.bytes < heap_bytes + 2 * kMiB) [[unlikely]] return fail("instance heap", S::Unsupported);
   heap_address_ = (heap.end() - heap_bytes) & ~(kMiB - 1);
+  heap_bytes_ = heap_bytes;
   status = nvk_ltc_counts(bar0, &ltc_);
   if (status != S::Ok) [[unlikely]] return fail("LTC", status);
   const uint32_t mmu = bar0.read32(0x100c80);
@@ -261,6 +289,10 @@ void NvKeplerDevice::teardown() {
     instmem_.reset();
   }
   flush_page_.release();
+  volt_.reset();
+  volt_config_ = NvKeplerVoltConfig{};
+  pll_limits_ = NvKeplerPllLimitSet{};
+  vbios_.reset();
   if (sensor_) nvk_therm_fini(bar0);
   sensor_ = false;
   // 15.8 step 5: ELCG back to RUN before the MC leaves are disarmed.
@@ -284,6 +316,105 @@ void NvKeplerDevice::stop() {
   if (!running_ && !touched_ && !instmem_) return;
   teardown();
   set_status("stopped");
+}
+
+Optional<uint64_t> NvKeplerDevice::gpu_time_ns() {
+  if (!running_) [[unlikely]] return Optional<uint64_t>();
+  return nvk_timer_read(*config_.bar0);
+}
+
+NvKeplerStatus NvKeplerDevice::clock_khz(NvKeplerClockDomain domain, uint32_t* khz) {
+  if (!running_) [[unlikely]] return S::BadState;
+  return nvk_clk_read(*config_.bar0, identity_.crystal_khz, domain, khz);
+}
+
+NvKeplerStatus NvKeplerDevice::voltage_uv(uint32_t* uv) {
+  if (!running_) [[unlikely]] return S::BadState;
+  if (!volt_) [[unlikely]] return S::Unsupported;
+  return volt_->get(uv);
+}
+
+NvKeplerStatus NvKeplerDevice::set_performance_level(uint32_t perf_index, NvKeplerLevelChange* out) {
+  NvKeplerLevelChange local;
+  NvKeplerLevelChange& change = out ? *out : local;
+  change = NvKeplerLevelChange{};
+  change.perf_index = perf_index;
+  if (!running_ || !vbios_) [[unlikely]] return S::BadState;
+  if (!vbios_->loaded() || vbios_->perf_pointers().perf == 0) [[unlikely]] return S::NoFirmware;
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  driver::ITimeSource& time = *config_.time;
+  namespace vb = nv_vbios;
+  using T = vb::NvVbiosTableStatus;
+  const vb::NvVbiosRom& rom = vbios_->rom();
+  const vb::NvVbiosPerfPointers& pointers = vbios_->perf_pointers();
+
+  // The P-state: the perf entry, its domains clamped by the boost table (VideoBios PerfTables 2).
+  vb::NvVbiosPerfHeader perf;
+  T t = vb::parse_perf_header(rom, pointers.perf, pointers.perf_is_bmp, &perf);
+  if (t != T::Ok) [[unlikely]] return t == T::Absent ? S::NoFirmware : S::BadFirmware;
+  vb::NvVbiosBoostHeader boost;
+  const bool has_boost = pointers.boost != 0 && vb::parse_boost_header(rom, pointers.boost, &boost) == T::Ok;
+  vb::NvVbiosVmapTable vmap;
+  const bool has_vmap = pointers.vmap != 0 && vb::parse_vmap_table(rom, pointers.vmap, &vmap) == T::Ok;
+  vb::NvVbiosPstateInputs inputs;
+  inputs.perf = &perf;
+  inputs.chipset = identity_.chip.chipset;
+  inputs.core_domains = vb::core_domain_mask(identity_.chip.chipset);
+  inputs.boost = has_boost ? &boost : nullptr;
+  inputs.vmap = has_vmap ? &vmap : nullptr;
+  vb::NvVbiosPstate pstate;
+  t = vb::build_pstate(rom, inputs, perf_index, &pstate);
+  if (t == T::Absent) [[unlikely]] return S::BadArgument;
+  if (t != T::Ok) [[unlikely]] return S::BadFirmware;
+  change.pstate = pstate.entry.pstate;
+  S status = nvk_clk_level_from_pstate(pstate, change.khz, &change.memory_wanted_khz);
+  if (status != S::Ok) [[unlikely]] return status;
+
+  // The level's voltage (vmap with the speedo and the temperature), checked against the regulator before anything is written.
+  if (pstate.entry.has_voltage) {
+    change.voltage = true;
+    if (!volt_ || !volt_->can_set()) [[unlikely]] return S::Unsupported;
+    const Optional<uint32_t> speedo = nvk_speedo(bar0);
+    if (!speedo.has_value()) [[unlikely]] return S::DeviceLost;
+    const Optional<uint32_t> celsius = sensor_ ? nvk_therm_temperature(bar0) : Optional<uint32_t>();
+    const int32_t temperature = celsius.has_value() && celsius.value() < 1000 ? static_cast<int32_t>(celsius.value()) : 0;
+    t = vb::vmap_voltage(rom, has_vmap ? &vmap : nullptr, pstate.entry.voltage_id, static_cast<int32_t>(speedo.value()), temperature,
+                         &change.voltage_uv);
+    if (t != T::Ok) [[unlikely]] return S::BadFirmware;
+    status = volt_->get(&change.voltage_before_uv);
+    if (status != S::Ok) [[unlikely]] return status;
+  }
+  // The settings of every domain, computed before anything is written.
+  status = nvk_clk_calc_level(bar0, identity_.crystal_khz, change.khz, pll_limits_, &change.level);
+  if (status != S::Ok) [[unlikely]] return status;
+
+  // 15.1: raise the voltage first, then (memory reclock: kept, K3) the domain clocks, then lower the voltage.
+  if (change.voltage && change.voltage_uv > change.voltage_before_uv) {
+    status = volt_->set(change.voltage_uv, &change.voltage_set_uv);
+    if (status != S::Ok) [[unlikely]] return status;
+  }
+  status = nvk_clk_read(bar0, identity_.crystal_khz, NvKeplerClockDomain::Mem, &change.memory_khz);
+  if (status != S::Ok) [[unlikely]] return status;
+  status = nvk_clk_program(bar0, time, change.level);
+  if (status != S::Ok) [[unlikely]] return status;
+  if (change.voltage && change.voltage_uv < change.voltage_before_uv) {
+    status = volt_->set(change.voltage_uv, &change.voltage_set_uv);
+    if (status != S::Ok) [[unlikely]] return status;
+  }
+  // 15.1a: the level's PCIe speed.
+  NvKeplerPcieSpeed speed = NvKeplerPcieSpeed::Unknown;
+  switch (pstate.entry.pcie) {
+    case vb::NvVbiosPcieSpeed::Gen1: speed = NvKeplerPcieSpeed::Gen1; break;
+    case vb::NvVbiosPcieSpeed::Gen2: speed = NvKeplerPcieSpeed::Gen2; break;
+    case vb::NvVbiosPcieSpeed::Gen3: speed = NvKeplerPcieSpeed::Gen3; break;
+    case vb::NvVbiosPcieSpeed::Unknown: break;
+  }
+  if (speed != NvKeplerPcieSpeed::Unknown) {
+    change.pcie = true;
+    status = nvk_pcie_set_speed(bar0, time, speed, &change.pcie_change);
+    if (status != S::Ok) [[unlikely]] return status;
+  }
+  return S::Ok;
 }
 
 int32_t NvKeplerDevice::temperature_millicelsius() {

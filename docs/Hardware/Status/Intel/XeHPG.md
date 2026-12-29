@@ -175,6 +175,10 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 ### K. Video and other engines (13)
 
 - [ ] K1 SFC lock handling at reset, codec programming per `XeHPG.VideoProgramming.md` (13.1), VEBOX.
+      Done (wave 2 pass 1 of the second round): the SFC forced lock of 13 / 15.4 step 3 at engine reset, through `IntelMemReset` and
+      checked on the DG2 registers in IntelXeHpgDeviceTest (VCS0: lock `base + 0x88c`, in use / ack bits 0 / 1 of `base + 0x890`,
+      GDRST bit 5 | 17; VECS0: `base + 0x201c` / `0x2018` / `0x2014`, GDRST 13 | 17; an SFC that never acknowledges: Timeout, no
+      GDRST write, the lock cleared; a fused-off SFC (HSW_PAVP_FUSE1 bit 24 + n) is not locked). Open: codec programming and VEBOX.
 - [ ] K2 PXP on Meteor Lake (13.2).
 - [ ] K3 OA (13.3).
 - [ ] K4 SR-IOV on ATS-M (13.4).
@@ -214,11 +218,33 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 - [x] M5 Thermal and energy (15.6) on DG2 / ATS-M (`XeHpgHwmon`): power / energy / time units, the package power SKU, the energy counter
       accumulated over wraps (thread-safe), package and local-memory temperature, GT voltage, power limit 1 with its time window, written
       with a read-modify-write of bits 15:0; Unsupported on Meteor Lake / Arrow Lake.
-- [ ] M6 Suspend and resume (15.7): what is restored, D3hot / D3cold with local memory.
+- [x] M6 Suspend and resume (15.7) in `IntelXeHpgDevice::suspend()` / `resume()`: wells held, RC6 and power gating off, interrupts
+      off, wells released and every forcewake request withdrawn; on resume the boot firmware wait and the device workaround again (no
+      FLR), the scratch page cleared again, the GGTT rewritten from its shadow and invalidated, the per-GT initialization (forcewake,
+      steering, PAT, workarounds, MOCS, engine defaults and status pages, CCS mode), interrupts, power; a failed resume leaves the
+      device stopped and quiet. IntelXeHpgDeviceTest clears the registers and the GGTT between the two (D3cold) and checks each value
+      is back; IntelXeHpgRegistrationTest goes through `DriverHost::suspend_all` / `resume_all`.
 
 ### N. Registration and user interface (17)
 
-- [ ] N1 Driver registration (`DriverRegistry`) for the PCI IDs and the bring-up through `IntelMemGt` hooks.
+- [x] N1 Driver registration and the bring-up of 7.1 (`IntelXeHpgRegistration.cpp`, `IntelXeHpgInstance.hpp/.cpp`,
+      `IntelXeHpgDevice.hpp/.cpp`): `register_intel_xehpg` (manifest `register:` line) with one PCI match per row of 1.2 built from
+      `kDevices` at compile time (vendor 0x8086, display class), a factory that refuses a context without allocator, time, PCI or a
+      register source; the instance (status text naming the failed step, `probe()` with the part name, memory and temperature,
+      suspend / resume / stop). `IntelXeHpgDevice::start()` runs 7.1 in order: PCI function (D0, decode, bus master), the BAR 0
+      register and GGTT windows, identification (GMD_ID on Meteor Lake), FLR and boot firmware on DG2 / ATS-M, the device
+      workaround, the tile count, per GT forcewake (fuses read with a provisional domain set first), steering, then the memory probe
+      (after steering: the flat-CCS base is an MCR register), PAT, the GGTT with a cleared scratch page (64 KiB local memory through
+      BAR 2 on DG2, a system page on Meteor Lake), the engine list with the CCS mode, the GT workarounds, MOCS, engine defaults,
+      status pages and engine workarounds, the CCS mode, interrupts (MSI through `allocate_message_line` when the function has the
+      capability and a destination is known, else polling) and power (power gating, host RC6), wells released. Every failure
+      leaves bus mastering, the tile master, MSI, RC6, power gating and every forcewake request off and gives every allocation back
+      (checked for every step and for allocation failure at every index). `stop()` is the unload of 15.4 (driver FLR on DG2 /
+      ATS-M); `reset_gt()` / `reset_engine()` redo the per-GT / per-engine initialization after a reset (the "after a full reset"
+      gap). Not in this item: the default context of step 18 (needs GPU execution, item N1b below), GuC / HuC (G4), the display (J1).
+- [ ] N1b 7.1 step 18: record the default context per engine class at bring-up (`IntelXeHpgDefaultContext` builds the batch; running it
+      needs submission and a wait on the GPU, so the device does not do it yet). Without it each context starts from the image
+      `IntelXeHpgDefaultContext` builds without the recording.
 - [ ] N2 Information user space needs (17.1), objects and operations (17.2), the kernel guarantees (17.3).
 
 ## Parts
@@ -249,12 +275,16 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 11.2, 11.3, 11.4, 3DSTATE_BTD of 11.5 | `IntelXeHpgRenderState.hpp/.cpp` | IntelXeHpgRenderStateTest (exact dwords by hand; every batch cut at every length) | complete |
 | 11.6 | `generate_surfaces.py`, `IntelXeHpgSurfaceTables.hpp` (generated), `IntelXeHpgSurface.hpp/.cpp` | IntelXeHpgSurfaceTest (swizzles against the document's bit strings over every coordinate) | complete |
 | 6.3 cross-check | `IntelXeHpgTopology.hpp/.cpp` (`check_steering`, `read_mcr`) | IntelXeHpgTopologyTest | complete against the device model |
+| 4.2, 7.1, 15.4 unload, 15.7, the per-GT initialization after a reset | `IntelXeHpgDevice.hpp/.cpp` | IntelXeHpgDeviceTest (with `tests/FakeIntelXeHpgBoard.hpp`; the thread half in its own thread; also run under TSan) | complete against the board model |
+| Registration, instance, probe | `IntelXeHpgRegistration.cpp`, `IntelXeHpgInstance.hpp/.cpp` | IntelXeHpgRegistrationTest (`DriverHost` bind, suspend_all, resume_all, stop_all) | complete against the board model |
+| Whole card for the device tests (configuration space with an optional MSI capability, BAR 0, GGTT, BAR 2 pages, interrupt lines, DMA arena) | `tests/FakeIntelXeHpgBoard.hpp` | (used by the two tests above) | assumptions listed in its header |
 | BAR 0 device model (forcewake wells of both GTs, pcode mailbox, FLR, steering semaphore, fuses, memory registers) | `tests/FakeIntelXeHpgGt.hpp` | (used by the tests above) | assumptions listed in its header |
 
 ## Never run on hardware
 
 Nothing in this unit has run on a DG2, ATS-M, Meteor Lake or Arrow Lake GPU. QEMU has no Intel GPU model; the device model in the tests
-is written from the document. The unit has no registration yet (item N1), so no kernel image reaches it.
+is written from the document. The unit registers itself (`register:` in its manifest) and is reached by a kernel image once the
+manifest is integrated; no machine at hand has one of these GPUs.
 
 ## Open gaps
 
@@ -296,7 +326,13 @@ is written from the document. The unit has no registration yet (item N1), so no 
 | RC6 and power gating in IntelMemRc6 | Its xe form writes POWERGATE_ENABLE with render and media on every GT, its GuC form writes RC_CONTROL bit 18; 15.3 splits the bits by GT and 15.1 leaves the RC registers to the GuC. The unit programs RC6, power gating and the GuC hand-over itself and uses IntelMemRc6 only for the residency counters (integration request 11). |
 | Wa_22011100796 on ATS-M | `IntelMemReset` applies it to `Platform::Dg2` only; ATS-M is DG2 silicon (PLATFORM(DG2) includes it), so `XeHpgGtReset` resets each engine domain itself before the full reset there (integration request 12). |
 | Engine stop wait | 15.4 waits 1 ms for the streamer to idle; `IntelMemReset` waits 1 ms busy and then 10 ms more and goes on with the reset either way (counted in its report). |
-| After a full reset | 15.4 redoes the per-GT initialization of 7.1; that sequence (and a CCS-mode change, which needs it) belongs to the bring-up of N1. |
+| After a full reset | 15.4 redoes the per-GT initialization of 7.1: `IntelXeHpgDevice::reset_gt()` does it (forcewake, steering, PAT, workarounds, MOCS, engines, interrupts, power). A CCS-mode change at run time still needs an administrator interface (17). |
+| Own bring-up instead of IntelMemGt | `IntelMemGt`'s PAT and stolen-memory steps are wrong for this family (integration requests 1 and 7) and it has no hooks for the DG2 GU steps, the local-memory probe after steering or the tile master; `IntelXeHpgDevice` runs 7.1 itself with the wave 1 pieces (forcewake, uncore, MCR, pcode, TLB, GGTT). |
+| Memory probe after steering | 7.1 lists the memory probe at step 6, before forcewake and steering (7, 8); the flat-CCS base (9.1) is an MCR register and the Meteor Lake PSMI clip is read on the media GT, so the unit probes memory after step 8. |
+| Execlists, host RC6 | Until G4 wires the GuC (step 15 of 7.1), the device submits through execlists (interrupt enables of 14.1 in execlist form), enables RC6 from the host (15.1) and leaves the frequency to pcode: no SLPC. |
+| MSI destination | 4.2 does not say whether the parts use MSI or MSI-X; the device uses the PCI MSI capability when the function has one, and polls (`poll()`) otherwise or when the boot core's APIC id is not known (host builds). MSI-X is not tried. |
+| Status pages | 7.1 step 14 gives each engine a status page in the GGTT; the device places them in one system-memory buffer (one 4 KiB page per engine, cached PAT) above the WOPCM and below the GuC's GGTT limit. |
+| DG2 scratch page | 9.3 asks for a 64 KiB scratch page in local memory; it is allocated CPU-visible and cleared through a 64 KiB BAR 2 window with 8-byte writes, again on resume. |
 | Energy counter all-ones | A counter reading all-ones is a valid value once per wrap; the unit tells a dead device by the unit register read before it. |
 | Power limit writes | The microwatt value is rounded down to a power unit; the time window is never written (15.6 leaves it alone unless it is being changed, and nothing changes it). |
 | Local-memory allocator | One contiguous range per allocation, first fit, at most 2048 ranges per region and 256 retired pages; xe's buddy allocator (9.1) also allows scattered buffers, which the unit does not need. |
@@ -374,6 +410,14 @@ Requests to the wave 1 unit `Intel/MemoryAndSubmission` (this unit builds and pa
     IntelMemMcr still reach a live instance; `check_steering` reports the five probes (IntelXeHpgTopologyTest) and `read_mcr` reads
     them plainly.
 
+16. TSan set (`tests/run_host_tests.sh`): build IntelXeHpgSubmissionTest, IntelXeHpgDeviceTest, IntelXeHpgInterruptsTest,
+    IntelXeHpgLocalMemoryTest and IntelXeHpgPowerTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
+    --unit src/Hardware/GraphicsProcessingUnit/Intel/XeHPG <Test>` prints them, plus `src/Hardware/Bus/Pci/PciMsi.cpp`).
+17. Display (item J1): `IntelXeHpgDevice` exposes the identity (display version 13 on DG2, 14 on Meteor Lake / Arrow Lake), BAR 0,
+    the GGTT (`ggtt()`), the display bit of the interrupt tree (14.2) and the opregion flag; the display unit (`DisplaySkylakeAndLater`
+    / `IntelDg2Display`) needs an entry that takes those instead of probing the function itself, so that `IntelXeHpgInstance::display()`
+    can return it.
+
 ## How to check
 
 ```bash
@@ -388,24 +432,27 @@ Regenerate the generated headers after a change of the documents:
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py` and
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py`.
 
-Tests: IntelXeHpgPlatformTest, IntelXeHpgTopologyTest, IntelXeHpgGuTest, IntelXeHpgMemoryTest, IntelXeHpgMocsTest,
+Tests: IntelXeHpgDeviceTest, IntelXeHpgRegistrationTest, IntelXeHpgPlatformTest, IntelXeHpgTopologyTest, IntelXeHpgGuTest, IntelXeHpgMemoryTest, IntelXeHpgMocsTest,
 IntelXeHpgWorkaroundsTest, IntelXeHpgEnginesTest, IntelXeHpgBlitTest, IntelXeHpgAuxTableTest, IntelXeHpgGttTest, IntelXeHpgPciTest,
 IntelXeHpgLocalMemoryTest, IntelXeHpgInterruptsTest, IntelXeHpgPowerTest, IntelXeHpgResetTest, IntelXeHpgSubmissionTest,
 IntelXeHpgDefaultContextTest, IntelXeHpgRenderStateTest, IntelXeHpgSurfaceTest. All link `tests/HostThreads.cpp`;
 IntelXeHpgLocalMemoryTest (four threads, pass 3), IntelXeHpgInterruptsTest (a handler thread and three waiter threads) and
 IntelXeHpgPowerTest (four energy readers) were also built with `-fsanitize=thread` instead of `address,undefined` (clean, pass 4; the
 only TSan notes are `-Wtsan` warnings about `atomic_thread_fence` in the wave 1 file IntelMemI915Gem.cpp).
+IntelXeHpgSubmissionTest (four threads) and IntelXeHpgDeviceTest (the deferred-work thread half) were built the same way in the second
+round (sources from `scripts/driver_units.py test-command`, plus `src/Hardware/Bus/Pci/PciMsi.cpp`, output under
+`build/hosttmp/IntelXeHpg/tsan/`): no ThreadSanitizer reports. The TSan list of `tests/run_host_tests.sh` is not this unit's to edit:
+integration request 16.
 
-Last check (pass 6, 2026-12-23, `--clean`; repeated with the same result by the independent review after pass 6, which also
-compared PCI IDs, engine bases, forcewake, MCR ranges, MOCS, PAT, GDRST, RC6, frequency and aux-table registers with the document):
+Last check (second round, pass 1, 2026-12-23, `--clean`):
 
 ```
-compile x86_64: ok (19 sources, 0 warnings)
-compile aarch64: ok (19 sources, 0 warnings)
-compile riscv64: ok (19 sources, 0 warnings)
-compile loongarch64: ok (19 sources, 38 warnings)   (the toolchain's lp64s ABI note, two per source, not from this unit's code)
-test IntelXeHpgPlatformTest ... IntelXeHpgDefaultContextTest: passed (17 tests, as in pass 5)
-test IntelXeHpgRenderStateTest: passed
-test IntelXeHpgSurfaceTest: passed
+compile x86_64: ok (22 sources, 0 warnings)
+compile aarch64: ok (22 sources, 0 warnings)
+compile riscv64: ok (22 sources, 0 warnings)
+compile loongarch64: ok (22 sources, 44 warnings)   (the toolchain's lp64s ABI note, two per source, not from this unit's code)
+test IntelXeHpgPlatformTest ... IntelXeHpgSurfaceTest: passed (19 tests)
+test IntelXeHpgDeviceTest: passed
+test IntelXeHpgRegistrationTest: passed
 driver-unit-check: IntelXeHpg passed
 ```

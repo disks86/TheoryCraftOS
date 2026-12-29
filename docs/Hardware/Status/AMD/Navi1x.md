@@ -2,10 +2,11 @@
 
 The unit `src/Hardware/GraphicsProcessingUnit/AMD/Navi1x/` (manifest `Driver.unit`, name `AmdNavi1x`, `arch: all`, needs
 `AMD/AmdgpuCore` and `AMD/FirmwarePspSmu`; namespace `hardware::amd_navi1x`, prefix `AmdNavi1x`) is written from
-[docs/Hardware/AMD/Navi1x.md](../../AMD/Navi1x.md) and its companions. It is **not registered** (no `register:` line, no
-`AmdNavi1xRegistration.cpp`), so it is compiled for every architecture but is in no kernel image's driver list and offers nothing
-upward yet: there is no `IDriverInstance`, no BAR mapping and no 7.1 sequencer that ends in a working device, and a driver that binds
-and then does nothing would hide the adapter from the existing code. **State: incomplete.** The building blocks below (identification,
+[docs/Hardware/AMD/Navi1x.md](../../AMD/Navi1x.md) and its companions. It is registered (`register_amd_navi1x`, every PCI ID of
+1.1, priority 1). Its `IDriverInstance` (`AmdNavi1xDevice`) maps the three BARs and runs 7.1 through the IP layout, the reset check,
+the firmware read (section 8), NBIO and the memory controller with its GART, scratch and dummy pages, then reports "memory controller
+up; engines not started" and offers the identification probe only: the IH, the PSP firmware load, the SMU, graphics, SDMA and video
+are not started yet, so no rendering, compute or display interface is offered. **State: incomplete.** The building blocks below (identification,
 registers and access patterns, NBIO, golden registers, constants, RLC, CP, MQDs, KIQ, the memory hubs and TLB flushes, SDMA, IH,
 submission, resets, gating, the VF mailbox, the PSP register path, the KFD values and debugger sequences) are complete against the
 unit's register, CP, SDMA and SMU models. **Nothing has ever run on hardware.**
@@ -18,19 +19,20 @@ unit's register, CP, SDMA and SMU models. **Nothing has ever run on hardware.**
 | 1.1-1.3, 3, 7.5 GC information, 8 firmware names, 12 display resources, 15.3 CG/PG flags, 15.6 peak clocks and interface versions, 17.1 target versions | `AmdNavi1xChip.hpp/.cpp` | AmdNavi1xChipTest | complete |
 | 1.3, 5.1, 7.1 step 1: IP layout from the discovery table or the fixed table | `AmdNavi1xDiscovery.hpp/.cpp` | AmdNavi1xDiscoveryTest (bit flips, truncation) | complete against amd_core's discovery builder |
 | 4.1 doorbells | `AmdNavi1xDoorbells.hpp` | AmdNavi1xIhTest, AmdNavi1xMqdTest, AmdNavi1xSdmaTest | complete |
-| 4 BAR mapping (BAR 5, 0, 2), the driver instance, registration | none | none | **not implemented** (see the open gaps) |
+| 4 BAR mapping (BAR 5, 0, 2), the driver instance, registration | `AmdNavi1xDevice.hpp/.cpp`, `AmdNavi1xRegistration.cpp` | AmdNavi1xDeviceTest | BARs, PCI BAR sizing, registration, `IDriverInstance` + `IGpuProbe` (VRAM size; temperature unknown, -1) complete; the upper interfaces (rendering, compute, display) wait for the rest of 7.1 |
 | 6.1-6.5, 6.7, 6.8 guarded writes, 15.2 clock counter | `AmdNavi1xGc.hpp/.cpp` | AmdNavi1xGcTest (threads, TSan) | complete against the device model |
 | 6.6, 10.4 register packets, 10.5 KIQ packets, 10.6 ring test | `AmdNavi1xKiq.hpp/.cpp` | AmdNavi1xKiqTest (threads, TSan) | complete against the CP model |
 | 6.8 VF mailbox, access routing, FLR | `AmdNavi1xVf.hpp/.cpp` | AmdNavi1xVfTest (threads, TSan) | complete against the host and RLC models; routing the other classes' writes through it belongs to the missing 7.1 sequencer |
-| 7.1 overall order, 7.3 graphics bring-up, 7.8 queue-side allocation and clear-state submission | none | none | **not implemented** |
+| 7.1 overall order, 7.3 graphics bring-up, 7.8 queue-side allocation and clear-state submission | `AmdNavi1xDevice.cpp` (7.1 up to GMC) | AmdNavi1xDeviceTest | **partial**: map, layout, reset check, firmware, NBIO, GMC; IH, PSP load, SMU, 7.3, 7.8 queue side, SDMA, VCN **not implemented** |
 | 7.2, 15.5 NBIO | `AmdNavi1xNbio.hpp/.cpp` | AmdNavi1xNbioTest | complete (R1 for amd_core's NBIO 2.3 layout) |
 | 7.4 golden registers, 10.8 SDMA golden tables | `AmdNavi1xGolden.hpp/.cpp` | AmdNavi1xGoldenTest | complete |
 | 7.5, 7.7 constants and TCP harvest | `AmdNavi1xConfig.hpp/.cpp` | AmdNavi1xConfigTest | complete |
 | 7.6 RLC, clear-state stream | `AmdNavi1xRlc.hpp/.cpp` | AmdNavi1xRlcTest | complete |
 | 7.6 backdoor autoload steps 1, 2, 7 (Navi1x.RlcAutoload.md) | `AmdNavi1xAutoload.hpp/.cpp`, `generate_autoload.py` → `tests/data/AmdNavi1x/AutoloadToc.inc` | AmdNavi1xAutoloadTest (every truncated prefix, every bit flip) | complete; the GTT buffer is the missing sequencer's |
 | 7.8 register side, 7.9 legacy ring | `AmdNavi1xCp.hpp/.cpp` | AmdNavi1xCpTest | complete |
-| 8 firmware loading (PSP path, direct load, save/restore lists) | none | none | **not implemented** |
-| 9.1-9.6 memory hubs, HDP, TLB, faults | `AmdNavi1xGmc.hpp/.cpp` | AmdNavi1xGmcTest (threads, TSan) | complete; allocating the page tables and the dummy page is the missing sequencer's |
+| 8 firmware set: which images, reading, parsing (RLC v2.1 lists), version rules, the `LOAD_IP_FW` image list (types 22/20/21 padded to a page, MEC without its jump table) and the firmware-buffer layout | `AmdNavi1xFirmware.hpp/.cpp` | AmdNavi1xFirmwareTest (every truncated prefix, every bit flip of the RLC header) | complete; the PSP load call itself (`AmdFwPspLoader` with the unit's hooks) and the direct-load path in the sequencer are **not implemented** |
+| 9.1-9.3 memory: VRAM and GTT allocation, the GART table, scratch and dummy pages, the TLB flush after a GART change | `AmdNavi1xMemory.hpp/.cpp` | AmdNavi1xMemoryTest (threads, every allocation failing) | complete |
+| 9.1-9.6 memory hubs, HDP, TLB, faults | `AmdNavi1xGmc.hpp/.cpp` | AmdNavi1xGmcTest (threads, TSan) | complete (its page tables and dummy page come from `AmdNavi1xMemory`) |
 | 10.2, 10.3, 10.7 queue resets: MQDs and the KIQ commit | `AmdNavi1xMqd.hpp/.cpp` | AmdNavi1xMqdTest | complete |
 | 10.4, 10.6, 11.9 `EVENT_WRITE`, 11.10 barriers: submission | `AmdNavi1xSubmit.hpp/.cpp` | AmdNavi1xSubmitTest (threads, TSan) | complete against the CP model |
 | 10.7 soft reset, wait for idle, preemption | `AmdNavi1xGfxReset.hpp/.cpp` | AmdNavi1xGfxResetTest | complete |
@@ -54,15 +56,23 @@ The test descriptions of each file are in "How to check" below.
 ## Never run on hardware
 
 Everything above has been tried only against the register models, which are a second reading of the same document: they prove the
-code agrees with the document, not that the document agrees with the chip. No QEMU machine models a Navi 1x GPU. Because the unit is
-not registered, no kernel image of any architecture reaches it today: it is compiled with the kernel flags of x86_64, aarch64,
-riscv64 and loongarch64 by the unit check only.
+code agrees with the document, not that the document agrees with the chip. No QEMU machine models a Navi 1x GPU, so no boot reaches
+`AmdNavi1xDevice::start()`; the unit is compiled with the kernel flags of x86_64, aarch64, riscv64 and loongarch64 by the unit check.
+On a real board start() would program NBIO and both memory hubs: try it on hardware only after the engines are added.
 
 ## Open gaps
 
 | Gap | Cause |
 |---|---|
-| Driver instance, BAR mapping, registration, the 7.1 sequencer (7.3, 7.8 queue side, page tables and dummy page, routing a VF's writes), firmware loading of section 8, the SMU bring-up of 15.6 and the SMU side of 15.4, display and video through their units, section 11, the rest of 17 | Not implemented yet: implementable parts of the document still missing (the unit is incomplete). |
+| The rest of the 7.1 sequencer (IH, the PSP firmware load through `AmdFwPspLoader`, the direct-load path, 7.3, 7.8 queue side and clear state, SDMA, routing a VF's writes), a reset of a chip found running (15.1 is implemented, its call from start() is not), the SMU bring-up of 15.6 and the SMU side of 15.4, display and video through their units, section 11, the rest of 17 and the upper interfaces | Not implemented yet: implementable parts of the document still missing (the unit is incomplete). |
+| RLC v2.1 header field positions | Section 8 and Navi1x.RlcAutoload.md 5 give the three lists' sizes and offsets on each chip but not where the header keeps them. Taken from the reference's `rlc_firmware_header_v2_1` as a fact (`parse_rlc`): after the 32-byte common header, v2.0's 18 dwords (feature version, jump-table offset and size, ..., restore-list size, format start, separate start, starting offsets at bytes 56-68), then at byte 104 `reg_list_format_direct_reg_list_length` and per list (CNTL, GPM, SRM) version, feature version, size, offset. Checked once against linux-firmware's `navi10_rlc.bin` on the build host (header 156 bytes; CNTL 592 at 25344, GPM 1536 at 25936, SRM 16480 at 27472, matching the companion). The document should gain the layout. |
+| CP images in `LOAD_IP_FW` | FirmwarePspSmu.md 8.6.1 says CP v1 images are loaded as "the payload minus the jump table", Navi1x.md 7.6 does not repeat it: the unit sends CE, PFP and ME whole and MEC/MEC2 without their jump table (the RLC fetches jump tables itself, 8.7). A board run settles it. |
+| VCN and DMCU firmware | VCN is read and listed when present but optional (section 13 is not driven); DMCU is left to the display unit. |
+| A virtual function is not recognised | `RCC_IOV_FUNC_IDENTIFIER`'s NBIO 2.3 offset is not in the document (amd_core leaves it to the caller), so `AmdNavi1xDevice` drives every function as bare metal. A Navi 12 VF would need the offset and the VF order of 7.1 (PSP before IH). |
+| Out of memory while reading firmware | `IFirmwareSource::read` returns false both for a missing image and for a failed allocation, so the status then reads "no firmware: <name>"; nothing leaks (AmdNavi1xDeviceTest checks every allocation index). |
+| The frame-buffer BAR's CPU view | The BAR is mapped with `IRegisterMapper::map_registers` and write-combining asked for. The memory layer clears and copies VRAM through the view (`fill`, `copy_from`); on Arm a register mapping is Device memory, where such accesses can fault, so the path is only sound where the mapping is normal (x86) until the mapper offers a write-combined normal mapping for an aarch64/riscv64 build. The BAR size comes from PCI BAR sizing in the unit (`pci_bar_bytes`), since `IPciBus` gives no size. |
+| Pre-OS reservation | `amd_core::stolen_vram` is asked with no scan-out size (the display unit, which would read it, is not attached). |
+| NBIO ASPM | `hardware_init` is called with ASPM off (the firmware's setting kept): the LTR and removable-slot facts 7.2 needs come from the PCI layer, which lends none. Cyan Skillfish's NBIO 2.1.1 takes the 2.3 code, as the document's opening says for the family. |
 | loongarch64 compile warnings | The check reports two warnings per source on loongarch64, all "triple-implied ABI conflicts with provided target-abi 'lp64s'" from the toolchain flags of the loongarch64 build, none from the unit's code; x86_64, aarch64 and riscv64 compile with 0 warnings. |
 | Debugger stall writes the whole `SPI_GDBG_WAVE_CNTL` | 17.1 step 1 says "set `STALL_VMID` = 1 << vmid" and "clear it"; the unit writes the register (`STALL_RA` 0) rather than a read-modify-write. |
 | Debugger exception override bits | 17.1 step 3 accepts only the address-watch exception; the unit takes the KFD mask value (`KFD_DBG_TRAP_MASK_DBG_ADDRESS_WATCH`, 0x80, AmdgpuCore.Kfd.md) as the `EXCP_EN` bit, as the mask is passed to the register unchanged. |
@@ -143,12 +153,15 @@ One test by name: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingU
 manifest; a single one is built from its `test:` line (`python3 -I scripts/driver_units.py test-command <Test> --unit <folder>` prints
 the sources and flags) with the flags of `tests/run_host_tests.sh`.
 
-Last run (review after pass 6): compile x86_64, aarch64, riscv64: ok (23 sources, 0 warnings); loongarch64: ok (23 sources, only the
-toolchain ABI warning above); the twenty-two tests passed under ASan/UBSan. Every test was also built with `-fsanitize=thread` and run
+Last run (wave 2, pass 1): compile x86_64, aarch64, riscv64: ok (27 sources, 0 warnings); loongarch64: ok (27 sources, 54 warnings, only
+the toolchain ABI warning above); the twenty-five tests passed under ASan/UBSan. Earlier (review after pass 6) every test was also built
+with `-fsanitize=thread` and run Every test was also built with `-fsanitize=thread` and run
 clean (the review fixed a race in the CP model: its memory stores are now atomic, as the device's DMA is). The tests with threads:
-AmdNavi1xGcTest, AmdNavi1xKiqTest, AmdNavi1xGmcTest, AmdNavi1xSdmaTest, AmdNavi1xSubmitTest, AmdNavi1xVfTest, AmdNavi1xKfdTest.
+AmdNavi1xGcTest, AmdNavi1xKiqTest, AmdNavi1xGmcTest, AmdNavi1xSdmaTest, AmdNavi1xSubmitTest, AmdNavi1xVfTest, AmdNavi1xKfdTest,
+AmdNavi1xMemoryTest.
 
-On real hardware there is nothing to look at yet: the unit does not bind to a device.
+On real hardware the device's status line would read "memory controller up; engines not started", or the step that failed ("no firmware:
+<name>" until the firmware folder holds the chip's images).
 
 | Test | What it covers |
 |---|---|
@@ -174,3 +187,6 @@ On real hardware there is nothing to look at yet: the unit does not bind to a de
 | `AmdNavi1xPspRegisterTest` | With the firmware unit's PSP (MP0 11.0.9 as a VF) and its PSP model (`tests/FakeAmdFwPsp.hpp`, read-only): the `PROG_REG` command and its body for IH_RB_CNTL, its ring 2 and MC_VM_MX_L1_TLB_CNTL, ids out of range sending nothing, a refused command, a lost fence, no ring. |
 | `AmdNavi1xConfigTest` | Address-config decoding, full Navi 10 (tile steering `0x00122000`) and harvested Navi 14 maps, Cyan Skillfish's constant, bad layouts and a dead device writing nothing, the VMID apertures and GDS clears, the TCP masks for every single fused-off WGP at W = 5 and 6, the banked TCP writes. |
 | `AmdNavi1xKfdTest` | The 17.1 device values per chip and the MEC 145 atomics rule, the CWSR sizes and both worked examples (Navi 10 40 CUs, Navi 14 24 CUs) and the 0x7000 cap, the trap-handler registers of a VMID (banked model) and every refusal writing nothing, every write of the five debugger sequences (stall with its 110 reads, trap enable with and without restore, disable, exception override keeping the saved stall and the other bits, the refused modes and exceptions, launch mode, watch points in both copies and clear), four threads keeping every stall bracket whole. |
+| `AmdNavi1xFirmwareTest` | The images each chip, load path and function needs (Navi 10, a Navi 12 VF, both Cyan Skillfish paths); reading by name from a memory source with the "wks" names on Navi 14 and the plain ones on 0x7340 rev 0xC5; every required image missing and named, optional ones absent; every parsed image with a broken size named as bad; MEC whose jump table is its whole payload; a v2 CP header; the RLC v2.1 header with the companion's Navi 10 list layout, v2.0 without lists, wrong versions, a list outside the file, a header shorter than its fields, every truncated prefix and every bit flip of the header (whatever is accepted stays inside the file); the versions and the predication and write-wait rules; the `LOAD_IP_FW` list in id order on bare metal (13 images) and on a VF (capability table first, no RLC or SMC), the list padding and the MEC cut, too small an output, the 4 KiB layout, the copy and its padding, a buffer too small. |
+| `AmdNavi1xMemoryTest` | The GART table (1 MiB for 512 MiB, zeroed, above the reservation) and its base PDE, the scratch and dummy pages, the 9.3 HubSetup on bare metal and a VF, every bad argument, GTT buffers bound with the 9.2 entry bits written as literals, alignment kept in the GART, release clearing the entries, the TLB flush per change and a failing flush (nothing kept), VRAM buffers at their MC address and the visible-window limit, every allocation index failing, the record table full, four threads allocating and releasing. |
+| `AmdNavi1xDeviceTest` | Through the registry: the factory for every family and refusals (Navi 21, another vendor, a missing service), PCI BAR sizing with memory decode off and every value restored, a Cyan Skillfish started to "memory controller up" (fixed layout, firmware read, the write-combined frame buffer, the GART base in the GFXHUB context 0 registers, a GTT allocation flushing the TLB, suspend and resume, stop returning every allocation), and the status of each failure: no register BAR, a dead chip, an unposted chip, a missing image (and the retry once it is there), a broken image, no firmware source, a Navi 10 without a discovery table, hubs that never acknowledge, no frame-buffer mapping, every allocation failing in turn. |

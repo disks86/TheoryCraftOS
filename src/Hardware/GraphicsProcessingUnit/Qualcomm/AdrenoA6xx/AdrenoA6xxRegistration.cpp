@@ -56,7 +56,7 @@ AdrenoA6xxProbe::AdrenoA6xxProbe(const ChipEntry& chip) {
 
 AdrenoA6xxInstance::AdrenoA6xxInstance(const driver::DriverBindContext& context, const GpuDescription& description, ProbeError probe_error)
     : services_(context.services), device_(*context.platform_device), description_(description), probe_error_(probe_error),
-      probe_(*description.chip.entry) {
+      process_spaces_(*context.services.allocator), probe_(*description.chip.entry) {
   (void)name_.append("Qualcomm Adreno ");
   (void)name_.append(description.chip.entry->name);
   (void)status_.assign("not started");
@@ -84,7 +84,11 @@ void AdrenoA6xxInstance::tear_down() {
   memory_ = UniquePointer<AdrenoA6xxGpuMemory>();
   if (space_) space_->set_tlb(nullptr);
   space_ = UniquePointer<adreno_cs::AdrenoCsAddressSpace>();
-  bank_ = UniquePointer<adreno_cs::AdrenoCsContextBank>();
+  {
+    // Process spaces that files keep flush through process_tlb_, which finds no bank from here on.
+    kernel::ScopedMutex guard(vm_mutex_);
+    bank_ = UniquePointer<adreno_cs::AdrenoCsContextBank>();
+  }
   bank_window_ = UniquePointer<driver::RegisterWindow>();
   global1_window_ = UniquePointer<driver::RegisterWindow>();
   gpu_space_ = gmu_space_ = nullptr;
@@ -129,6 +133,7 @@ bool AdrenoA6xxInstance::attach_smmu() {
   if (!smmu_layout(window->read32(smmu::kIdr1), window->length(), 0, &layout)) [[unlikely]] return fail("SMMU: no context bank 0 in its window");
   ConstByteView coherent;
   const bool coherent_walk = services_.platform->property(*smmu, "dma-coherent", &coherent);
+  coherent_walk_ = coherent_walk;
   allocators::IAllocator& allocator = *services_.allocator;
   bank_window_ = UniquePointer<driver::RegisterWindow>::make(allocator, *window, layout.bank, adreno_cs::cb::kBankBytes);
   global1_window_ = UniquePointer<driver::RegisterWindow>::make(allocator, *window, layout.global1, layout.page_bytes);
@@ -139,6 +144,11 @@ bool AdrenoA6xxInstance::attach_smmu() {
   if (bank_->attach_kernel(*space_, kKernelIas, coherent_walk, adreno_cs::FaultMode::LinuxStall) != adreno_cs::BankStatus::Ok) [[unlikely]]
     return fail("SMMU: context bank 0 TLB flush timed out");
   space_->set_tlb(bank_.get());
+  {
+    // Files that kept their process spaces across a stop and start: the new bank goes back to split mode with one of them.
+    kernel::ScopedMutex guard(vm_mutex_);
+    if (process_spaces_.count() != 0 && program_split_locked() != adreno_cs::BankStatus::Ok) [[unlikely]] return fail("SMMU: the bank did not take the process table");
+  }
   memory_ = UniquePointer<AdrenoA6xxGpuMemory>::make(allocator, allocator, *space_, allows_cached_coherent(*description_.chip.entry));
   if (!memory_) [[unlikely]] return fail("out of memory");
   return true;
@@ -235,6 +245,9 @@ bool AdrenoA6xxInstance::bring_up() {
   config.power_ops = power_.get();
   config.allocator = services_.allocator;
   config.time = services_.time;
+  config.cx_dbgc = description_.cx_dbgc ? driver::driver_register_space(services_, description_.cx_dbgc->base, description_.cx_dbgc->bytes,
+                                                                         cx_dbgc_storage_)
+                                        : nullptr;
   gpu_ = UniquePointer<AdrenoA6xxGpu>::make(*services_.allocator, config);
   if (!gpu_) [[unlikely]] return fail("out of memory");
   const GpuStatus started = gpu_->start();
@@ -327,10 +340,8 @@ UniquePointer<driver::IDriverInstance> create_adreno_a6xx(const driver::DriverBi
   if (error == ProbeError::NoChipId || error == ProbeError::UnknownChip) return UniquePointer<driver::IDriverInstance>();
   if (error != ProbeError::None) {
     // describe_gpu() fills nothing on a failure: the chip alone, for the instance's name.
-    StringView machine[driver::PlatformDevice::kMaxCompatibles];
-    const uint32_t count = machine_compatibles(*services.platform, machine);
     if (!node_chip_id(*services.platform, *context.platform_device, &description.chip_id) ||
-        !find_chip(description.chip_id, ArrayView<const StringView>(machine, count), &description.chip)) [[unlikely]]
+        !node_chip(*services.platform, *context.platform_device, description.chip_id, &description.chip)) [[unlikely]]
       return UniquePointer<driver::IDriverInstance>();
   }
   return UniquePointer<driver::IDriverInstance>::make_as<AdrenoA6xxInstance>(*services.allocator, context, description, error);
@@ -343,6 +354,72 @@ void register_adreno_a6xx(driver::DriverRegistry& registry) {
   description.compatible = ArrayView<const StringView>(kCompatible, sizeof(kCompatible) / sizeof(kCompatible[0]));
   description.create = &create_adreno_a6xx;
   (void)registry.add(description);
+}
+
+// ------------------------------------------------------------------------------------------------------------------ 9.1 per-process spaces
+
+bool AdrenoA6xxInstance::ProcessTlb::flush_tlb() {
+  kernel::ScopedMutex guard(instance_.vm_mutex_);
+  // No bank (stopped): nothing is cached, the next start flushes as it programs the bank.
+  return !instance_.bank_ || instance_.bank_->flush_tlb();
+}
+
+adreno_cs::BankStatus AdrenoA6xxInstance::program_split_locked() {
+  if (process_spaces_.count() == 0) return bank_->attach_kernel(*space_, kKernelIas, coherent_walk_, adreno_cs::FaultMode::LinuxStall);
+  return bank_->enter_split_mode(*process_spaces_[0], kKernelIas, coherent_walk_);
+}
+
+adreno_cs::VmStatus AdrenoA6xxInstance::open_process_space(adreno_cs::uapi::FileState& file, UniquePointer<adreno_cs::AdrenoCsAddressSpace>* out) {
+  using adreno_cs::VmStatus;
+  if (!started_ || !space_) [[unlikely]] return VmStatus::NotReady;
+  if (file.vm_exists || file.per_process_vm) [[unlikely]] return VmStatus::BadArgument;
+  allocators::IAllocator& allocator = *services_.allocator;
+  const ChipEntry& chip = *description_.chip.entry;
+  UniquePointer<adreno_cs::AdrenoCsAddressSpace> space = UniquePointer<adreno_cs::AdrenoCsAddressSpace>::make(
+      allocator, allocator, adreno_cs::SpaceKind::Process, kKernelIas, coherent_walk_, has_quirk(chip, kQuirk4GbVa), file.vm_bind_mode);
+  if (!space || !space->initialize()) [[unlikely]] return VmStatus::OutOfMemory;
+  adreno_cs::uapi::FileState updated = file;
+  if (!set_per_process_range(chip, kKernelIas, &updated)) [[unlikely]] return VmStatus::BadArgument;
+  {
+    kernel::ScopedMutex guard(vm_mutex_);
+    if (!bank_) [[unlikely]] return VmStatus::NotReady;
+    if (!process_spaces_.push_back(space.get())) [[unlikely]] return VmStatus::OutOfMemory;
+    // Only the first space is installed by the CPU; the CP switches tables per submit afterwards (9.3).
+    if (process_spaces_.count() == 1 && program_split_locked() != adreno_cs::BankStatus::Ok) [[unlikely]] {
+      (void)process_spaces_.remove_at(process_spaces_.count() - 1);
+      (void)program_split_locked();
+      return VmStatus::TlbTimeout;
+    }
+  }
+  space->set_tlb(&process_tlb_);
+  updated.vm_exists = true;
+  file = updated;
+  *out = static_cast<UniquePointer<adreno_cs::AdrenoCsAddressSpace>&&>(space);
+  return VmStatus::Ok;
+}
+
+void AdrenoA6xxInstance::close_process_space(UniquePointer<adreno_cs::AdrenoCsAddressSpace>& space) {
+  if (!space) return;
+  {
+    kernel::ScopedMutex guard(vm_mutex_);
+    const uint64_t count = process_spaces_.count();
+    for (uint64_t i = 0; i < count; ++i) {
+      if (process_spaces_[i] != space.get()) continue;
+      (void)process_spaces_.remove_at(i);
+      // The last one: the bank goes back to the kernel table alone (EPD0 set) before the table is freed. While other spaces live, TTBR0 is
+      // left alone: the CP may be running another file's submit in its own table, and installs a live table at the next submit (9.3); the
+      // caller waited for this file's fences, so nothing walks the stale entry meanwhile. A timeout leaves nothing better than freeing it.
+      if (bank_ && process_spaces_.count() == 0) (void)program_split_locked();
+      break;
+    }
+  }
+  space->set_tlb(nullptr);
+  space = UniquePointer<adreno_cs::AdrenoCsAddressSpace>();
+}
+
+uint32_t AdrenoA6xxInstance::process_spaces() const {
+  kernel::ScopedMutex guard(vm_mutex_);
+  return static_cast<uint32_t>(process_spaces_.count());
 }
 
 }  // namespace hardware::adreno_a6xx

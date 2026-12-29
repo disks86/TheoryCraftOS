@@ -10,7 +10,8 @@ execlists, context images, interrupts, RC6, RPS, reset, the GT bring-up order) a
 run on hardware**, and no QEMU machine has a Broadwell or Cherryview GPU: everything is checked against register and command models
 written from the document.
 
-Implementation passes 1 to 6 of at most 6. The checklist below is the plan, in bring-up order; ticked items are implemented in full and
+Implementation passes 1 to 6 of at most 6, then a second series of passes after an independent review (its pass 1 is recorded at
+the end of this paragraph). The checklist below is the plan, in bring-up order; ticked items are implemented in full and
 covered by host tests. Pass 1 did the generated tables (A1), identification (A2, A3), the GT hardware setup of section 7 step 7 with
 the global workarounds (D1), the render-context workarounds (D3), the engine table (F1), the indirect-context workaround batch (F5),
 the request framing of 10.8 (F6), and the state helpers: PIPE_CONTROL rule checker (G1), L3 configuration (G2) and URB allocation
@@ -28,8 +29,12 @@ with the 16.1 load chained into the golden state and checks the 16.1 read-back (
 now has its `register` line). These are tested on a GPU model (`tests/FakeIntelGen8Gpu.hpp`) that runs what the driver submits. The
 review after pass 6 added the i915 device facts (L1: `IntelGen8I915`, `IntelGen8Gt::i915_facts`), the register half of the video
 status registers (I5: `IntelGen8VideoStatus`) and the GVT-g guest helpers (L3: `IntelGen8Vgpu`: detection, range checks, balloons,
-notifications), each with its host test. The unit check passes (30 sources, 0 warnings, 22 host tests under ASan/UBSan). Not reached:
-G7, H1, I2, I3, the codec half of I5, L2, and the bring-up policy of L3 (see the open gaps).
+notifications), each with its host test. Review series, pass 1: the GVT-g bring-up policy (L3: detection in `IntelGen8Gt::initialize`, forcewake
+through `IntelGen8GuestBar`, no stolen memory or RC6, the GGTT balloons, every PPGTT and context announced) and the OA unit (L2:
+`IntelGen8Oa`, the metric sets generated into `IntelGen8OaMetrics.hpp`, the session in `IntelGen8Gt::open_oa/read_oa/close_oa`), and
+the first half of I2 (`IntelGen8Mfx`: 13.1's common picture commands and scratch sizes, MPEG-2 decode). The unit check passes (32
+sources, 0 warnings, 24 host tests under ASan/UBSan). Remaining, in dependency order: I2's AVC (with the phantom slice), VC-1, JPEG
+and VP8 builders; I3; the codec half of I5; H1; G7.
 
 ## Checklist
 
@@ -154,7 +159,13 @@ F2 and F3 are `IntelGen8Contexts` (`gen8_enable_execlists`, `gen8_engine_imr`, `
 
 - [x] I1 Blitter (13.7): every XY_ command of the table with its Gen8 length, BR13, the SNA layouts, BCS_SWCTRL for Y-tiling.
 - [ ] I2 MFX decode (13.1 to 13.3): the common picture commands, the scratch-buffer sizes per codec, MPEG-2, AVC (with the phantom
-      slice), VC-1, JPEG and VP8 command builders.
+      slice), VC-1, JPEG and VP8 command builders. Done (`IntelGen8Mfx.hpp/.cpp`, IntelGen8MfxTest): `gen8_mfx_scratch` (13.1's table
+      for all five codecs, 4 KiB rounding, the VC-1 128-macroblock direct-MV width and second field buffer), MI_FLUSH_DW with and
+      without the video cache invalidate, MFX_PIPE_MODE_SELECT (long format, VLD, exactly one output), MFX_SURFACE_STATE (NV12,
+      monochrome, JPEG planes, Y-tiled), MFX_PIPE_BUF_ADDR_STATE, MFX_IND_OBJ_BASE_ADDR_STATE, MFX_BSP_BUF_BASE_ADDR_STATE, MFX_QM_STATE;
+      MPEG-2: MFX_MPEG2_PIC_STATE, the zig-zag to raster matrices, MFD_MPEG2_BSD_OBJECT, and `gen8_mfx_mpeg2_picture` (the whole picture
+      in 13.1's order, frame and field pictures with the halved positions, every refusal before the first dword). Not done: AVC
+      (MFX_QM per list, MFD_AVC_PICID_STATE, MFX_AVC_IMG_STATE, the slice commands, the phantom slice), VC-1, JPEG, VP8.
 - [ ] I3 AVC encode (13.4): the PAK picture sequence and MFC_AVC_PAK_OBJECT.
 - [x] I4 VEBOX (13.6): VEBOX_STATE, VEBOX_SURFACE_STATE, VEB_DI_IECP, the state tables and the statistics layout.
 - [ ] I5 Video status registers (13.5) read by MI_STORE_REGISTER_MEM; `IVideoCodecDevice`. The register half is done:
@@ -195,14 +206,31 @@ K1 is `IntelGen8Rc6` (residency through `IntelMemRc6`'s counters), K2 and K3 `In
       `IntelGen8Gt::i915_facts` fills it from the running GT. Tested by IntelGen8I915Test (through `i915_getparam_value`: Broadwell
       GT2, GT3 with eDRAM and VCS1, Cherryview, fused-off subslices and EUs, every refusal) and IntelGen8GtTest (the facts of a running
       GT on Broadwell GT1, GT2 and Cherryview, NotReady after stop).
-- [ ] L2 OA unit (17.1): enable, buffer, report decode, the 40-bit counters, disable.
-- [ ] L3 GVT-g guest (17.2): PVINFO detection, capabilities, ballooning ranges, notifications. Done: `IntelGen8Vgpu`
-      (`gen8_detect_vgpu`: the magic, version 1 or later, the capabilities with rule 1's refusals, the ranges and fence count;
-      `gen8_vgpu_check_ranges` and `gen8_vgpu_balloons`: rule 3 with overflow-safe checks; `IntelGen8VgpuNotifier`: rules 6 and 7, the
-      roots or descriptor written before the message under one lock), tested by IntelGen8VgpuTest (bare metal, guests, refusals, every
-      bit of every PVINFO field flipped, the write order of every message, three threads announcing at once, also under TSan). Not done:
-      the bring-up policy (detect at `IntelGen8Gt` start; balloon the GGTT; no stolen memory, RC6 or forcewake; 4 KiB GTT pages without
-      the huge-GTT capability; announce each PPGTT and context; display_ready from the display).
+- [x] L2 OA unit (17.1) and the OaMetrics companion. `generate_tables.py` writes `IntelGen8OaMetrics.hpp` (38 sets: NOA groups with
+      their slice / subslice condition and priority, OA and FLEX writes, 1440 counters with their RPN equations and conditions; the
+      totals checked against the companion's summary, every OA / FLEX address against 17.1). `IntelGen8Oa`: the four report formats,
+      decode of every counter (A0 to A31 with the high bytes of format 5, A32 to A35, B, C), differences modulo 2^40 / 2^32, the timer
+      period and OACTXCONTROL, set lookup by symbol or GUID, the writes of a set for the GT's masks in priority order, the LRI batch, the
+      context-image slots of 10.5; `IntelGen8OaUnit`: step 5's buffer initialisation in its order, OACONTROL, reading (the tail stepped
+      back over unwritten reports, consumed reports zeroed, the head written, overflow restarts the buffer, a lost report acknowledged
+      with the wrap bits), disabling (OACONTROL 0 with the 50 ms wait, NOA enable cleared). `IntelGen8Gt::open_oa` (forcewake held, RC6
+      off, the buffer aligned to its size, the render engine drained, every render context image written with a forced restore, new
+      render contexts written too, the kernel context's LRI batch with the context registers and the set, the settle delay, the buffer
+      started), `read_oa`, `close_oa` (stop, contexts cleared, NOA off, RC6 and forcewake back; also from `stop()`; `suspend()` refuses
+      while a session is open). Tested by IntelGen8OaTest (the companion's totals and examples, masks and priorities, LRI chunks, slots,
+      every bit of a report flipped, truncated reports, wraps, the MMIO sequences and every failure) and IntelGen8GtTest (a session on
+      Broadwell and Cherryview with the batch, the images, a report read through the GT, the close, refusals, nothing left allocated).
+- [x] L3 GVT-g guest (17.2). `IntelGen8Vgpu` (`gen8_detect_vgpu`, `gen8_vgpu_check_ranges`, `gen8_vgpu_balloons`,
+      `IntelGen8VgpuNotifier`, tested by IntelGen8VgpuTest with threads and TSan) and the bring-up policy in `IntelGen8Gt`: detection
+      before step 2 (rule 1's refusals fail the start with `Gen8GtFailure::Guest`); `IntelGen8GuestBar` under forcewake, the uncore and
+      pcode, so no forcewake request reaches the device and the acknowledges and GT_THREAD_STATUS answer at once (rule 4); stolen memory
+      not used; RC6 never enabled; the balloons reserved in the `load_firmware` hook, before the first GGTT allocation, around the GGTT's
+      own fixed reservations (rule 3; bad shares fail the start); the kernel PPGTT, `create_address_space()` and every context (the
+      default-image pair, kernel contexts, `create_context`) announced, and their destroy messages sent before the memory goes (rule 6).
+      Rule 2 holds by construction (only 4 KiB pages are ever mapped); rule 7 (display_ready) is offered through `vgpu_notifier()` for the
+      display (H1). IntelGen8GtTest: guests on Broadwell and Cherryview (no forcewake write, balloons, every object inside the shares,
+      the message sequence with the roots written first, user VM and context announcements, stop), the refusals, bad shares with nothing
+      left allocated, bare metal untouched.
 
 ### M. Upper interfaces and registration
 
@@ -216,7 +244,7 @@ K1 is `IntelGen8Rc6` (residency through `IntelMemRc6`'s counters), K2 and K3 `In
 
 | Section of the document | File | Host test | State |
 |---|---|---|---|
-| companions (Registers, Commands, MediaCommands, VideoCommands, GoldenState) | `generate_tables.py`, `IntelGen8Registers.hpp`, `IntelGen8CommandTables.hpp`, `IntelGen8GoldenState.hpp` (generated) | IntelGen8TablesTest | complete |
+| companions (Registers, Commands, MediaCommands, VideoCommands, GoldenState, OaMetrics) | `generate_tables.py`, `IntelGen8Registers.hpp`, `IntelGen8CommandTables.hpp`, `IntelGen8GoldenState.hpp`, `IntelGen8OaMetrics.hpp` (generated) | IntelGen8TablesTest, IntelGen8OaTest | complete |
 | 5, 10, 11, 16 registers and values outside the companion | `IntelGen8Hw.hpp` (hand-kept, cross-checked against the generated tables) | IntelGen8TablesTest | complete for the items ticked |
 | 1.1 to 1.3 identification, limits; 5.1 engine table | `IntelGen8Identity.hpp/.cpp` | IntelGen8IdentityTest | complete |
 | 5.9 fuses, topology; 11.5 / 11.6 thread counts | `IntelGen8Topology.hpp/.cpp` | IntelGen8IdentityTest (decode, reads through the uncore, dead GT, well that never wakes) | complete against the register model |
@@ -241,7 +269,9 @@ K1 is `IntelGen8Rc6` (residency through `IntelMemRc6`'s counters), K2 and K3 `In
 | 7 bring-up, 10.6 default images, 15.3 suspend and resume; GGTT-backed objects and contexts | `IntelGen8Gt.hpp/.cpp`, `IntelGen8Objects.hpp/.cpp` (`Gen8GgttBuffer`, `IntelGen8Context`) | IntelGen8GtTest (bring-up order on Broadwell GT1, GT2, GT3 and Cherryview; the recorded images and the 16.1 read-back; submission on every engine; an ESR error at enable; a hung default context; a dead device; every allocation failing; suspend and resume with a forced restore; hang detection and recovery with the context rebuilt from the default image; refusals) | complete against the GPU model |
 | 17 i915 device facts | `IntelGen8I915.hpp/.cpp`, `IntelGen8Gt::i915_facts` | IntelGen8I915Test, IntelGen8GtTest | complete |
 | 13.5 video status registers | `IntelGen8VideoStatus.hpp/.cpp` | IntelGen8VideoStatusTest | register half complete; no codec device |
-| 17.2 GVT-g guest | `IntelGen8Vgpu.hpp/.cpp` | IntelGen8VgpuTest (threads, TSan) | helpers complete; not used by the bring-up |
+| 17.2 GVT-g guest | `IntelGen8Vgpu.hpp/.cpp`, `IntelGen8Gt` (policy) | IntelGen8VgpuTest (threads, TSan), IntelGen8GtTest | complete against the GPU model |
+| 13.1, 13.3 MFX common commands, scratch sizes, MPEG-2 decode | `IntelGen8Mfx.hpp/.cpp` | IntelGen8MfxTest (dword-exact commands, every slot of the buffer commands, a frame and a field picture, refusals that write nothing, a full writer) | complete for these commands; AVC, VC-1, JPEG, VP8 not written |
+| 17.1 OA, OaMetrics companion | `IntelGen8Oa.hpp/.cpp`, `IntelGen8OaMetrics.hpp` (generated), `IntelGen8Gt::open_oa/read_oa/close_oa` | IntelGen8OaTest, IntelGen8GtTest | complete against the register and GPU models |
 | 4, 14, 15.3 driver instance, 1 registration | `IntelGen8Instance.hpp/.cpp`, `IntelGen8Registration.cpp` | IntelGen8InstanceTest (every PCI match, factory refusals, start and stop on Broadwell and Cherryview with the command register given back, MSI and the three polling cases, an interrupt through the MSI line, the probe, suspend and resume including a power cut and a device gone at resume, eight start failures each leaving the function as found, the heartbeat thread resetting a hung engine) | complete against the GPU model |
 | GPU model for the whole-GT tests | `tests/FakeIntelGen8Gpu.hpp` (GGTT window, a synchronous command streamer per engine run from ELSP, CSB and interrupt banks, reset, pcode, sideband; its assumptions listed at its top) | IntelGen8GtTest, IntelGen8InstanceTest | |
 | GT register model for the tests | `tests/FakeIntelGen8Gt.hpp` (forcewake wells that follow their request, GT FIFO, thread status) | used by every register-level test; IntelGen8AccessTest adds a pcode mailbox and an IOSF sideband model on top | |
@@ -259,9 +289,16 @@ whose assumptions (synchronous execution, where the hardware saves LRI'd registe
 |---|---|
 | G7 `IGraphicsDevice` on the EuIsa backend | Not reached in the six passes: it needs the state builders of passes 1 to 4 (done) joined to the EuIsa shader backend and the contract's 4.3 interface over `IntelGen8Gt::submit`. |
 | H1 the display | Not reached: the instance runs the interrupts standalone (`Gen8GtOptions::standalone_interrupts`, the DE banks masked) and offers no `display()`. Handing the master register to DisplayLegacy (`IGtInterrupts`, already implemented by `IntelGen8Interrupts`) and constructing its display object belong to the next pass. |
-| I2, I3 MFX decode and encode, `IVideoCodecDevice` (I5) | Not reached in the six passes (the command builders of 13.1 to 13.4 are not written; the codec device of I5 needs them). Implementable from the document: no hardware or outside change is needed. |
-| L2 OA unit | Not reached in the six passes. Implementable from the document and the OaMetrics companion. |
-| L3 GVT-g bring-up policy | The PVINFO helpers exist (`IntelGen8Vgpu`), but `IntelGen8Gt` does not call them: on a GVT-g guest the unit would still use forcewake, RC6, stolen memory and the whole GGTT. Implementable; not reached. |
+| I2 (AVC, VC-1, JPEG, VP8), I3 MFX encode, `IVideoCodecDevice` (I5) | Not reached yet: the common commands and MPEG-2 are written; the other codecs' builders, the PAK sequence and the codec device that uses them remain. Implementable from the document: no hardware or outside change is needed. |
+| MPEG-2 next-slice position of the last slice | 13.3 gives DW4 as "next slice's row and column" without the last slice's value; the unit gives the picture end (the row after the last macroblock row of the picture or field, column 0), as 13.2 says for AVC. Field pictures count rows of the field ((height + 1) / 2 macroblock rows). |
+| MPEG-2 references in the buffer state | 13.3 does not say which of the 16 reference slots MPEG-2 reads; the unit puts the forward reference in slot 0 and the backward one in slot 1, and repeats the last one given in the remaining slots so that no slot points at an unmapped address. |
+| OA mux settle delay | 17.1 step 4 asks for "a delay so the mux settles" without a length (i915 builds a wait batch from the timestamp register). The unit waits `IntelGen8Gt::kOaMuxSettleUs` (1 ms) on the CPU after the kernel batch that loads the set has completed. |
+| OA and the running context | 17.1 step 3 writes the values into every render context image "and into the running context". The unit drains the render engine first (so no user context is on the hardware), writes every image, forces each to restore in full on its next submission, and loads the running (kernel) context by MI_LOAD_REGISTER_IMM in the same batch as the set. |
+| OA metric equations | The counters' RPN equations (OaMetrics) are carried as text with their conditions for user space (Mesa evaluates them); the kernel side programs the sets and returns raw reports, as i915 does. |
+| OA across a reset or suspend | 17.1 does not say what a reset does to the OA registers; the unit does not re-program a session after a full reset, and `suspend()` refuses (Busy) while a session is open. |
+| OA buffer half-full interrupt | Bit 28 of GT bank 3 is not used (as Linux): the reader polls `read_oa`. |
+| GVT-g: context announcements | 17.2 gives the descriptor registers of messages 6 and 7 but not which descriptor; the unit announces the lower dword (the image's GGTT address, valid bit, addressing mode, privilege) with an upper dword of 0, because Gen8 context IDs are given per submission (10.3). |
+| GVT-g: RPS | 17.2 lists stolen memory, RC6 and forcewake as what a guest leaves alone; RPS is not named, so a guest still runs 15.2 through the host's trapped registers. |
 | Video status sets | 13.5 lists the registers without saying which a picture of each kind reads; the unit groups them as decode (MFD_ERROR_STATUS, CRC, MB count), AVC encode (the MFC registers) and VP8 encode (the VP8 registers). The field layouts are PRM Volume 8's and not in the document: values are given raw. CS_GPR is taken as 16 registers (n < 16); the document gives only the formula. |
 | i915 topology maximums | Section 17 says the masks come from the fuses; the unit reports the fuse registers' widths as the maximums (Broadwell 3 x 3 x 8, Cherryview 1 x 2 x 8) rather than the GT level's largest configuration of 1.1, so a fuse value the GT level does not explain is still reported as read. |
 | i915 video capabilities | The document gives Gen8 video engines no HEVC or SFC capability bit; the unit reports 0 for both on VCS0, VCS1 and VECS. |
@@ -327,8 +364,8 @@ whose assumptions (synchronous execution, where the hardware saves LRI'd registe
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell --clean
 ```
 
-compiles the unit with the x86-64 kernel flags and runs its host tests under ASan and UBSan (last run: `compile x86_64: ok (30
-sources, 0 warnings)`, twenty-two tests passed). One test by name:
+compiles the unit with the x86-64 kernel flags and runs its host tests under ASan and UBSan (last run: `compile x86_64: ok (32
+sources, 0 warnings)`, twenty-four tests passed). One test by name:
 
 ```bash
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell --test IntelGen8IdentityTest
@@ -339,7 +376,7 @@ IntelGen8MemoryTest, IntelGen8AccessTest (threads: the aperture exclusion), Inte
 IntelGen8ContextImageTest, IntelGen8InterruptsTest (threads: the fast routine against the deferred half), IntelGen8PowerTest,
 IntelGen8DrawTest, IntelGen8BlitterTest, IntelGen8SchedulerTest (threads: submitters against a GPU thread), IntelGen8VeboxTest,
 IntelGen8ResetTest, IntelGen8PciTest, IntelGen8GtTest, IntelGen8InstanceTest, IntelGen8I915Test, IntelGen8VgpuTest (threads: three
-announcers on one PVINFO page), IntelGen8VideoStatusTest. The four
+announcers on one PVINFO page), IntelGen8VideoStatusTest, IntelGen8OaTest, IntelGen8MfxTest. The four
 threaded tests were also built with `-fsanitize=thread` by hand (the test-command sources from `scripts/driver_units.py`) and pass
 without a report; IntelGen8VgpuTest was built the same way (test, `IntelGen8Vgpu.cpp`, `tests/HostThreads.cpp`) and passes without a
 report. The test lines name the memory-and-submission sources and `IntelDisplayLegacySideband.cpp` explicitly instead of

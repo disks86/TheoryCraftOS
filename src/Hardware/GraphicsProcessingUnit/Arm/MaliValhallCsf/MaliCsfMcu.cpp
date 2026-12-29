@@ -317,15 +317,17 @@ Status MaliCsfMcu::setup_trace_buffer(StringView name, uint32_t pages, ArrayView
   // The buffer's slot: the first unused one (its index is also its line in the extract and insert pages).
   uint32_t slot = kMaxTraceBuffers;
   for (uint32_t i = 0; i < kMaxTraceBuffers; ++i)
-    if (!traces_[i].used) {
+    if (!traces_[i].used && !traces_[i].stale) {
       slot = i;
       break;
     }
   if (slot == kMaxTraceBuffers) [[unlikely]] return Status::OutOfMemory;
   Status s = Status::Ok;
   // The extract and insert pages, shared by every buffer, at the first setup.
-  if (!extract_page_.valid()) {
-    if (!extract_page_.allocate(allocator_, kPageBytes) || !insert_page_.allocate(allocator_, kPageBytes)) [[unlikely]] {
+  // (pages kept after an unmap that found the MMU stuck are valid but unmapped: they are mapped again here, their old entries are gone)
+  if (!extract_page_.valid() || !insert_page_.valid() || extract_va_ == 0 || insert_va_ == 0) {
+    if ((!extract_page_.valid() && !extract_page_.allocate(allocator_, kPageBytes)) ||
+        (!insert_page_.valid() && !insert_page_.allocate(allocator_, kPageBytes))) [[unlikely]] {
       release_trace_pages();
       return Status::OutOfMemory;
     }
@@ -334,12 +336,13 @@ Status MaliCsfMcu::setup_trace_buffer(StringView name, uint32_t pages, ArrayView
     insert_page_.view().fill(0);
     driver::dma_clean(extract_page_.view());
     driver::dma_clean(insert_page_.view());
-    s = vm_.map_auto(extract_page_, kMapNoExec | kMapUncached, &extract_va_);
-    if (s == Status::Ok) s = vm_.map_auto(insert_page_, kMapNoExec | kMapUncached, &insert_va_);
+    if (extract_va_ == 0) s = vm_.map_auto(extract_page_, kMapNoExec | kMapUncached, &extract_va_);
+    if (s == Status::Ok && insert_va_ == 0) s = vm_.map_auto(insert_page_, kMapNoExec | kMapUncached, &insert_va_);
     if (s != Status::Ok) [[unlikely]] {
       release_trace_pages();
       return s;
     }
+    trace_pages_kept_ = false;
   }
   Trace& t = traces_[slot];
   t.entry = static_cast<uint32_t>(entry - image.traces);
@@ -353,23 +356,31 @@ Status MaliCsfMcu::setup_trace_buffer(StringView name, uint32_t pages, ArrayView
   driver::dma_clean(t.data.view());
   s = vm_.map_auto(t.data, kMapNoExec | kMapUncached, &t.data_va);
   if (s != Status::Ok) [[unlikely]] {
-    t.data.release();
-    t = Trace{};
-    return s;
+    // (MmuStuck after the tables were written: it is mapped, so it goes through the unmap below and is kept)
+    if (t.data_va == 0) {
+      t.data.release();
+      t = Trace{};
+      return s;
+    }
   }
   t.used = true;
   const uint32_t offset = slot * kTraceSlotBytes;
-  s = firmware_.set_override(entry->size_address, bytes);
+  if (s == Status::Ok) s = firmware_.set_override(entry->size_address, bytes);
   if (s == Status::Ok) s = firmware_.set_override(entry->insert_address, static_cast<uint32_t>(insert_va_) + offset);
   if (s == Status::Ok) s = firmware_.set_override(entry->extract_address, static_cast<uint32_t>(extract_va_) + offset);
   if (s == Status::Ok) s = firmware_.set_override(entry->data_address, static_cast<uint32_t>(t.data_va));
   for (uint32_t i = 0; s == Status::Ok && i < enable.size(); ++i) s = firmware_.set_override(entry->enable_address + 4 * i, enable[i]);
   if (s != Status::Ok) [[unlikely]] {
     // (a variable outside every loaded section: the image points somewhere it does not load. The words already written stay overrides of
-    // memory the firmware owns; the buffer itself is given back.)
-    (void)vm_.unmap(t.data_va, t.data.size());
-    t.data.release();
-    t = Trace{};
+    // memory the firmware owns; the buffer itself is given back.) An unmap that finds the MMU stuck (9.4) leaves stale TLB entries: the buffer is kept (its slot stays taken) until shutdown().
+    if (vm_.unmap(t.data_va, t.data.size()) == Status::MmuStuck) [[unlikely]] {
+      t.used = false;
+      t.stale = true;
+      t.data_va = 0;
+    } else {
+      t.data.release();
+      t = Trace{};
+    }
     return s == Status::InvalidArgument ? Status::BadFirmware : s;
   }
   return Status::Ok;
@@ -432,22 +443,31 @@ Status MaliCsfMcu::core_dump(McuCoreDump* out) {
 }
 
 void MaliCsfMcu::release_trace_pages() {
-  if (extract_va_) (void)vm_.unmap(extract_va_, extract_page_.size());
-  if (insert_va_) (void)vm_.unmap(insert_va_, insert_page_.size());
+  // A page whose unmap found the MMU stuck (9.4) is kept (unmapped: its entries are gone, its TLB entries may not be) until shutdown(); a later
+  // setup maps it again.
+  bool stuck = false;
+  if (extract_va_) stuck |= vm_.unmap(extract_va_, extract_page_.size()) == Status::MmuStuck;
+  if (insert_va_) stuck |= vm_.unmap(insert_va_, insert_page_.size()) == Status::MmuStuck;
+  extract_va_ = insert_va_ = 0;
+  if (stuck && vm_.active_as() >= 0) [[unlikely]] {
+    trace_pages_kept_ = true;
+    return;
+  }
   extract_page_.release();
   insert_page_.release();
-  extract_va_ = insert_va_ = 0;
 }
 
 Status MaliCsfMcu::shutdown() {
   if (vm_.active_as() >= 0) [[unlikely]] return Status::Busy;
+  // (the MCU's AS is off: no TLB entry is left, so the stale buffers and pages go too)
   for (Trace& t : traces_) {
-    if (!t.used) continue;
-    (void)vm_.unmap(t.data_va, t.data.size());
+    if (!t.used && !t.stale) continue;
+    if (t.data_va) (void)vm_.unmap(t.data_va, t.data.size());
     t.data.release();
     t = Trace{};
   }
   release_trace_pages();
+  trace_pages_kept_ = false;
   return Status::Ok;
 }
 

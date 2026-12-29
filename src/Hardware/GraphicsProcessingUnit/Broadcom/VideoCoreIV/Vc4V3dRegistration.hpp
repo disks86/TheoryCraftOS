@@ -29,11 +29,14 @@
 //      on a Cygnus without a lent resource control nothing is switched and the block is taken as the platform left it;
 //   4. Vc4V3dDevice::start (line, power, IDENT0 and the version the compatible implies, BPOA = BPOS = 0, autosuspend).
 // Every step is undone when a later one fails; status() names the step. stop(), suspend() and resume() are the device's.
+// graphics_device() is the unit's IGraphicsDevice (Vc4V3dGraphicsDevice) on the started device, where that header compiles (not in the AArch64
+// kernel: integration request R2); null when it could not be initialised (memory) or before start().
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/Vc4Display/Vc4DisplayFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreIV/Vc4V3dDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreIV/Vc4V3dGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreIV/Vc4V3dPower.hpp"
 #include "Hardware/Platform/RaspberryPi/VcMailbox.hpp"
 #include "Utility/FixedString.hpp"
@@ -67,6 +70,9 @@ class Vc4V3dInstance final : public driver::IDriverInstance {
   void stop() override;
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
+#if defined(VC4_V3D_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   // The device below the upper interfaces (valid from a successful start() until stop()).
   Vc4V3dDevice& device() { return device_; }
@@ -94,6 +100,9 @@ class Vc4V3dInstance final : public driver::IDriverInstance {
   UniquePointer<Vc4V3dPmBlock> pm_;
   UniquePointer<Vc4V3dPower> power_;
   Vc4V3dDevice device_;
+#if defined(VC4_V3D_GRAPHICS_DEVICE)
+  UniquePointer<Vc4V3dGraphicsDevice> graphics_;   // (declared after the device it uses: destroyed first)
+#endif
   DmaWindow window_;
   PowerPath path_ = PowerPath::None;
   FixedString<192> status_;

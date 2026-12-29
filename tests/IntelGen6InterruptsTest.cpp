@@ -258,10 +258,12 @@ void test_waiters() {
 
 struct Display final : IIntelGen6DisplayInterrupt {
   explicit Display(Rig& r) : rig(r) {}
-  void display_interrupt() override {
+  bool display_interrupt() override {
     ++calls;
     master_seen = rig.irq.ier(kDe);
+    return claims;
   }
+  bool claims = false;
   Rig& rig;
   int calls = 0;
   uint32_t master_seen = 0;
@@ -308,7 +310,11 @@ void test_handler() {
   r.gt.regs.clear_log();
   CHECK(!r.interrupts.fast_routine(&s));   // nothing of ours pending
   CHECK(display.calls == 1 && (display.master_seen & kDeMasterEnable) == 0);
-  CHECK(r.gt.regs.writes_to(kDe + 8).empty() && r.irq.iir(kDe) == 0x4 && s.de == 0);
+  CHECK(r.gt.regs.writes_to(kDe + 8).empty() && r.irq.iir(kDe) == 0x4 && s.de == 0 && !s.display);
+  // The handler took an event of its bank: the interrupt is the device's.
+  display.claims = true;
+  CHECK(r.interrupts.fast_routine(&s) && s.display && s.gt == 0 && s.de == 0 && display.calls == 2);
+  CHECK(r.irq.ier(kDe) == 0x80000000u);   // the master back on
   r.interrupts.attach_display(nullptr);
 }
 

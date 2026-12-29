@@ -40,6 +40,7 @@
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxAddressSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxParams.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -135,6 +136,10 @@ class AdrenoA5xxInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+  // The 3D device (J8), when its programs compiled and its memory was there; not on AArch64 (the interface needs floating-point registers there).
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   bool running() const { return started_; }
   // Valid from a successful start() until stop().
@@ -165,6 +170,10 @@ class AdrenoA5xxInstance final : public driver::IDriverInstance {
   UniquePointer<AdrenoA5xxAddressSpace> space_;
   UniquePointer<AdrenoA5xxDevice> device_;
   UniquePointer<AdrenoA5xxParams> params_;
+#if defined(ADRENO_A5XX_GRAPHICS_DEVICE)
+  // (Declared after the device: its buffers are unmapped through the space before the device stops.)
+  UniquePointer<AdrenoA5xxGraphicsDevice> graphics_;
+#endif
   OperatingPoint fast_;
   uint32_t smmu_clocks_on_ = 0;   // bit i: references[i] of the SMMU node enabled by this instance
   bool smmu_domain_on_ = false;

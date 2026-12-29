@@ -22,7 +22,12 @@ and the vector and PMC interrupt trees with discovered vectors (`NvTuringInterru
 identification and the per-chip facts (A7-A10), the whole image layout and PTE kind section (D1-D10), the macro engine encoder, checker
 and interpreter (G1-G3), texture headers and samplers (F5), compute dispatch (F6), draws with their index, vertex and render-target
 state (F7), inline-to-memory and copy-engine launches (F8) and the barriers, reports, queries and fences (F9) are done and tested.
-Not done yet: the GSP-RM boot and the non-GSP GR bring-up (B5 scrubber and WPR, B6-B8), memory wiring (C), command submission (E),
+Wave 2 pass 1 added the non-GSP GR register bring-up of 7.3 (`NvTuringGr`: topology and floorsweeping, init_fs, ZCULL, the ZBC
+tables, the FECS/GPCCS resets, golden preparation; B8 except the ACR boot of FECS/GPCCS and golden context generation), the memory
+wiring on MemoryAndFifo (`NvTuringMemory`: MMU formats, mappings with kinds, compression, the GA102 PLC rule and Turing COMPTAGLINE,
+TLB invalidation, BAR1/BAR2 binding with the BAR flush; B6, C1-C3, C5), the VPR scrubber run on NVDEC0 through the Falcon unit
+(`NvTuringVpr`, B5 except WPR) and the fault buffer with the per-family engine ID tables and recovery choice (`NvTuringFault`, C4).
+Not done yet: the GSP-RM boot (B7), WPR (B5), the FECS/GPCCS ACR boot (B8), command submission (E),
 display (H2), video (I2-I4, I6), the FIFO and runlist interrupts (J2, J3), suspend through GSP-RM (K2), the quirks (L1) and every
 upper interface beyond the probe (M3-M5). An independent review after pass 6 checked the document against the code (more than 60
 register offsets, fields and constants of 1.1-1.3, 4.1-4.4, 5.1-5.6, 7.1, 11.1, 11.2, 11.9, 12, 13.1 and 14.1: no difference
@@ -78,14 +83,21 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] B3 device information table read through MemoryAndFifo's PTOP decoder (4.4) into the engine list of this unit
 - [x] B4 PRAMIN window through MemoryAndFifo with this unit's platform facts (4.3)
 - [ ] B5 VRAM size and FB init (7.2) through MemoryAndFifo; VPR and WPR regions (8) through Falcon/GspRm
-      (pass 5: VRAM size, FB set-up and the VPR check are done in `NvTuringBringUp`; the scrubber run through Falcon and the WPR
-      regions remain)
-- [ ] B6 BAR1/BAR2 binding (9.6) through MemoryAndFifo
+      (pass 5: VRAM size, FB set-up and the VPR check are done in `NvTuringBringUp`; wave 2 pass 1: the scrubber run on NVDEC0
+      through Falcon's `nv_falcon_vpr_scrub` is done in `NvTuringVpr` (HS v1 on Turing, HS v2 on GA102+, NvTuringVprTest); the
+      WPR regions remain: they are set up by the ACR/booter firmware, which is B7 and the ACR part of B8)
+- [x] B6 BAR1/BAR2 binding (9.6) through MemoryAndFifo (wave 2 pass 1: `nv_turing_bar_bind`/`unbind` in `NvTuringMemory`: the bind
+      registers of TU102+, the bind wait, the BAR flush of quirk 16; NvTuringMemoryTest. Placing the BAR2 page tables in VRAM through
+      PRAMIN is the caller's: the instance does it with B7/E1)
 - [ ] B7 GSP-RM path (7.4): build `NvGspDeviceConfig`, implement `INvGspDeviceEvents`, call boot / service_interrupt / drain /
       suspend / resume (GspRm request R3)
 - [ ] B8 non-GSP GR bring-up of 7.3 (TU10x, TU11x, GA102-GA107): the register writes, floorsweeping (GPC/TPC/PPC masks), the
       unnamed registers listed in 19, and the ZBC tables (the LTC index and colour words of 5.6 and the GR colour, depth and stencil
       entries of 7.3; moved here from F1: they are GR and L2 register state, not channel state, and GSP-RM owns them on its path)
+      (wave 2 pass 1: done in `NvTuringGr` and tested in NvTuringGrTest: topology and floorsweeping, tile map, init_fs, ZCULL, ZBC
+      tables in LTC and GR for Turing and GA102, the full register sequence for Turing and GA102 in write order, idle wait, FECS/GPCCS
+      context-switch resets, golden preparation and GR vectors. Remaining: booting FECS/GPCCS through ACR (Falcon unit) and
+      generating the golden context through FECS methods)
 - [x] B9 `sw_bundle_init`/`sw_method_init`/`sw_ctx`/`sw_nonctx` and NET_img.bin parsing (7.3, 8): bounds-checked parser with
       truncation and bit-flip tests
 - [x] B10 firmware file names per chip and per path (8): GSP, booter, FWSEC (via VBIOS), GR (FECS/GPCCS) for the non-GSP path,
@@ -93,12 +105,18 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 
 ### C. Memory management (9.1-9.7; checklist 6, 7)
 
-- [ ] C1 page tables version 2/version 3 through MemoryAndFifo; per-chip VA bits and big page size
-- [ ] C2 PTE kinds applied to mappings (`nv_turing_mapping_kind`, compression only with GSP-RM, 16) and the GA102 PLC page rule in
-      the VRAM allocator
-- [ ] C3 TLB invalidation (9.5) through MemoryAndFifo, with the per-chip register choice
-- [ ] C4 fault buffers (9.7): VALID rule, the engine ID tables per family, the replayable/non-replayable split, recovery dispatch
-- [ ] C5 COMPTAGLINE (Turing) programming in mappings without GSP-RM (or the refusal: compression is off without GSP-RM)
+- [x] C1 page tables version 2/version 3 through MemoryAndFifo; per-chip VA bits and big page size (`nv_turing_mmu_format`,
+      `nv_turing_space_init`)
+- [x] C2 PTE kinds applied to mappings (`nv_turing_mapping_kind`, compression only with GSP-RM, 16) and the GA102 PLC page rule in
+      the VRAM allocator (`nv_turing_page_kind`, `nv_turing_map`: runs split where the per-page kind changes)
+- [x] C3 TLB invalidation (9.5) through MemoryAndFifo, with the per-chip register choice (`nv_turing_tlb_invalidate`: ack global for
+      unmap and rights reduction; refused on GSP-only chips)
+- [x] C4 fault buffers (9.7): VALID rule, the engine ID tables per family, the replayable/non-replayable split, recovery dispatch
+      (`NvTuringFault`: TU102, GA100 and GH100 engine tables with NVIDIA's PERF/IFB values, buffer 0 set-up and drain through
+      MemoryAndFifo, VALID cleared after each entry, the IFB clear read, BAR rebind or channel recovery chosen per fault;
+      NvTuringFaultTest. The channel lookup by instance block belongs to E5)
+- [x] C5 COMPTAGLINE (Turing) programming in mappings without GSP-RM (`nv_turing_map`: 1 + (address >> 16) per run on Turing, none
+      from GA100 on; see integration request R3)
 
 ### D. Image layouts and kinds (9.4, 9.8; checklist 11, 14)
 
@@ -217,6 +235,8 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 ### L. Quirks (16)
 
 - [ ] L1 the quirks of 16 applied where their parts live (compression without GSP-RM, PLC, Turing GSP falcon, GA100 no display, ...)
+      (wave 2 pass 1: compression without GSP-RM, the GA102 PLC rule, Turing COMPTAGLINE, the BAR flush type 0x7, PERF/IFB engine
+      IDs are applied in `NvTuringMemory` and `NvTuringFault`; the quirks of the GSP boot and channels come with B7 and E)
 
 ### M. Upper interface and registration (17; checklist 14)
 
@@ -253,8 +273,11 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 4.1, 15 (FLR), MSI | `NvTuringPci.hpp/.cpp` | NvTuringPciTest | complete against `tests/FakeNvTuringPci.hpp` |
 | Checklist 1-3, 5; 1.2, 7.1, 15 | `NvTuringInstance.hpp/.cpp` (driver instance, probe) | NvTuringInstanceTest (threads, through the registry) | complete as a probe against `tests/FakeNvTuringBoard.hpp`; GSP-RM boot and everything after it not started |
 | Registration | `NvTuringRegistration.hpp/.cpp` | NvTuringInstanceTest | complete |
-| 6, 7.3 register writes, 7.4, 9.6 | MemoryAndFifo, GspRm; wiring not started | | B6-B8 |
-| 9.1-9.7 | MemoryAndFifo; wiring not started | | C1-C5 |
+| 7.3 GR register bring-up, ZBC | `NvTuringGr.hpp/.cpp` | NvTuringGrTest | B8 without the FECS/GPCCS ACR boot and golden context generation |
+| 9.1-9.6, 16 (compression, PLC, BAR flush) | `NvTuringMemory.hpp/.cpp` (on MemoryAndFifo) | NvTuringMemoryTest | B6, C1-C3, C5 complete |
+| 9.7 | `NvTuringFault.hpp/.cpp` (on MemoryAndFifo's fault buffer) | NvTuringFaultTest | C4 complete; Blackwell IDs unknown (gap) |
+| 7.2 step 2, 16 (VPR) | `NvTuringVpr.hpp/.cpp` (on Falcon's VPR scrub) | NvTuringVprTest (with `tests/FakeNvFalcon.hpp`) | scrubber complete; WPR with B7 |
+| 6, 7.4 | GspRm; wiring not started | | B7 |
 | 10 | MemoryAndFifo, GspRm; wiring not started | | E1-E6 |
 | 12 | DisplayEvo and GspRm; wiring not started | | H2 |
 | 13 | not started (classes done) | | I2-I6 |
@@ -284,7 +307,10 @@ compiled but not reached.
 
 | Gap | Cause |
 |---|---|
-| Checklist items marked `[ ]` | Not done in passes 1 to 6 (the last pass of this effort): B5 (scrubber, WPR), B6-B8, C1-C5, E1-E6, H2, I2-I4, I6, J2, J3, K2, L1, M3-M5. |
+| Checklist items marked `[ ]` | Not done yet (after wave 2 pass 1): B5 (WPR), B7, B8 (FECS/GPCCS ACR boot, golden context), E1-E6, H2, I2-I4, I6, J2, J3, K2, L1 (the GSP and channel quirks), M3-M5. |
+| GR decisions (wave 2 pass 1) | The SM list is TPC-major, as 7.3 writes it (nouveau's gv100 code orders SMs differently; settle on hardware). The ZCULL tile count is the chip's fixed maxima (max GPCs x max TPCs per GPC, 7.3) with the 4-bit bank numbers masked so they wrap (nouveau's tu102 uses the present GPC x TPC counts; consulted read-only). The per-TPC 0x644/0x64c values of Pascal are kept on Turing (7.3 names no change). The second Turing FECS reset write of 0x409614 sets bits 10:8 by read-modify-write. The GA102 rule for PLC is applied to GA10x and AD10x. DEBUG_CYA bit 30 is written 0 (nouveau's default, 9.6). The golden context itself (FECS method 0x9 and the context save) needs FECS running, which needs the ACR boot. |
+| Memory decisions (wave 2 pass 1) | BAR binding is allowed on booter chips (Turing to Ada) and refused on GSP-only chips (RM binds the BARs there). On GA100 and later a compressed mapping is made one page per MemoryAndFifo request so that its encoder writes COMPTAGLINE 0 (R3). Fault IDs between GRAPHICS and BAR1 (per-subcontext graphics IDs) are not in the companion and decode as Unknown, recovering the channel by instance block like every other fault. Blackwell has no published engine ID table: every ID is Unknown there (GSP-RM owns faults on those chips anyway). |
+| VPR decisions (wave 2 pass 1) | A locked VPR without a scrubber image (TU117) is reported (`image_missing`) and left locked, as nouveau does; the falcon is set up from NVDEC0's device information entry (PTOP base and reset bit on Turing; the fixed GA102 base after). The scrubber loads from a copy of the image (256-byte rounded, below 4 GiB for the GA102 DMA load) freed after the run. |
 | Instance decisions (pass 6) | The unit matches every NVIDIA function of class 0x03 at priority 0 and identifies by BOOT_42 (1.2); an older chip is refused with decoding put back, so a unit of an older family (matching its own ID ranges at a higher priority, as NV50Tesla does) or the next candidate gets it. BAR2 is required (4.1 names it on every chip). Engines: on MemoryAndFifo's `gsp_only` chips (Hopper, Blackwell) the device information table is not read (MemoryAndFifo leaves it to GSP-RM, checklist step 5), so the list is empty until B7. The temperature is reported unknown (-1): 15 gives thermal control to GSP-RM and names no host-readable sensor. The status text of a started instance is "identified". |
 | PCI facts from the bus specifications | Not in the document, from the PCI and PCI Express specifications: the BAR sizing rule (decoding off while all-ones is written), the capability IDs (MSI 0x05, PCI Express 0x10, Resizable BAR 0x0015), Device Capabilities bit 28 and Device Control bit 15 for the FLR, Device Status bit 5, the 100 ms after an FLR. Decisions: outstanding transactions get 100 ms, then the reset runs anyway; the function must read the NVIDIA vendor ID again within 1 s (every 10 ms), else ResetTimeout; the type 0 header is saved before and written back after (BARs first, the command register last). The FLR runs only when WPR2 is left set on a booter chip (Turing to Ada, GspRm.md 7.2 step 1): never on a GPU the firmware is showing a screen on otherwise. |
 | Resizable BAR not changed | 4.1: "nothing in the drivers fixes" the sizes. The unit reads both entries, checks them against the BAR sizes (a disagreement refuses the device as BadResizableBar) and reports the sizes offered; resizing would need the bridge windows reassigned, which the PCI layer of this OS does not do. Sizes above 128 TiB (the PCIe 6 extension bits) are not read. |
@@ -336,6 +362,21 @@ compiled but not reached.
   `kept_line` and NvTuringInstanceTest check that suspend/resume cycles use one line), so only the destruction of an instance loses a
   vector.
 
+### R2: MemoryAndFifo reads uninitialised page-table entries (MemoryAndFifo)
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo (NvMemFifoAddressSpace, the dual PD0 write)
+- Change: when a new page table is allocated, clear it (or do not test bit 0 of an entry that was never written) before
+  `write_dual` reads the existing PD0 entry to decide whether it is a 2 MiB leaf.
+- Why: the `INvMemFifoTableMemory` contract says new table memory may hold anything; with bit 0 set in that garbage, the new 4 KiB
+  table is not linked and the mapping translates wrongly.
+- Without it: NvTuringMemoryTest fills new tables with 0x5a (bit 0 clear); the kernel's table memory is zeroed by its allocator, so
+  the defect is latent.
+
+### R3: no COMPTAGLINE in VER2 PTEs from GA100 on (MemoryAndFifo)
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo (VER2 PTE encoder)
+- Change: write the COMPTAGLINE field only on Turing; from GA100 on the PTE has no tag line (TuringAndLater.md 9.4).
+- Why: the encoder writes `comptag_first + (offset >> 16)` into every compressed PTE.
+- Without it: `nv_turing_map` maps each compressed page with its own request at offset 0 on GA100 and later (one call per 64 KiB).
+
 Nothing outside the unit folder, its tests and this file was changed. Since pass 6 the manifest has a `register` line
 (`hardware::nv_turing::register_nv_turing`); listing the unit in `Units.list` (after MemoryAndFifo and GspRm, which it needs) is the
 integrator's usual step. GspRm's request R3 (this unit builds
@@ -377,7 +418,11 @@ through a firmware source with each file missing and malformed, memory running o
 vector tree against a model of leaves, enables and top register with the exact write order of 14.1, unknown vectors, a dead GPU; the PMC
 tree; the discovered vectors' register fields), NvTuringPciTest (the BAR walk in four layouts with the sizing rule checked against
 the model, every refusal, the Resizable BAR entries and each way they can disagree, decoding and bus mastering, the function level
-reset's write order, timing and every failure, MSI).
+reset's write order, timing and every failure, MSI), NvTuringGrTest (tile map, topology and its refusals, init_fs, ZCULL and ZBC words
+worked by hand, the Turing and GA102 register sequences in write order, idle wait and timeout, context-switch resets, golden preparation),
+NvTuringMemoryTest (MMU formats, page kinds and the PLC rule, mappings translated back through MemoryAndFifo, COMPTAGLINE, TLB
+invalidation, BAR binding and its refusals) and NvTuringFaultTest (the three engine ID tables, recovery choice, buffer set-up order,
+the drain with VALID clearing, wrap-around, overflow, a dead GPU and every refusal).
 
 Threaded tests (`tests/HostThreads.cpp`, `-pthread`): NvTuringIrqTest (message delivery and each fallback to polling, the message line kept across starts, the 14.1 write
 order of a walk, the deferred work, unknown vectors disabled, add/remove rules, a dead GPU, and two threads raising the line while one
@@ -385,17 +430,19 @@ polls and the main thread registers and removes a vector) and NvTuringInstanceTe
 chip of every family with its name, probe, VRAM, DMA bits, BARs, engines and boot register; chips that are not this unit's left as they
 were; every refusal of `start()` with decoding put back; WPR2 with the FLR and the second GFW wait, and each way that fails; suspend,
 resume (five cycles on one message line) and a resume that finds another chip; the interrupt path of a started instance; memory running out in the factory).
+NvTuringVprTest (threaded helpers for the Falcon model) runs the scrubber on Turing and GA102 against `tests/FakeNvFalcon.hpp`: what was
+loaded, the MAILBOX0 and lock checks, a missing image, every truncated image, memory running out, a dead GPU and a blocked register.
 NvTuringIrqPumpTest is NvTuringIrqTest built with `tests/KernelStubs.cpp` (no thread: the work runs from `poll()`). Both threaded
 tests were also built with `-fsanitize=thread` instead of `address,undefined` (pass 6 and again in the review after it, by hand
 into `build/hosttmp/NvTuring/tsan/`): no reports.
 
-Last run (pass 6, `--clean`; the 32 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
+Last run (wave 2 pass 1; the 40 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
 
 ```
-compile x86_64: ok (16 sources, 0 warnings)
-compile aarch64: ok (16 sources, 0 warnings)
-compile riscv64: ok (16 sources, 0 warnings)
-compile loongarch64: ok (16 sources, 32 warnings)
+compile x86_64: ok (20 sources, 0 warnings)
+compile aarch64: ok (20 sources, 0 warnings)
+compile riscv64: ok (20 sources, 0 warnings)
+compile loongarch64: ok (20 sources, 40 warnings)
 test NvTuringChipTest: passed
 test NvTuringImageTest: passed
 test NvTuringMmeTest: passed
@@ -413,6 +460,10 @@ test NvTuringPciTest: passed
 test NvTuringIrqTest: passed
 test NvTuringIrqPumpTest: passed
 test NvTuringInstanceTest: passed
+test NvTuringGrTest: passed
+test NvTuringMemoryTest: passed
+test NvTuringVprTest: passed
+test NvTuringFaultTest: passed
 driver-unit-check: NvTuring passed
 ```
 

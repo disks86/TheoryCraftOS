@@ -11,9 +11,9 @@ QEMU**: it is complete only against host tests on the shared register model and 
 which is a reading of the same document. Every A2xx SoC is a 32-bit ARMv7 part (i.MX51/53, MSM7x27/7x30/8x60/8960, QSD8x50), so the
 AArch64 image can never meet this GPU on a real machine (Open gaps).
 
-This is the state after implementation pass 6: A20x hardware binning (M1) is done and used by the 3D device; context save and restore (M2,
-optional) and the pixel-shader POSITION/FACE inputs (L4) remain; the independent review after pass 6 found that the document does describe
-the latter, so they are missing work, not a gap. Pass 5: the 3D device (J4) puts the rendering parts together, so the whole required checklist is done. Up to pass 4: the
+This is the state after wave 2 pass 1 (the seventh implementation pass): context save and restore (M2, ContextSwitch companion sections
+2-9) and the pixel-shader POSITION/FACE inputs (L4) are done, so the whole checklist is done or recorded under Open gaps. Pass 6: A20x
+hardware binning (M1) is done and used by the 3D device. Pass 5: the 3D device (J4) puts the rendering parts together, so the whole required checklist is done. Up to pass 4: the
 kernel side (identification, firmware, MMU with per-process tables and the in-ring switch, init, interrupts, submission, hang recovery with
 the register dump, runtime idle, suspend/resume, registration with the housekeeping thread) is done and tested, and so is every rendering part below the device: surface and GMEM layout, the bin plan, the packet builders, the restore
 sequence, counter queries, the ir2 instruction set, the format tables and fetch constants, the internal programs and helper buffer, all three
@@ -125,7 +125,7 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 - [x] L2 `IShaderBackend`: TGSI to ir2 for vertex and pixel shaders (`AdrenoA2xxCompiler`, pass 4): every float operation of the parsed
       form, IF / ELSE / ENDIF through the predicate, KILL / KILL_IF, TEX / TXB / TXL in 1D, 2D, 3D and cube, vertex fetches with patch slots,
       fixed linkage locations, the constant rows with the reserved rows skipped, the target words. The integer and mask operations, UIF,
-      array textures and pixel-shader POSITION / FACE inputs are refused with `Unsupported` (Open gaps).
+      array textures and reads of gl_FragCoord.z / .w are refused with `Unsupported` (Open gaps); POSITION and FACE inputs are L4.
 - [x] L3 Vertex fetch patching when the vertex layout changes (`isa::patch_vertex_fetch` with `vertex_attribute_fetch`: format, sign,
       number format, exponent adjust, destination swizzle, stride, offset and stream slot rewritten in a compiled program, the rest kept).
 
@@ -137,16 +137,22 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
       IB with `VGT_VERTEX_REUSE_BLOCK_CNTL` 0 / 2 around it, per tile the bin ID and `CP_SET_BIN_BASE_OFFSET`, `CP_DRAW_INDX_BIN` after the DMA
       workaround, and the in-place rewrite into NOP + `CP_DRAW_INDX` when a frame does not bin after all (binning IB full). Indexed, point and
       split draws are drawn without bin data in a binned frame (Open gaps).
-- [ ] M2 Context save and restore (shadowing, IM_STORE/IM_LOAD, GMEM save/restore, the switch workarounds). Not started. The document
-      calls it optional (checklist item 8; ContextSwitch companion section 10: a driver whose command buffers are self-contained, as this
-      unit's 3D device's are, needs none of it), but sections 2-9 of the companion are implementable against the GPU model and are therefore
-      missing work, not an open gap. Only the `CP_LOAD_CONSTANT_CONTEXT` shadowing on the linux-firmware microcode is marked as a hardware test.
-- [ ] L4 Pixel-shader POSITION and FACE inputs (main document 11, "Shaders and program state"): the document does give the mechanism
-      (`SQ_PROGRAM_CNTL.PARAM_GEN`, `SQ_CONTEXT_MISC.PARAM_GEN_POS` = number of interpolated inputs and `SC_OUTPUT_SCREEN_XY`; R(n) holds
-      |x|, |y| = window position in whole pixels, sign of x = back-facing; the driver adds 0.5 and, on A20x, the tile origin PS C64 that
-      `emit_tile` already writes). The compiler still refuses these inputs. Open parts once it is done: gl_FragCoord.z/.w (the document
-      does not say where they come from) and telling a back-facing fragment at window x = 0 (|x| = 0, so the sign is on a zero) apart with a
-      float-only ALU.
+- [x] M2 Context save and restore (`AdrenoA2xxContextSwitch`, `AdrenoA2xxGpu::create_context` / `submit(..., context)`): the per-context
+      state buffer (companion 2: register image at +0x2000, ALU constants at 0, fetch constants and the shader shadow after the command
+      area of 0x3000 with shadow writes or 0x9000 without, an instruction-store image of 6144 or 18432 bytes per stage, 8 KiB aligned);
+      the switched register ranges of A20x, A220 and A225 (3); the register save with `CP_LOAD_CONSTANT_CONTEXT` shadowing or, without it, a
+      `CP_REG_TO_MEM` per dword after `CP_WAIT_FOR_IDLE`-style idles, and the separately handled registers (SQ_GPR_MANAGEMENT, TP0_CHICKEN,
+      the 29 VSC registers on A22x, the 8 boolean and 56 loop dwords) copied into the restore buffer's value dwords (4, 5); the register
+      restore with the initial values (6); the shader save with `CP_IM_STORE`, the `CP_SET_SHADER_BASES` fixup and the shader restore with
+      `CP_IM_LOAD` (7); the GMEM save and restore with the unit's own copy programs, the quad in fetch slot 11, the COLORX table and the
+      shadow surface sized from GMEM (8); the ring sequences with the context-id write to memptrs, the 0x2eadbeef marker, protected-mode
+      toggles, the A20x/A220 `CP_SET_SHADER_BASES` re-send, the A225 empty draw after 50 switches without a GMEM save and the A20x bin base
+      offset (9). The current context is saved before runtime idle and suspend. Preamble contexts are neither saved nor restored.
+- [x] L4 Pixel-shader POSITION and FACE inputs (main document 11, "Shaders and program state"): `SQ_PROGRAM_CNTL.PARAM_GEN`,
+      `SQ_CONTEXT_MISC.PARAM_GEN_POS` = the number of interpolated inputs (at most 15, else `TooLarge`) and `SC_OUTPUT_SCREEN_XY`; the
+      prologue makes gl_FragCoord.xy = |R(n).xy| + 0.5 (+ PS C64, the tile origin, on A20x) and FACE = +1 / -1 from the sign of R(n).x
+      through `RECIP_IEEE` (so that a negative zero gives -inf, back-facing, at window x = 0). Duplicate or indexed inputs are refused, and so
+      are reads of gl_FragCoord.z / .w (Open gaps).
 
 ## Parts
 
@@ -166,6 +172,7 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 | `AdrenoA2xxIsaTables.hpp` (generated) | `isa::<layout>::k<Field>` bit positions, `kCf*`, `kVec*` (with operand counts), `kSca*`, `kFetch*` opcodes and name tables, the address-mode, buffer and filter enumerations. | L1 |
 | `AdrenoA2xxIsa.hpp/.cpp` | CF/ALU/fetch encoders and decoders, swizzle helpers, `decode_program` / `encode_program`, `ProgramBuilder`, `highest_register`, `patch_vertex_fetch`. | L1, L3 |
 | `AdrenoA2xxFormats.hpp/.cpp` | `fetch_format`, `packed_fetch_format`, `render_target_format`, `color_format_swizzle`, `depth_format`, `texture_constant`, `vertex_constant`, `vertex_attribute_fetch`. | K3, L3 |
+| `AdrenoA2xxContextSwitch.hpp/.cpp` | The state-buffer layout, the switched register ranges per chip, the GMEM shadow size and COLORX tables, the four GMEM copy programs, `build_context_commands` (every IB of companion sections 4-8 written into the command area, with the cross-references that patch the restore buffer), `emit_context_save` / `emit_context_restore` (section 9 with the workarounds). Refusals: `BadArgument`, `TooLarge` (command area), `OutOfMemory`. | M2 |
 | `AdrenoA2xxInternal.hpp/.cpp` | Integer float helpers (`float_bits_of_ratio`, `unit_float_times`), the 72-byte helper buffer, the four internal programs, `emit_program` (IM_LOAD_IMMEDIATE of both stages, SQ_PROGRAM_CNTL, SQ_CONTEXT_MISC, SQ_INTERPOLATOR_CNTL), the slot-26 helper vertex constants. | K4 (part), K5 |
 | `AdrenoA2xxClear.hpp/.cpp` | The A22x, A20x and A20x fast clears. | K5 |
 | `AdrenoA2xxSnapshot.hpp/.cpp` | The hang dump in KGSL's order: register ranges, the indexed debug windows, the debug-bus selectors with `RBBM_PM_OVERRIDE2` forced and restored, the instruction store when hung; reads beyond the register window are skipped and mark it incomplete. | I1 |
@@ -282,6 +289,9 @@ Decisions taken where the sources differ (all from the document; none needs hard
 
 ## Never run on hardware
 
+Wave 2 pass 1 adds: every context switch (the shadowing, the register reads, `CP_IM_STORE` / `CP_IM_LOAD`, the GMEM copies and the switch
+workarounds; only the GPU model's reading of the companion has run them) and the param input of the pixel shader (only the shader-core model).
+
 Pass 6 adds: the whole A20x binning path: the binning variant's exports and the R2.x it reads (the hardware's preload, which the unit keeps by
 starting the inputs at R3), the stream constants, the bin codes, `CP_DRAW_INDX_BIN` skipping primitives, and the rewrite. Only the shader-core
 model and the GPU model (which logs the packets and walks the IBs, but neither exports memory nor culls) have run it.
@@ -312,8 +322,11 @@ address as Xenos-derived and untested on A2xx) and the bin plan.
 | The per-SoC corrections of the KGSL chip-ID read are not applied at start | The node does not tell which machine it is on (`PlatformDevice` has no machine compatible), so `start()` passes `Soc::Unknown`; MSM8x60, QSD8x50, MSM8625 and MSM8960 v3 would read wrong IDs when their node gives none. Integration request R2. The corrections themselves are implemented and tested (`kgsl_chip_id`). |
 | The OPP table is not read; the core clock is always 200 MHz | `IPlatformBus` offers a device's own properties and phandle lookup of devices only, not the child nodes of `operating-points-v2` (`opp-hz`). Integration request R3. |
 | The SQ debug banks and per-thread state are not in the dump | The document and its companions give no layout for them (KGSL does not read them on A2xx either); nothing to implement against. |
-| Integer and mask TGSI operations, UIF and array textures are refused (`ShaderError::Unsupported`) | The A2xx ALUs compute in float only, with no integer data path (Isa companion), and the texture unit has no array textures. The device falls back to the CPU renderer for such shaders, as the backend contract says. (Pixel-shader POSITION and FACE inputs are also refused today, but that is missing work, checklist L4, not a gap: the document describes the param input.) |
-| Context save and restore (ContextSwitch companion) is not implemented | Not a hardware limit: missing work (checklist M2). The document marks it optional and the unit's command buffers are self-contained, so nothing in the unit depends on it. |
+| Integer and mask TGSI operations, UIF and array textures are refused (`ShaderError::Unsupported`) | The A2xx ALUs compute in float only, with no integer data path (Isa companion), and the texture unit has no array textures. The device falls back to the CPU renderer for such shaders, as the backend contract says. |
+| Pixel-shader reads of gl_FragCoord.z and .w are refused (`ShaderError::Unsupported`) | The document describes only x, y and the facing sign in the param register (main document 11); it says nothing of where depth or 1/w reach the pixel shader. Shaders that read only .xy (or FACE) compile. |
+| gl_FragCoord on A22x has no tile origin added; FACE at window x = 0 relies on a signed zero | The quirk table lists the missing tile offset for A20x only, so A22x adds none (C64 is not written there). FACE uses `RECIP_IEEE` of R(n).x so that -0 gives -inf; the document says the sign of x carries the facing but not that the hardware writes -0 at x = 0. Both are hardware tests. |
+| Context switch: facts the document leaves open, taken from KGSL (msm-3.4 `adreno_a2xx.c`) | (1) The shadow-enable bit of `CP_LOAD_CONSTANT_CONTEXT` is in the second payload dword with the type and start (the ContextSwitch companion), not in the first (the Commands companion's table); for the register form it is ORed into the first range's CP register word. (2) `CP_REG_TO_MEM` is written as [register, address] with the count field 0, which the CP treats as one dword. The texture coordinates of the GMEM restore sit in fetch slot 11 sub-slot 1 (the document gives only the quad's slot 11 sub-slot 2); the copy programs are the unit's own and only their `SQ_PROGRAM_CNTL` values are the document's. Shadowing on the linux-firmware microcode, the GMEM copies and every switch workaround are hardware tests. |
+| Context switch: state written since the last save is lost on hang recovery | Recovery resets the GPU and re-runs init; the context's buffers still hold its last saved state, which is restored on its next job (KGSL behaves the same). |
 | Flat-shaded pixel-shader inputs are refused (the pipeline is not created) | The document and its companions do not say how `SQ_INTERPOLATOR_CNTL.PARAM_SHADE` (or any other field) selects flat interpolation per parameter; writing a guess would shade wrongly without a sign. |
 | Instancing, integer vertex attributes, multisampling, more than one colour target, ClampToBorder, storage, queries, compute, copies and resolves are not offered by the 3D device (`DeviceInfo` says so; a recording that uses them fails with `Unsupported` or is refused at creation) | The A2xx has no instance number in the vertex shader and no integer ALU path (Isa companion), one render target, and the document gives no MSAA resolve, border colour table, query or copy form for the device to use; a program that needs them takes the CPU renderer. |
 | `graphics_device()` is not offered in the AArch64 image, the only image this unit is built into | `src/Graphics/Graphics3D/IGraphicsDevice.hpp` uses `float` members, which the AArch64 kernel (`-mgeneral-regs-only`) cannot compile; the device source is empty there (`ADRENO_A2XX_GRAPHICS_DEVICE`), as VivGc's is. Integration request R1. |
@@ -358,6 +371,17 @@ threads mapping and unmapping) and `AdrenoA2xxRegistrationTest` (the housekeepin
 after pass 6 also built `AdrenoA2xxMmuTest`, `AdrenoA2xxRegistrationTest` and `AdrenoA2xxGraphicsDeviceTest` with `-fsanitize=thread`
 (in `build/hosttmp/`): all pass with no report. On real hardware look first at the registration's status text (chip, firmware, init
 result) and at `interrupt_counts()` after the first job.
+
+Wave 2 pass 1 tests: `AdrenoA2xxContextSwitchTest` (the layout per chip and shadow mode, the range tables against the companion, the GMEM
+shadow sizes and the COLORX table, the copy programs decoded with their fetch slots and register counts, every command buffer word by word for
+A200, A220 and A225 with and without shadow writes and GMEM, with every cross-reference into the restore buffers; every refusal and memory
+failure at each allocation; the ring sequences with each flag and the A225 50-switch draw; on the GPU model with its context model, two
+contexts per chip and mode that get back their registers, ALU, fetch, boolean and loop constants, SQ_GPR_MANAGEMENT, TP0_CHICKEN, VSC,
+instruction store and GMEM after switches, a context-less job, runtime idle and suspend; the A20x/A220 and A225 workarounds on the ring;
+preamble contexts, per-process spaces, `BadContext`, `BadSpace`, `NotReady` and memory failure in `create_context`; no leak). Two mutations
+of the save and restore (no loop-constant copy, no shader restore) were checked to fail it. `AdrenoA2xxCompilerTest` `test_param_input` and
+`AdrenoA2xxGraphicsDeviceTest` `test_param_input` (L4: gl_FragCoord on A20x and A22x, front and back, FACE at +-0, the param register after
+13 inputs, `TooLarge`, z / w refused, the program bits and C64 on the device).
 
 Pass 6 tests: `AdrenoA2xxBinningTest` (pipes and tile codes for many grids and the 8-pipe limit, stream sizes and constants and every
 refusal, the mappings against the document's formula in double precision and the eighth each tile column lands in, the frame constant packets

@@ -54,6 +54,17 @@ CRTC 0x00 / 0x1a fall-back when a display engine exists; a third `needs:` line),
 (`nvk_pcie_set_speed`, K5), and the device applies ELCG when clock gating is on and undoes it at stop (15.5, 15.8 step 5). The VideoBios, DisplayEvo and ShaderIsa units of wave 1 all exist and are finished, so B1 (devinit), C4,
 K1, the rest of K2, J1/J2 and H2 are no longer blocked by a missing unit: they are open work of this unit, not gaps (see the checklist).
 
+Wave 2, implementation pass 1: the VBIOS side through the VideoBios unit. `NvKeplerVbios` shadows the image (PRAMIN, PROM, ACPI _ROM,
+or a platform copy) and parses BIT, the init and memory tokens, P pointers, DCB, CCB, GPIO and connector tables and the RAMCFG slot;
+`nvk_devinit` runs the boot scripts and the output (IED) scripts of an unposted board, forced on resume after a power cut (B1, the
+devinit part of K6); `nvk_ram_init` runs the gk104 rammap scripts and uploads the GDDR5 training patterns (C4); `NvKeplerClock`
+reads, computes and programs the eight clock domains in the seven stages of 15.1 (K1); `NvKeplerVolt` chooses the voltage mode and sets
+and reads GPIO VID and PWM voltage (K2); `NvKeplerDevice::set_performance_level` ties them together (perf entry, boost, voltage map with
+speedo and temperature, voltage up before and down after the clocks, PCIe speed); and `NvKeplerUapiDevice` answers GETPARAM through
+MemoryAndFifo's uAPI (M2). New tests: `NvKeplerVbiosTest` (`tests/FakeNvKeplerVbios.hpp`, a synthetic Kepler image built with the
+VideoBios unit's `FakeNvVbiosImage.hpp`), `NvKeplerClockTest`, `NvKeplerVoltTest`; `NvKeplerDeviceTest` covers devinit, RAM init,
+levels and GETPARAM in the bring-up.
+
 ## Checklist
 
 Derived from section 18 and from every other section of the document, in bring-up order. `[x]` = implemented and tested by a host test,
@@ -87,11 +98,14 @@ Derived from section 18 and from every other section of the document, in bring-u
 ### B. Early bring-up (7.1-7.3, 5.1, 5.8, 15.2, 15.6; checklist 1-4)
 
 - [x] B0 BOOT_1 endianness switch (1.2): write 0x01000001 when non-zero, then it must read 0; device lost otherwise
-- [ ] B1 posted test and devinit (7.2) through the VideoBios unit (`posted_state`, init scripts), PROM/PRAMIN image read
-      (done: the whole posted test through `nv_vbios::posted_state` (0x02240c bit 1, then CRTC 0x00 / 0x1a when the display is not
-      fused off; all ones is device lost), tested in `NvKeplerDeviceTest`; a board that needs posting is refused. Open: shadowing the
-      image (`NvVbiosShadow`), running the boot scripts (`NvVbiosScriptInterpreter`, gf100 flavour) and parsing the tables of 7.2 step
-      3; the VideoBios unit provides all of them, so this is implementable now)
+- [x] B1 posted test and devinit (7.2) through the VideoBios unit (`NvKeplerVbios.cpp`): the image is shadowed with `choose_shadow`
+      (PRAMIN, PROM, ACPI _ROM, a platform copy), BIT opened, the init, memory and P tokens, DCB, CCB, GPIO, connector tables and the
+      RAMCFG slot parsed; `nvk_devinit` takes the posted test (`posted_state`), and on an unposted board (or forced) runs the boot
+      scripts with `NvVbiosScriptInterpreter` (the VGA, GK104 GPIO and bit-bang I2C hosts), then the IED output scripts, inside
+      `NvVbiosPreInit` (VGA unlock and lock). The device runs it after identification: device lost fails the start; no image or no
+      script table on an unposted board is refused as "devinit: no VBIOS image: no firmware"; a failing script as "devinit: boot
+      scripts: bad firmware". A posted board without an image is still driven (nothing in it is needed for the bring-up). Tested in
+      `NvKeplerVbiosTest` (sources, truncation and bit flips, out of memory, dead device, every step) and `NvKeplerDeviceTest`
 - [x] B2 PRIV ring timing (7.3): the seven read-modify-writes of the low 18 bits, in order
 - [x] B3 PCIe (7.3, 15.1a): version 2 test (0x02241c bit 0), speed controls (0x08c1c0 bit 2), cap / max / target decode, raise the
       advertised cap (with 0x02241c bit 7) and the target to the maximum, never lower; bad encodings refused
@@ -116,7 +130,12 @@ Derived from section 18 and from every other section of the document, in bring-u
 - [x] C2 PTIMER alarm and interrupt (14.2)
 - [x] C3 VRAM size and heaps through the MemoryAndFifo unit's detector (`nvk_vram_detect`): per-FBP sums over enabled FBPAs, linear
       and mixed boards (upper heap at lcomm + 0x2_0000_0000, neither compressible nor scanout), the 256 KiB and 1 MiB reservations
-- [ ] C4 gk104 RAM init when not posted: rammap scripts and the training upload (7.4 step 3; MemoryReclock companion)
+- [x] C4 gk104 RAM init (7.4 step 3, `nvk_ram_init`): the RAMCFG strap (0x101000) picks the rammap entry, its scripts run through
+      `gk104_run_rammap_scripts` with the interpreter, then the GDDR5 training patterns are uploaded with `gk104_upload_training`
+      (DDR3, other and unknown memory types skip training, as the document's reference does); a missing slot or bad table is
+      BadFirmware, a missing rammap pointer NoFirmware, 0x10f65c all ones device lost. The device runs it before the FB init when an
+      image is loaded; a failure refuses the start as "RAM init: <status>". Tested in `NvKeplerVbiosTest` (the exact write order of the
+      GDDR5 path) and `NvKeplerDeviceTest`
 - [x] C5 FB init 7.4 steps 3.2-3.4 (`nvk_fb_init`): flush page 0x100c10 (256-byte aligned, below 2^40), the FB BLCG list when clock
       gating is on, the big-page bit 0x100c80 bit 0 (128 KiB default, 64 KiB on request) through `nvmf_set_flush_page` / `nvmf_mmu_setup`
 - [x] C6 FB BLCG lists (15.5): `nvk_fb_blcg` writes the gk104 or gk110 list (GK208 uses gk110's); the FB init sequence (C5) calls it
@@ -236,12 +255,20 @@ Derived from section 18 and from every other section of the document, in bring-u
 
 ### K. Power, clocks and thermal (15; checklist 15)
 
-- [ ] K1 clocks: read, compute, program (15.1)
-- [ ] K2 thermal, fans, voltage (15.2): done are the sensor set-up gated by fuse 0x1a8 with the 20 ms settle, the temperature, the PTHERM
-      shutdown, the fan PWM unit of a GPIO line and its enable, PWM 0/1 and the PTHERM PWM (divider, latched duty, read-back), the
-      tachometer set-up and RPM, the PWM voltage arithmetic and registers (`NvKeplerTherm`); open are GPIO VID voltage mode and the
-      mode choice (they need the VBIOS voltage table and DCB GPIO functions from the VideoBios unit) and the threshold interrupts
-      (the document marks them untested on Kepler)
+- [x] K1 clocks (15.1, `NvKeplerClock.cpp`): reading every domain (VCO A/B with fN, the 0x137000 PLLs, the source and post dividers,
+      the 0x132000 memory PLL), the choice for a wanted frequency (the exact sources 27/100/108 MHz, the source divider, the post
+      divider, the PLL search with the VBIOS PLL limits and the reference read from 0x137120/0x137140, the better of divider and PLL),
+      and the seven programming stages with their masks (switch to the bypass, disable the PLLs, program, wait for lock (2 s), switch
+      back, enable, post dividers). `NvKeplerDevice::set_performance_level` drives a perf entry (P v0x40) with its boost limits; the
+      memory clock is kept (K3). Tested in `NvKeplerClockTest` (hand-computed frequencies and the exact write list, lock timeout, stuck
+      select, dead device) and `NvKeplerDeviceTest`
+- [x] K2 thermal, fans, voltage (15.2): the sensor set-up gated by fuse 0x1a8 with the 20 ms settle, the temperature, the PTHERM
+      shutdown, the fan PWM unit of a GPIO line and its enable, PWM 0/1 and the PTHERM PWM, the tachometer (`NvKeplerTherm`); and
+      `NvKeplerVolt.cpp`: the mode chosen from the VBIOS voltage table and the DCB GPIO functions (PWM when the table is a PWM table
+      and VID_PWM exists, a mismatch reported otherwise, GPIO VID), GPIO VID set (smallest voltage at or above the wish among the VIDs
+      whose bits have a GPIO, lines driven and latched) and get (lines sensed, ranged or entry maps), PWM set and get, and the
+      level's voltage from the voltage map with speedo and temperature, raised before and lowered after the clocks. Tested in
+      `NvKeplerVoltTest`. The threshold interrupts stay out: the document marks them untested on Kepler (section 19)
 - [gap] K3 memory reclock (15.3): needs MEMX, which needs a PMU program (F1)
 - [x] K4 clock gating (15.5): PGRAPH BLCG lists (init step 5), ELCG on (bits 15:8, 0x020288/0x02028c, bits 7:0) and off per engine;
       with `clock_gating` the device turns ELCG on for every engine PTOP lists after PGRAPH and puts it back to RUN (0x54) at stop
@@ -254,7 +281,9 @@ Derived from section 18 and from every other section of the document, in bring-u
       Kepler, section 19). Tested in `NvKeplerBootTest` (raise, lower, cap and target limits, x8/x4 widths, no training, stuck LTSSM,
       no speed controls, device lost). Nothing calls it yet: a speed change belongs to a performance-level change (K1)
 - [ ] K6 suspend and resume (15.8): done is suspend as a full stop (interrupts detached, device stopped, PCI command restored) and
-      resume as a full start, tested; open is resume of a board that lost power, which needs devinit (B1) and is refused as not posted
+      resume as a full start, with devinit forced on resume when the image asks for it (`resume_action` = Post), so a board that lost
+      power is posted again (tested in `NvKeplerDeviceTest` and `NvKeplerRegistrationTest`); open is the instance-memory save and
+      restore and the channel rebind of 15.8 (today every channel is gone after resume)
 
 ### L. Video (13.2, 8.4; checklist 16)
 
@@ -267,7 +296,11 @@ Derived from section 18 and from every other section of the document, in bring-u
       restored, memory decoding and bus mastering on, BAR0 lent or mapped, PRAMIN/BAR1/BAR2 windows mapped), `register` line; MSI on
       x86-64 through `PciMsi`, polling where no message line exists; one `kernel::Mutex` around the device, the fast interrupt routine
       lock-free
-- [ ] M2 nouveau uAPI GETPARAM values (17) on top of MemoryAndFifo's uAPI
+- [x] M2 nouveau uAPI GETPARAM values (17, `NvKeplerUapi.cpp`): `NvKeplerUapiDevice` implements `INvMemFifoUapiDevice` and calls
+      `nvmf_uapi_getparam`: vendor 0x10de, the PCI device ID, bus type 2, FB_SIZE the VRAM size, AGP_SIZE 0, CHIPSET_ID, GRAPH_UNITS
+      GPCs | TPCs << 8 | ROPs << 32, PTIMER_TIME (all ones is Enodev), VRAM_BAR_SIZE the BAR1 size, VRAM_USED the tag RAM and the
+      instance heap; Enodev while the device is not running. Tested in `NvKeplerDeviceTest`. The other ioctls belong to the user
+      interface layer above (H3)
 
 ## Parts
 
@@ -278,7 +311,11 @@ Derived from section 18 and from every other section of the document, in bring-u
 | 7.1, 7.3, 14.1 (MC), 14.2 (PRIV ring, PBUS), 15.1a (link speed), 15.2 (fuses, speedo), 15.6 | `NvKeplerBoot.hpp/.cpp` | `NvKeplerBootTest` | complete against the register model |
 | 5.1, 5.3, 7.1 step 4, 7.3 step 4, 14.1 (PTOP engines, PMC dispatch) | `NvKeplerEngines.hpp/.cpp` | `NvKeplerEnginesTest` (`tests/FakeNvKeplerPtop.hpp`) | complete against the register model |
 | 7.4 step 1, 14.2 (PTIMER) | `NvKeplerTimer.hpp/.cpp` | `NvKeplerTimerTest` | complete against the register model |
-| 7.4 steps 2, 3.2-3.4, 5 (RAM probe, FB init, BAR bind) | `NvKeplerFb.hpp/.cpp` (on MemoryAndFifo) | `NvKeplerFbTest` | RAM init (3.1) open (C4) |
+| 7.4 steps 2, 3.2-3.4, 5 (RAM probe, FB init, BAR bind) | `NvKeplerFb.hpp/.cpp` (on MemoryAndFifo) | `NvKeplerFbTest` | complete against the register model |
+| 7.2, 7.4 step 3 (VBIOS, devinit, gk104 RAM init) | `NvKeplerVbios.hpp/.cpp` (on VideoBios) | `NvKeplerVbiosTest` (`tests/FakeNvKeplerVbios.hpp`) | complete against the register model and a synthetic image |
+| 15.1 (clocks) | `NvKeplerClock.hpp/.cpp` | `NvKeplerClockTest` | complete against the register model; memory clock kept (K3) |
+| 15.2 (voltage) | `NvKeplerVolt.hpp/.cpp` | `NvKeplerVoltTest` | complete against the register model |
+| 17 (GETPARAM) | `NvKeplerUapi.hpp/.cpp` (on MemoryAndFifo) | `NvKeplerDeviceTest` | complete against the models |
 | 7.4 step 5, 9.1, 9.2, 9.5 (instance memory, BAR1 and BAR2 page tables) | `NvKeplerInstmem.hpp/.cpp`, `NvKeplerViewRegisters.hpp` | `NvKeplerInstmemTest` (`tests/FakeNvKeplerVram.hpp`) | complete against the VRAM and register models |
 | 9.2-9.4, 9.7 (channel VM, compression tags) | `NvKeplerVm.hpp/.cpp` | `NvKeplerVmTest` | complete against the VRAM and register models |
 | 7.8 steps 4 and 6, 10.1-10.6 (channels, TSGs, runlists, submission) | `NvKeplerChannel.hpp/.cpp` | `NvKeplerChannelTest` | complete against the VRAM and register models |
@@ -289,14 +326,14 @@ Derived from section 18 and from every other section of the document, in bring-u
 | 7.5, 7.6, 11.2, 11.3, 11.6 (PGRAPH counts, floorsweeping, buffers, mmio list) | `NvKeplerGrTopology.hpp/.cpp` | `NvKeplerGrTopologyTest` | complete against the register model; per-channel buffer mapping open (G2) |
 | 7.5 steps 1-23, 7.7, 11.5 steps 1-4 and 7, 11.8 | `NvKeplerGrInit.hpp/.cpp` | `NvKeplerGrInitTest` | complete against the register model |
 | 7.5 step 24, 8.2, 11.2, 11.3, 11.5 steps 5, 6, 8, 9 (FECS/GPCCS, golden context, per-channel context) | `NvKeplerGrEngine.hpp/.cpp` (on Falcon) | `NvKeplerGrEngineTest` (`tests/FakeNvKeplerFecs.hpp`) | complete against the VRAM, register and FECS models |
-| 7, 14.1, 18 (the device bring-up, PMC dispatch) | `NvKeplerDevice.hpp/.cpp` | `NvKeplerDeviceTest` | complete against the models; devinit of an unposted board open (B1) |
+| 7, 14.1, 18 (the device bring-up, PMC dispatch, performance levels) | `NvKeplerDevice.hpp/.cpp` | `NvKeplerDeviceTest` | complete against the models |
 | 10.9, 14.4 (PGRAPH interrupt) | `NvKeplerGrIntr.hpp/.cpp` | `NvKeplerGrIntrTest` | complete against the register model |
 | 15.4, 15.5 (PGOB, BLCG, ELCG) | `NvKeplerPower.hpp/.cpp` (on Falcon) | `NvKeplerPowerTest` | complete against the register model |
-| 5.9, 15.2 (sensor, fans, tachometer, PWM voltage) | `NvKeplerTherm.hpp/.cpp` | `NvKeplerThermTest` | GPIO VID mode and threshold interrupts open (K2) |
+| 5.9, 15.2 (sensor, fans, tachometer, PWM voltage) | `NvKeplerTherm.hpp/.cpp` | `NvKeplerThermTest` | complete; threshold interrupts left out (K2) |
 | 14.3 steps 2-4, 15.7 (recovery) | `NvKeplerRecovery.cpp` (members of `NvKeplerFifoManager`), `NvKeplerInstmem::rebind`, `NvKeplerDevice` | `NvKeplerRecoveryTest` | complete against the VRAM, register and FECS models |
 | 5.8, 14.5 (GPIO and AUX interrupt) | `NvKeplerGpio.hpp/.cpp` | `NvKeplerGpioTest` | complete against the register model |
 | 4, 17 (PCI function, registration, driver instance) | `NvKeplerPci.hpp/.cpp`, `NvKeplerInstance.hpp/.cpp`, `NvKeplerRegistration.cpp` | `NvKeplerRegistrationTest`, `NvKeplerInstanceThreadTest` (`tests/FakeNvKeplerBoard.hpp`) | complete against the PCI, register and interrupt models |
-| 7.2 (devinit), 8.3, 8.4, 11.4, 11.7, 11.9, 12, 13.2, 15.1, 15.3, 15.8 (resume after power loss), 17 (uAPI) | none yet | none | open (checklist) |
+| 8.3, 8.4, 11.4, 11.7, 11.9, 12, 13.2, 15.3, 15.8 (instance save and channel rebind) | none yet | none | open (checklist) |
 | Upper interface (`IGraphicsDevice`) | none yet | none | open (H3) |
 
 Tests share `tests/FakeNvKeplerCheck.hpp` (CHECK, chip descriptions, the BAR0 model size) and `tests/FakeNvKeplerPtop.hpp` (a PTOP table
@@ -382,8 +419,13 @@ leaves room; each is the first thing to confirm on a board:
   4 MiB (`BadFirmware` otherwise). Only the NVIDIA-firmware path is built (nouveau's own falcon programs may not be copied). The
   global buffers are page aligned and rounded to 4 KiB. A restart keeps the golden image when the size is unchanged and refuses a new
   size while contexts are alive. A context is destroyed only after its channel (`BadState` before).
-- Device: a board without 0x02240c bit 1 is refused (`Unsupported`, "not posted") before anything is written; devinit waits for the
-  VideoBios unit (B1). The instance heap is min(BAR2, 32 MiB) at the top of the first VRAM heap, 1 MiB aligned, with the tag RAM right
+- Device: an unposted board is posted with the VBIOS boot scripts; without an image it is refused (`NoFirmware`, "devinit: no VBIOS
+  image") before anything but the VGA lock is written. On resume devinit is forced when an image is loaded and its `resume_action` is
+  Post. A loading failure other than device lost and out of memory leaves the board without an image.
+- Clocks: the source-divider path (dsrc 3) keeps the current VCO select bit 8, so a domain never switches VCO behind the PLL's back;
+  the fN term is summed in 16 bits as the register is; 27000 kHz is the crystal bypass the document names. A level that asks for a
+  voltage on a board whose regulator cannot be set is refused (`Unsupported`) before any clock is touched.
+- GETPARAM: AGP_SIZE is 0 (PCIe board, no AGP aperture); VRAM_USED is the tag RAM plus the instance heap, the VRAM the device holds. The instance heap is min(BAR2, 32 MiB) at the top of the first VRAM heap, 1 MiB aligned, with the tag RAM right
   below it. Missing or bad context firmware, and FECS refusing the golden save, leave the device running with PGRAPH but no contexts
   (`status()` names the reason); out of memory and device lost fail the start. A failure at any step restores PMC_ENABLE, disarms both
   PMC leaves and gives back all memory. `NvKeplerDevice` takes no lock; its owner serializes start, stop and poll.
@@ -399,7 +441,9 @@ leaves room; each is the first thing to confirm on a board:
   `fuc409d`, `fuc41ac`, `fuc41ad` files when present; without them PGRAPH runs with no contexts and the device's status names the
   missing file. Only the FECS model has run these sequences; real NVIDIA images have not.
 - Video decode firmware (L1) must come from NVIDIA's driver; MSENC (L2) has no public protocol.
-- gk104 RAM init (C4): the rammap script count and pointers are the Linux driver's guesses (section 19).
+- gk104 RAM init (C4): the rammap script count and pointers are the Linux driver's guesses (section 19); only a synthetic image has
+  run them.
+- Voltage threshold interrupts (K2): the document marks them untested on Kepler (section 19); left out.
 - QMD 01_07 is not used; the unit will build 00_06 QMDs only (section 19).
 
 ## Integration requests
@@ -461,9 +505,10 @@ register sequences with 10 s.
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler --clean
 ```
 
-Last result (review pass 7): `compile x86_64/aarch64/riscv64: ok (24 sources, 0 warnings)`, `compile loongarch64: ok (24 sources, 48
-warnings)` (all 48 are the toolchain's "triple-implied ABI conflicts with provided target-abi 'lp64s'" note, two per source, printed for
-every unit's loongarch64 compile by the check script's flags, not from this unit's code), all twenty-five tests passed. `NvKeplerInstanceThreadTest` was also built by hand with `-fsanitize=thread` (sources
+Last result (wave 2, implementation pass 1): `compile x86_64/aarch64/riscv64: ok (28 sources, 0 warnings)`, `compile loongarch64: ok
+(28 sources, 56 warnings)` (all 56 are the toolchain's "triple-implied ABI conflicts with provided target-abi 'lp64s'" note, two per
+source, printed for every unit's loongarch64 compile by the check script's flags, not from this unit's code), all twenty-eight tests
+passed. `NvKeplerInstanceThreadTest` was also built by hand with `-fsanitize=thread` (sources
 and flags from `python3 -I scripts/driver_units.py test-command`, output under `build/hosttmp/NvKepler/tsan`) and passed with no
 report. Since pass 6 every test links `@driver` and `src/Hardware/Bus/Pci/PciMsi.cpp`, because the unit's registration uses them. One test by name:
 `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler --test NvKeplerFifoTest`. After editing GrInit.md,

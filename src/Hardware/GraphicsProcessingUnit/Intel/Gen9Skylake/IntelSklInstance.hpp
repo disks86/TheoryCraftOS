@@ -19,7 +19,8 @@
 // The driver instance of a Gen9 GPU (docs/Hardware/DriverArchitecture.md 3.14 and 4.1; docs/Hardware/Intel/Gen9Skylake.md 4, 7.1,
 // 7.5, 15.8, 17):
 //
-//   start()    the identity from the configuration space (1.1, 1.2); a GVT-g vGPU is refused (15.8: the PVINFO magic at 0x78000);
+//   start()    the identity from the configuration space (1.1, 1.2); a GVT-g vGPU (15.8: the PVINFO page at 0x78000) runs in guest
+//              mode (IntelSklGt with the PVINFO fields; refused without full PPGTT or status-buffer emulation, rule 2);
 //              BAR 0 sized (64-bit, 16 MiB) and BAR 2 (the aperture, optional); memory decoding and bus mastering on (4 step 1); BAR 0
 //              mapped through driver_register_space(); the function's DMA claimed; the firmware framebuffer's GGTT range found from the
 //              enabled primary planes (DisplaySkylakeAndLater.md: PLANE_CTL, PLANE_STRIDE, PLANE_SIZE, PLANE_SURF) and kept; then
@@ -28,7 +29,8 @@
 //   stop()     the GT stopped, MSI off, the command word restored, the DMA claim given back.
 //   probe()    identification: the marketing name, the status, the stolen memory size; no temperature (15.1: the GT has no thermal sensor
 //              interface).
-//   i915()     the device facts of section 17 for the uAPI (IntelSklI915), once running.
+//   i915()     the device facts of section 17 for the uAPI (IntelSklI915), once running; as a guest with the fence count of the
+//              PVINFO page and without preemption or semaphores (15.8 rules 4 and 5).
 //
 // display(), graphics_device(), shader_backend() and video_codec() are not offered (status file K1, J11, K2).
 //
@@ -44,15 +46,6 @@
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware::intel_skl {
-
-// Section 15.8: the PVINFO page of a GVT-g vGPU.
-namespace pvinfo {
-inline constexpr uint32_t kPage = 0x78000;
-inline constexpr uint64_t kMagic = 0x4776544776544776ull;   // "vGTvGTvG"
-inline constexpr uint32_t kVersionMajor = 0x8;
-}  // namespace pvinfo
-// Reads the PVINFO magic and major version: true when the device is a vGPU (15.8 rule 1).
-[[nodiscard]] bool is_gvt_guest(driver::IRegisterSpace& bar0);
 
 // The GGTT range the firmware's display scans out of: the union of the enabled primary planes of pipes A to C (PLANE_SURF bits 31:12,
 // stride in 64-byte units for linear, 512 for X tiling and 128 for Y tiling, times the plane height), rounded out to pages. False when
@@ -99,6 +92,9 @@ class IntelSklInstance final : public driver::IDriverInstance {
   intel_mem::GtStep failed_mem_step() const { return failed_mem_step_; }
   intel_mem::MemStatus failed_status() const { return failed_status_; }
   const IntelSklIdentity& identity() const { return identity_; }
+  // 15.8: the PVINFO page when the device is a vGPU (read by start()).
+  bool vgpu() const { return vgpu_; }
+  const IntelSklVgpuInfo& vgpu_info() const { return vgpu_info_; }
   // Section 17: the i915 facts, valid while running (null otherwise).
   const intel_mem::I915DeviceFacts* i915() const { return facts_ ? facts_.get() : nullptr; }
   // Options for the GT (tests shorten the timeouts); read by start().
@@ -113,6 +109,7 @@ class IntelSklInstance final : public driver::IDriverInstance {
 
  private:
   [[nodiscard]] bool fail(const char* status);
+  const char* running_text() const;
   void release_function();
 
   driver::DriverBindContext context_;
@@ -126,6 +123,8 @@ class IntelSklInstance final : public driver::IDriverInstance {
   Optional<uint64_t> destination_;
   driver::MmioRegisterSpace mmio_storage_;
   bool dma_claimed_ = false;
+  bool vgpu_ = false;
+  IntelSklVgpuInfo vgpu_info_;
   uint64_t system_bytes_ = 0, system_free_ = 0;
   SklGtStep failed_step_ = SklGtStep::None;
   intel_mem::GtStep failed_mem_step_ = intel_mem::GtStep::None;

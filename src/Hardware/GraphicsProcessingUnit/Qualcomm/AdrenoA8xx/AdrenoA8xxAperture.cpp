@@ -61,6 +61,16 @@ bool AdrenoA8xxAperture::Scope::select_slice(Pipe pipe, uint32_t slice) {
   return true;
 }
 
+void AdrenoA8xxAperture::Scope::select_cluster(Pipe pipe, uint32_t cluster, uint32_t context) {
+  a_.set(aperture_value(pipe, 0, false, cluster, context));
+}
+
+bool AdrenoA8xxAperture::Scope::select_slice_cluster(Pipe pipe, uint32_t slice, uint32_t cluster, uint32_t context) {
+  if (slice >= 8 || (a_.slice_mask_ & (1u << slice)) == 0) [[unlikely]] return false;
+  a_.set(aperture_value(pipe, slice, true, cluster, context));
+  return true;
+}
+
 void AdrenoA8xxAperture::Scope::clear() { a_.set(aperture_value(Pipe::None, a_.first_slice_, false)); }
 
 }  // namespace hardware::adreno_a8xx

@@ -126,4 +126,59 @@ void IntelGen8VgpuNotifier::display_ready() {
   registers_.write32(kPvinfoBase + kPvinfoDisplayReady, 1);
 }
 
+// ---------------------------------------------------------------- IntelGen8GuestBar
+
+MemStatus IntelGen8GuestBar::set_guest(ArrayView<const intel_mem::ForcewakeRegisters> wells) {
+  if (wells.size() > kMaxWells) [[unlikely]] return MemStatus::BadArgument;
+  for (const intel_mem::ForcewakeRegisters& w : wells)
+    if (w.request == w.ack) [[unlikely]] return MemStatus::BadArgument;
+  __atomic_store_n(&guest_, false, __ATOMIC_RELEASE);
+  uint32_t n = 0;
+  for (const intel_mem::ForcewakeRegisters& w : wells) {
+    wells_[n] = w;
+    __atomic_store_n(&shadow_[n], 0u, __ATOMIC_RELAXED);
+    ++n;
+  }
+  count_ = n;
+  __atomic_store_n(&dropped_, uint64_t{0}, __ATOMIC_RELAXED);
+  __atomic_store_n(&guest_, true, __ATOMIC_RELEASE);
+  return MemStatus::Ok;
+}
+
+void IntelGen8GuestBar::set_bare_metal() { __atomic_store_n(&guest_, false, __ATOMIC_RELEASE); }
+
+uint32_t IntelGen8GuestBar::well_at(uint64_t offset, bool ack) const {
+  for (uint32_t i = 0; i < count_; ++i)
+    if ((ack ? wells_[i].ack : wells_[i].request) == offset) return i;
+  return kMaxWells;
+}
+
+uint64_t IntelGen8GuestBar::read(uint64_t offset, uint8_t bytes) {
+  if (guest() && bytes == 4) {
+    // The acknowledge follows the request at once; GT_THREAD_STATUS reads "no thread busy" (6.2 step 5 then passes).
+    const uint32_t well = well_at(offset, true);
+    if (well < kMaxWells) return __atomic_load_n(&shadow_[well], __ATOMIC_ACQUIRE);
+    if (offset == intel_mem::IntelMemForcewake::kGtThreadStatus) return 0;
+  }
+  return bar_.read(offset, bytes);
+}
+
+void IntelGen8GuestBar::write(uint64_t offset, uint8_t bytes, uint64_t value) {
+  if (guest() && bytes == 4) {
+    const uint32_t well = well_at(offset, false);
+    if (well < kMaxWells) {
+      // A masked register (6.3): bits 31:16 select which of bits 15:0 the write changes.
+      const uint32_t v = static_cast<uint32_t>(value);
+      const uint32_t mask = v >> 16;
+      uint32_t old = __atomic_load_n(&shadow_[well], __ATOMIC_RELAXED);
+      while (!__atomic_compare_exchange_n(&shadow_[well], &old, (old & ~mask) | (v & mask & 0xffffu), false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED)) {
+      }
+      __atomic_add_fetch(&dropped_, uint64_t{1}, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  bar_.write(offset, bytes, value);
+}
+
 }  // namespace hardware::intel_gen8

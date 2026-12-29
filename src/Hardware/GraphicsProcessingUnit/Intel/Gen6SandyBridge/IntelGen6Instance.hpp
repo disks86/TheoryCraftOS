@@ -25,7 +25,9 @@
 //           range and the swizzle setting are kept (7.2 step 2, 9.6: flicker-free hand-over), then brings the GT up (IntelGen6Gt: 7.1 to
 //           7.4, 9, 14.3, 15.1 to 15.3), attaches one MSI vector when the platform has message lines (else the wait loops poll the
 //           fast routine), starts the deferred work, the request tracker (golden context, kernel context: 10.5) and the heartbeat
-//           thread of 15.6. Any failure undoes what was done (the device is left as it was found) and names the step in status().
+//           thread of 15.6, and last the display (section 12, IntelGen6Display: DisplayLegacy's display device on the shared interrupt).
+//           A display that cannot start (no PCH, no monitor) leaves the GT running without one: status() says so and display() is
+//           null. Any other failure undoes what was done (the device is left as it was found) and names the step in status().
 // stop()    the reverse.
 // suspend() / resume()   15.7 through IntelGen6Requests (idle, kernel context, GT suspend; resume with the GT's 7.5 path).
 // probe()   identification and the stolen-memory size (the GT has no temperature sensor of its own: -1).
@@ -37,6 +39,7 @@
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/InterruptLines.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Display.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Gt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6I915.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Pci.hpp"
@@ -77,6 +80,7 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return running_ ? &probe_ : nullptr; }
+  IGraphicsProcessingUnit* display() override;
 
   // For the layers on top (the i915 interface, the display) and for tests; null before start() and after stop().
   IntelGen6Gt* gt() { return gt_.get(); }
@@ -85,6 +89,12 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   bool interrupt_attached() const { return line_attached_; }
   bool heartbeat_running() const { return heartbeat_ != nullptr; }
   const FirmwareScanout& firmware_framebuffer() const { return scanout_; }
+  // The display part (null before start(), after stop(), and when the display did not start).
+  IntelGen6Display* display_part() { return display_ && display_->running() ? display_.get() : nullptr; }
+  // Why the display did not start (None when it runs or was not wanted).
+  Gen6DisplayError display_error() const { return display_error_; }
+  // Whether the next start() brings the display up (default true; tests of the GT alone switch it off).
+  void set_display_wanted(bool wanted) { display_wanted_ = wanted; }
   uint64_t aperture_bytes() const { return aperture_bytes_; }
   // Section 17: the GETPARAM facts of this GT as it runs (BadArgument / NotReady from i915_facts).
   [[nodiscard]] intel_mem::MemStatus i915(intel_mem::I915DeviceFacts* out, uint64_t system_memory_bytes = 0, uint64_t system_memory_free = 0);
@@ -114,6 +124,7 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool fail(const char* status);
   [[nodiscard]] bool map_bars();
   [[nodiscard]] bool attach_interrupt();
+  void start_display();
   void detach_interrupt();
   void stop_heartbeat();
   void poll() override;
@@ -136,6 +147,11 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   RequestsConfig requests_config_;
   UniquePointer<IntelGen6Gt> gt_;
   UniquePointer<IntelGen6Requests> requests_;
+  UniquePointer<IntelGen6DisplayGtLink> display_link_;
+  UniquePointer<IntelGen6Display> display_;
+  IntelGen6Display* live_display_ = nullptr;   // what the deferred work reads (atomic)
+  bool display_wanted_ = true;
+  Gen6DisplayError display_error_ = Gen6DisplayError::None;
   IntelGen6Gt* live_gt_ = nullptr;             // what the fast routine reads (atomic)
   IntelGen6Requests* live_requests_ = nullptr; // what the deferred work reads (atomic)
   Optional<PciMsi> msi_;

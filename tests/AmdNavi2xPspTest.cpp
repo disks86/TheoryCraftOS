@@ -50,12 +50,20 @@ constexpr uint32_t kLoadTa = 1, kLoadAsd = 4, kLoadIpFw = 6, kLoadToc = 0x20, kA
 
 class HeapAllocator final : public allocators::IAllocator {
  public:
-  void* allocate(uint64_t size) override { return malloc(size ? size : 1); }
+  void* allocate(uint64_t size) override {
+    ++live;
+    return malloc(size ? size : 1);
+  }
   void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    ++live;
     const uint64_t rounded = (size + alignment - 1) / alignment * alignment;
     return aligned_alloc(alignment, rounded ? rounded : alignment);
   }
-  void deallocate(void* p) override { free(p); }
+  void deallocate(void* p) override {
+    if (p) --live;
+    free(p);
+  }
+  int64_t live = 0;   // allocations not given back
 };
 
 IpVersion v(uint8_t major, uint8_t minor, uint8_t revision) { return IpVersion{major, minor, revision, 0, 0}; }
@@ -481,6 +489,7 @@ void test_missing_files() {
     auto source = files.source();
     AmdNavi2xPsp psp(source, gpu, time, heap, hooks);
     CHECK(psp.init(chip, request) == PspFwStatus::kMissingFile);
+    CHECK(heap.live == 0);   // the files read before the missing one are given back at once
     CHECK(std::string(psp.missing_name().data(), psp.missing_name().size()) == std::string("amdgpu/") + missing);
     CHECK(!psp.ready() && !psp.firmware_buffer().valid());
     fw::PspLoadReport report;

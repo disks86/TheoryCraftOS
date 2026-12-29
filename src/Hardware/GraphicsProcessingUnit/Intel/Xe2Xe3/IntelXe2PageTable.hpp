@@ -40,6 +40,7 @@
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2PageReclaim.hpp"
 #include "ObjectContainer/Hive.hpp"
+#include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -140,6 +141,11 @@ class IntelXe2PageTable {
   // Removes every mapping in the range (unmapped parts are skipped). With `reclaim`, every page removed is listed by the rules of
   // 9.4.1 (null mappings and transient-display pages left out; the list is abandoned where a page cannot be listed).
   [[nodiscard]] PtStatus unmap(uint64_t va, uint64_t bytes, Xe2PageReclaimList* reclaim = nullptr);
+  // Creates `count` level-0 tables covering [va, va + count x 2 MiB) (va 2 MiB aligned, the range unmapped), filled with the empty
+  // entry, and pins them: map refuses the range (AlreadyMapped), unmap skips it, and they live until shutdown(). Their entries are
+  // written by someone else (the GPU, through a batch: 9.8), so lookup() and translate() report the range as unmapped. Each table's
+  // bus address goes to `tables` (at least `count` long). Nothing is left behind when it fails.
+  [[nodiscard]] PtStatus reserve_tables(uint64_t va, uint32_t count, ArrayView<uint64_t> tables);
 
   // The physical address `va` reaches; empty when unmapped or null.
   Optional<uint64_t> translate(uint64_t va) const;
@@ -161,6 +167,7 @@ class IntelXe2PageTable {
     uint32_t live_count = 0;
     uint8_t level = 0;
     bool compact = false;
+    bool pinned = false;   // a reserved table (reserve_tables)
     bool is_live(uint32_t i) const { return ((live[i / 64] >> (i % 64)) & 1u) != 0; }
     void set_live(uint32_t i);
     void clear_live(uint32_t i);
@@ -180,6 +187,7 @@ class IntelXe2PageTable {
   [[nodiscard]] PtStatus map_node(Node& node, uint64_t base, MapCall& call);
   void unmap_node(Node& node, uint64_t base, UnmapCall& call);
   [[nodiscard]] PtStatus map_common(MapCall& call);
+  void unpin(uint64_t va, uint64_t end);   // the reserved tables of [va, end), 2 MiB steps
 
   allocators::IAllocator& allocator_;
   Hive<Node> nodes_;

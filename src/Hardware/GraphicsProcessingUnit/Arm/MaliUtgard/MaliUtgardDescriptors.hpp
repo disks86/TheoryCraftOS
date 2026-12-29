@@ -309,4 +309,24 @@ struct ReloadDesc {
 inline constexpr uint32_t kReloadScratchBytes = 0x200;
 [[nodiscard]] DrawResult write_reload_draw(const ReloadDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu);
 
+// A screen-aligned rectangle drawn with the static clear program (11.10) and a render state of its own, writing no colour: the full-screen transparent
+// quad of DX920 erratum 716303 (16: depth ALWAYS without a write, no stencil), and the depth or stencil clear of a part that reloads the depth/stencil
+// buffer but clears one of its planes (depth ALWAYS with a write at `depth`, or stencil ALWAYS with REPLACE of `stencil`). The RSW (64 bytes) and the
+// three positions (x+w, y), (x, y), (x, y+h) at `depth` go to `scratch` (kFillScratchBytes, 64-byte aligned); the PLBU commands are the reload draw's
+// (11.10) with the depth range 0..1: VIEWPORT (full frame), DEPTH_RANGE_NEAR/FAR, RSW_VERTEX_ARRAY, SCISSORS, UNKNOWN2, UNKNOWN1, INDICES (the
+// static buffer's 0, 1, 2), INDEXED_DEST, DRAW_ELEMENTS(0xF, 0, 3).
+struct FillDesc {
+  uint32_t static_va = 0;               // the static PP buffer
+  FrameGeometry geometry;
+  uint32_t x = 0, y = 0, w = 0, h = 0;  // the rectangle (pixels)
+  uint32_t depth = kFloatOne;           // binary32 z of the rectangle, 0..1
+  bool write_depth = false;
+  bool write_stencil = false;
+  uint8_t stencil = 0;
+  bool multisample = false;
+};
+inline constexpr uint32_t kFillScratchBytes = 0x80;
+inline constexpr uint32_t fill_draw_commands() { return 13; }
+[[nodiscard]] DrawResult write_fill_draw(const FillDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu);
+
 }  // namespace hardware::mali_utgard

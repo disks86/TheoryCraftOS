@@ -114,6 +114,7 @@ DeviceStep AdrenoA8xxDevice::probe() {
   buffer_config.rings = config_.rings;
   buffer_config.record_bytes = sizes.record_bytes;
   buffer_config.aqe_record_bytes = files_->has_aqe ? sizes.aqe_bytes : 0;
+  aqe_record_bytes_ = buffer_config.aqe_record_bytes;
   if (buffers_->allocate(*memory_, buffer_config) != BufferStatus::Ok) [[unlikely]] return DeviceStep::Buffers;
   const ConstByteView aqe = files_->has_aqe ? files_->aqe.view() : ConstByteView();
   if (buffers_->load_microcode(*memory_, files_->sqe.view(), aqe) != BufferStatus::Ok) [[unlikely]] return DeviceStep::Microcode;
@@ -147,6 +148,10 @@ DeviceStep AdrenoA8xxDevice::probe() {
   interrupts_ = UniquePointer<AdrenoA8xxInterrupts>::make(allocator, *aperture_, *map_);
   fault_ = UniquePointer<AdrenoA8xxFaultHandler>::make(allocator, *bank_, *config_.smmu_bank, *aperture_);
   if (!submitter_ || !interrupts_ || !fault_) [[unlikely]] return DeviceStep::OutOfMemory;
+  // Section 15 "GPU state capture": the crash dumper's buffer.
+  snapshot_ = UniquePointer<AdrenoA8xxSnapshot>::make(allocator, allocator);
+  if (!snapshot_) [[unlikely]] return DeviceStep::OutOfMemory;
+  if (!snapshot_->prepare(*memory_)) [[unlikely]] return DeviceStep::Buffers;
   return DeviceStep::None;
 }
 
@@ -222,6 +227,8 @@ void AdrenoA8xxDevice::detach_lines() {
 }
 
 void AdrenoA8xxDevice::release_all() {
+  if (snapshot_ && memory_) snapshot_->release(*memory_);
+  snapshot_.reset();
   fault_.reset();
   interrupts_.reset();
   submitter_.reset();
@@ -404,14 +411,20 @@ void AdrenoA8xxDevice::service_locked() {
       }
     }
   }
-  // Section 9: an SMMU fault. The state capture that would use a held transaction is not written (status file), so it is terminated at once; a
-  // GPU that then stops making progress is caught by the hang detection.
+  // Section 9: an SMMU fault. A transaction the stall policy holds for a dump stays stalled while the state is captured (over AHB: section 15
+  // forbids the crash dumper then), then it is terminated; a GPU that then stops making progress is caught by the hang detection.
+  bool dump = false;
   {
     kernel::ScopedMutex fault_guard(fault_lock_);
     if (fault_->fault_pending()) {
       FaultReport fault;
-      if (fault_->handle(gx_is_on(*map_, *config_.chip), config_.time->now_us(), &fault) && fault.dump_wanted) fault_->dump_taken();
+      dump = fault_->handle(gx_is_on(*map_, *config_.chip), config_.time->now_us(), &fault) && fault.dump_wanted;
     }
+  }
+  if (dump) {
+    capture_locked(true);
+    kernel::ScopedMutex fault_guard(fault_lock_);
+    fault_->dump_taken();
   }
   housekeeping_locked();
 }
@@ -450,16 +463,30 @@ void AdrenoA8xxDevice::housekeeping_locked() {
 void AdrenoA8xxDevice::recover_locked(bool gmu_hung) {
   __atomic_add_fetch(&recoveries_, 1, __ATOMIC_RELAXED);
   submitter_->stop();
-  // AdrenoCommandStream 15.4 (KGSL's order): nothing stalled may hold up the halts.
+  // Step 1: halt the SQE while GX answers (through the aperture's global view).
+  const bool gx_on = !gmu_hung && gx_is_on(*map_, *config_.chip);
+  if (gx_on) cp_->halt_sqe();
+  // Step 2: the state capture under the GPU vote (not with a hung GMU: the vote cannot be granted). A transaction the SMMU still holds, or a
+  // fault still pending, keeps the crash dumper out.
+  if (!gmu_hung) {
+    bool stalled;
+    {
+      kernel::ScopedMutex fault_guard(fault_lock_);
+      stalled = fault_->transaction_held() || fault_->fault_pending();
+    }
+    capture_locked(stalled);
+  }
+  // AdrenoCommandStream 15.4 (KGSL's order): nothing stalled may hold up the halts of step 3.
   {
     kernel::ScopedMutex fault_guard(fault_lock_);
     fault_->before_reset();
   }
-  // Step 1: halt the SQE while GX answers (through the aperture's global view).
-  if (!gmu_hung && gx_is_on(*map_, *config_.chip)) cp_->halt_sqe();
-  // Step 2, the state capture, is not written (status file). Step 3: stop the GMU, collapse CX.
+  // Step 3: stop the GMU, collapse CX (wait up to 1 s). A collapse that failed is counted; the restart is tried all the same.
   set_powered(false);
-  (void)gmu_->recover(gmu_hung);
+  last_recovery_ = gmu_->recover(gmu_hung);
+  if (last_recovery_.cx_off != driver::ResourceStatus::Ok && last_recovery_.cx_off != driver::ResourceStatus::Unsupported) [[unlikely]] {
+    ++cx_collapse_failures_;
+  }
   gpu_initialized_ = false;
   // Step 4: the guilty work is dropped, and with it everything else in flight (the CP state is gone): every fence fails.
   (void)submitter_->abandon();
@@ -472,6 +499,55 @@ void AdrenoA8xxDevice::recover_locked(bool gmu_hung) {
   }
   kernel::ScopedMutex fault_guard(fault_lock_);
   fault_->rearm();
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ state capture
+
+void AdrenoA8xxDevice::capture_locked(bool smmu_stalled) {
+  if (config_.snapshot_parts == 0 || !snapshot_ || !powered()) return;
+  SnapshotDevice device;
+  device.chip = config_.chip;
+  device.chip_id = chip_id_;
+  device.aperture = aperture_.get();
+  device.map = map_.get();
+  device.time = config_.time;
+  device.oob = &gmu_->oob();
+  device.windows.cx_mem = config_.cx_mem;
+  device.windows.cx_mem_offset = config_.cx_mem_offset;
+  device.windows.cx_dbgc = config_.cx_dbgc;
+  device.windows.cx_dbgc_offset = config_.cx_dbgc_offset;
+  SnapshotRequest request;
+  request.parts = config_.snapshot_parts;
+  request.smmu_stalled = smmu_stalled;
+  request.max_dwords = config_.snapshot_max_dwords;
+  // The current ring's preemption record (KGSL copies its first 128 KiB and 16 KiB of the AQE record).
+  const uint32_t ring = submitter_ ? submitter_->current_ring() : 0;
+  if (buffers_ && ring < config_.rings && buffers_->preemption()) {
+    request.ring = ring;
+    request.record = buffers_->record(ring);
+    request.record_address = buffers_->record_address(ring);
+    request.aqe_bytes = aqe_record_bytes_;
+  }
+  last_snapshot_ = snapshot_->capture(device, request);
+}
+
+SnapshotReport AdrenoA8xxDevice::capture_state() {
+  kernel::ScopedMutex guard(lock_);
+  if (state() != DeviceState::Running || !powered()) [[unlikely]] {
+    SnapshotReport refused;
+    refused.status = SnapshotStatus::GxOff;
+    return refused;
+  }
+  bool stalled;
+  {
+    kernel::ScopedMutex fault_guard(fault_lock_);
+    stalled = fault_->transaction_held();
+  }
+  const uint32_t parts = config_.snapshot_parts;
+  if (parts == 0) config_.snapshot_parts = kSnapshotAll;   // an explicit request captures even when the automatic captures are off
+  capture_locked(stalled);
+  config_.snapshot_parts = parts;
+  return last_snapshot_;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ suspend

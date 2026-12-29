@@ -29,6 +29,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <functional>
 #include <vector>
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3Commands.hpp"
@@ -63,6 +64,9 @@ class FakeIntelGen3Ring {
   uint64_t gtt_offset = 0;       // Gen2: 0x10000 inside MMADR
   bool g33 = false;              // 36-bit entries, GGTT status page
   uint32_t page_faults = 0;
+  // Called for each MI_BATCH_BUFFER_START with the batch's GGTT address (FakeIntelGen3Render follows the batch there); the batch is only
+  // recorded without one.
+  std::function<void(uint64_t)> on_batch;
 
   explicit FakeIntelGen3Ring(RegisterModel& m) : mmio(m) {
     namespace reg = hardware::intel_gen3::reg;
@@ -81,6 +85,8 @@ class FakeIntelGen3Ring {
   }
 
   uint32_t mode() const { return mode_; }
+  // The CPU pointer of a GGTT address, null through an invalid entry or without a GTT.
+  uint8_t* translate(uint64_t ggtt) { return gtt ? ggtt_pointer(ggtt) : nullptr; }
 
  private:
   void publish_mode() {
@@ -153,6 +159,7 @@ class FakeIntelGen3Ring {
       }
       if ((h & ~0xC0u) == mi::kMiBatchBufferStart) {
         batches.push_back({next(head), h});
+        if (on_batch) on_batch(batches.back().address & ~3u);
         continue;
       }
       if (h == mi::kMiUserInterrupt) {

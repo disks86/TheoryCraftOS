@@ -80,12 +80,19 @@ bool Vc4V3dInstance::start() {
     return false;
   }
   started_ = true;
+#if defined(VC4_V3D_GRAPHICS_DEVICE)
+  graphics_ = UniquePointer<Vc4V3dGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_);
+  if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<Vc4V3dGraphicsDevice>();
+#endif
   return true;
 }
 
 void Vc4V3dInstance::stop() {
   if (!started_) return;
   started_ = false;
+#if defined(VC4_V3D_GRAPHICS_DEVICE)
+  graphics_ = UniquePointer<Vc4V3dGraphicsDevice>();   // (its images and shader buffers go back to the device first)
+#endif
   device_.stop();
   release_power();
   path_ = PowerPath::None;

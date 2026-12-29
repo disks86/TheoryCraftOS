@@ -117,6 +117,17 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   // The VA range a file gets once its context has a per-process page table (9.1).
   [[nodiscard]] bool per_process_range(adreno_cs::uapi::FileState* file) const { return set_per_process_range(*description_.chip.entry, kKernelIas, file); }
 
+  // 9.1, 10.4: a per-process address space (the TTBR0 half, from 4 GiB) for one file. The file gets its VA range (VA_START/VA_SIZE answer from
+  // now on) and vm_exists; the space is kernel-managed, or VM_BIND-managed when the file asked for that (17.5). The first open space puts the
+  // context bank in split mode (TCR with EPD0 clear, TTBR0 = that table); afterwards the CP installs each submit's table (CP_SMMU_TABLE_UPDATE,
+  // AdrenoA6xxSubmission::ttbr0). Submits that run in the space use ttbr0 = space->ttbr(0) (ASID 0, 9.3).
+  // NotReady before start(); OutOfMemory; BadArgument for a file that already has a VM; TlbTimeout when the bank did not take the table.
+  [[nodiscard]] adreno_cs::VmStatus open_process_space(adreno_cs::uapi::FileState& file, UniquePointer<adreno_cs::AdrenoCsAddressSpace>* out);
+  // Gives a space back once no submit of its file is in flight (the caller waited for the file's fences). The last one closed takes the bank
+  // back to the kernel table alone (EPD0 set), as Linux does when its last pagetable goes.
+  void close_process_space(UniquePointer<adreno_cs::AdrenoCsAddressSpace>& space);
+  uint32_t process_spaces() const;
+
   // For the tests and the integrator's tools.
   AdrenoA6xxGpu* gpu() { return gpu_.get(); }
   const GpuDescription& description() const { return description_; }
@@ -138,13 +149,25 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool read_speed_bin_fuse();
   [[nodiscard]] bool fail(const char* why, const char* detail = nullptr);
   void tear_down();
+  // The process spaces flush the context TLB through this, so a space a file keeps across a stop() never reaches a bank that is gone.
+  class ProcessTlb final : public adreno_cs::ITlbFlush {
+   public:
+    explicit ProcessTlb(AdrenoA6xxInstance& instance) : instance_(instance) {}
+    [[nodiscard]] bool flush_tlb() override;
+
+   private:
+    AdrenoA6xxInstance& instance_;
+  };
+  // Puts the bank in split mode with the first live process space, or back to the kernel table alone without one (vm_mutex_ held).
+  [[nodiscard]] adreno_cs::BankStatus program_split_locked();
 
   driver::DriverServices services_;
   const driver::PlatformDevice& device_;
   GpuDescription description_;
   ProbeError probe_error_;
   // Register windows (the storage the mapped windows live in, kept while used).
-  driver::MmioRegisterSpace gpu_storage_, gmu_storage_, cx_storage_, rscc_storage_, pdc_storage_, pdc_seq_storage_, smmu_storage_, fuse_storage_;
+  driver::MmioRegisterSpace gpu_storage_, gmu_storage_, cx_storage_, rscc_storage_, pdc_storage_, pdc_seq_storage_, smmu_storage_, fuse_storage_,
+      cx_dbgc_storage_;
   driver::IRegisterSpace* gpu_space_ = nullptr;
   driver::IRegisterSpace* gmu_space_ = nullptr;
   adreno_gmu::AdrenoGmuRegisterMap map_;
@@ -153,6 +176,11 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   UniquePointer<adreno_cs::AdrenoCsContextBank> bank_;
   UniquePointer<adreno_cs::AdrenoCsAddressSpace> space_;
   UniquePointer<AdrenoA6xxGpuMemory> memory_;
+  // Per-process spaces (E3): the ones files hold (not owned), under vm_mutex_, which also covers the bank's TTBR0/TCR.
+  mutable kernel::Mutex vm_mutex_;
+  List<const adreno_cs::AdrenoCsAddressSpace*> process_spaces_;
+  ProcessTlb process_tlb_{*this};
+  bool coherent_walk_ = false;
   adreno_gmu::AdrenoGmuSqe sqe_;
   bool sqe_loaded_ = false;
   UniquePointer<AdrenoA6xxWrapperPower> power_;

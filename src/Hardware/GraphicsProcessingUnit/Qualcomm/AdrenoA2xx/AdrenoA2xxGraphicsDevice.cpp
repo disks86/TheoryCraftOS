@@ -322,6 +322,7 @@ class AdrenoA2xxGdShaderModule final : public graphics::IShaderModule {
     source.text = StringView(tgsi);
     gpu::ShaderOptions options;
     options.color_targets = 1;
+    options.target_revision = chip.a20x ? kRevisionA20x : kRevisionA22x;   // gl_FragCoord adds the A20x tile origin (PS C64)
     options.max_code_bytes = (vertex ? kVsInstructions : chip.istore_instructions - kVsInstructions) * kInstructionBytes;
     const gpu::ShaderError error = backend.compile(source, options, binary_);
     if (error != gpu::ShaderError::None) [[unlikely]] return error;
@@ -592,8 +593,10 @@ graphics::IPipeline* AdrenoA2xxGraphicsDevice::create_graphics_pipeline(const gr
   p->program_cntl = reg::kSqProgramCntl_VsRegs.place(vmd.target[kTargetRegsField]) | reg::kSqProgramCntl_PsRegs.place(pmd.target[kTargetRegsField]) |
                     reg::kSqProgramCntl_VsResource.place(1) | reg::kSqProgramCntl_PsResource.place(1) |
                     reg::kSqProgramCntl_VsExportCount.place(vs_parameters - 1) | reg::kSqProgramCntl_VsExportMode.place(vmd.target[kTargetExportMode]) |
-                    reg::kSqProgramCntl_PsExportMode.place(2);
-  p->context_misc = reg::kSqContextMisc_ScSampleCntl.place(reg::e::a2xx_sq_sample_cntl::kCentersOnly) | reg::kSqContextMisc_ParamGenPos.place(ps_inputs);
+                    reg::kSqProgramCntl_PsExportMode.place(2) | reg::kSqProgramCntl_ParamGen.place(pmd.target[kTargetParamGen] != 0 ? 1u : 0u);
+  // The param input (gl_FragCoord, FACE) at R(ps_inputs) needs PARAM_GEN and SC_OUTPUT_SCREEN_XY (11 "Shaders and program state").
+  p->context_misc = reg::kSqContextMisc_ScSampleCntl.place(reg::e::a2xx_sq_sample_cntl::kCentersOnly) | reg::kSqContextMisc_ParamGenPos.place(ps_inputs) |
+                    reg::kSqContextMisc_ScOutputScreenXy.place(pmd.target[kTargetParamGen] != 0 ? 1u : 0u);
 
   // The vertex fetches: IN[i] reads the attribute at location i from the one vertex stream (slot 20, sub-slot 0) with the pipeline's stride.
   p->stride = desc.vertex_stride;

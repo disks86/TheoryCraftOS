@@ -3,6 +3,7 @@
 name: MaliValhallJm
 register: hardware::mali_valhall_jm::register_mali_valhall_jm
 arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Arm/MaliIsa
 
 source: MaliValhallJmPack.cpp
 source: MaliValhallJmFormats.cpp
@@ -23,6 +24,7 @@ source: MaliValhallJmJobManager.cpp
 source: MaliValhallJmDummyJob.cpp
 source: MaliValhallJmPlatform.cpp
 source: MaliValhallJmDevice.cpp
+source: MaliValhallJmGraphicsDevice.cpp
 source: MaliValhallJmRegistration.cpp
 
 test: MaliValhallJmPackTest tests/MaliValhallJmPackTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp
@@ -34,9 +36,10 @@ test: MaliValhallJmMmuTest tests/MaliValhallJmMmuTest.cpp tests/HostThreads.cpp 
 test: MaliValhallJmJobManagerTest tests/MaliValhallJmJobManagerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmJobManager.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
 test: MaliValhallJmJobPumpTest tests/MaliValhallJmJobManagerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmJobManager.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp -DMALI_JM_NO_THREADS
 test: MaliValhallJmDummyJobTest tests/MaliValhallJmDummyJobTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmDummyJob.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp
-test: MaliValhallJmDeviceTest tests/MaliValhallJmDeviceTest.cpp tests/HostThreads.cpp @unit @driver -pthread
-test: MaliValhallJmDevicePumpTest tests/MaliValhallJmDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
-test: MaliValhallJmShaderStateTest tests/MaliValhallJmShaderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
-test: MaliValhallJmRenderStateTest tests/MaliValhallJmRenderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
-test: MaliValhallJmTextureTest tests/MaliValhallJmTextureTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
-test: MaliValhallJmDrawTest tests/MaliValhallJmDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
+test: MaliValhallJmDeviceTest tests/MaliValhallJmDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliValhallJmDevicePumpTest tests/MaliValhallJmDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmShaderStateTest tests/MaliValhallJmShaderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmRenderStateTest tests/MaliValhallJmRenderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmTextureTest tests/MaliValhallJmTextureTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmDrawTest tests/MaliValhallJmDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmGraphicsDeviceTest tests/MaliValhallJmGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -DMALI_JM_NO_THREADS

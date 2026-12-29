@@ -89,8 +89,9 @@ void test_matching() {
     for (const uint32_t id : e.chip_ids) {
       if (id == 0) continue;
       StringView machine[1] = {StringView(e.soc ? e.soc : "vendor,board")};
+      StringView node[2] = {StringView(e.gpu_compatible ? e.gpu_compatible : "qcom,adreno-x"), StringView("qcom,adreno")};
       ChipInfo info;
-      CHECK(find_chip(id, ArrayView<const StringView>(machine, 1), &info));
+      CHECK(find_chip(id, ArrayView<const StringView>(machine, 1), &info, ArrayView<const StringView>(node, 2)));
       CHECK(info.entry == &e && info.chip_id == id && info.gmu != nullptr);
       if (!info.gmu) continue;
       CHECK(info.gmu->chip == e.chip);
@@ -143,10 +144,49 @@ void test_matching() {
   const ChipEntry& a704 = entry(0x07000400);
   CHECK(&a704 == &entry(0x07000200) && is_a702(a704) && is_a610_family(a704));
   // Not in the catalog.
-  CHECK(find_entry(0, {}) == nullptr && find_entry(0x06010600, {}) == nullptr && find_entry(0x07030001, {}) == nullptr);
+  CHECK(find_entry(0, {}) == nullptr && find_entry(0x06010700, {}) == nullptr && find_entry(0x07030001, {}) == nullptr);
   ChipInfo info;
   CHECK(!find_chip(0x43050a01, {}, &info));
-  CHECK(catalog().size() == 19);
+  CHECK(catalog().size() == 22);
+}
+
+void test_kgsl_rows() {
+  // AdrenoA6xx.Kgsl.md section 1: A616 "6.1.6.*", A620 "6.2.0.*", A662 "*.*.*.*" with the GPU compatible qcom,adreno-gpu-a662.
+  ChipInfo info;
+  for (const uint32_t id : {0x06010600u, 0x06010601u, 0x060106ffu}) {
+    CHECK(find_chip(id, {}, &info) && same(info.entry->name, "A616") && info.chip_id == id && same(info.gmu->name, "A616"));
+  }
+  const ChipEntry& a616 = *info.entry;
+  CHECK(is_kgsl_only(a616) && a616.revn == 616 && a616.family == Family::Gen1 && a616.gmem_bytes == 512 * 1024 &&
+        a616.prim_fifo_threshold == 0x00018000 && same(a616.zap_firmware, "a615_zap.mdt") && same(a616.gmu_firmware, "a630_gmu.bin"));
+  CHECK(info.gmu->power == adreno_gmu::PowerControl::LegacyGmu && same(info.gmu->clock_gating->name, "a615_hwcg"));
+  CHECK(&protect_table(a616) == &tables::kA630Protect && hang_mask(a616) == 0x1fffff && !allows_cached_coherent(a616));
+  CHECK(user_device(a616.revn, 0x06010600)->params == device_params(615, 0));   // Mesa's "GPU 616" row is the A615 row
+
+  CHECK(find_chip(0x06020000, {}, &info) && same(info.entry->name, "A620") && find_chip(0x06020001, {}, &info));
+  const ChipEntry& a620 = *info.entry;
+  CHECK(a620.revn == 620 && a620.family == Family::Gen3 && same(a620.sqe_firmware, "a650_sqe.fw") && same(a620.gmu_firmware, "a650_gmu.bin") &&
+        same(a620.zap_firmware, "a620_zap.mdt") && a620.prim_fifo_threshold == 0x00010000 && has_quirk(a620, kQuirkHwApriv));
+  CHECK(info.gmu->power == adreno_gmu::PowerControl::LegacyGmu && same(info.gmu->clock_gating->name, "a620_hwcg"));
+  CHECK(&protect_table(a620) == &tables::kA650Protect && !writes_uche_gmem_range(a620));   // KGSL a620_protected = Linux a650_protect
+  const tables::DeviceParams* p620 = device_params(620, 0x06020000);
+  CHECK(p620 != nullptr && p620->gmem_bytes == 512 * 1024 && p620 != device_params(0, 0xffff06020100ull));
+  CHECK(!find_chip(0x06020100, {}, &info) || same(info.entry->name, "A621"));   // 6.2.1 stays the Linux A621
+
+  // The A662 needs its compatible; then any chip id matches, and it precedes the A660 row.
+  StringView a662_node[2] = {StringView("qcom,adreno-gpu-a662"), StringView("qcom,adreno")};
+  CHECK(!find_chip(0x06060201, {}, &info));   // 6.6.2.1 is no Linux part
+  CHECK(find_chip(0x06060201, {}, &info, ArrayView<const StringView>(a662_node, 2)) && same(info.entry->name, "A662"));
+  const ChipEntry& a662 = *info.entry;
+  CHECK(a662.family == Family::Gen4 && a662.revn == 0 && a662.gmem_bytes == 1536 * 1024 && same(a662.gmu_firmware, "a662_gmu.bin") &&
+        same(a662.zap_firmware, "a662_zap.mdt") && a662.gmu_cgc_mode == 0x20200 && a662.prim_fifo_threshold == 0x00300000);
+  CHECK(info.gmu->power == adreno_gmu::PowerControl::Gmu && same(info.gmu->clock_gating->name, "a660_hwcg"));
+  CHECK(&protect_table(a662) == &tables::kA660Protect && cp_chicken_dbg(a662).write && cp_chicken_dbg(a662).value == 1);
+  CHECK(find_chip(0x12345678, {}, &info, ArrayView<const StringView>(a662_node, 2)) && info.entry == &a662);
+  CHECK(!find_chip(0, {}, &info, ArrayView<const StringView>(a662_node, 2)));
+  // Mesa's "FD644" row is the A662 (Tables.md section 3).
+  const Optional<UserDevice> fd644 = user_device(0, 0x06060201);
+  CHECK(fd644 && fd644->params->gmem_bytes == 1536 * 1024 && fd644->params->highest_bank_bit == 15);
 }
 
 void test_rows() {
@@ -315,6 +355,7 @@ void test_device_table() {
 int main() {
   test_generated_registers();
   test_matching();
+  test_kgsl_rows();
   test_rows();
   test_rules();
   test_protect_tables();

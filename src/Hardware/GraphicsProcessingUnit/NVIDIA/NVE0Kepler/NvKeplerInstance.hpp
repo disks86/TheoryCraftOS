@@ -114,7 +114,8 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   bool start() override;
   void stop() override;
   // 15.8: the device is stopped completely (every unit torn down in reverse, both leaves disarmed, memory given back) and started from 7
-  // again on resume. A board that lost power comes back unposted and is then refused (devinit is open, status file B1): resume() false.
+  // again on resume, with devinit forced when the VBIOS image is there (the devinit state does not survive a suspend). A board that comes
+  // back unposted without a usable image is refused: resume() false.
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override;
@@ -131,7 +132,8 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   const NvKeplerPciBars& bars() const { return bars_; }
 
  private:
-  [[nodiscard]] bool bring_up_locked();
+  [[nodiscard]] bool start_with(bool resumed);
+  [[nodiscard]] bool bring_up_locked(bool resumed);
   void attach_interrupts();
   void tear_down();
   void release_locked();

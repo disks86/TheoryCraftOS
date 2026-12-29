@@ -70,6 +70,7 @@ class FakeMaliCsfGpu {
   uint64_t reset_delay_us = 200, flush_delay_us = 30, l2_delay_us = 300, pwr_delay_us = 300, delegation_delay_us = 50;
   uint32_t as_busy_reads = 1;               // AS_STATUS reads ACTIVE this many times after a command
   bool as_stuck = false;                    // AS_STATUS stays ACTIVE
+  uint32_t as_stuck_at_command = 0;         // when not 0: counts AS commands down, and the AS gets stuck (as_stuck) at the one that reaches 0
   bool l2_trans_stuck = false;              // L2_PWRTRANS (v10..v13) reads non-zero for ever
   uint32_t not_allowed_bit = 30;
   uint64_t inspect_value = 0x5A5A;
@@ -254,6 +255,7 @@ class FakeMaliCsfGpu {
     const uint32_t base = kAsBase + kAsStride * as;
     as_commands.push_back({as, value & 0xFF, read64(base), read64(base + 8), read64(base + 0x30), read64(base + 0x10)});
     as_busy_left_[as] = as_busy_reads;
+    if (as_stuck_at_command != 0 && --as_stuck_at_command == 0) as_stuck = true;
   }
 
   RegisterModel model_;

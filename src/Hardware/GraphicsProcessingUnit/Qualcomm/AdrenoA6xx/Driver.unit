@@ -29,6 +29,7 @@ source: AdrenoA6xxResolve.cpp
 source: AdrenoA6xxRenderPass.cpp
 source: AdrenoA6xxPerfCounters.cpp
 source: AdrenoA6xxSpeedBin.cpp
+source: AdrenoA6xxSnapshot.cpp
 
 test: AdrenoA6xxCatalogTest tests/AdrenoA6xxCatalogTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
 test: AdrenoA6xxUbwcTest tests/AdrenoA6xxUbwcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
@@ -52,3 +53,4 @@ test: AdrenoA6xxResolveTest tests/AdrenoA6xxResolveTest.cpp tests/KernelStubs.cp
 test: AdrenoA6xxRenderPassTest tests/AdrenoA6xxRenderPassTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
 test: AdrenoA6xxPerfCountersTest tests/AdrenoA6xxPerfCountersTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
 test: AdrenoA6xxSpeedBinTest tests/AdrenoA6xxSpeedBinTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxSnapshotTest tests/AdrenoA6xxSnapshotTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver

@@ -40,4 +40,5 @@ test: QcomAicCommandsTest tests/QcomAicCommandsTest.cpp tests/KernelStubs.cpp sr
 test: QcomAicSsrTest tests/QcomAicSsrTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp
 test: QcomAicDeviceTest tests/QcomAicDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp
 test: QcomAicMhiThreadTest tests/QcomAicMhiThreadTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: QcomAicDataPathThreadTest tests/QcomAicDataPathThreadTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: QcomAicNetworkTest tests/QcomAicNetworkTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp

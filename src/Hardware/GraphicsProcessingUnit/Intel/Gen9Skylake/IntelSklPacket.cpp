@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPacket.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklBlitter.hpp"
 
 namespace hardware::intel_skl {
 
@@ -84,26 +85,38 @@ bool group_field(packet::Group group, uint32_t index, packet::Field member, pack
   return true;
 }
 
+namespace {
+
+// The entries of a header-sorted table with DW0's identity: the one for `engine`, or null (and *other set when an entry exists for
+// another engine).
+const packet::CommandInfo* find_in(ArrayView<const packet::CommandInfo> table, uint32_t key, uint32_t mask, uint8_t engine, bool* other) {
+  // Lower bound on the sorted header column, then the (at most two) entries with this header.
+  uint32_t low = 0, high = static_cast<uint32_t>(table.size());
+  while (low < high) {
+    const uint32_t middle = low + (high - low) / 2;
+    const bool before = table[middle].header < key;
+    low = before ? middle + 1 : low;
+    high = before ? high : middle;
+  }
+  for (uint32_t i = low; i < table.size() && table[i].header == key; ++i) {
+    const packet::CommandInfo& info = table[i];
+    if (info.mask != mask) continue;
+    if (info.engines == 0 || (info.engines & engine) != 0) return &info;
+    if (other) *other = true;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 const packet::CommandInfo* find_command(uint32_t dw0, uint8_t engine, bool* other_engine) {
   if (other_engine) *other_engine = false;
   const uint32_t mask = command_identity_mask(dw0);
   if (mask == 0) [[unlikely]] return nullptr;
   const uint32_t key = dw0 & mask;
-  // Lower bound on the sorted header column, then the (at most two) entries with this header.
-  uint32_t low = 0, high = packet::kCommandCount;
-  while (low < high) {
-    const uint32_t middle = low + (high - low) / 2;
-    const bool before = packet::kCommands[middle].header < key;
-    low = before ? middle + 1 : low;
-    high = before ? high : middle;
-  }
-  for (uint32_t i = low; i < packet::kCommandCount && packet::kCommands[i].header == key; ++i) {
-    const packet::CommandInfo& info = packet::kCommands[i];
-    if (info.mask != mask) continue;
-    if (info.engines == 0 || (info.engines & engine) != 0) return &info;
-    if (other_engine) *other_engine = true;
-  }
-  return nullptr;
+  // The 2D client's XY_* commands are in the Blitter companion's table (IntelSklBlitter.hpp), the rest in the Commands companion's.
+  if ((dw0 >> 29) == 2) return find_in(ArrayView<const packet::CommandInfo>(blt::kCommands), key, mask, engine, other_engine);
+  return find_in(ArrayView<const packet::CommandInfo>(packet::kCommands), key, mask, engine, other_engine);
 }
 
 uint32_t command_dwords(const packet::CommandInfo& info, uint32_t dw0) {

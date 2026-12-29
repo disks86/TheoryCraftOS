@@ -118,11 +118,13 @@ NvMaxwellStatus NvMaxwellReplayableFaultBuffer::enable(const NvMaxwellChip& chip
 NvMaxwellStatus NvMaxwellReplayableFaultBuffer::disable(driver::IRegisterSpace& bar0, NvMaxwellInterrupts& interrupts) {
   if (!enabled_) [[unlikely]] return NvMaxwellStatus::BadArgument;
   interrupts.block(0, reg::kIntrReplayableFault);
-  enabled_ = false;
   const uint32_t lo = bar0.read32(kFaultBufferLo);
   const NvMaxwellStatus read = nvmaxwell_check_read(lo);
+  // A failed read leaves the buffer enabled in hardware: the object keeps saying so (its interrupt stays blocked), so that a later disable
+  // (after a privring recovery) can still clear the bit.
   if (read != NvMaxwellStatus::Ok) [[unlikely]] return read;
   bar0.write32(kFaultBufferLo, lo & ~kFaultBufferEnable);
+  enabled_ = false;
   return NvMaxwellStatus::Ok;
 }
 

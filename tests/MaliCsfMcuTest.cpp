@@ -476,6 +476,43 @@ void test_trace_allocation_failures() {
   CHECK(reached_ok);
 }
 
+// A trace setup that fails after the data buffer was mapped (the entry's data variable lies outside every section) while the MCU's AS gets stuck at
+// each AS command in turn: memory whose unmap (or map) found the MMU stuck is kept, never given back while the GPU may still reach it, and goes at
+// shutdown(); with a healthy MMU everything is given back at once.
+void test_trace_setup_stuck() {
+  img::ImageBuilder builder;
+  builder.fwlog_data_va = 0x7FF0'0000;
+  const std::vector<uint8_t> bad = builder.build();
+  bool kept_buffer = false, kept_pages = false;
+  for (uint32_t n = 0; n <= 12; ++n) {
+    DmaArena arena;
+    {
+      Rig rig(arena, 0x0300'0000, kG610, bad);
+      CHECK(rig.ready && rig.mmu.enable(0, rig.vm) == Status::Ok);
+      const uint64_t before = arena.live_device_allocations();
+      rig.gpu.as_stuck_at_command = n;
+      const Status s = rig.mcu.setup_trace_buffer("fwlog", 4, {});
+      CHECK(s == Status::BadFirmware || s == Status::MmuStuck);
+      const uint32_t stale = rig.mcu.stale_trace_buffers();
+      CHECK(stale <= 1);
+      kept_buffer |= stale == 1;
+      kept_pages |= rig.mcu.trace_pages_kept();
+      if (n == 0) {
+        // Healthy: the data buffer is given back, only the shared extract and insert pages stay (mapped, for the next setup).
+        CHECK(s == Status::BadFirmware && stale == 0 && !rig.mcu.trace_pages_kept() && arena.live_device_allocations() <= before + 2);
+      }
+      // A stale buffer is still allocated: every device allocation made by the setup is accounted for by what is kept.
+      if (stale == 1) CHECK(arena.live_device_allocations() >= before + 1);
+      rig.gpu.as_stuck = false;
+      rig.gpu.as_stuck_at_command = 0;
+      CHECK(rig.mmu.disable(0) == Status::Ok);
+      CHECK(rig.mcu.shutdown() == Status::Ok && rig.mcu.stale_trace_buffers() == 0 && !rig.mcu.trace_pages_kept());
+    }
+    CHECK(arena.live_device_allocations() == 0 && arena.live_heap_allocations() == 0);
+  }
+  CHECK(kept_buffer && kept_pages);
+}
+
 void test_core_dump() {
   DmaArena arena;
   {
@@ -531,6 +568,7 @@ int main() {
   test_config();
   test_trace();
   test_trace_allocation_failures();
+  test_trace_setup_stuck();
   test_core_dump();
   test_external_window();
   if (g_failed) {

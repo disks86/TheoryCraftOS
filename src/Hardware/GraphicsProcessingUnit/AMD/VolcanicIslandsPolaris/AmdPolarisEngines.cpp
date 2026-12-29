@@ -61,6 +61,7 @@ AmdPolarisEngines::AmdPolarisEngines(allocators::IAllocator& allocator, AmdPolar
       firmware_source_(firmware),
       firmware_(allocator),
       saved_table_(allocator),
+      virt_(access),
       ih_(access, access.info().ih == IhKind::Tonga ? doorbells : nullptr),
       rlc_format_(allocator),
       cp_(access, doorbells),
@@ -78,6 +79,8 @@ bool AmdPolarisEngines::fail(EngineStage stage, const char* detail) {
   detail_ = detail;
   shutdown_blocks();
   release_memory();
+  // 13.5: a failed bring-up gives the exclusive access back (the host would otherwise wait for the release).
+  if (virt_.state() == VirtState::InitAccess) (void)virt_.release_init_access();
   stage_ = stage;   // shutdown and release keep the failed step for the status
   return false;
 }
@@ -91,6 +94,11 @@ bool AmdPolarisEngines::start(const EngineConfig& config) {
 
 bool AmdPolarisEngines::bring_up(bool resume) {
   detail_ = "";
+  // 13.5 step 1: the guest initialises with exclusive access (after a host or guest reset the state is Idle again).
+  if (virt_.active()) {
+    const VirtStatus access = virt_.request_init_access();
+    if (access != VirtStatus::Done) [[unlikely]] return fail(EngineStage::Memory, virt_status_name(access));
+  }
   if (!start_memory(resume)) [[unlikely]] return false;
   if (!start_interrupts(resume)) [[unlikely]] return false;
   if (!start_firmware(resume)) [[unlikely]] return false;
@@ -99,6 +107,10 @@ bool AmdPolarisEngines::bring_up(bool resume) {
   if (config_.ib_tests && !run_ib_tests()) [[unlikely]] return false;
   if (!late_init()) [[unlikely]] return false;
   apply_gating(true);
+  if (virt_.active()) {
+    const VirtStatus released = virt_.release_init_access();
+    if (released != VirtStatus::Done) [[unlikely]] return fail(EngineStage::LateInit, virt_status_name(released));
+  }
   stage_ = EngineStage::Running;
   return true;
 }
@@ -133,10 +145,11 @@ bool AmdPolarisEngines::start_memory(bool resume) {
   map.vram_start = config_.fb.base;
   map.vram_end = config_.fb.top;
   map.scratch_page = config_.fb.base + config_.kernel_vram_offset + round_up(gart_table_bytes(info), kGpuPageBytes);
+  map.sriov = virt_.active();
   const McProgramResult programmed = mc_program(access_, map);
   if (programmed != McProgramResult::Ok) [[unlikely]] return fail(EngineStage::Memory, mc_program_result_name(programmed));
   // Step 3 (8.4).
-  if (firmware_.has_mc()) {
+  if (firmware_.has_mc() && !virt_.active()) {
     const McFirmwareResult mc = load_mc_firmware(access_, firmware_.mc(), config_.sriov_capable_bios);
     if (!mc_firmware_ok(mc)) [[unlikely]] return fail(EngineStage::McFirmware, mc_firmware_result_name(mc));
   }
@@ -201,6 +214,11 @@ bool AmdPolarisEngines::start_interrupts(bool resume) {
     }
     sources_attached_ = true;
   }
+  if (virt_.active() && !virt_attached_) {
+    if (!virt_.attach_interrupts(sources_)) [[unlikely]] return fail(EngineStage::Interrupts, "SR-IOV mailbox sources");
+    virt_attached_ = true;
+    virt_.set_interrupts(true);
+  }
   if (!ih_.program(ih_memory_.config())) [[unlikely]] return fail(EngineStage::Interrupts, "interrupt ring configuration");
   ih_.enable();
   ih_ready_ = true;
@@ -212,6 +230,14 @@ uint32_t AmdPolarisEngines::process_interrupts() {
   if (!ih_ready_) return 0;
   const uint32_t entries = ih_.process(sources_);
   counters_.interrupts += entries;
+  // 13.5 step 4: the host announced a function-level reset; the guest waits for it and initialises again.
+  if (virt_.flr_pending() && running()) {
+    ++counters_.recoveries;
+    cp_.graphics().abandon_pending();
+    for (uint32_t i = 0; i < cp_.compute_count(); ++i) cp_.compute(i).abandon_pending();
+    (void)recover_virtual_locked(true);   // a failure leaves stage() naming the step
+    return entries;
+  }
   // 14.3: a privileged register or instruction fault stops the offending ring; it is recovered by the 15.6 soft reset.
   const uint64_t faults = cp_.privileged_faults();
   if (faults != faults_seen_ && running()) {
@@ -267,8 +293,10 @@ bool AmdPolarisEngines::start_firmware(bool resume) {
   if (!start_smc()) [[unlikely]] return false;
   if (!resume || !smu7_.prepared()) {
     Smu7UcodeSet set;
-    if (!smu7_ucode_set(firmware_.smu7_images(), false, &set)) [[unlikely]] return fail(EngineStage::FirmwareLoad, "CP, RLC or SDMA image");
-    const Smu7LoadStatus prepared = smu7_.prepare(allocator_, gart_.value(), set, info.chip, false);
+    if (!smu7_ucode_set(firmware_.smu7_images(), virt_.active(), &set)) [[unlikely]] {
+      return fail(EngineStage::FirmwareLoad, "CP, RLC or SDMA image");
+    }
+    const Smu7LoadStatus prepared = smu7_.prepare(allocator_, gart_.value(), set, info.chip, virt_.active());
     if (prepared != Smu7LoadStatus::Done) [[unlikely]] return fail(EngineStage::FirmwareLoad, smu7_load_status_name(prepared));
   }
   const Smu7LoadStatus loaded = smu7_.load(access_);
@@ -283,7 +311,7 @@ bool AmdPolarisEngines::start_graphics(bool restore_mqds) {
   const Chip chip = info.chip;
   const bool first = !clear_state_.valid();
   // 7.4.1, 7.4.2.
-  apply_gfx_golden(access_, false);
+  apply_gfx_golden(access_, virt_.active());
   const GfxStatus constants = gfx_constants_init(access_, config_.gfx, GfxConstantsOptions{}, &constants_);
   if (constants != GfxStatus::Done) [[unlikely]] return fail(EngineStage::Graphics, gfx_status_name(constants));
   rlc_set_spm_vmid(access_);
@@ -373,6 +401,7 @@ bool AmdPolarisEngines::start_sdma(bool resume) {
   }
   SdmaRingConfig rings[kSdmaMaxEngines];
   SdmaOptions options;
+  options.sriov = virt_.active();
   for (uint32_t e = 0; e < engines; ++e) {
     rings[e] = sdma_memory_[e].config();
     options.feature_version[e] = firmware_.sdma(e).feature_version;
@@ -421,24 +450,48 @@ void AmdPolarisEngines::apply_gating(bool gate) {
   const ChipInfo& info = access_.info();
   if (gate) {
     gating_ = GatingContext{};
-    if (config_.gating) gating_.features = default_gating_features(info.chip, config_.rev_id, config_.variants);
+    // 13.5: nothing is gated in a virtual function.
+    if (config_.gating && !virt_.active()) gating_.features = default_gating_features(info.chip, config_.rev_id, config_.variants);
     gating_.shader_engines = config_.gfx.shader_engines;
     gating_.sh_per_se = config_.gfx.sh_per_se;
     if (!gating_.features.any()) return;
     // 7.4.8: power gating, then clock gating; then the system blocks (15.4). A failure of one block leaves that block ungated and the
     // others as asked: the chip runs either way (the status is not fatal).
-    (void)set_gfx_power_gating(access_, gating_, true, constants_.cu.active);
-    (void)set_gfx_clock_gating(access_, gating_, true);
-    (void)set_system_clock_gating(access_, gating_, true);
+    record_gating("power gating on", set_gfx_power_gating(access_, gating_, true, constants_.cu.active));
+    record_gating("clock gating on", set_gfx_clock_gating(access_, gating_, true));
+    record_gating("system gating on", set_system_clock_gating(access_, gating_, true));
     gated_ = true;
     return;
   }
   if (!gated_) return;
   // 15.6 step 2 order: clocks, then power; the system blocks last.
-  (void)set_gfx_clock_gating(access_, gating_, false);
-  (void)set_gfx_power_gating(access_, gating_, false, 0);
-  (void)set_system_clock_gating(access_, gating_, false);
+  record_gating("clock gating off", set_gfx_clock_gating(access_, gating_, false));
+  record_gating("power gating off", set_gfx_power_gating(access_, gating_, false, 0));
+  record_gating("system gating off", set_system_clock_gating(access_, gating_, false));
   gated_ = false;
+}
+
+void AmdPolarisEngines::record_gating(const char* step, GatingStatus status) {
+  if (status == GatingStatus::Done) return;
+  kernel::ScopedMutex guard(gating_mutex_);
+  ++gating_record_.gating_failures;
+  gating_record_.last_gating_status = status;
+  gating_record_.last_gating_step = step;
+}
+
+// 13.5 steps 3 and 4: the function is reset by the host (asked for, or announced by an FLR notification), which loses the state of
+// every block and possibly VRAM: the GART table is kept in system memory, the blocks are stopped, the reset awaited, and the whole
+// bring-up runs again as after a resume (the MQDs as saved). Called with interrupt_mutex_ held.
+bool AmdPolarisEngines::recover_virtual_locked(bool host) {
+  save_gart_table();
+  shutdown_blocks();
+  gated_ = false;
+  const VirtStatus reset = host ? virt_.host_flr_recovery() : virt_.request_reset();
+  if (reset != VirtStatus::Done) [[unlikely]] return fail(EngineStage::Memory, virt_status_name(reset));
+  if (!table_window_.has_value() || saved_table_.size() != table_window_.value().length()) [[unlikely]] {
+    return fail(EngineStage::Gart, "GART table not saved");
+  }
+  return bring_up(true);
 }
 
 bool AmdPolarisEngines::recover_graphics() {
@@ -451,6 +504,8 @@ bool AmdPolarisEngines::recover_graphics_locked() {
   ++counters_.recoveries;
   cp_.graphics().abandon_pending();
   for (uint32_t i = 0; i < cp_.compute_count(); ++i) cp_.compute(i).abandon_pending();
+  // 13.5 step 3: a guest does not reset the block itself; it asks the host for a function-level reset.
+  if (virt_.active()) return recover_virtual_locked(false);
   cp_.set_end_of_pipe_interrupts(false);
   const GfxResetReport report = gfx_soft_reset(access_, cp_, config_.gfx, gating_);
   (void)report;   // steps 4 to 7 ran whatever it says; step 8 decides
@@ -492,6 +547,11 @@ void AmdPolarisEngines::shutdown_blocks() {
 }
 
 void AmdPolarisEngines::release_memory() {
+  if (virt_attached_) {
+    virt_.set_interrupts(false);
+    virt_.detach_interrupts(sources_);
+    virt_attached_ = false;
+  }
   if (sources_attached_) {
     sources_.remove(reg::kSrcGfxPageInvFault);
     sources_.remove(reg::kSrcGfxMemProtFault);
@@ -517,13 +577,14 @@ void AmdPolarisEngines::release_memory() {
 }
 
 void AmdPolarisEngines::stop() {
+  // 13.5 step 2: the teardown runs with exclusive access. Without it (the host does not answer) the blocks are stopped all the same.
+  const bool fini = virt_.state() == VirtState::Running && virt_.request_fini_access() == VirtStatus::Done;
   shutdown_blocks();
   release_memory();
+  if (fini) (void)virt_.release_fini_access();   // nothing is left to undo if the host does not take it
 }
 
-void AmdPolarisEngines::suspend() {
-  if (stage_ != EngineStage::Running) return;
-  // The MQDs are kept by the rings (AmdPolarisCpRing::mqd()); the GART table goes to system memory, as VRAM may lose its power.
+void AmdPolarisEngines::save_gart_table() {
   if (table_window_.has_value()) {
     driver::RegisterWindow& table = table_window_.value();
     saved_table_.clear();
@@ -538,7 +599,15 @@ void AmdPolarisEngines::suspend() {
       saved_table_.clear();   // out of memory: resume rebuilds nothing and fails the GART step
     }
   }
+}
+
+void AmdPolarisEngines::suspend() {
+  if (stage_ != EngineStage::Running) return;
+  // The MQDs are kept by the rings (AmdPolarisCpRing::mqd()); the GART table goes to system memory, as VRAM may lose its power.
+  save_gart_table();
+  const bool fini = virt_.state() == VirtState::Running && virt_.request_fini_access() == VirtStatus::Done;
   shutdown_blocks();
+  if (fini) (void)virt_.release_fini_access();
   stage_ = EngineStage::None;
   suspended_ = true;
 }

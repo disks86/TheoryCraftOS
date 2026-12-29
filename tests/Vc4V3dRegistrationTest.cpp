@@ -117,6 +117,11 @@ void firmware_path() {
     Vc4V3dDevice& device = v3d->device();
     run_job(*rig, device);
     CHECK(device.statistics().jobs_done == 1);
+#if defined(VC4_V3D_GRAPHICS_DEVICE)
+    // The unit's IGraphicsDevice on the started device, with its built-in programs validated.
+    graphics::IGraphicsDevice* gd = v3d->graphics_device();
+    CHECK(gd != nullptr && gd->info().kind == graphics::DeviceKind::Gpu && gd->create_command_buffer() != nullptr);
+#endif
 
     // Autosuspend (section 15): 40 ms after the last job the clock and then the domain go off.
     rig->time.advance(kAutosuspendUs + kHousekeepingUs);

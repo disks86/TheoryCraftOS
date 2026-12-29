@@ -57,7 +57,8 @@ inline constexpr uint64_t k64KiB = 64ull << 10;
 
 class IntelSklAddressSpace {
  public:
-  IntelSklAddressSpace(const IntelSklIdentity& identity, allocators::IAllocator& allocator);
+  // `allow_64k` false: 4 KiB pages only (a GVT-g vGPU without the huge-page capability, 15.8 rule 2); map() refuses 64 KiB.
+  IntelSklAddressSpace(const IntelSklIdentity& identity, allocators::IAllocator& allocator, bool allow_64k = true);
   IntelSklAddressSpace(const IntelSklAddressSpace&) = delete;
   IntelSklAddressSpace& operator=(const IntelSklAddressSpace&) = delete;
 
@@ -69,6 +70,9 @@ class IntelSklAddressSpace {
                                          intel_mem::PageSize size = intel_mem::PageSize::Size4K, bool read_only = false);
   // The largest Gen9 page size for a mapping (64 KiB when all three are 64 KiB aligned).
   static intel_mem::PageSize best_page_size(uint64_t address, uint64_t physical, uint64_t bytes);
+  // best_page_size() within what this address space allows.
+  intel_mem::PageSize page_size_for(uint64_t address, uint64_t physical, uint64_t bytes) const;
+  bool allows_64k() const { return allow_64k_; }
   [[nodiscard]] intel_mem::MemStatus unmap(uint64_t address, uint64_t bytes) { return ppgtt_.unmap(address, bytes); }
 
   // The PDP0 slot value of the context image (the PML4's physical address).
@@ -79,6 +83,7 @@ class IntelSklAddressSpace {
  private:
   IntelSklIdentity identity_;
   intel_mem::IntelMemPpgtt ppgtt_;
+  bool allow_64k_ = true;
 };
 
 }  // namespace hardware::intel_skl

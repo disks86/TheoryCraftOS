@@ -39,6 +39,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoBar.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/RangeAllocator.hpp"
 
@@ -109,6 +110,16 @@ class Nv50Instmem final : public nv_memfifo::INvMemFifoTableMemory {
   void stop();
   bool ready() const { return ready_; }
 
+  // 15.5 suspend step 4: every byte of the heap (page tables, RAMFC, RAMHT, context images, objects) copied into system memory, then
+  // the BAR DMA objects disabled. Every allocation, address space and CPU view stays as it is; nothing may be allocated or written
+  // until resume(). OutOfMemory when the copy cannot be allocated (nothing changed), Timeout when the write path did not flush first.
+  [[nodiscard]] Nv50InstmemStatus suspend();
+  // 15.5 resume: PRAMIN onto the heap again, the bootstrap area (the BAR block and every BAR page table) written back through PRAMIN, the
+  // BAR registers and the BAR TLB flush of 9.4 as at start, then the rest of the heap back through BAR3 and the write path flushed. The
+  // copy is freed. On failure the copy is kept and the instance memory stays suspended (stop() frees everything).
+  [[nodiscard]] Nv50InstmemStatus resume();
+  bool suspended() const { return suspended_; }
+
   // `bytes` of zeroed instance memory aligned to `align` (a power of two, 16 to 64 KiB). Empty when the heap is full (an ordinary
   // outcome) or the request is malformed. Before start() has finished, only the bootstrap area is used.
   [[nodiscard]] Optional<Nv50Object> allocate(uint64_t bytes, uint64_t align);
@@ -139,9 +150,11 @@ class Nv50Instmem final : public nv_memfifo::INvMemFifoTableMemory {
 
  private:
   [[nodiscard]] Nv50InstmemStatus bring_up();
+  [[nodiscard]] Nv50InstmemStatus write_bar_registers();
   [[nodiscard]] Optional<ByteView> view_of(uint64_t address, uint64_t bytes) const;
   void undo();
 
+  allocators::IAllocator& allocator_;
   nv_memfifo::NvMemFifoChip chip_;
   driver::IRegisterSpace& bar0_;
   driver::ITimeSource& time_;
@@ -159,6 +172,8 @@ class Nv50Instmem final : public nv_memfifo::INvMemFifoTableMemory {
   bool registers_written_ = false;
   bool started_ = false;   // between a successful configuration check and stop()
   bool ready_ = false;     // BAR3 is up
+  bool suspended_ = false; // between suspend() and a successful resume()
+  Optional<ByteBuffer> saved_;   // the heap while suspended
   nv_memfifo::NvMemFifoAddressSpace bar1_;
   nv_memfifo::NvMemFifoAddressSpace bar3_;
 };

@@ -372,4 +372,57 @@ ChainError add_malloc_vertex_job(MaliValhallJmChainBuilder& chain, const MallocV
   return s.commit(payload) ? ChainError::None : ChainError::NoSpace;
 }
 
+ChainError add_fullscreen_job(MaliValhallJmChainBuilder& chain, const FullscreenJobDesc& job, const JobOptions& options, uint64_t* job_address) {
+  namespace Layout = desc::FullscreenJobLayout;
+  if (!valid_draw_mode(job.draw_mode) || job.vertex_count == 0 || job.vertex_count > kFullscreenVertices) [[unlikely]] {
+    return ChainError::BadArguments;
+  }
+  if (job.draw == 0 || (job.draw & (desc::Draw::kAlign - 1)) != 0) [[unlikely]] return ChainError::BadArguments;
+  if (job.tiler == 0 || (job.tiler & (desc::TilerContext::kAlign - 1)) != 0) [[unlikely]] return ChainError::BadArguments;
+  if (job.scissor.min_x > job.scissor.max_x || job.scissor.min_y > job.scissor.max_y || job.scissor.max_x > kMaxScissor ||
+      job.scissor.max_y > kMaxScissor) [[unlikely]] {
+    return ChainError::BadArguments;
+  }
+  constexpr uint32_t kPayloadBytes = Layout::kBytes - Layout::kHeaderBytes;
+  constexpr uint32_t kBase = Layout::kHeaderBytes;
+  Scratch<kPayloadBytes> s;
+  const uint32_t primitive = Layout::kPrimitiveOffset - kBase;
+  bool ok = s.put_at(primitive, desc::Primitive::kDrawMode, job.draw_mode);
+  ok &= s.put_at(primitive, desc::Primitive::kIndexType, desc::IndexType::kNone);
+  ok &= s.put_at(primitive, desc::Primitive::kLowDepthCull, job.depth_clip ? 1 : 0);
+  ok &= s.put_at(primitive, desc::Primitive::kHighDepthCull, job.depth_clip ? 1 : 0);
+  ok &= s.put_at(primitive, desc::Primitive::kScissorArrayEnable, 0);   // 11.5: the scissor array is disabled
+  ok &= s.put_at(primitive, desc::Primitive::kIndexCount, job.vertex_count);
+  ok &= s.put_at(Layout::kDcdOffset - kBase, desc::DcdPointer::kAddress, job.draw);
+  ok &= s.put_at(Layout::kTilerOffset - kBase, desc::TilerPointer::kAddress, job.tiler);
+  ok &= s.put_at(Layout::kScissorOffset - kBase, desc::Scissor::kScissorMinimumX, job.scissor.min_x);
+  ok &= s.put_at(Layout::kScissorOffset - kBase, desc::Scissor::kScissorMinimumY, job.scissor.min_y);
+  ok &= s.put_at(Layout::kScissorOffset - kBase, desc::Scissor::kScissorMaximumX, job.scissor.max_x);
+  ok &= s.put_at(Layout::kScissorOffset - kBase, desc::Scissor::kScissorMaximumY, job.scissor.max_y);
+  if (!ok) [[unlikely]] return ChainError::BadArguments;
+  ByteView payload;
+  const ChainError error = chain.add(desc::JobType::kFullscreen, kPayloadBytes, options, &payload, job_address);
+  if (error != ChainError::None) [[unlikely]] return error;
+  return s.commit(payload) ? ChainError::None : ChainError::NoSpace;
+}
+
+StateError write_fullscreen_vertices(ByteView out, ArrayView<const FullscreenVertex> vertices) {
+  if (out.size() < kFullscreenVertexArrayBytes || vertices.size() > kFullscreenVertices) [[unlikely]] return StateError::BadArguments;
+  ByteView array = out.first(kFullscreenVertexArrayBytes);
+  array.fill(0);
+  uint32_t index = 0;
+  for (const FullscreenVertex& vertex : vertices) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      const uint32_t position = index * kPositionBytes + c * 4;
+      const uint32_t texcoord = kFullscreenTexcoordOffset + index * kPositionBytes + c * 4;
+      for (uint32_t b = 0; b < 4; ++b) {
+        array[position + b] = static_cast<uint8_t>(vertex.position[c] >> (8 * b));
+        array[texcoord + b] = static_cast<uint8_t>(vertex.texcoord[c] >> (8 * b));
+      }
+    }
+    ++index;
+  }
+  return StateError::None;
+}
+
 }  // namespace hardware::mali_valhall_jm::state

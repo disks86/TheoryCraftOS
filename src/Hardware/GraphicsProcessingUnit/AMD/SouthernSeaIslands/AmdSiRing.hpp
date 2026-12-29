@@ -144,10 +144,20 @@ const char* ring_test_status_name(RingTestStatus status);
 
 // 7.11: 0xCAFEDEAD to SCRATCH_REG0 by MMIO, a packet setting 0xDEADBEEF, polled 1 us per step up to the time-out.
 [[nodiscard]] RingTestStatus ring_test(AmdSiRegisterAccess& access, AmdSiCpRing& ring);
-// 7.11: the same packet in an indirect buffer (system memory through `gart`), submitted with a fence into `writeback` fence slot
-// `fence_slot` with sequence `sequence`; the fence word is polled for up to 1 s (the fence interrupt is the IH's), then the register.
+// How an indirect-buffer test waits for its fence. Without one the fence word is polled, 1 us per step for 1 s. A device whose fences are
+// signalled from the IH (the fence interrupt of 7.11) passes its own: `wait` returns true once the fence arrived within `timeout_us`.
+struct IbFenceWaiter {
+  bool (*wait)(void* context, uint64_t timeout_us) = nullptr;
+  void* context = nullptr;
+};
+inline constexpr uint64_t kIbFenceTimeoutUs = 1000000;   // 7.11: 1 s
+
+// 7.11: the same packet in an indirect buffer (system memory through `gart`), submitted with a fence (and its interrupt) into `writeback`
+// fence slot `fence_slot` with sequence `sequence`; the fence is waited for up to 1 s (by `waiter`, or by polling the word), then the
+// register is checked.
 [[nodiscard]] RingTestStatus ib_test(AmdSiRegisterAccess& access, AmdSiCpRing& ring, allocators::IAllocator& allocator, AmdSiGart& gart,
-                       AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, uint8_t ib_opcode);
+                       AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, uint8_t ib_opcode,
+                       const IbFenceWaiter* waiter = nullptr);
 
 // 7.8: the graphics block's rings, after the CP microcode is loaded (the engines halted).
 struct CpStartResult {

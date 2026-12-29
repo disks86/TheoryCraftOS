@@ -524,4 +524,81 @@ void AmdSiPm4Writer::vm_flush(RingKind ring, uint32_t vmid, uint64_t directory, 
   if (ring == RingKind::Graphics) pfp_sync_me();
 }
 
+void AmdSiPm4Writer::increment_ce_counter() {
+  const uint32_t body[1] = {1};   // bit 0: increment the CE counter
+  type3(g6::kPacket3IncrementCeCounter, body);
+}
+
+void AmdSiPm4Writer::increment_de_counter() {
+  const uint32_t body[1] = {0};
+  type3(g6::kPacket3IncrementDeCounter, body);
+}
+
+void AmdSiPm4Writer::wait_on_ce_counter(bool conditional_surface_sync, bool force_sync) {
+  const uint32_t body[1] = {uint32_t{conditional_surface_sync} | uint32_t{force_sync} << 1};
+  type3(g6::kPacket3WaitOnCeCounter, body);
+}
+
+void AmdSiPm4Writer::wait_on_de_counter_diff(uint32_t difference) {
+  const uint32_t body[1] = {difference};
+  type3(g6::kPacket3WaitOnDeCounterDiff, body);
+}
+
+void AmdSiPm4Writer::write_const_ram(uint32_t offset, ArrayView<const uint32_t> data) {
+  const uint64_t end = uint64_t{offset} + 4 * uint64_t{data.size()};
+  if ((offset & 3) != 0 || data.size() == 0 || end > kCeRamBytes || data.size() + 1 > kPm4MaxBody) [[unlikely]] {
+    fail();
+    return;
+  }
+  if (!room(2 + data.size())) [[unlikely]] return;
+  put(pm4_type3(g6::kPacket3WriteConstRam, static_cast<uint32_t>(data.size() + 1)));
+  put(offset);
+  for (const uint32_t v : data) put(v);
+}
+
+void AmdSiPm4Writer::load_const_ram(uint64_t address, uint32_t dwords, uint32_t offset) {
+  const uint64_t end = uint64_t{offset} + 4 * uint64_t{dwords};
+  if (!address_fits(address, 32) || dwords == 0 || (dwords & 7) != 0 || dwords >= (1u << 15) || (offset & 31) != 0 || end > kCeRamBytes)
+      [[unlikely]] {
+    fail();
+    return;
+  }
+  const uint32_t body[4] = {low(address), high(address), dwords, offset};
+  type3(g6::kPacket3LoadConstRam, body);
+}
+
+void AmdSiPm4Writer::dump_const_ram(uint32_t offset, uint32_t dwords, uint64_t address) {
+  const uint64_t end = uint64_t{offset} + 4 * uint64_t{dwords};
+  if (!address_fits(address, 4) || dwords == 0 || dwords >= (1u << 15) || (offset & 3) != 0 || end > kCeRamBytes) [[unlikely]] {
+    fail();
+    return;
+  }
+  const uint32_t body[4] = {offset, dwords, low(address), high(address)};
+  type3(g6::kPacket3DumpConstRam, body);
+}
+
+void AmdSiPm4Writer::gds_switch(uint32_t vmid, uint32_t gds_base, uint32_t gds_size, uint32_t gws_base, uint32_t gws_size, uint32_t oa_base,
+                                uint32_t oa_size) {
+  const bool bad_gws = gws_base > 0xFFFF || gws_size > 0xFFFF;
+  const bool bad_oa = oa_base > 16 || oa_size > 16 - oa_base;
+  if (generation_ != Generation::Gfx7 || vmid > 15 || bad_gws || bad_oa) [[unlikely]] {
+    fail();
+    return;
+  }
+  if (!room(4 * 5)) [[unlikely]] return;
+  const uint32_t oa_mask = static_cast<uint32_t>((uint64_t{1} << (oa_size + oa_base)) - (uint64_t{1} << oa_base));
+  write_register(Pm4Engine::Me, kGdsVmid0Base + 8 * vmid, gds_base);
+  write_register(Pm4Engine::Me, kGdsVmid0Base + 8 * vmid + 4, gds_size);
+  write_register(Pm4Engine::Me, kGdsGwsVmid0 + 4 * vmid, gws_size << 16 | gws_base);
+  write_register(Pm4Engine::Me, kGdsOaVmid0 + 4 * vmid, oa_mask);
+}
+
+void AmdSiPm4Writer::gds_compute_max_wave_id(uint32_t value) {
+  if (generation_ != Generation::Gfx7) [[unlikely]] {
+    fail();
+    return;
+  }
+  write_register(Pm4Engine::Me, kGdsComputeMaxWaveId, value);
+}
+
 }  // namespace hardware::amd_si

@@ -100,6 +100,10 @@ class AmdPolarisAccess {
   uint32_t sq_read(uint32_t se, uint32_t sh, uint32_t cu, uint32_t simd, uint32_t wave, uint32_t index);
   // Consecutive registers from `index` (SGPRs: 0x200 + first) with AUTO_INCR: out.size() reads of SQ_IND_DATA.
   void sq_read_block(uint32_t se, uint32_t sh, uint32_t cu, uint32_t simd, uint32_t wave, uint32_t index, ArrayView<uint32_t> out);
+  // Several single reads (FORCE_READ, no auto-increment) of one wave under one GRBM selection: out[i] = register indices[i]. Reads
+  // min(indices, out) values.
+  void sq_read_many(uint32_t se, uint32_t sh, uint32_t cu, uint32_t simd, uint32_t wave, ArrayView<const uint32_t> indices,
+                    ArrayView<uint32_t> out);
 
   // 6.2: GRBM_GFX_INDEX selection; kAll selects the broadcast of that dimension. The selection holds the GRBM mutex and writes
   // 0xE0000000 back when it ends.

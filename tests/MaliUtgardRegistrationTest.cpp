@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 #include "FakeMaliUtgardBoard.hpp"
+#include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardRegistration.hpp"
 #include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
 
@@ -120,8 +121,9 @@ void test_life_cycle() {
     if (instance) {
       printf("  status: %s\n", instance->status());
       CHECK(std::string(instance->status()) == "running: Mali-400 MP2 r1p1, interrupts, core clock 200-400 MHz");
-      // Nothing upward yet: the 3D device and the shader compiler are not part of the unit (status file, F and G1).
-      CHECK(!instance->graphics_device() && !instance->display() && !instance->probe());
+      // The 3D device (G1) is offered on the host build (the AArch64 image has none: status file, R5); no display or probe.
+      CHECK(instance->graphics_device() && !instance->display() && !instance->probe());
+      if (instance->graphics_device()) CHECK(std::string(instance->graphics_device()->info().name) == "Arm Mali-400 (Utgard)");
       // The vertex and fragment compilers are offered while the instance runs.
       CHECK(instance->shader_backend() && instance->shader_backend()->supports(gpu::ShaderBackendStage::Fragment) &&
             instance->shader_backend()->supports(gpu::ShaderBackendStage::Vertex));

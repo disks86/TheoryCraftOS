@@ -195,7 +195,10 @@ void test_start_stop() {
   UniquePointer<IntelGen6Instance> i = b.make();
   CHECK(i->probe() == nullptr && !i->gt());
   CHECK(i->start());
-  CHECK(::StringView(i->status()) == ::StringView("running"));
+  // This board has no PCH behind the GT (no ISA bridge): the GT runs without a display (section 12; IntelGen6DisplayTest has one).
+  CHECK(::StringView(i->status()) == ::StringView("running (no display)"));
+  CHECK(i->display_error() == Gen6DisplayError::NoPch && i->display() == nullptr && i->display_part() == nullptr);
+  CHECK((b.gt.regs.peek(0x4400C) & (1u << 31)) != 0);   // the GT's master enable is on
   CHECK(::StringView(i->name()) == ::StringView(i->identity().name));
   CHECK(i->identity().device_id == 0x0116 && i->identity().revision == 9);
   const uint16_t command = b.pci.command();
@@ -273,7 +276,7 @@ void test_polling() {
   UniquePointer<IntelGen6Instance> i = b.make();
   CHECK(i->start());
   CHECK(!i->interrupt_attached() && !b.pci.msi_enabled());
-  CHECK(::StringView(i->status()) == ::StringView("running (polling)"));
+  CHECK(::StringView(i->status()) == ::StringView("running (polling, no display)"));
   hardware::intel_gen6::Submission s;
   s.engine = Engine::Blitter;
   uint64_t fence = 0;
@@ -284,7 +287,9 @@ void test_polling() {
   Board c;
   c.context.services.interrupts = nullptr;
   UniquePointer<IntelGen6Instance> j = c.make();
+  j->set_display_wanted(false);   // the GT alone: no display tried, nothing to report
   CHECK(j->start() && !j->interrupt_attached());
+  CHECK(::StringView(j->status()) == ::StringView("running (polling)") && j->display_error() == Gen6DisplayError::None);
   j->stop();
 
   Board d;

@@ -38,6 +38,15 @@ save/restore list of 7.10, the direct PFP / CE / ME / MEC / RLC microcode loads 
 register reads, debug traps of the older parts, SQ_CONFIG1: `AmdGfx9Aldebaran`, registers in `AmdGfx9Gc942Registers.hpp`). Still
 classes for the bring-up; nothing new runs from the probe.
 
+Wave 2 pass 1 (the reviewer's list) added section 18 steps 1 and 2 to the probe instance: the Renoir / Green Sardine discovery check
+against 4.2 (`AmdGfx9Discovery`, A5), the doorbell BAR and the frame-buffer BAR at the size the Resizable BAR capability reports
+(`bar_bytes_from_rebar`), CPU access to all of VRAM through that aperture and MM_INDEX (`AmdGfx9VramAccess`), the pre-OS display state
+read through DisplayCore's register map (`AmdGfx9PreOs`), the VBIOS reservation of 9.9, the MC windows, a VRAM heap, the GART table in
+VRAM and a GTT of DMA buffers bound through it (`AmdGfx9Memory`, A8 / D3), and FirmwarePspSmu's view of the GPU (`AmdGfx9FwDevice`:
+segment bases, SMN, HDP, GTT buffers) with the 15.7 temperature on Vega 10/12/20 (part of F4). The unit now `needs` FirmwarePspSmu and
+DisplayCore too. The probe still writes no register on a part with a Resizable BAR capability (the GART table is cleared through the
+aperture); without one it writes MM_INDEX / MM_DATA. The engine bring-up (P1) waits for the PSP load (F3).
+
 ## Parts
 
 | Section of the document | File | Host test | State |
@@ -66,12 +75,20 @@ classes for the bring-up; nothing new runs from the probe.
 | 7.7 RLC resume (steps 1-10), 7.10 save/restore list, 7.11 direct loads, gfx v1.0 / RLC v2.x headers | `AmdGfx9Rlc.hpp/.cpp` | AmdGfx9RlcTest (truncation and header bit flips, exact 7.10 sequence, the resume per chip) | complete; decisions D31, D34 |
 | 7.12 graphics-core fini and suspend (steps 1-7) | `AmdGfx9GfxFini.hpp/.cpp` | AmdGfx9GfxFiniTest (per-queue HQD banks, the KIQ model) | complete; decision D32 |
 | 15.4 power brake, SQ watchdog, wave register reads, debug traps (GC 9.0-9.4.1), 7.5 step 3.9 SQ_CONFIG1 | `AmdGfx9Aldebaran.hpp/.cpp`, `AmdGfx9Gc942Registers.hpp`, `AmdGfx9Gc.cpp` | AmdGfx9AldebaranTest | complete; decision D33, gaps G-SQTIMEOUT, G-GDBG942 |
-| registration, `IGpuProbe` | `AmdGfx9Registration.cpp`, `AmdGfx9Device.hpp/.cpp` | AmdGfx9RegistrationTest | identification and probe only; temperature reports -1 (unknown) until F4 |
+| registration, `IGpuProbe`, section 18 steps 1-2 | `AmdGfx9Registration.cpp`, `AmdGfx9Device.hpp/.cpp` | AmdGfx9RegistrationTest (apertures, pre-OS display per display IP, GART table through the aperture and MM_INDEX, GTT and firmware buffers, temperature, resume after VRAM loss, every allocation failing, Aldebaran, Renoir discovery good / wrong base / unreadable) | identification, memory placement and probe; no engine bring-up yet (P1) |
+| 18 step 1, 4.2: Renoir / Green Sardine IP discovery check | `AmdGfx9Discovery.hpp/.cpp` | AmdGfx9DiscoveryTest (every block removed, every base off by one, too few segments, wrong GC, version report, every truncation, every bit flip with and without resealed checksums, threads) | complete; decision D35 |
+| 4.1, 9.1, 9.9: VRAM access, BAR size, VBIOS reservation, VRAM heap, GART table in VRAM, GTT | `AmdGfx9VramAccess.hpp/.cpp`, `AmdGfx9Memory.hpp/.cpp`, `AmdGfx9Gmc.cpp` (`AmdGfx9Gart::attach_vram`) | AmdGfx9MemoryTest (aperture / MM_INDEX split, bounds, PTE half order, rebar walk with loops and huge sizes, reservation per chip, heap, GTT failure paths, quarantine, restore, threads) | complete; decision D37, gap G-VRAMVIEW, request R3 |
+| 9.9 pre-OS display state | `AmdGfx9PreOs.hpp/.cpp` (DisplayCore register map) | AmdGfx9RegistrationTest | complete for DCE 12 / 12.1 and DCN 1.0 / 1.0.1 / 2.1; decision D36, gap G-SCL0 |
+| FirmwarePspSmu's `IAmdFwDevice`, 15.7 temperature | `AmdGfx9FwDevice.hpp/.cpp` | AmdGfx9RegistrationTest | segment bases, SMN, HDP, GTT buffers, CTF_TEMP on Vega 10/12/20; VRAM-only buffers refused (G-VRAMVIEW); SMU-metrics temperature open (F4) |
+| VRAM and discovery models | `tests/FakeAmdGfx9Vram.hpp` (sparse VRAM behind a BAR 0 aperture and MM_INDEX / MM_INDEX_HI / MM_DATA, a store log with the path taken, power loss), `tests/FakeAmdGfx9Discovery.hpp` (a checksummed discovery binary from a list of entries, the 4.2 Renoir entries) | - | - |
 | test model | `tests/FakeAmdGfx9Gpu.hpp`: the 512 KiB register BAR (a `RegisterModel`) with GRBM_GFX_INDEX-banked RB/CU/serdes registers, GRBM_GFX_CNTL-banked SH_MEM registers, a safe-mode acknowledge that can be turned off, the GPU clock latch; a test allocator with failure injection | - | - |
 
 The probe maps BAR 5 (512 KiB, 4.1) and reads the NBIO strap (RCC_DEV0_EPF0_STRAP0, segment 2 index 0x0F, 0x11 on NBIO 7.4.0/7.4.1,
 0x15 on Aldebaran) for the revision that tells Raven2 from Raven and Picasso (decision D1), and RCC_CONFIG_MEMSIZE (index 0xC3) for the
-video memory size. It writes nothing.
+video memory size. It then maps BAR 2 (4 KiB: every doorbell of 4.3) and BAR 0 (at the Resizable BAR size, capped at VRAM), checks the
+Renoir / Green Sardine discovery table, reads the pre-OS display, reserves the 9.9 frame buffer from VRAM offset 0, places the MC
+windows (7.2 steps 1-4), allocates and clears the GART table in VRAM, and creates the GTT. It writes no register when BAR 0 is mapped.
+Aldebaran's MMHUB 1.7 is in no companion (G-MMHUB17), so its probe places no VRAM.
 
 ## Decisions
 
@@ -163,6 +180,17 @@ video memory size. It writes nothing.
   PWRBRK_END_STEP in the indirect PWRBRK_STALL_PATTERN_CTRL (read, modify, write), since 15.4 says nothing of their other fields.
 - D34 (7.7 step 5) Whether the RLC is "v2.1" is the RLC file's header minor version, also when the PSP loads the RLC: the save/restore
   list (GC 9.2.1, Raven2) and SRM_ENABLE depend on it, so `resume` needs the parsed RLC file on bare metal in every case.
+- D35 (18 step 1, 1.3, 4.2) Renoir and Green Sardine: a discovery table that lacks a block the unit or its dependencies address (GC,
+  SDMA0, MMHUB, ATHUB, HDP, OSSSYS, NBIF0 as NBIO, MP0, MP1, SMUIO, THM, CLK, DF, UMC 0/1, UVD, DMU, ISP), lists fewer bases than 4.2,
+  or has a base that differs, or a GC other than 9.3.0, refuses the device. The other 1.3 versions are "derived" for these chips, so a
+  difference is reported (`DiscoveryCheck::version_mismatches`) without refusing.
+- D36 (9.9) On DCE 12 / 12.1 the size of the pre-OS frame buffer is taken from the primary surface extent of DCP0 (GRPH_X_END -
+  GRPH_X_START by GRPH_Y_END - GRPH_Y_START) because SCL0_VIEWPORT_SIZE, which 9.9 names, is in no companion (G-SCL0). The surface is at
+  least the viewport, so the reservation is never smaller than 9.9's. D1VGA_CONTROL is DisplayCore's DVgaControl instance 1.
+- D37 (4.1, 9.1) BAR 0 is mapped only at the size the device reports in its Resizable BAR capability (the PCI interface has no BAR size
+  query, R3); without the capability every VRAM access goes through MM_INDEX. A GART PTE is written high word first when it becomes
+  valid and low word first when it becomes invalid, so the walker never sees a VALID entry with a stale half. A GTT buffer whose unbind or
+  TLB flush fails on release is kept (quarantined), never handed back to the allocator while the GPU may still reach it.
 - D30 (11.8, 15.3) RLC_PG_ALWAYS_ON_CU_MASK is written per SH (selected through GRBM_GFX_INDEX) with the first two active CUs of that SH;
   RLC_LB_ALWAYS_ACTIVE_CU_MASK is written once with SE 0 / SH 0's candidates (`CuInfo::always_on_lb_mask`), as 11.8 gives one mask.
 
@@ -180,13 +208,14 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 - [x] A3 External revision and family (1.2, 17); IP versions per chip (1.3); display and video IP per chip.
 - [x] A4 Segment bases of 4.2 for every chip (Arcturus MMHUB segments, Arcturus/Aldebaran SDMA engines in segment 1, Renoir extra
   segments).
-- [ ] A5 Renoir / Green Sardine: parse the on-chip IP discovery table (AmdgpuCore discovery) and check it against the expected bases of
-  4.2 before use.
+- [x] A5 Renoir / Green Sardine: parse the on-chip IP discovery table (AmdgpuCore `load_discovery`) and check it against the expected
+  bases of 4.2 before use (`AmdGfx9Discovery`, the device refuses a mismatch; AmdGfx9DiscoveryTest, AmdGfx9RegistrationTest).
 - [x] A6 Doorbell layouts of 4.3 (Vega 10 and Vega 20 layouts), dword/BAR conversions, SDMA page-queue doorbells (10.12), IH doorbell
   range size per NBIO (7.1 step 5).
 - [x] A7 Registration (one pattern per device ID, display class) and the probe instance: BAR 5 mapping, strap and memsize reads, dead
   device refusal, resume re-check.
-- [ ] A8 Map BAR 2 (doorbells) and BAR 0 (VRAM aperture); reserve the VBIOS frame buffer (9.9).
+- [x] A8 Map BAR 2 (doorbells) and BAR 0 (VRAM aperture, at the Resizable BAR size; MM_INDEX for the rest); reserve the VBIOS frame
+  buffer (9.9) from the pre-OS display read through DisplayCore (D36, D37; AmdGfx9MemoryTest, AmdGfx9RegistrationTest).
 - [x] A9 GB_ADDR_CONFIG values and decode (5.3), read from the register on GC 9.3.0/9.4.x.
 
 ### B. Register access (5, 6)
@@ -215,9 +244,9 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 - [x] D1 FB location / offset, VRAM size, XGMI node offset (9.2 registers per chip).
 - [x] D2 GART size, DMA mask, VM geometry, first KFD VMID, apertures (9.1, 9.3) as chip facts.
-- [ ] D3 GART table allocation and the page-table layout (translate-further PDE rules of 9.3). (Done: `AmdGfx9Gart` over memory the
-  caller provides, kernel PTEs, bind/unbind with range and address checks, the context geometry. Open: allocating the table in VRAM,
-  which needs A8.)
+- [x] D3 GART table allocation and the page-table layout (translate-further PDE rules of 9.3): `AmdGfx9Gart` over memory the caller
+  provides or in VRAM (`attach_vram`, allocated from `AmdGfx9VramHeap` by the device), kernel PTEs, bind/unbind with range and address
+  checks, the context geometry, the GTT on top of it (AmdGfx9GmcTest, AmdGfx9MemoryTest, AmdGfx9RegistrationTest).
 - [x] D4 MMHUB/ATHUB golden tables applied in the GMC order (7.2 step 5.1) through AmdGfx9Gc::apply_golden_step.
 - [ ] D5 VGA disable on chips with display; MMHUB power gating request (Raven, Raven2); HDP init (HDP 4.2.1 MMHUB_GCC, 4.4.0 watermark).
   (Done: HDP init, the order and the `IGmcPlatform` calls. Open: the VGA write itself (G-VGAREG, with M1) and the SMU message (F3/F4).)
@@ -243,7 +272,9 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 - [x] F2 Firmware version gates of 8.3 (CP warning, write-then-wait, cleaner shader, enlarged MEC doorbells, SDMA page queue and context
   switch, 32-bit predication, Aldebaran XNACK chaining, Raven GFXOFF RLC rule, Raven kicker).
 - [ ] F3 PSP start and load order (8.2) through FirmwarePspSmu.
-- [ ] F4 Temperature for the probe through FirmwarePspSmu's THM layouts (15.7); SMU start.
+- [ ] F4 Temperature for the probe through FirmwarePspSmu's THM layouts (15.7); SMU start. (Done: CTF_TEMP through `AmdFwThermal` on
+  Vega 10/12 (THM 9.0) and Vega 20 (THM 11.0.2), all-ones refused; the firmware device adapter. Open: Raven family, Renoir, Arcturus and
+  Aldebaran read the temperature from the SMU metrics table, which needs the SMU started after the PSP load (F3); they report -1.)
 
 ### G. Graphics core (7.5-7.12, 10.1-10.10)
 
@@ -422,11 +453,20 @@ invalidation-engine handshake (`tests/FakeAmdGfx9Hub.hpp` models the semaphore a
   SPI_GDBG_PER_VMID_CNTL for GC 9.4.3 only and no TRAP_DATA registers. `init_debug_traps` answers kBadArgument on Aldebaran.
 - G-DEVINFO (L2): the DEV_INFO values listed under L2 are in no Vega document; the companion should give them per chip (the reference
   driver's gfx config).
+- G-SCL0: 9.9 sizes the DCE 12 pre-OS reservation from SCL0_VIEWPORT_SIZE, whose index is in no Vega or DisplayCore companion. The unit
+  uses the DCP0 surface extent (D36); the register should be added to a companion.
+- G-VRAMVIEW: FirmwarePspSmu asks for `Placement::Vram` buffers (SR-IOV and XGMI private buffers, VRAM-only SMU tables) with a CPU view;
+  the shared layer gives no CPU byte view of BAR 0 (R3), so the unit refuses them. Gtt and VramOrGtt buffers are served from the GTT.
 - G-SDMAPGDEF: 13.1.2 has the power-gating init keep SDMA0_POWER_CNTL's ON_OFF_CONDITION_HOLD_TIME and ON_OFF_STATUS_DURATION_TIME at
   their defaults, but the document does not give the default values. `init_power_gating` leaves those fields as the register holds them
   (the reset values) and sets only PG_CNTL_ENABLE and CTXEMPTY_INT_ENABLE.
 
 ## Integration requests
+
+- R3 (shared driver layer owner): `IPciBus` cannot tell a unit how large a BAR is, and `DriverServices` maps a BAR only as an
+  `IRegisterSpace`. Please add a BAR size query (`memory_bar_size(address, index)`) and a way to map a prefetchable BAR as write-combined
+  memory with a CPU byte view. Until then the unit sizes BAR 0 from the Resizable BAR capability or uses MM_INDEX (D37), and cannot give
+  FirmwarePspSmu VRAM-only buffers (G-VRAMVIEW).
 
 - R1 (AmdgpuCore owner): `kBasesVega10` gives MP1 at 0x16200; Vega.md 4.2 (MP1 note) says the SMU mailbox is at 0x16000 on Vega 10/12
   and Raven. The same table gives NBIO three segments {0x14, 0xD20, 0x10400} where Vega.md 4.2 has four {0x0, 0x14, 0xD20, 0x10400}, if
@@ -450,7 +490,7 @@ layouts with `python3 -I src/Hardware/GraphicsProcessingUnit/AMD/Vega/generate_s
 
 Tests: AmdGfx9ChipTest, AmdGfx9SwizzleTest, AmdGfx9MetadataTest (single thread, KernelStubs), AmdGfx9GoldenTest, AmdGfx9GcTest, AmdGfx9RegistrationTest, AmdGfx9NbioTest,
 AmdGfx9ReadMmrTest, AmdGfx9IhTest, AmdGfx9GmcTest, AmdGfx9CpTest, AmdGfx9SdmaTest, AmdGfx9GfxPowerTest, AmdGfx9ClearStateTest, AmdGfx9RlcTest,
-AmdGfx9GfxFiniTest, AmdGfx9AldebaranTest (HostThreads.cpp;
+AmdGfx9GfxFiniTest, AmdGfx9AldebaranTest, AmdGfx9DiscoveryTest, AmdGfx9MemoryTest (HostThreads.cpp;
 AmdGfx9SdmaTest and AmdGfx9GfxPowerTest use one thread, the others real threads). One test: `scripts/driver-unit-check.sh
 src/Hardware/GraphicsProcessingUnit/AMD/Vega --test AmdGfx9IhTest`. AmdGfx9NbioTest, AmdGfx9ReadMmrTest, AmdGfx9IhTest and AmdGfx9GcTest
 were also built with `-fsanitize=thread` (the sources of `python3 -I scripts/driver_units.py test-command <Test> --unit
@@ -464,7 +504,11 @@ dropping it, and its callers pass it on (`AmdGfx9GfxFini::fini` steps 3 and 6, `
 AmdGfx9GcTest were built with `-fsanitize=thread` (build/hosttmp/AmdGfx9/tsan/): no reports (GCC notes that it cannot model the
 acquire fence of `AmdGfx9Ih::read_wptr`).
 
-Last check (pass 6, 2026-12-23): compile x86_64, aarch64, riscv64 ok (18 sources, 0 warnings), loongarch64 ok (36 toolchain notes,
+Last check (wave 2 pass 1, 2026-12-23): compile x86_64, aarch64, riscv64 ok (23 sources, 0 warnings), loongarch64 ok (46 toolchain
+notes, below); all 19 tests passed. The engine-part tests list the unit's sources without the device files and AmdgpuCore's sources
+explicitly, so they do not compile DisplayCore and FirmwarePspSmu; AmdGfx9RegistrationTest uses `@unit @needs`.
+
+Check before that (pass 6, 2026-12-23): compile x86_64, aarch64, riscv64 ok (18 sources, 0 warnings), loongarch64 ok (36 toolchain notes,
 below); all 17 tests passed. Mutation: writing the indirect register itself instead of its index in
 7.10 step 3 made AmdGfx9RlcTest fail.
 

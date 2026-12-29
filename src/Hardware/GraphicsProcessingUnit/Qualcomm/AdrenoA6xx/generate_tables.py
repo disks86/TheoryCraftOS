@@ -23,6 +23,8 @@
 #   AdrenoA6xx.Formats.md    the hardware format and swap codes and the API-format rows (AdrenoA6xxFormatTable.hpp)
 #   AdrenoA6xx.CpAndDescriptors.md  the sampler, texture / image and UBO descriptor fields (AdrenoA6xxDescriptorFields.hpp) and the
 #                            performance-counter countables (AdrenoA6xxPerfCounterTable.hpp)
+#   AdrenoA6xx.Tables.md     section 5 (the debug and crash-dump register lists, the debug-bus blocks: AdrenoA6xxSnapshotTables.hpp)
+#   AdrenoA7xx.Registers.md  the registers AdrenoA6xx.md names but the A6xx companion does not list (BORROWED below; same CP block)
 # Run it from anywhere:  python3 -I src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/generate_tables.py
 import os
 import re
@@ -171,11 +173,37 @@ def write_registers(rows):
         out.append('}  // namespace %s' % ns)
         out.append('')
         totals.append((ns, len(part)))
+    out += borrowed_registers(rows)
     out.append('}  // namespace hardware::adreno_a6xx::reg')
     out.append('')
     with open(os.path.join(here, 'AdrenoA6xxRegisters.hpp'), 'w', encoding='utf-8') as handle:
         handle.write('\n'.join(out))
     return totals
+
+
+# AdrenoA6xx.md 7.2 step 15 writes CP_LPAC_PROG_FIFO_SIZE on the a660 family, but AdrenoA6xx.Registers.md does not list it (the register
+# database marks it A7XX). The A7xx companion lists the same CP block; the offset is taken from it rather than typed by hand.
+BORROWED = ['CP_LPAC_PROG_FIFO_SIZE']
+A7XX_ROW = re.compile(r'^\| (0x[0-9a-f]+) \| (0x[0-9a-f]+) \| (\w+) \| (\d+) \|')
+
+
+def borrowed_registers(rows):
+    known = {r[2] for r in rows}
+    found = {}
+    for line in read('AdrenoA7xx.Registers.md'):
+        m = A7XX_ROW.match(line)
+        if m and m.group(3) in BORROWED:
+            found[m.group(3)] = int(m.group(1), 16)
+    out = ['// Registers AdrenoA6xx.md uses that its Registers companion does not list, from AdrenoA7xx.Registers.md (the same CP block).',
+           'namespace gpu {']
+    for name in BORROWED:
+        if name in known:
+            fail('%s is now in the A6xx companion: remove it from BORROWED' % name)
+        if name not in found:
+            fail('%s not found in AdrenoA7xx.Registers.md' % name)
+        out.append('inline constexpr uint32_t k%s = 0x%05x;   // %s (AdrenoA7xx.Registers.md)' % (pascal(name), found[name], name))
+    out += ['}  // namespace gpu', '']
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------ tables
@@ -945,6 +973,187 @@ def write_perfcounters(groups):
     return len(groups), total
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------- snapshot
+
+RANGE = re.compile(r'0x([0-9a-fA-F]+)(?:-0x([0-9a-fA-F]+))?')
+CLUSTER_IDS = re.compile(r'Cluster ids: (.*?)\.')
+CLUSTER_ROW = re.compile(r'^\| (\w+) \| (?:RB_SUB_BLOCK_SEL_CNTL_CD = (0x[0-9a-f]+)|-) \| (.*) \|$')
+DBGAHB_ROW = re.compile(r'^\| (\w+) \| (0x[0-9a-fA-F]+) \| (0x[0-9a-fA-F]+) \| (.*) \|$')
+HLSQ_ROW = re.compile(r'^\| (0x[0-9a-fA-F]+) \| (0x[0-9a-fA-F]+) \| (.*) \|$')
+SHADER_ROW = re.compile(r'^\| A6XX_(\w+) \| (0x[0-9a-f]+) \| (0x[0-9a-f]+) \|$')
+PLAIN_LIST = re.compile(r'^- `(\w+)`: (.*)$')
+BLOCK_ID = re.compile(r'(\w+) = (0x[0-9a-f]+)')
+BLOCK_LIST = re.compile(r'^- `(\w+)` \(([^)]*)\): (.*)$')
+BLOCK_ENTRY = re.compile(r'(\w+) (0x[0-9a-f]+)')
+
+
+def ranges_of(text):
+    out = []
+    for m in RANGE.finditer(text):
+        first = int(m.group(1), 16)
+        last = int(m.group(2), 16) if m.group(2) else first
+        if last < first:
+            fail('bad range %s' % m.group(0))
+        out.append((first, last))
+    if not out:
+        fail('no ranges in %r' % text)
+    return out
+
+
+def subsections(lines):
+    """Splits a section by '### ' heading; a list item's continuation lines (indented) are joined to the item."""
+    joined = []
+    for line in lines:
+        if line.startswith('  ') and joined and joined[-1].startswith('- '):
+            joined[-1] += ' ' + line.strip()
+        else:
+            joined.append(line)
+    result, current = {}, None
+    for line in joined:
+        if line.startswith('### '):
+            current = line[4:].strip()
+            result[current] = []
+        elif current is not None:
+            result[current].append(line)
+    return result
+
+
+def parse_snapshot():
+    part = sections(read('AdrenoA6xx.Tables.md'))['5. Debug and crash-dump register lists']
+    sub = subsections(part)
+    clusters_body = sub['Cluster registers (read through CP_APERTURE_CNTL_CD)']
+    ids = None
+    for line in clusters_body:
+        m = CLUSTER_IDS.search(line)
+        if m:
+            ids = [(n, int(v)) for n, v in (item.strip().split(' ') for item in m.group(1).split(','))]
+    if not ids:
+        fail('no cluster ids')
+    id_of = dict(ids)
+    clusters = []
+    for line in clusters_body:
+        m = CLUSTER_ROW.match(line)
+        if m and m.group(1) in id_of:
+            clusters.append((m.group(1), int(m.group(2), 16) if m.group(2) else None, ranges_of(m.group(3))))
+    dbgahb = []
+    for line in sub['HLSQ debug-AHB clusters (read through HLSQ_DBG_READ_SEL / HLSQ_DBG_AHB_READ_APERTURE)']:
+        m = DBGAHB_ROW.match(line)
+        if m and m.group(1) in id_of:
+            dbgahb.append((m.group(1), int(m.group(2), 16), int(m.group(3), 16), ranges_of(m.group(4))))
+    hlsq = []
+    for line in sub['HLSQ debug register lists']:
+        m = HLSQ_ROW.match(line)
+        if m:
+            hlsq.append((int(m.group(1), 16), int(m.group(2), 16), ranges_of(m.group(3))))
+    shaders = []
+    for line in sub['Shader / state RAM blocks']:
+        m = SHADER_ROW.match(line)
+        if m:
+            shaders.append((m.group(1), int(m.group(2), 16), int(m.group(3), 16)))
+    plain = []
+    for line in sub['Plain register lists']:
+        m = PLAIN_LIST.match(line)
+        if m:
+            plain.append((m.group(1), ranges_of(m.group(2))))
+    body = ' '.join(sub['Debug-bus block ids'])
+    lists_at = body.find('Block lists')
+    block_ids = [(n, int(v, 16)) for n, v in BLOCK_ID.findall(body[:lists_at])]
+    known = dict(block_ids)
+    block_lists = []
+    for line in sub['Debug-bus block ids']:
+        m = BLOCK_LIST.match(line)
+        if m:
+            entries = [(n, int(c, 16)) for n, c in BLOCK_ENTRY.findall(m.group(3))]
+            for n, _ in entries:
+                if n not in known:
+                    fail('debug-bus block %s has no id' % n)
+            block_lists.append((m.group(1), entries))
+    # Counts the companion states or that its lists show (a list cut short by a parsing mistake fails here).
+    expected_blocks = {'a6xx_debugbus_blocks': 39, 'a6xx_cx_debugbus_blocks': 2, 'a650_debugbus_blocks': 13}
+    for name, entries in block_lists:
+        if expected_blocks.get(name) != len(entries):
+            fail('%s: %d blocks' % (name, len(entries)))
+    if sum(r[1] - r[0] + 1 for name, rs in plain if name == 'a6xx_registers' for r in rs) < 1000:
+        fail('a6xx_registers cut short')
+    return ids, clusters, dbgahb, hlsq, shaders, plain, block_ids, block_lists
+
+
+def write_ranges(out, name, ranges):
+    out.append('inline constexpr Range %s[] = {%s};' % (name, ', '.join('{0x%05x, 0x%05x}' % r for r in ranges)))
+
+
+def write_snapshot(parsed):
+    ids, clusters, dbgahb, hlsq, shaders, plain, block_ids, block_lists = parsed
+    out = [LICENSE, '',
+           '// The debug and crash-dump register lists of the Adreno A6xx (docs/Hardware/Qualcomm/AdrenoA6xx.Tables.md section 5): the cluster',
+           '// registers read through CP_APERTURE_CNTL_CD, the HLSQ debug-AHB clusters and register lists read through HLSQ_DBG_READ_SEL, the',
+           '// shader and state RAM blocks, the plain register lists and the debug-bus blocks. Ranges are inclusive dword offsets. Generated by',
+           '// generate_tables.py beside this file; do not edit by hand.',
+           '#pragma once', '#include <stdint.h>', '#include "Utility/ArrayView.hpp"', '',
+           'namespace hardware::adreno_a6xx::snapshot {', '',
+           'struct Range {', '  uint32_t first, last;', '  uint32_t count() const { return last - first + 1; }', '};', '',
+           '// The cluster ids of the crash-dump lists (CP_APERTURE_CNTL_CD bits 15:8).',
+           'enum class ClusterId : uint8_t {']
+    out.append('  ' + ', '.join('%s = %d' % (pascal(n), v) for n, v in ids) + ',')
+    out += ['};', '',
+            'struct Cluster {', '  ClusterId id;', '  bool has_select;      // RB_SUB_BLOCK_SEL_CNTL_CD is written first', '  uint32_t select;',
+            '  ArrayView<const Range> ranges;', '};']
+    for i, (name, select, ranges) in enumerate(clusters):
+        write_ranges(out, 'kCluster%dRanges' % i, ranges)
+    out.append('inline constexpr Cluster kClusters[] = {')
+    for i, (name, select, ranges) in enumerate(clusters):
+        out.append('    {ClusterId::%s, %s, 0x%x, kCluster%dRanges},' % (pascal(name), 'true' if select is not None else 'false',
+                                                                    select or 0, i))
+    out += ['};', '',
+            '// HLSQ debug-AHB clusters: HLSQ_DBG_READ_SEL = (state_type + 2 * context) << 8; register R reads at',
+            '// HLSQ_DBG_AHB_READ_APERTURE + (R - base / 4).',
+            'struct DbgAhbCluster {', '  ClusterId id;', '  uint32_t base;', '  uint32_t state_type;', '  ArrayView<const Range> ranges;', '};']
+    for i, (name, base, st, ranges) in enumerate(dbgahb):
+        write_ranges(out, 'kDbgAhb%dRanges' % i, ranges)
+    out.append('inline constexpr DbgAhbCluster kDbgAhbClusters[] = {')
+    for i, (name, base, st, ranges) in enumerate(dbgahb):
+        out.append('    {ClusterId::%s, 0x%08x, 0x%02x, kDbgAhb%dRanges},' % (pascal(name), base, st, i))
+    out += ['};', '',
+            '// HLSQ debug register lists (one context: HLSQ_DBG_READ_SEL = state_type << 8).',
+            'struct HlsqRegisters {', '  uint32_t base;', '  uint32_t state_type;', '  ArrayView<const Range> ranges;', '};']
+    for i, (base, st, ranges) in enumerate(hlsq):
+        write_ranges(out, 'kHlsq%dRanges' % i, ranges)
+    out.append('inline constexpr HlsqRegisters kHlsqRegisters[] = {')
+    for i, (base, st, ranges) in enumerate(hlsq):
+        out.append('    {0x%08x, 0x%02x, kHlsq%dRanges},' % (base, st, i))
+    out += ['};', '',
+            '// Shader and state RAM blocks: HLSQ_DBG_READ_SEL = (type << 8) | bank for banks 0..2, `dwords` per bank from the aperture.',
+            'inline constexpr uint32_t kShaderBanks = 3;',
+            'struct ShaderBlock {', '  const char* name;', '  uint8_t type;', '  uint32_t dwords;', '};',
+            'inline constexpr ShaderBlock kShaderBlocks[] = {']
+    for name, t, n in shaders:
+        out.append('    {"%s", 0x%02x, 0x%x},' % (name, t, n))
+    out += ['};', '', '// The plain register lists.']
+    for name, ranges in plain:
+        write_ranges(out, 'k%s' % pascal(name), ranges)
+    out += ['', '// Debug-bus blocks (DBGC_CFG_DBGBUS_SEL_A..D bits 15:8) and the lists a crash dumper reads.',
+            'enum class DebugBusBlock : uint8_t {']
+    out.append('  ' + ', '.join('%s = 0x%02x' % (pascal(n), v) for n, v in block_ids) + ',')
+    out += ['};', 'struct DebugBusEntry {', '  DebugBusBlock block;', '  uint16_t count;   // indices (bits 7:0 of the select)', '};']
+    for name, entries in block_lists:
+        out.append('inline constexpr DebugBusEntry k%s[] = {' % pascal(name))
+        line = '   '
+        for n, c in entries:
+            item = ' {DebugBusBlock::%s, 0x%x},' % (pascal(n), c)
+            if len(line) + len(item) > 140:
+                out.append(line)
+                line = '   '
+            line += item
+        out.append(line)
+        out.append('};')
+    total = sum(r[1] - r[0] + 1 for _, _, rs in clusters for r in rs)
+    out += ['', 'inline constexpr uint32_t kClusterRegisters = %d;   // per context, every row' % total,
+            '', '}  // namespace hardware::adreno_a6xx::snapshot', '']
+    with open(os.path.join(here, 'AdrenoA6xxSnapshotTables.hpp'), 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(out))
+    return len(clusters), len(dbgahb), len(hlsq), len(shaders), len(plain), len(block_ids), len(block_lists)
+
+
 if __name__ == '__main__':
     register_rows = parse_registers()
     totals = write_registers(register_rows)
@@ -954,3 +1163,4 @@ if __name__ == '__main__':
     print('AdrenoA6xxFormatTable.hpp: %d hardware formats, %d API formats' % write_formats(*parse_formats()))
     print('AdrenoA6xxDescriptorFields.hpp: %d fields' % write_descriptors(parse_descriptors()))
     print('AdrenoA6xxPerfCounterTable.hpp: %d groups, %d countables' % write_perfcounters(parse_perfcounters(register_rows)))
+    print('AdrenoA6xxSnapshotTables.hpp: %d clusters, %d debug-AHB clusters, %d HLSQ lists, %d shader blocks, %d plain lists, %d debug-bus blocks, %d block lists' % write_snapshot(parse_snapshot()))

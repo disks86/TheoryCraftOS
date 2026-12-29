@@ -55,6 +55,7 @@ struct ImageBuilder {
   uint32_t shared_bytes = 0x10000;
   uint32_t core_dump_version = 0x0001;
   bool with_prot = true, with_core_dump = true;
+  uint32_t fwlog_data_va = kFwlogDataVa;   // where the trace entry says the data pointer lives (outside every section: set_override fails)
 
   void u32(uint32_t v) {
     for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>(v >> (8 * i)));
@@ -107,7 +108,7 @@ struct ImageBuilder {
     iface(0xC000'001B, kSharedVa, shared_bytes, d + 0x5000, 0x100);
     entry(1, named(words({kVerbosityVa, 0, 3}), "Log verbosity"), 1u << 30);
     entry(1, named(words({kWaCfgVa, 0, 0xFFFF'FFFF}), "WA_CFG0"));
-    entry(3, named(words({1, kFwlogSizeVa, kFwlogInsertVa, kFwlogExtractVa, kFwlogDataVa, kFwlogEnableVa, kFwlogEnableBits}), "fwlog"), 1u << 30);
+    entry(3, named(words({1, kFwlogSizeVa, kFwlogInsertVa, kFwlogExtractVa, fwlog_data_va, kFwlogEnableVa, kFwlogEnableBits}), "fwlog"), 1u << 30);
     if (with_core_dump) entry(9, words({core_dump_version, kCoreDumpVa}));
     entry(6, words({d + 0x5200, 50}), 1u << 31);
     put32(0x10, static_cast<uint32_t>(bytes.size()));

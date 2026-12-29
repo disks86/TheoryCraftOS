@@ -71,6 +71,8 @@ uint32_t machine_compatibles(const driver::IPlatformBus& bus, StringView (&out)[
 
 // The chip id of a GPU node: from the first "qcom,adreno-..." compatible that carries one, else from `qcom,chipid`.
 [[nodiscard]] bool node_chip_id(const driver::IPlatformBus& bus, const driver::PlatformDevice& gpu, uint32_t* chip_id);
+// The catalog row of a GPU node (find_chip with the machine's compatibles and the node's own). False: no A6xx row matches.
+[[nodiscard]] bool node_chip(const driver::IPlatformBus& bus, const driver::PlatformDevice& gpu, uint32_t chip_id, ChipInfo* out);
 // One phandle cell (big-endian), as `qcom,gmu` holds it. False for anything that is not exactly one non-zero cell.
 [[nodiscard]] bool parse_phandle(ConstByteView property, uint32_t* phandle);
 // Whether a string-list property (`nvmem-cell-names`) holds `wanted`. A list that is not NUL-terminated is read up to its last NUL.

@@ -93,11 +93,19 @@ MemStatus IntelGen4Drps::enable(bool* step9_timeout) {
     fastest_ = range.fmin;
     limits_set_ = false;
   }
-  // Step 7.
+  // Step 7. What steps 7 and 8 change is put back if a later step fails, so that a failed enable leaves MEMMODECTL out of software
+  // mode and the evaluation interrupts as they were (DRPS stays off).
+  const uint16_t intren_before = mmio_.read16(reg::kMemintren);
+  if (intren_before == kAllOnes16) [[unlikely]] return MemStatus::Dead;
+  const auto roll_back = [&](MemStatus failure) {
+    mmio_.write32(reg::kMemmodectl, modectl);
+    mmio_.write16(reg::kMemintren, intren_before);
+    return failure;
+  };
   mmio_.write16(reg::kMemintren, static_cast<uint16_t>(kIntCxSupervisor | kIntEvaluationChange));
   // Step 8.
   const uint32_t pxvfreq = mmio_.read32(reg::kPxvfreqBase + 4u * range.fstart);
-  if (pxvfreq == kAllOnes) [[unlikely]] return MemStatus::Dead;
+  if (pxvfreq == kAllOnes) [[unlikely]] return roll_back(MemStatus::Dead);
   mmio_.write8(reg::kVidstart, pxvfreq_vid(pxvfreq));
   (void)mmio_.read8(reg::kVidstart);   // posting read
   mmio_.write32(reg::kMemmodectl, modectl | kModeSoftware);
@@ -107,7 +115,7 @@ MemStatus IntelGen4Drps::enable(bool* step9_timeout) {
   bool idle = false;
   for (;;) {
     const uint16_t swctl = mmio_.read16(reg::kMemswctl);
-    if (swctl == kAllOnes16) [[unlikely]] return MemStatus::Dead;
+    if (swctl == kAllOnes16) [[unlikely]] return roll_back(MemStatus::Dead);
     if ((swctl & kSwctlStart) == 0) {
       idle = true;
       break;
@@ -121,21 +129,24 @@ MemStatus IntelGen4Drps::enable(bool* step9_timeout) {
   const uint8_t start = clamp_level(range.fstart, slowest_, fastest_);
   bool accepted = false;
   MemStatus status = set_point_locked(drps_point(range, start), &accepted);
-  if (status != MemStatus::Ok) [[unlikely]] return status;
+  if (status != MemStatus::Ok) [[unlikely]] return roll_back(status);
   if (accepted) {
     level_ = start;
   } else {
     status = read_current_level_locked(&level_);
-    if (status != MemStatus::Ok) [[unlikely]] return status;
+    if (status != MemStatus::Ok) [[unlikely]] return roll_back(status);
   }
   // Step 11.
   if (energy_ != nullptr && energy_->initialized()) {
     status = energy_->take_samples();
-    if (status != MemStatus::Ok) [[unlikely]] return status;
+    if (status != MemStatus::Ok) [[unlikely]] return roll_back(status);
   }
-  // Step 12.
+  // Step 12. A failure masks the event again (set_pcu_event(false) leaves DEIMR bit 25 set) before the roll-back.
   status = interrupts_.set_pcu_event(true);
-  if (status != MemStatus::Ok) [[unlikely]] return status;
+  if (status != MemStatus::Ok) [[unlikely]] {
+    (void)interrupts_.set_pcu_event(false);
+    return roll_back(status);
+  }
   enabled_ = true;
   return MemStatus::Ok;
 }

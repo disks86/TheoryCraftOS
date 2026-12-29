@@ -77,6 +77,17 @@ bool node_chip_id(const driver::IPlatformBus& bus, const driver::PlatformDevice&
   return true;
 }
 
+bool node_chip(const driver::IPlatformBus& bus, const driver::PlatformDevice& gpu, uint32_t chip_id, ChipInfo* out) {
+  StringView machine[driver::PlatformDevice::kMaxCompatibles];
+  const uint32_t machine_count = machine_compatibles(bus, machine);
+  // The GPU node's own compatibles: KGSL matches the A662 by `qcom,adreno-gpu-a662` (AdrenoA6xx.Kgsl.md section 1).
+  StringView node[driver::PlatformDevice::kMaxCompatibles];
+  uint32_t node_count = 0;
+  for (; node_count < gpu.compatible_count && node_count < driver::PlatformDevice::kMaxCompatibles; ++node_count)
+    node[node_count] = gpu.compatible[node_count].view();
+  return find_chip(chip_id, ArrayView<const StringView>(machine, machine_count), out, ArrayView<const StringView>(node, node_count));
+}
+
 bool parse_phandle(ConstByteView property, uint32_t* phandle) {
   if (property.size() != 4) [[unlikely]] return false;
   const uint32_t value = (uint32_t{property[0]} << 24) | (uint32_t{property[1]} << 16) | (uint32_t{property[2]} << 8) | property[3];
@@ -103,7 +114,7 @@ ProbeError describe_gpu(const driver::IPlatformBus& bus, const driver::PlatformD
   StringView machine[driver::PlatformDevice::kMaxCompatibles];
   const uint32_t machine_count = machine_compatibles(bus, machine);
   const ArrayView<const StringView> machine_view(machine, machine_count);
-  if (!find_chip(d.chip_id, machine_view, &d.chip)) return ProbeError::UnknownChip;
+  if (!node_chip(bus, gpu, d.chip_id, &d.chip)) return ProbeError::UnknownChip;
   // 4.1 / 4.2: regions and the interrupt.
   d.registers = region(gpu, kRegisterRegion, true);
   if (!d.registers || d.registers->bytes < kGpuRegionMinBytes) [[unlikely]] return ProbeError::NoRegisters;

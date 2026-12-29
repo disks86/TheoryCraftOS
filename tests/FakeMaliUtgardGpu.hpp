@@ -86,6 +86,26 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
     for (uint32_t i = 0; i < 8; ++i) reset_pp_frame(pp_[i]);
   }
 
+  // Runs the jobs (tests/FakeMaliUtgardRenderer.hpp): called at the start command, under the model's lock, with the MMU's page directory. What it
+  // returns is raised at once (a job with an executor completes at its start, like auto_complete).
+  struct GpOutcome {
+    uint32_t raw = 0;            // GP raw bits to raise (the END bits, or PLBU_OUT_OF_MEM alone to pause the PLBU, or error bits)
+    uint32_t heap_pointer = 0;   // with PLBU_OUT_OF_MEM: where the allocation stopped (the end of the range)
+  };
+  struct DlbuState {
+    uint32_t vbase = 0, fb_dim = 0, conf = 0, start = 0, pp_mask = 0;
+  };
+  class Executor {
+   public:
+    virtual ~Executor() = default;
+    virtual GpOutcome run_gp(const GpStart& start, uint32_t dte) = 0;
+    // UPDATE_PLBU_ALLOC while the PLBU waits for heap: the new range.
+    virtual GpOutcome resume_gp(uint32_t heap_start, uint32_t heap_end, uint32_t dte) = 0;
+    // PP `pp` starts (frame and WB words as written); returns the PP raw bits to raise.
+    virtual uint32_t run_pp(const PpStart& start, uint32_t dte, const DlbuState& dlbu) = 0;
+  };
+  Executor* executor = nullptr;
+
   // --- Switches.
   bool auto_complete = false;
   bool pmu_stuck = false;
@@ -267,7 +287,7 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
     uint32_t regs[6] = {};
     uint32_t raw = 0, mask = 0, limit = 0, latched_start = 0, latched_end = 0, heap_pointer = 0, perf[6] = {};
     uint32_t hard_resets = 0, soft_resets = 0, reset_probes_left = 0, write_bound = 0;
-    bool vs_active = false, plbu_active = false, bus_stopped = false, in_reset = false;
+    bool vs_active = false, plbu_active = false, bus_stopped = false, in_reset = false, waiting_heap = false;
   };
   struct Pp {
     uint32_t frame[23] = {};
@@ -585,11 +605,25 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
     for (uint32_t n = 0; n < 2; ++n)
       if (pp.perf[4 * n] & 1u) pp.perf[4 * n + 3] += pp_event_counts.count(pp.perf[4 * n + 1]) ? pp_event_counts[pp.perf[4 * n + 1]] : 0u;
   }
+  void apply_gp_outcome(const GpOutcome& o) {
+    namespace r = hardware::mali_utgard::reg;
+    gp_.raw |= o.raw;
+    if (o.raw == r::kGpIrqPlbuOutOfMem) {   // paused: the PLBU waits for UPDATE_PLBU_ALLOC
+      gp_.vs_active = false;
+      gp_.heap_pointer = o.heap_pointer;
+      gp_.waiting_heap = true;
+      return;
+    }
+    gp_.waiting_heap = false;
+    gp_.vs_active = gp_.plbu_active = false;
+    if ((o.raw & r::kGpIrqMaskError) == 0) gp_count_job();
+  }
   void gp_command(uint32_t value) {
     namespace r = hardware::mali_utgard::reg;
     if (value & r::kGpCmdUpdatePlbuAlloc) {
       gp_.latched_start = gp_.regs[4];
       gp_.latched_end = gp_.regs[5];
+      if (executor && gp_.waiting_heap && gp_.plbu_active) apply_gp_outcome(executor->resume_gp(gp_.latched_start, gp_.latched_end, mmu_[0].dte));
     }
     if (value & (r::kGpCmdStartVs | r::kGpCmdStartPlbu)) {
       if (gp_.vs_active || gp_.plbu_active) violation("GP started while running");
@@ -598,7 +632,9 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
       gp_.plbu_active = (value & r::kGpCmdStartPlbu) != 0;
       for (uint32_t n = 0; n < 2; ++n)
         if (gp_.perf[n] & 1u) gp_.perf[4 + n] = 0;
-      if (auto_complete) {
+      if (executor) {
+        apply_gp_outcome(executor->run_gp(gp_starts_.back(), mmu_[0].dte));
+      } else if (auto_complete) {
         if (gp_.vs_active) gp_.raw |= r::kGpIrqVsEndCmdLst;
         if (gp_.plbu_active) gp_.raw |= r::kGpIrqPlbuEndCmdLst;
         gp_.vs_active = gp_.plbu_active = false;
@@ -616,14 +652,14 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
     if (value & r::kGpCmdSoftReset) {
       ++gp_.soft_resets;
       if (!gp_soft_reset_stuck) {
-        gp_.vs_active = gp_.plbu_active = false;
+        gp_.vs_active = gp_.plbu_active = gp_.waiting_heap = false;
         gp_.raw = r::kGpIrqResetCompleted;
       }
     }
   }
   void finish_gp_reset() {
     gp_.in_reset = false;
-    gp_.vs_active = gp_.plbu_active = gp_.bus_stopped = false;
+    gp_.vs_active = gp_.plbu_active = gp_.bus_stopped = gp_.waiting_heap = false;
     gp_.raw = 0;
     gp_.mask = 0;
     gp_.limit = 0;
@@ -705,7 +741,14 @@ class FakeMaliUtgardGpu final : public hardware::driver::IRegisterSpace {
       pp.rendering = true;
       for (uint32_t n = 0; n < 2; ++n)
         if (pp.perf[4 * n] & 1u) pp.perf[4 * n + 3] = 0;
-      if (auto_complete) {
+      if (executor) {
+        namespace rr = hardware::mali_utgard::reg;
+        const DlbuState dlbu{dlbu_[2], dlbu_[3], dlbu_[4], dlbu_[5], dlbu_[6]};
+        const uint32_t raw = executor->run_pp(start, mmu_[1 + index].dte, dlbu);
+        pp.rendering = false;
+        pp.raw |= raw;
+        if ((raw & rr::kPpIrqMaskError) == 0) pp_count_job(pp);
+      } else if (auto_complete) {
         pp.rendering = false;
         pp.raw |= r::kPpIrqEndOfFrame;
         pp_count_job(pp);

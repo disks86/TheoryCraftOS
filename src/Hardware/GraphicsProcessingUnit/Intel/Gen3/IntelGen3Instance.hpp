@@ -30,6 +30,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3Compiler.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3Device.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3Gem.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen3/IntelGen3Pci.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -53,6 +54,10 @@ class IntelGen3Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool resume() override;
   // The fragment program compiler (TGSI to the program of 11.10) while the device runs.
   gpu::IShaderBackend* shader_backend() override { return backend_.get(); }
+  // The 3D device (graphics::IGraphicsDevice on GEM, IntelGen3GraphicsDevice) while a Gen3 chip runs; null on Gen2 (its blend stages cannot
+  // run the programs the interface hands over) and before start() and after stop().
+  graphics::IGraphicsDevice* graphics_device() override { return graphics_.get(); }
+  IntelGen3GraphicsDevice* gen3_graphics() { return graphics_.get(); }
 
   // The running device (null before start() and after stop()), for the layers the unit adds on top and for tests.
   IntelGen3Device* device() { return device_.get(); }
@@ -81,6 +86,7 @@ class IntelGen3Instance final : public driver::IDriverInstance, private IIntelGe
   UniquePointer<IntelGen3Device> device_;
   UniquePointer<IntelGen3ShaderBackend> backend_;
   UniquePointer<IntelGen3Gem> gem_;   // (destroyed before device_: its objects are unbound from the device)
+  UniquePointer<IntelGen3GraphicsDevice> graphics_;   // (destroyed before gem_: its resources are GEM objects)
 };
 
 // The PCI matches of section 1 (16 device IDs, class 0x03), for the registration and its tests.

@@ -25,9 +25,12 @@
 //   wait()      a ring fence, pumping the interrupt half where there is no thread or no line.
 //   service()   the thread half of the three lines: the GMU faults (watchdog bite, CM3 fault: the GMU hung), the RBBM interrupt in the order of
 //               section 14 inside AdrenoGmu's keep-alive guard, the SMMU fault, the preemption watchdog and the submission timeout.
-//   recover()   section 15 "Hang detection and recovery": the submitter stopped, the stalled SMMU transaction terminated, the SQE halted while GX
-//               is on, the GMU stopped (forced off when it hung) and the CX GDSC collapsed, every submission in flight dropped with its fence
-//               failed, then the GMU resumed and hw_init run again.
+//   recover()   section 15 "Hang detection and recovery": the submitter stopped, the SQE halted while GX is on (step 1), the GPU state
+//               captured (step 2, AdrenoA8xxSnapshot: over AHB while the SMMU holds a faulting transaction), the stalled SMMU transaction
+//               terminated, the GMU stopped (forced off when it hung) and the CX GDSC collapsed (step 3, its report kept), every submission
+//               in flight dropped with its fence failed, then the GMU resumed and hw_init run again (step 4).
+//   capture_state()  the state capture on demand (section 15 "GPU state capture"); an SMMU fault whose transaction the stall policy holds for a
+//               dump gets one too, before the transaction is terminated.
 //   suspend()   the rings drained (1 s), then slumber (section 15 "IFPC and slumber"; forced off when the GPU did not drain or the GMU hung)
 //               and the power-down; resume() powers up as start() does, without the probe part.
 //
@@ -50,6 +53,7 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxGmu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxGpuMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxInterrupts.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxSnapshot.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxSubmit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxUbwc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxZap.hpp"
@@ -85,6 +89,9 @@ struct DeviceConfig {
   driver::IRegisterSpace* gmu = nullptr;         // the GMU region
   uint64_t gmu_offset = 0;                       // gmu base - gpu base
   driver::IRegisterSpace* cx_mem = nullptr;
+  uint64_t cx_mem_offset = 0x9e000;              // cx_mem base - gpu base (section 4: 0x03d9e000 on all three SoCs)
+  driver::IRegisterSpace* cx_dbgc = nullptr;     // optional `cx_dbgc` region (the state capture's CX debug bus)
+  uint64_t cx_dbgc_offset = uint64_t{kCxDbgcFirstRegister} * 4;   // cx_dbgc base - gpu base
   driver::IRegisterSpace* smmu_bank = nullptr;   // the GPU's context bank in the Adreno SMMU (from the SMMU unit)
   DeviceLines lines;
   GmuSoc soc;
@@ -94,6 +101,9 @@ struct DeviceConfig {
   uint32_t ias = 48;                             // the kernel space's input size (not in the document: the SMMU's)
   bool coherent_walk = false;                    // the SMMU's walker sees the CPU caches (dma-coherent)
   PreemptConfig preempt;
+  // Section 15 "GPU state capture": what a capture collects (kSnapshot* bits; 0: no capture at recovery and for SMMU faults) and its size cap.
+  uint32_t snapshot_parts = kSnapshotAll;
+  uint64_t snapshot_max_dwords = 4u << 20;
 };
 
 enum class DeviceStep : uint8_t {
@@ -139,6 +149,15 @@ class AdrenoA8xxDevice {
   [[nodiscard]] driver::FenceStatus wait(uint32_t ring, uint64_t fence, uint64_t timeout_us);
   // Runs the fast routines of the lines that are not attached, the thread half when it has no thread, and the watchdogs.
   void poll();
+  // Section 15 "GPU state capture" on demand (the device must be running). The result stays readable through snapshot() until the next capture.
+  [[nodiscard]] SnapshotReport capture_state();
+  ArrayView<const uint32_t> snapshot() const { return snapshot_ ? snapshot_->data() : ArrayView<const uint32_t>(); }
+  const SnapshotReport& last_snapshot() const { return last_snapshot_; }
+  uint32_t snapshots() const { return snapshot_ ? snapshot_->captures() : 0; }
+  // Recovery step 3 of the last recovery (the GMU stop and the CX GDSC collapse) and how many collapses failed (not Unsupported: timed out or
+  // refused; the restart is tried all the same and a GPU that does not come back is Lost).
+  const adreno_gmu::AdrenoGmuPowerCycle::RecoveryReport& last_recovery() const { return last_recovery_; }
+  uint32_t cx_collapse_failures() const { return cx_collapse_failures_; }
   // Section 15 "Frequency scaling": the operating point closest to `hz` through GX_BW_PERF_VOTE.
   [[nodiscard]] adreno_gmu::DcvsStatus set_frequency(uint64_t hz);
 
@@ -178,6 +197,8 @@ class AdrenoA8xxDevice {
   [[nodiscard]] DeviceStep power_up_locked();
   void power_down_locked(bool gpu_hung, bool gmu_hung);
   void recover_locked(bool gmu_hung);
+  // Step 2 / an SMMU dump: the capture under the device lock. `smmu_stalled`: no crash dumper.
+  void capture_locked(bool smmu_stalled);
   void service_locked();
   void housekeeping_locked();
   void attach_lines();
@@ -206,6 +227,7 @@ class AdrenoA8xxDevice {
   UniquePointer<AdrenoA8xxSubmitter> submitter_;
   UniquePointer<AdrenoA8xxInterrupts> interrupts_;
   UniquePointer<AdrenoA8xxFaultHandler> fault_;
+  UniquePointer<AdrenoA8xxSnapshot> snapshot_;
   AdrenoA8xxZap zap_;
   HwInitRegisters values_{};
 
@@ -215,6 +237,10 @@ class AdrenoA8xxDevice {
   GmuResumeReport gmu_resume_{};
   CpStartReport cp_start_{};
   InterruptReport last_interrupt_{};
+  SnapshotReport last_snapshot_{};
+  adreno_gmu::AdrenoGmuPowerCycle::RecoveryReport last_recovery_{};
+  uint32_t cx_collapse_failures_ = 0;
+  uint64_t aqe_record_bytes_ = 0;   // the AQE part at the end of each preemption record (0 without AQE)
   uint32_t chip_id_ = 0, slice_mask_ = 0;
   bool ray_tracing_ = false;
   bool gpu_initialized_ = false;   // hw_init ran since the last GMU resume (slumber step 1)

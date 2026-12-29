@@ -8,8 +8,12 @@ MemoryAndFifo (`NvMemFifo`), ShaderIsa (`NvIsa`) and Falcon (`NvFalcon`); NV50Te
 document only. Built for every kernel image (`arch: all`): Fermi boards are PCIe cards. **It has never run on hardware**: everything is
 checked against register models written from the document.
 
-Implementation pass 6 of 6 (the last) is done, followed by an independent review (PCOUNTER, K7, added there; the remaining open
-items below are unchanged). Pass 1: the generated tables (A1), identification (A2 to A6), the PCIe side of the bus (B2,
+Implementation pass 6 of 6 (the last) is done, followed by an independent review (PCOUNTER, K7, added there). Wave 2 then started
+over with a reviewer's list of what is still missing; wave 2 pass 1 is done: DEVINIT for boards that were not POSTed (C6,
+`NvFermiVbios`), the driving tier of the device (steps 5, 6 and 8 of 7.1 composed: the BAR1/BAR2 spaces, instance memory and PFIFO with
+channels, mappings and fences), the interrupt path with a fast routine, deferred work, polling and MSI (D9), the device lock that puts
+`NvFermiFifo` and `NvFermiMemory` out of reach of concurrent callers (with a threaded test run under TSan), the re-POST after a suspend
+(part of K8) and the board model grown to match (part of M3). Pass 1: the generated tables (A1), identification (A2 to A6), the PCIe side of the bus (B2,
 B3), the master-control bring-up (C1 to C5, C8) and the small interrupt units (D2, D3 and the PBUS, PRIVRING and PTIMER handlers). Pass 2:
 the POST test and the VPLL programming through NvVbios (C6 test part, C7), the PMC interrupt tree (D1), the block-linear layout (E10), the
 PGRAPH topology, floor-sweeping, init sequence steps 1-16 and ZBC (H1-H4), and the macro engine encoder and simulator (I3). Pass 3: the class-method and TIC/TSC generator (A1b), the texture header and
@@ -77,16 +81,23 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] C4 PTIMER: programming from the crystal (7.4 algorithm), 64-bit time read with the retry, alarm arm and the interrupt of 14.10.
 - [x] C5 Fuses: the read sequence through 0x022400/0x021000 (5.2), the engine fuses of 0x022500 (7.2), speedo (0x1cc, GF117 0x3a8, 15.4)
       and the thermal calibration fuse (0x1a8, 15.6).
-- [ ] C6 POST check (7.2: 0x02240c bit 1, VGA CRTC 0x00/0x1a) and DEVINIT through `NvVbios` when the board was not POSTed. The test is
-      done (`nvf_needs_post` over `NvVbios::posted_state`, with the display-fuse case); running the boot scripts (ROM shadow, BIT, the
-      script interpreter of NvVbios) is left for C9, which owns the ROM.
+- [x] C6 POST check (7.2: 0x02240c bit 1, VGA CRTC 0x00/0x1a) and DEVINIT through `NvVbios` when the board was not POSTed
+      (`nvf_needs_post`; `NvFermiVbios::load` shadows the image from PRAMIN, the PROM window, ACPI _ROM, the PCI ROM BAR or the
+      platform copy by VideoBios.md section 6's choice and opens BIT, the init table, DCB, CCB, GPIO and connector tables;
+      `nvf_devinit` runs VideoBios.md section 7: the CRTC unlock, the boot scripts with the PLL context, IED script 0 on the outputs,
+      the lock, the GPIO reset). The device runs it before step 3 of 7.1, and again on resume from suspend (`resume_action` gives Post
+      for Fermi). No image, no init table, a failing script, a dead bus and out of memory are refused before the engines are touched;
+      every truncation and bit flip of a boot image is handled (NvFermiDeviceTest). See the open gap on non-VPLL PLL opcodes.
 - [x] C7 VPLL programming of DEVINIT (7.2) with the fractional-N calculation (15.3): `nvf_vpll_set` over NvVbios `pll_calc_gt215`
       (fractional) and `program_pll` (Gf100); the 148.5 MHz / 27 MHz case worked by hand from 15.3 step 5 matches the writes of 7.2.
 - [x] C8 The 0x000260 gate (written 0 before and 1 after firmware loads and golden-context generation).
-- [ ] C9 The bring-up order of 7.1 as one sequence with rollback (`NvFermiDevice::start`). The probe tier is done (steps 1, 3, 4 and the
-      read-only parts of 5 and 7, with rollback of 0x000200 and the interrupt trees); steps 5 (BAR spaces, instance memory), 6 (PFIFO),
-      7 (PGRAPH with firmware and golden context, CE, display, PMU) are not composed yet, and a board that was not POSTed is refused
-      (Unsupported, "not posted") until the DEVINIT script run of C6 exists.
+- [ ] C9 The bring-up order of 7.1 as one sequence with rollback (`NvFermiDevice::start`). Done: steps 1-4 with DEVINIT, the read-only
+      parts of 5 and 7, and the driving tier when the kernel lends BAR1's start and maps the instance BAR (BAR2): the MMU, BAR1/BAR2
+      spaces, instance memory and comptag RAM (`NvFermiMemory`), PFIFO with channels, mappings, VRAM allocation, submissions and
+      fences (`NvFermiFifo`), then the interrupts; a failure at any step undoes the earlier ones (engine enables, trees, line, every
+      allocation; checked at every allocation index). Without BAR1 or the instance mapping the device stays in the probe tier. Open:
+      step 7 (PGRAPH with firmware and golden context (H3 step 17, H5, H6), the copy engines (G1), the display (J2), the PMU (G5)) and
+      what sits on them (I1, I5-I8).
 
 ### D. Interrupts (14)
 
@@ -108,7 +119,12 @@ Derived from section 18 of the document and from every other section, in bring-u
       channel found from the instance address and queued with the faulting engine.
 - [x] D8 Falcon interrupts (14.2): copy-engine error decode, PMU access fault / message / debug with the start/stop enables
       (`NvFermiFalconInterrupt`), FECS for the built-in and NVIDIA firmware (in `nvf_gr_interrupt`).
-- [ ] D9 Fast routine and deferred work; polling when no line can be attached; MSI vector through `allocate_message_line`.
+- [x] D9 Fast routine and deferred work; polling when no line can be attached; MSI vector through `allocate_message_line`
+      (`NvFermiDevice::on_interrupt` reads 0x000100 only, says no for a shared line, disarms both trees and signals `DeferredWork`; the
+      deferred work dispatches PFIFO, PBUS, PRIVRING, PTIMER, GPIO and LTC under the device lock, masks a pending unit nobody services,
+      re-arms and re-arms MSI, and runs the PFIFO recovery; a GPU that reads all-ones stays disarmed. Without a line `poll()` and the
+      fence wait run both halves. The registration asks for a message line and programs MSI through `PciMsi` on x86_64; elsewhere, or
+      when that fails, the device polls). Tested single-threaded and with real threads (NvFermiDeviceTest, NvFermiDeviceThreadsTest).
 
 ### E. Memory (9)
 
@@ -214,9 +230,10 @@ Derived from section 18 of the document and from every other section, in bring-u
       conditions (signals and truth tables), SETFLAG/CLRFLAG, threshold, filter, CTRL (single and quad modes, counter mode, sampling
       period), halt, counter and STATE read, signal status bits, user trigger (`NvFermiPcounter`). The record modes 3 and 5 and the
       domain-set control blocks are open gaps (see below).
-- [ ] K8 `suspend()` / `resume()`: done for the probe tier (suspend disarms the interrupts; resume redoes byte order, PMC, PBUS, PRIVRING,
-      PTIMER, PCIe and the sensor, or starts again; a GPU gone after the wake gives everything back). Saving and restoring channels,
-      contexts and the display waits for C9.
+- [ ] K8 `suspend()` / `resume()`: suspend stops the device (PFIFO, channels, memory spaces, line, MSI) and resume runs DEVINIT again
+      (VideoBios.md section 7: Fermi loses its devinit state) and starts the driving tier anew; a resume without a usable VBIOS, or with
+      the GPU gone, gives everything back. Open: channels do not survive a suspend (their users see failed fences and must create them
+      again) and PGRAPH contexts and the display are not saved, since they are not brought up yet (C9).
 
 ### L. Video (13.3, Video.md)
 
@@ -229,8 +246,10 @@ Derived from section 18 of the document and from every other section, in bring-u
       with BAR sizing, memory decoding, BAR0 through `driver_register_space`, `start()`/`stop()` rollback (command register and engine
       enables given back) and `status()`; registered by the manifest's `register:` line.
 - [x] M2 `probe()` (`IGpuProbe`: name from BOOT0, VRAM from 9.6, temperature from 15.6 or -1 without the calibration fuse).
-- [ ] M3 A device model of the GPU's register behaviour (`tests/FakeNvFermiGpu.hpp`) with the board harness: the PCI function, the lent
-      BAR0 and a POSTed board's registers for the probe tier exist; the model grows with C9 (PFIFO, PGRAPH, display through DriverHost).
+- [ ] M3 A device model of the GPU's register behaviour (`tests/FakeNvFermiGpu.hpp`) with the board harness: the PCI function, BAR0 with
+      the PRAMIN window over VRAM and the PROM window over a VBIOS image (`FakeNvFermiVram.hpp`), BAR1's USERD window, the instance BAR
+      through `IRegisterMapper`, three PBDMAs, and a PFIFO host that runs GPFIFO entries and executes semaphore releases; driven
+      through DriverHost. Grows with the rest of C9 (PGRAPH, copy engines, display).
 
 ## Parts
 
@@ -241,7 +260,8 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 5.1, 5.2, 7.2-7.4, 15.1, 4.2 | `NvFermiMaster.hpp/.cpp` (PMC, PBUS, PRIVRING, PTIMER, fuses, PCIe mirror, MSI re-arm) | NvFermiMasterTest | complete against `RegisterModel` |
 | 14.6-14.10 | `NvFermiUnitInterrupts.hpp/.cpp` (PBUS, PRIVRING, PTIMER, GPIO/AUX, LTC) | NvFermiMasterTest | complete against `RegisterModel` |
 | 14.1, 4.2 | `NvFermiPmcInterrupt.hpp/.cpp` (arm, disarm, the routine's top half, unhandled-bit masking, MSI re-arm) | NvFermiBringupTest | complete against `RegisterModel` |
-| 7.2, 15.3 | `NvFermiDevinit.hpp/.cpp` (POST test, VPLL) over NvVbios | NvFermiBringupTest | POST test and VPLL complete; script run open (C9) |
+| 7.2, 15.3 | `NvFermiDevinit.hpp/.cpp` (POST test, VPLL) over NvVbios | NvFermiBringupTest | complete against `RegisterModel` |
+| 7.1 step 2, VideoBios 6-7 | `NvFermiVbios.hpp/.cpp` (shadow choice, BIT and tables, DEVINIT script run, GPIO reset) | NvFermiDeviceTest | complete against `FakeNvFermiVram.hpp` with a PROM image |
 | 9.4 | `NvFermiBlockLinear.hpp/.cpp` (tile mode, block choice, level/layer sizes, offsets, both GOB arrangements, copies) | NvFermiBlockLinearTest | complete |
 | 5.6, 7.6, 11.4 | `NvFermiGrTopology.hpp/.cpp` (topology read, SM numbering, row offset, tile map, ROP/tile, alpha/beta, zcull, their writes) | NvFermiGrTest | complete against `RegisterModel` |
 | 7.6 steps 1-16, 11.3 helpers | `NvFermiGrInit.hpp/.cpp` (idle wait, lists, icmd/mthd upload, chip extras, init sequence) | NvFermiGrTest | complete against `RegisterModel` |
@@ -262,8 +282,8 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 15.4 | `NvFermiVolt.hpp/.cpp` (VID lines, set/get, microvolt choice) | NvFermiVoltTest | complete against `RegisterModel` and a VBIOS image |
 | 13.5 | `NvFermiPcounter.hpp/.cpp` (domain addresses, configure, halt, read, signals, user trigger) | NvFermiPcounterTest | complete against `RegisterModel`; record modes open |
 | 12 | `NvFermiDisplay.hpp/.cpp` (display classes, fuse, NvEvo identification, resources) | NvFermiDisplayTest | identification complete; `display()` open (J2) |
-| 7.1 (probe tier) | `NvFermiDevice.hpp/.cpp` (identify, POST test, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; stop, resume) | NvFermiRegistrationTest | probe tier complete; the rest of 7.1 open (C9) |
-| 1, 4, DriverArchitecture 3.14 | `NvFermiRegistration.hpp/.cpp` (PCI patterns, factory, instance, probe) | NvFermiRegistrationTest | complete against `tests/FakeNvFermiGpu.hpp` through `DriverHost` |
+| 7.1, 14 | `NvFermiDevice.hpp/.cpp` (identify, DEVINIT, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; memory spaces, PFIFO, channels, fences; fast routine, deferred work, polling; device lock) | NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiRegistrationTest | probe and PFIFO tiers complete; PGRAPH, CE, display, PMU open (C9) |
+| 1, 4, DriverArchitecture 3.14 | `NvFermiRegistration.hpp/.cpp` (PCI patterns, factory, instance with BAR1/BAR2, MSI, suspend with re-POST, probe) | NvFermiRegistrationTest | complete against `tests/FakeNvFermiGpu.hpp` through `DriverHost` |
 | everything else | | | not started |
 
 ## Never run on hardware
@@ -306,7 +326,11 @@ written from the document's text.
 | Fan PWM attach | GF117/GF119: the PTHERM PWM (select 0x00 or 0x1e) has no enable in 15.6, so attaching it writes nothing; PWM 0 and 1 get mask(0xc0, 0x40). |
 | M2MF launch | 13.2 gives the order only; LAUNCH_DMA is SRC_INLINE + pitch destination (+ FLUSH_ONLY on request), the semaphore and interrupt fields 0. |
 | G6 built-in firmware images | The built-in path of 8.2 needs FECS/GPCCS (and CE, PMU) images that the sources build from fuc assembly (`hubgf100.fuc3`, `gpcgf100.fuc3`, `gf100.fuc3`). The repository has no fuc assembler and the reference trees may not be copied from, so the unit has no built-in image: `nvf_ctx_load` takes the images as `NvFermiCtxImages` and is tested with made-up ones. A replacement firmware written from 8.4 and an assembler (or NVIDIA's firmware through `IFirmwareSource`, which the NVIDIA path already loads) is the open work. |
-| Not POSTed boards | The registration refuses a board that was not POSTed ("not posted", Unsupported): running the VBIOS boot scripts (C6) is not composed yet. A secondary Fermi card that the firmware did not POST is therefore not driven. |
+| PLL opcodes in boot scripts | NvVbios' `program_pll` for Gf100 programs only the VPLLs; a boot script that sets another PLL (INIT_PLL, INIT_PLL2 on a core or memory PLL) stops with Unsupported, and the device then reports "not posted: a VBIOS init script failed". Real Fermi boot scripts may do that; needs the PLL registers of those domains in NvVbios (VideoBios unit) and a hardware test. |
+| GPIO reset after DEVINIT only | The GPIO reset of VideoBios.md section 7 step 6 runs after the driver's own script run; on a board the firmware POSTed the GPIOs stay as the firmware left them (as nouveau does). |
+| Channels across suspend | A suspend destroys every channel (PFIFO and instance memory are lost with the re-POST); nothing restores them, so their users see failed fences. Saving them needs PGRAPH contexts (C9) first. |
+| MSI outside x86_64 | The registration programs MSI only on x86_64 (the address form of `PciMsi`); the other architectures poll until a message-address service exists for them. |
+| PCI ROM BAR / ACPI _ROM | The registration does not pass the PCI ROM BAR or the ACPI _ROM method to `NvFermiVbios` (no shared service for either); PRAMIN and the PROM window, which every Fermi board has, are used. |
 | Clock stage 4 bit 31 | Stage 4 writes 0x137250 with mask 0x3f3f, leaving bit 31 as it was (15.2 gives the field but not whether bit 31 must be rewritten). Needs a hardware test. |
 | PCOUNTER record modes | 13.5 lists the record block (0x1b4000: channel, start, address high, limit, position, count) without the units of the buffer fields, so CTRL modes 3 and 5 are refused (Unsupported). The domain-set control blocks (0x1b8000, 0x1bc000, 0x1be000) have no fields in the document and are not touched. SETFLAG/CLRFLAG (0x60/0x64) have no field layout either: the caller's words are written as given. Needs envytools' full register description or a hardware test. |
 | GF117 display | 1.4 gives GF117 the GF119 display style, but a GF117 may have no display at all: the unit decides presence by the fuse and the head/output masks, not by the chip. |
@@ -398,14 +422,22 @@ NvEvo's `NvEvoChip.cpp`. NvFermiRegistrationTest links the unit, `@driver`, the 
 `NvEvoChip.cpp` (not all of NvEvo: its display device needs the shared EDID, HDMI and framebuffer sources, which the probe tier does not
 use).
 
-Tests: NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
+Tests: NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
 NvFermiTextureTest, NvFermiGrInterruptTest, NvFermiFalconInterruptTest, NvFermiLtcTest, NvFermiCopyTest, NvFermiFbTest,
 NvFermiMemoryTest (single-threaded,
 `tests/KernelStubs.cpp`; NvFermiBringupTest, NvFermiFbTest and NvFermiMemoryTest link the NvVbios and NvMemFifo sources they use; the manifest
-names both units with `needs:`). None runs threads yet: nothing in the unit is shared
-between threads until the device of C9 exists. `NvFermiFifo` (submission, fence update, interrupt and recovery) and `NvFermiZbc` are
-not internally synchronized: the composition of C9 must put them behind the contract's containers (`Synchronized<>` or a per-device
-lock) and add a multi-thread host test (submission against the interrupt half) run under TSan; that is part of the open C9 work.
+names both units with `needs:`).
+
+Concurrency: `NvFermiDevice` owns `NvFermiFifo` and `NvFermiMemory` and calls them only with its `kernel::Mutex` held (every public
+channel, mapping and VRAM call, the deferred work); they are reachable no other way. The fast routine touches only atomics and the PMC
+registers. The fence wait drops the lock between polls. `NvFermiZbc` is not used by the device yet: it goes behind the same lock with
+PGRAPH (C9). NvFermiDeviceThreadsTest (tests/HostThreads.cpp, real threads: four submitters, an interrupt raiser, a reader, the
+deferred-work thread) passes under ASan/UBSan in the check, and was also run under ThreadSanitizer with no report:
+
+```
+g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -I tests -o build/hosttmp/nvfermi-tsan/t \
+    $(python3 scripts/driver_units.py test-command NvFermiDeviceThreadsTest --unit src/Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi | head -1)
+```
 
 `generate_tables.py` also writes the alpha-target table of section 11.4 (`kAlphaTargets`) from NVC0Fermi.md itself.
 `generate_classes.py` writes `NvFermiClasses.hpp`; run both after a companion changes.

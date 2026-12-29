@@ -7,11 +7,17 @@ parsers of the wave 1 unit `FirmwarePspSmu` (`needs`). Pass 1 built the bottom o
 name and golden-register tables, chip identification and the per-chip facts of sections 1, 3 and 4, the register access paths of
 section 6 (direct, MM_INDEX fallback, every index/data space, the GFX6 ROM pair, the banked selections), the golden-register and MC
 I/O tables, the firmware names, variants and both file formats of section 8, the SMC (RAM, upload, start, mailbox, running state),
-the temperature of 15.5, the MC microcode load of 8.3 and the memory sizing of 9.7. Pass 5 added the surface layout of 9.8-9.10, PCIe link speed and ASPM (7.3) and BACO. Pass 6 added the rectangle copies of the copy engines (10.8 0x41 / 0x49 / 0x4D, 10.9 sub-opcodes 4 / 5 / 6) and the GFX7 compute queues of 7.9 (MEC start, EOP buffers, MQD, HQD programming, doorbells). Pass 2 added the GFX7 SMU7 firmware header and
+the temperature of 15.5, the MC microcode load of 8.3 and the memory sizing of 9.7. Pass 5 added the surface layout of 9.8-9.10, PCIe link speed and ASPM (7.3) and BACO. Pass 6 added the rectangle copies of the copy engines (10.8 0x41 / 0x49 / 0x4D, 10.9 sub-opcodes 4 / 5 / 6) and the GFX7 compute queues of 7.9 (MEC start, EOP buffers, MQD, HQD programming, doorbells). Wave 2 pass 1 added the fence driver of 10.4 (per-ring sequence words in the write-back page, signalled from the IH sources, abandonment, the semaphore pool), the CE / DE counter and constant-RAM packets of 10.6, the GFX7 per-VMID GDS / GWS / OA switch, and the RLC buffers of 15.3 (save/restore list, clear-state buffer, CP jump-table buffer, GFX7 gating set-up). Pass 2 added the GFX7 SMU7 firmware header and
 the timer reference clock rule (15.5), the posting decisions of 7.1, the MC address map of 7.4, the VM block of 7.5 and 9 (GART, two-level
-per-process tables in video memory, TLB flush, faults, VMIDs) and the interrupt handler of section 14 (ring, decode, sources). These
-parts are libraries tested on their own; the device does not call them yet (that is the bring-up of F, with the RLC and the rings). The
-registered instance identifies the chip and offers an `IGpuProbe` (name, video memory, temperature); no engine is driven yet. **Nothing has run on hardware or in QEMU.** The
+per-process tables in video memory, TLB flush, faults, VMIDs) and the interrupt handler of section 14 (ring, decode, sources). Wave 2
+pass 2 wrote the device bring-up: `AmdSiEngines` runs steps 3 to 11 and 14 of 7.1 on those libraries (golden registers, memory
+sizing, PCIe, MC address map and microcode, GART and VM, graphics configuration, RLC with its buffers, the IH on an MSI line or
+polled, the SRBM read-error self-test of 18.6, CP microcode and rings, GFX7 MEC and two compute queues, the copy engines, the IB tests
+waiting for their fences through the IH), undoes everything in the order of 15.7 on failure, on stop and on suspend, and runs it all
+again on resume. `AmdSiDevice` loads the firmware before writing anything, refuses a card that is not posted (ASIC_Init is D4b), maps
+video memory and the GFX7 doorbells, attaches the MSI and hands its interrupts to the engines' deferred work. A chip with a display
+engine needs the display half of the MC stop (`IAmdSiDisplayStop`, I1) and stays a probe until the DisplayCore stop is written; Hainan
+(no display) and callers that give a stop bring the engines up. **Nothing has run on hardware or in QEMU.** The
 tests compare the code with register models written from the same document, so they show agreement with the document, not with
 silicon.
 
@@ -32,11 +38,13 @@ silicon.
 | 9.1 / 9.2 context-0 GART table and per-process two-level tables, VMID allocation | `AmdSiPageTables.hpp/.cpp` | AmdSiPageTablesTest (threads) | complete; tables read back through the model's own walker |
 | 7.1 step 2 posting decisions, 7.4 MC address map | `AmdSiMcMap.hpp/.cpp` | AmdSiVmTest | complete against the register model; the display half is the `IAmdSiDisplayStop` interface (implemented with I1) |
 | 14.1 IH ring, 14.2 entry and source decode, 14.3 enables and disable-all | `AmdSiIh.hpp/.cpp` | AmdSiIhTest (threads) | complete against an IH model that writes through the GART; attaching the MSI line is the device's (E1b) |
-| 10.1 PM4 encoder: headers, padding, register packets by range, start-up packets, IBs, cache flushes, fences, waits, semaphores, WRITE_DATA, HDP flush, CP DMA, 9.4 ring TLB flush | `AmdSiPm4.hpp/.cpp` | AmdSiPm4Test | complete; every packet checked word by word, overflow at every buffer size |
+| 10.1 PM4 encoder: headers, padding, register packets by range, start-up packets, IBs, cache flushes, fences, waits, semaphores, WRITE_DATA, HDP flush, CP DMA, 9.4 ring TLB flush, 10.6 CE / DE counters and constant RAM, GFX7 per-VMID GDS / GWS / OA | `AmdSiPm4.hpp/.cpp` | AmdSiPm4Test | complete; every packet checked word by word, overflow at every buffer size |
 | 7.7 RLC stop, reset, load and start (GFX6, GFX7, Bonaire DMA status, load balancing) | `AmdSiRlc.hpp/.cpp` | AmdSiCpTest | complete against the register model; the gating step is the `IAmdSiRlcGating` hook (J4) |
 | 7.8 CP microcode load (PFP, CE, ME, MEC, Kaveri MEC2) and the halts | `AmdSiCp.hpp/.cpp` | AmdSiCpTest | complete against the register model |
 | 7.6 graphics configuration, TileModes companion, RB and CU discovery, 11.3 raster configuration | `AmdSiGfx.hpp/.cpp`, `AmdSiTileModes.hpp` (generated) | AmdSiGfxTest | complete against a banked register model |
 | 7.12 clear-state buffer and start-up frames (ClearState and DefaultState companions) | `AmdSiClearState.hpp/.cpp`, `AmdSiContextState.hpp` (generated) | AmdSiClearStateTest | complete; checked against the companions parsed by the test itself |
+| 10.4 fence driver: sequence words per ring (GFX6 CP 0-2, GFX7 graphics and two compute queues, both copy engines) in the write-back page, 32-bit words widened against the timeline, IH sources 176 / 177 / 181 / 224 / 244 mapped to rings, abandonment as failed, 10.4 semaphore slots | `AmdSiFence.hpp/.cpp` | AmdSiFenceTest (threads) | complete against a write-back page the test writes as the GPU; signalled from the IH once the device attaches it (E1b) |
+| 15.3 RLC buffers: save/restore list (GFX6 base, GFX7 scratch RAM 0x90 and base), clear-state buffer (GFX6 descriptor, GFX7 scratch 0x3D triple), GFX7 CP table (CE, PFP, ME, MEC, Kaveri MEC2 jump tables), GFX7 gating set-up (idle poll, PG delays, always-on CU mask, CU count) | `AmdSiRlcBuffers.hpp/.cpp` | AmdSiRlcBuffersTest | complete; buffers read back through the GART, exact register writes, failure at every allocation; called from the RLC start by the device (bring-up) |
 | 7.8 ring set-up and start, 10.2 rings, write-back page, 7.11 ring and IB tests | `AmdSiRing.hpp/.cpp` | AmdSiRingTest (threads) | complete against a CP model that runs the rings through the GART |
 | 10.8 DMA packets, 10.9 SDMA packets (SdmaPackets companion, SDMA 2.0 differences), 9.3 page-table packets, 9.4 DMA TLB flush, 10.5 SDMA HDP flush | `AmdSiDmaPackets.hpp/.cpp`, `AmdSiSdmaPackets.hpp` (generated) | AmdSiDmaPacketsTest | complete; every packet checked word by word for both generations, with refusals and buffer-size sweeps |
 | 7.10 DMA / SDMA bring-up with microcode and soft reset, DMA rings, 7.11 DMA ring and IB tests | `AmdSiDma.hpp/.cpp` | AmdSiDmaTest (threads) | complete against a DMA engine model that runs GFX6 and GFX7 packets through the GART and the video-memory window |
@@ -46,7 +54,9 @@ silicon.
 | 10.8 sub-rectangle copies 0x41, 0x49, 0x4D with the width defect; 10.9 sub-window copies 4, 5, 6 with Mesa's GFX7 requirements, the chip edge rules and the linear-access granularity | `AmdSiDmaSubwindow.hpp/.cpp` | AmdSiDmaSubwindowTest | complete; word by word for both generations, every refusal, buffer-size sweeps, and round trips of real chip surfaces (Cape Verde, Tahiti, Pitcairn, Bonaire, Hawaii, Kabini; 1D and 2D; 1 to 16 bytes per element; two slices) through a copy-engine model that moves elements by the 9.9 addresses |
 | 7.9 compute queues: MEC un-halt, CP_CPF_DEBUG, EOP buffers per pipe, MQD (Structures companion, generated), HQD programming in amdgpu's order, dequeue, doorbells (6.5), submission through the shadow and the doorbell (10.2), compute ring test (7.11) | `AmdSiCompute.hpp/.cpp`, `AmdSiMqdLayout.hpp` (generated) | AmdSiComputeTest (threads) | complete against an MEC model with SRBM-banked queue registers that runs the queue on its doorbell; not called by the device yet (with E1b) |
 | BACO (Baco companion, 15.6 step 2) for Bonaire and Hawaii | `AmdSiBaco.hpp/.cpp`, `AmdSiBacoTables.hpp` (generated) | AmdSiBacoTest | complete against a BACO_CNTL handshake model; not called by the device yet (the PowerPlay capability needs D4b) |
-| registration, `IGpuProbe` | `AmdSiRegistration.cpp`, `AmdSiDevice.hpp/.cpp` | AmdSiRegistrationTest | identification and probe only (checklist D onwards open) |
+| 7.1 steps 3-11 and 14 (bring-up in the order of 18), 14 interrupts through the deferred work, 18.6 self-test, 15.7 stop / suspend / resume of the driven blocks | `AmdSiEngines.hpp/.cpp` | AmdSiDeviceTest, AmdSiDevicePumpTest | complete against the board model; steps 12 (display, UVD / VCE, audio) and 13 (power management) are I1, I2, J4, J5 |
+| registration, instance start (identification, posting decision, firmware first, windows, MSI or polling), `IGpuProbe`, suspend / resume | `AmdSiRegistration.cpp`, `AmdSiDevice.hpp/.cpp` | AmdSiRegistrationTest, AmdSiDeviceTest (threads), AmdSiDevicePumpTest (no thread) | complete against the board model; chips with a display stay a probe without an `IAmdSiDisplayStop` (I1), a card that is not posted is refused (D4b) |
+| test model | `tests/FakeAmdSiBoard.hpp`: a whole card for the device tests: PCI configuration space with the command register and a 64-bit MSI capability, the BARs as register spaces, a posted card with a running MC, a CP that runs the rings and IBs through the GART and turns EOP interrupts into IH entries (181), the GFX7 MEC with banked HQD registers and doorbells, the copy engines (`FakeAmdSiDma`, whose TRAP becomes 224 / 244), the IH ring with its write-back mirror, the SRBM read error (96) for 0xEFC, the MSI raised on `FakeInterruptLines` after every model lock is released, amdgpu firmware files, a display stop | - | - |
 | test model | `tests/FakeAmdSiVram.hpp`: the BAR 0 video-memory window over a byte array (bounds-checked, garbage until written) with a two-level table walker of 9.1 / 9.2 written independently of the driver | - | - |
 | test model | `tests/FakeAmdSiDma.hpp`: a DMA / SDMA engine model (ring registers, microcode port, soft reset) that executes the packets of 10.8 and 10.9 and records polls, semaphores, traps and IB placement; `tests/FakeAmdSiFirmware.hpp`: container and legacy firmware files in memory | - | - |
 | test model | `tests/FakeAmdSiGpu.hpp`: the 256 KiB register BAR (a `RegisterModel`) with MM_INDEX beyond it, every index/data space of 6.2 with its index width (each with an optional store hook that changes the value kept), the GFX6 ROM pair, the SMC space with auto-increment and read/write hooks, a mailbox that answers after a set number of polls; a test allocator with failure injection | - | - |
@@ -72,6 +82,12 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 - [x] A5 Bus resources (4): register BAR 2 / 5, doorbell BAR 2 on GFX7, framebuffer BAR 0, 40-bit DMA.
 - [x] A6 Registration (`amd-si`, every ID of 1.1), instance start: map the register BAR, refuse a device that reads all ones, read the
       identification registers; `IGpuProbe` with name, video memory and temperature; stop, suspend, resume.
+- [x] A7 Device bring-up (7.1, 18): `AmdSiDevice::start()` identifies, decides posting (refuses with "not posted" until D4b), loads every
+      firmware image before the first write (a machine without the files, before the file system is mounted, is left untouched and the
+      start is offered again), maps BAR 0 (or the APU carve-out at `MC_VM_FB_OFFSET`, 256 MiB at most) and the GFX7 doorbells, attaches
+      the MSI, and runs `AmdSiEngines::start()` (steps 3-11, 14). Every failure undoes everything (memory, line, MSI, bus mastering,
+      engines halted, VM off): AmdSiDeviceTest fails every allocation in turn on Hainan and Bonaire and each hardware step (MC busy, MC
+      dead, CP stalled, scratch dropped, fence dropped, DMA stalled, MEC stalled, no interrupts, display that will not stop).
 
 ### B. Register access (5, 6, 18.3)
 
@@ -141,10 +157,18 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 - [x] E1 IH ring set-up (14.1 steps 1 and 3-8) in system memory mapped through the GART, entry decode, overflow handling, read-pointer
       update, re-read loop, write-back mirror, one CPU at a time.
-- [ ] E1b MSI line through `allocate_message_line()` and polling when no line attaches: with the device bring-up (after the RLC, F1).
+- [x] E1b MSI line through `allocate_message_line()` and `PciMsi` (to the APIC of core 0, or `DeviceOptions::msi_destination`), polling
+      when no line attaches (no lines, no MSI capability, `options.interrupts` off): the fast routine only signals `DeferredWork`; its
+      thread runs `process_interrupts()` (IH entries, VM faults read and acknowledged, SRBM read errors acknowledged, then the fence words
+      of the rings the entries named). Waits block on the fence timelines when a thread delivers, and process the IH themselves otherwise
+      (AmdSiDevicePumpTest, kernel stubs). IB tests of every CP ring and copy engine wait for their fence through this path (7.11: a fence
+      that arrives without its interrupt does not pass). The RLC starts before the IH (14.1 step 2), bus mastering before the ring.
 - [x] E2 Source decode (14.2, every source of both generations) and enables (14.3: CP rings, GFX7 privileged and MEC pipes, DMA / SDMA
       traps, thermal in all three places, SRBM read error and its acknowledgement); disable-all with the HPD polarity kept.
-- [ ] E2b SRBM read-error test of 18.6 on the running device (needs E1b).
+- [x] E2b SRBM read-error test of 18.6 at bring-up: `SRBM_INT_CNTL` on, a read of 0xEFC (a dword of the SRBM range of 5.1 the
+      Registers companion lists for neither generation), source 96 waited for 100 ms through the IH, acknowledged, the enable off again.
+      The result is reported (`EngineReport::interrupt_test_passed`), not fatal: the IB tests that follow fail the start when the
+      interrupts do not arrive.
 
 ### F. Graphics block (7.6-7.9, 15.3, 18.7-18.9)
 
@@ -163,7 +187,11 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
       words 54-85 then 51-53, the dequeue of a queue left active (and before the memory goes back), doorbells (6.5), submission through
       the write-pointer shadow and the doorbell, read pointer from its report, the compute ring test. The MEC pipe interrupt enables are
       E2's (`AmdSiIh`); choosing the queues and calling this at bring-up belongs to the device (with E1b).
-- [ ] F11 RLC buffers for gating and clear state (15.3), CP jump-table buffer.
+- [x] F11 RLC buffers (15.3): the chip's save/restore list in a GART buffer (GFX6 `RLC_SAVE_AND_RESTORE_BASE`; GFX7 the list into
+      scratch RAM from 0x90 then the base), the clear-state buffer of 7.12 (GFX6 descriptor at `RLC_CLEAR_STATE_RESTORE_BASE`, GFX7
+      scratch 0x3D: address high, low, size), the GFX7 CP table (CE, PFP, ME, MEC and Kaveri's MEC2 jump tables at
+      `RLC_CP_TABLE_RESTORE`), the GFX7 gating set-up (`CP_RB_WPTR_POLL_CNTL` idle poll 0x60, `RLC_PG_DELAY`, `RLC_PG_DELAY_2`, the
+      always-on CU mask, `RLC_MAX_PG_CU`). Called from the RLC start's gating step by the device (bring-up).
 
 ### G. DMA engines (7.10, 9.3, 10.8, 10.9, 18.10)
 
@@ -183,7 +211,12 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 ### H. Submission and rendering (10, 11, 18.11-18.13)
 
-- [ ] H1 Fences, semaphores, HDP flush from rings (10.4, 10.5), CP DMA (10.7), context control and CE (10.6).
+- [x] H1 Fences, semaphores, HDP flush from rings (10.4, 10.5), CP DMA (10.7), context control and CE (10.6): the packets (earlier
+      passes), the fence driver `AmdSiFences` (per-ring sequence words in the write-back page, signalling from the IH sources 176, 177,
+      181, 224, 244 per generation, wait with time-out through `FenceTimeline`, abandonment as failed, a pool of 16 semaphore slots),
+      the CE / DE counter packets (`INCREMENT_CE_COUNTER`, `WAIT_ON_CE_COUNTER`, `INCREMENT_DE_COUNTER`, `WAIT_ON_DE_COUNTER_DIFF`) and
+      `WRITE_CONST_RAM`, `LOAD_CONST_RAM`, `DUMP_CONST_RAM`, and the GFX7 per-VMID GDS / GWS / OA switch with
+      `GDS_COMPUTE_MAX_WAVE_ID`. Hooking the IH to the fences is the device's (E1b).
 - [ ] H2 User command validation for GFX6 (10.10).
 - [x] H3 Surface layout and tiled addressing (9.8-9.10): tile-mode, macro-tile and `GB_ADDR_CONFIG` decode, tile info per generation
       (GFX6 thick degrade, GFX7 tile split), linear-aligned / 1D / 2D / 3D / PRT pitch, height and size alignment, mip chains, the
@@ -211,7 +244,10 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
       sequence. The PowerPlay BACO capability is the caller's (VBIOS, D4b).
 - [ ] J4 Clock gating (15.1) per the feature flags of 15.2; power gating (Cape Verde DMA, APU RLC sequences).
 - [ ] J5 DPM through the SMC (15.4, Smc, Dpm and PowerTune companions); the clock caps of section 16.
-- [ ] J6 Suspend and resume (15.7) of the driven blocks.
+- [x] J6 Suspend and resume (15.7) of the driven blocks: suspend abandons every fence as failed, masks every source and turns the IH off,
+      halts CP / MEC (queues dequeued) / DMA, stops the RLC, turns the VM off, gives every buffer back (video memory is assumed lost) and
+      bus mastering as it was; resume re-reads the facts, refuses a card that lost its post (D4b), and runs 7.1 again from the golden
+      registers, IB tests included (AmdSiDeviceTest on Hainan and Bonaire). Power management and display state are J5 and I1.
 - [ ] J7 Kernel-to-user facts of 17 (tile arrays, RB masks, families) through the AmdgpuCore unit's INFO interface.
 
 ## Never run on hardware
@@ -233,7 +269,7 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | `hawaii_io_mc_regs` has 22 pairs, not the 36 that 8.1 says the tables have | The companion's table; the unit writes the 22 the companion lists |
 | 15.5 `CTF_TEMP` clamp: "bit 9 of the field" can never be set in a 9-bit field, so the 255 clamp never triggers | Implemented as the document gives it (`decode_thermal_status`) |
 | Kabini external revision for internal revisions above 2 is 0 | 1.2 lists revisions 0 to 2 only |
-| loongarch64 compile shows 54 warnings (two per source, 27 sources), all "triple-implied ABI conflicts with provided target-abi 'lp64s'" | The toolchain flags of build-loongarch64 (two per source), not the unit's code; x86_64, aarch64 and riscv64 compile with 0 warnings |
+| loongarch64 compile shows 60 warnings (two per source, 30 sources), all "triple-implied ABI conflicts with provided target-abi 'lp64s'" | The toolchain flags of build-loongarch64 (two per source), not the unit's code; x86_64, aarch64 and riscv64 compile with 0 warnings |
 | VM context-0 fault default and `INTERRUPT_CNTL2` are given the bus address of a system dummy page | 7.5 and 14.1 name "the dummy page" without saying whether it is in video or system memory; both Linux drivers use a system page, so the unit does the same |
 | `MC_SHARED_BLACKOUT_CNTL` blackout mode is written to bits 2:0 | 7.4 names the field (mode 1) without its position, and the Registers companion does not list the register's fields |
 | The VGA renderer, the CRTC masks and the display stop of 7.4 / 14.3 are left to `IAmdSiDisplayStop` | `VGA_RENDER_CONTROL` and the CRTC registers belong to the DisplayCore document; implemented with I1 |
@@ -245,13 +281,11 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | The UVD copies of `GB_ADDR_CONFIG` are written only on chips with UVD (not Hainan) | The UVD registers do not exist without the block; 7.6 does not say |
 | The RLC gating step of 7.7 step 3 is the `IAmdSiRlcGating` hook, called between reset and the RLC registers | Clock and power gating are J4; until then the caller passes no hook and nothing is gated |
 | The write-back page layout (scratch 0, read-pointer reports from 1024 in 256-byte slots, fences from 2048) is the unit's choice | 7.8 names a write-back page and a scratch offset without fixing the layout |
-| The IB test polls its fence word for 1 s instead of sleeping on the fence interrupt | The fence interrupt reaches the driver through the IH (E1b, not attached yet); the packet still asks for the interrupt |
 | GFX6 DMA ring set-up skips the `DMA_SEM_INCOMPLETE_TIMER_CNTL` / `DMA_SEM_WAIT_FAIL_TIMER_CNTL` writes of 7.10 step 3 | Neither the document nor the Registers companion gives their offsets (integration request R4) |
 | The GFX6 DMA TLB flush ends at the invalidate write, without the wait | 10.8 gives no POLL_REG_MEM layout for the GFX6 DMA engine (R4); the CP and SDMA forms wait |
 | SDMA CONSTANT_FILL is written with fill size 2 (dword), and fills are split at the copy limit 0x1FFFF8 | 10.9 gives neither the fill-size encoding the drivers use nor a fill limit |
 | DMA ring submissions are padded to 8 words with NOPs | 10.8 / 10.9 give the 8-word rule for IBs only; padding the ring as well is harmless and keeps every IB packet placed as required |
 | The DMA write-back slots (read pointers at 512, test words at 768, 128 bytes apart) are the unit's choice | 7.10 names a write-back address without fixing the layout |
-| The DMA IB test polls its fence for 1 s instead of waiting for the trap interrupt | As for the CP IB test: the interrupt reaches the driver only with E1b |
 | Compute and display hangs are not read from the status registers; the caller adds `kHangCompute` / `kHangDisplay` | 15.6 names the blocks but the status registers of 5.2 have no bits for them (a compute queue that stops moving and DisplayCore's own state show them) |
 | `PCI_COMMAND` is written as a 32-bit word with the status half 0 | `IPciBus` has only 32-bit accessors; writing 0 to the status half clears no write-one-to-clear bit |
 | P4_32x32 and P8_32x64_32x32 2D modes with bank width 1 or 2 do not give a one-to-one address map under the formulas of 9.9 (bank width 2 leaves x bit 4 unused; the bank bit-0 rule for bank width 1 is implemented as the document gives it) | No chip's table uses these combinations (checked for all seven tile-mode tables); the test skips them |
@@ -264,7 +298,14 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | Bridge maximum link speed is read from `LNKCAP2`'s speed vector when present, else `LNKCAP`; a 16 GT/s bridge is treated as 8 GT/s | 7.3 gives the 5 / 8 GT/s cases only |
 | The upstream bridge is found by searching for the type-1 header whose secondary bus is the GPU's bus | `IPciBus` gives no parent link; a GPU on the root bus is skipped (7.3 says to skip it) |
 | PCIe link-control registers (16 bits) are written as dwords with the status half 0 | `IPciBus` has 32-bit accessors only; the status half's bits are write-one-to-clear |
-| Surface layout, PCIe, BACO, the rectangle copies and the compute queues are libraries not yet called by the device | The device bring-up (F, E1b) is not written yet |
+| Surface layout, BACO and the rectangle copies are libraries not yet called by the device | They serve H4 (draw state), the reset path (BACO needs the PowerPlay capability, D4b) and buffer moves, none written yet |
+| Chips with a display engine (every one but Hainan) stay a probe ("identified (display stop needs DisplayCore)") unless the caller gives an `IAmdSiDisplayStop` | 7.4 step 3 must blank the CRTCs and lock out VGA before the MC is stopped; the CRTC and VGA registers are the DisplayCore document's, and the stop over its DCE 6 / DCE 8 register maps is I1 |
+| The posting decision reads `CONFIG_MEMSIZE` only (no CRTC enable test), and a card that needs ASIC_Init (or the forced reset) is refused | The CRTC registers are DisplayCore's (I1); ASIC_Init runs the VBIOS through the AtomBios unit (D4b) |
+| The SRBM read-error self-test reads 0xEFC | 18.6 says "a non-existent register" without naming one; 0xEFC is the last dword of the SRBM range (5.1) and is in neither generation's Registers companion |
+| The bring-up keeps the first 64 MiB of the video-memory window (at most half of it) out of its allocator | The document does not say where the firmware framebuffer and the VBIOS reservations are; that needs the VBIOS (D4b) |
+| The video-memory window is BAR 0 mapped for at most 256 MiB | `IPciBus` gives no BAR size; the GART table, scratch page and engine buffers fit in the first part |
+| The bring-up uses MEC 1 pipe 0 queues 0 and 1 (doorbells 0x10, 0x11) as the two compute rings, and the CP rings 1 / 2 on GFX6 | 7.9 leaves the choice of queues to the driver; these are the queues the fence driver of 10.4 names |
+| 7.1 step 5 (PCIe speed and ASPM) is skipped when the GPU has no PCIe capability; failures there are reported, not fatal | 7.3 lists the skips; the drivers carry on with the link as it is |
 | GFX7 linear sub-window (sub-opcode 4) asks no address alignment | 10.9 gives none for it; the field limits and the edge rule are applied |
 | GFX7 tiled sub-window refuses thick micro tiles | 10.9 gives the linear-access granularity for display, thin and depth modes only; the range the engine touches cannot be bounded otherwise |
 | The 10.9 Kabini rules are applied to Mullins as well | Mullins is the Kabini family's SDMA 2.0 engine (it shares Kabini's tile tables, 7.6); 10.9 names Kabini only |
@@ -273,7 +314,12 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | `CP_HQD_QUANTUM` is written whole as 0x0A11 (QUANTUM_EN, QUANTUM_SCALE_1MS, QUANTUM_DURATION(10)) | The Registers companion gives the three as constants, not as fields of a register whose other bits could be kept |
 | Compute queues need a doorbell space; there is no submission without one | 10.2 / 6.5 give the doorbell as the way the MEC learns of a new write pointer, and 7.9 step 4.1 turns write-pointer polling off |
 | A big-endian host is refused at compile time for the compute queues | 7.9 needs `ENDIAN_SWAP` = 2 there but the field position is not given; every target of the kernel is little-endian |
-| Everything not ticked in the checklist (D4b, E1b, E2b, F11, H1, H2, H4, H5, I1, I2, J4-J7) | not implemented yet: the unit is incomplete, see the checklist |
+| The packet bodies of `INCREMENT_CE_COUNTER` (bit 0), `INCREMENT_DE_COUNTER` (one dummy word), `WAIT_ON_CE_COUNTER` (bit 0 conditional surface sync, bit 1 force sync), `WAIT_ON_DE_COUNTER_DIFF` (the difference), `WRITE_CONST_RAM` / `LOAD_CONST_RAM` / `DUMP_CONST_RAM` (offset, count and address words, 32-byte alignment, counts in multiples of 8 up to 15 bits) | 10.6 names the packets without their bodies; resolved from AMD's PAL packet definitions (facts only). Needs a document fix |
+| GFX7 GDS registers `GDS_VMID0_BASE` 0xCC00 / `GDS_VMID0_SIZE` 0xCC04 (8 bytes per VMID), `GDS_GWS_VMID0` 0xCC80, `GDS_OA_VMID0` 0xCCC0 (4 per VMID), `GDS_COMPUTE_MAX_WAVE_ID` 0xCD20, written with WRITE_DATA | Not in the Registers companion; resolved from the Linux GFX7 register header. The document says `SET_CONFIG_REG` for the compute wave limit, but 0xCD20 is outside the config range of 10.1, so the unit writes it with WRITE_DATA. GFX6 has no per-VMID GDS (refused) |
+| The GFX6 clear-state descriptor is three words (data address bits 39:32, bits 31:0, size in bytes) with the data 256 bytes after it | 15.3 says only that "a small descriptor block precedes" the GFX6 clear-state buffer; the triple is the one GFX7 writes to scratch RAM |
+| The always-on CU mask covers shader engines 0 and 1 only (bit SE x 16 + SH x 8); Hawaii's engines 2 and 3 fall outside the register | 15.3 gives the formula without saying what happens beyond 32 bits; the APUs that power-gate have one engine |
+| The fence words are 32 bits and are widened against the timeline's last signalled value; a word above the last created fence is ignored | 10.4 writes 32 or 64 bits; the unit asks for 32 so that the DMA FENCE packet (32-bit) and the CP EOP packets share one slot format |
+| Everything not ticked in the checklist (D4b, H2, H4, H5, I1, I2, J4, J5, J7) | not implemented yet: the unit is incomplete, see the checklist |
 
 ## Integration requests
 
@@ -308,13 +354,14 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 
 ## Last check
 
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands --clean` (review after pass 6, 2026-12-23; the seven threaded tests also pass under TSan):
+`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands` (wave 2 pass 2, 2026-12-23; the compile from
+the full run, the tests rerun with `--no-compile` after `PciMsi.cpp` was added to the test lines):
 
 ```
-compile x86_64: ok (27 sources, 0 warnings)
-compile aarch64: ok (27 sources, 0 warnings)
-compile riscv64: ok (27 sources, 0 warnings)
-compile loongarch64: ok (27 sources, 54 warnings)   (toolchain ABI notes, see open gaps)
+compile x86_64: ok (30 sources, 0 warnings)
+compile aarch64: ok (30 sources, 0 warnings)
+compile riscv64: ok (30 sources, 0 warnings)
+compile loongarch64: ok (30 sources, 60 warnings)   (toolchain ABI notes, see open gaps)
 test AmdSiChipTest: passed
 test AmdSiRegisterAccessTest: passed
 test AmdSiGoldenTest: passed
@@ -338,6 +385,10 @@ test AmdSiPcieTest: passed
 test AmdSiBacoTest: passed
 test AmdSiDmaSubwindowTest: passed
 test AmdSiComputeTest: passed
+test AmdSiFenceTest: passed
+test AmdSiRlcBuffersTest: passed
+test AmdSiDeviceTest: passed
+test AmdSiDevicePumpTest: passed
 driver-unit-check: AmdSi passed
 ```
 
@@ -348,16 +399,22 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSea
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands --test AmdSiIhTest
 ```
 
-Tests (23, all in `Driver.unit`): AmdSiChipTest, AmdSiRegisterAccessTest, AmdSiGoldenTest, AmdSiFirmwareTest, AmdSiSmcTest,
+Tests (27, all in `Driver.unit`): AmdSiChipTest, AmdSiRegisterAccessTest, AmdSiGoldenTest, AmdSiFirmwareTest, AmdSiSmcTest,
 AmdSiMcTest, AmdSiRegistrationTest, AmdSiVmTest, AmdSiPageTablesTest, AmdSiIhTest, AmdSiPm4Test, AmdSiCpTest, AmdSiGfxTest,
 AmdSiClearStateTest, AmdSiRingTest, AmdSiDmaPacketsTest, AmdSiDmaTest, AmdSiResetTest, AmdSiSurfaceTest, AmdSiPcieTest,
-AmdSiBacoTest, AmdSiDmaSubwindowTest, AmdSiComputeTest. The seven that run several threads (AmdSiRegisterAccessTest, AmdSiSmcTest,
+AmdSiBacoTest, AmdSiDmaSubwindowTest, AmdSiComputeTest, AmdSiFenceTest (threads), AmdSiRlcBuffersTest, AmdSiDeviceTest (threads:
+the work thread delivers the fences) and AmdSiDevicePumpTest (the same file with the kernel stubs: no thread, every wait processes the
+IH). AmdSiDeviceTest and AmdSiFenceTest were also built with `-fsanitize=thread` and run under `setarch -R` with no report
+(2026-12-23, wave 2 pass 2). The seven that run several threads (AmdSiRegisterAccessTest, AmdSiSmcTest,
 AmdSiPageTablesTest, AmdSiIhTest, AmdSiRingTest, AmdSiDmaTest, AmdSiComputeTest) were also built with `-fsanitize=thread` (the
 sources and flags of `scripts/driver_units.py test-command`, run under `setarch -R`) and pass with no report (2026-12-23). The IH
 write-pointer mirror is read with an acquire load and the IH model writes it with a release store; before that, TSan reported the
 mirror and the entries as racing.
 
-On real hardware look first at the instance status (`identified`, or the reason start failed: `no register BAR`, `not answering`)
-and the probe's name, video memory and temperature.
+On real hardware look first at the instance status: `running`; `identified` (a probe: no firmware source, or a display engine
+without its stop, I1); or the reason start failed: `no register BAR`, `not answering`, a firmware error with the file name (`not found:
+amdgpu/<chip>_pfp.bin`: the files are not installed yet), `not posted (ASIC_Init needs AtomBios)`, or the bring-up step
+(`memory controller busy`, `RLC start failed`, `CP ring test failed`, `CP IB test failed`: the fence interrupt did not come, ...). Then
+`AmdSiEngines::report()`: the 18.6 self-test result, every ring and IB test, the MC microcode state, the GART placement.
 
 Regenerate the tables (now also `AmdSiMqdLayout.hpp` from the Structures companion) after a change of the document: `python3 -I src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/generate_tables.py`.

@@ -6,15 +6,17 @@ virtio 1.x PCI (1af4:1050) and virtio-mmio (devicetree `virtio,mmio` with device
 It is written from [docs/Hardware/Virtual/VirtioGpu.md](../../Virtual/VirtioGpu.md) and its companions, against the contract of
 [docs/Hardware/DriverArchitecture.md](../../DriverArchitecture.md), and is checked against a device model written from the same document
 (`tests/FakeVgpuDevice.hpp`). **It has never run on QEMU, crosvm or any other virtio-gpu implementation**: everything below is validated
-against the model only. Work is in progress (implementation pass 6 of at most 6 done): transports with MSI-X on PCI, virtqueues, the command engine, bring-up
+against the model only. Work is in progress (implementation pass 6 of at most 6 done, then wave-2 pass 1): transports with MSI-X on PCI, virtqueues, the command engine, bring-up
 and teardown, capset list and GET_CAPSET with its cache, display information, EDID, configuration events, suspend/resume, the 2D resource
 commands with the section 9/12 policy, the mode lists of section 12, the hardware cursor, the upper display interface (`display()`: a
 `FramebufferGpu` with the scanouts as `IMonitorSource` connectors), 3D contexts with ring fences, 3D resources and transfers, SUBMIT_3D,
 blobs with the host-visible window, SET_SCANOUT_BLOB and ASSIGN_UUID, the virgl/Venus/DRM capset layouts, the virgl command-stream
 encoder, the section 16 quirks review, the DRM native-context transport with the msm, amdgpu, i915 and asahi request layouts, and the
-Venus transport (rings in shared memory, CPU-fence ring 0, queue rings, device-memory blobs) with the Venus command encoding are
-implemented and pass the unit check; the other context-type protocols (cross-domain, gfxstream, virgl video) remain (checklist below). No upper interface consumes the 3D part yet: it is reached through
-`vgpu_parts()` (`VgpuRegistration.hpp`) by the layer that will offer `graphics_device()`.
+Venus transport (rings in shared memory, CPU-fence ring 0, queue rings, device-memory blobs) with the Venus command encoding, virgl video
+(the codec and buffer commands, the Mesa/host numbering translation, picture descriptors), cross-domain contexts (capset 5) and the
+gfxstream address-space-graphics transport (capset 3) with the GLES, renderControl and Vulkan packet encoders are implemented and pass the
+unit check. No upper interface consumes the 3D part yet (`graphics_device()`, O3, remains): it is reached through `vgpu_parts()`
+(`VgpuRegistration.hpp`).
 
 ## Existing code: gap list (contract section 2.2, row "EXISTING DRIVER")
 
@@ -57,8 +59,14 @@ The tree already had a virtio-gpu driver before the unit. It stays where it is a
 | Venus companion: command types (349, with aliases), return types, Venus structure types, flags, Mesa's ring layout (generated) | `generate_venus.py` -> `VgpuVenusTables.hpp` | VgpuVenusTest | complete |
 | Venus companion: stream framing, encoding rules, pNext chains, object IDs, every VK_MESA_venus_protocol command with the host's ring checks, reply decoding | `VgpuVenusEncoding.hpp/.cpp` | VgpuVenusTest | complete for what the document defines (Vulkan registry structures: see Open gaps) |
 | 10 Venus: capset-4 context, shared memory (blob_id 0), ring 0 CPU fences, queue rings 1..63, device-memory blobs, the Venus ring (steps 1-9: create, submit with wrap, room, IDLE notify, FATAL, indirect streams, replies, ordering both ways, queue submissions, extra area, monitor, destroy) | `VgpuVenus.hpp/.cpp` | VgpuVenusTest, VgpuVenusThreadsTest | complete against the host model; no consumer until `graphics_device()` |
+| VirglVideo companion: video enums (both numberings), encode-stat flags, the 29 picture-descriptor structures (generated) | `generate_companions.py` -> `VgpuVirglVideoTables.hpp` | VgpuVirglVideoTest | complete |
+| 11, 13, VirglVideo companion: CREATE/DESTROY_VIDEO_CODEC and _BUFFER, BEGIN/END_FRAME, DECODE/ENCODE_BITSTREAM (caps gating, the host's codec checks, 7 or 8 dwords by feature-check version), the section 16 profile/entrypoint/chroma numbering translation, picture descriptors by family, encode feedback, the per-codec frame order | `VgpuVirglVideo.hpp/.cpp`, `VgpuVirglStream.hpp` | VgpuVirglVideoTest | complete against the companion |
+| HostProtocols companion (cross-domain constants and layouts, the ASG blob and ring_buffer, the 386 Vulkan opcodes) and GfxstreamGl companion (renderControl, GLES 1, GLES 2/3: 806 opcodes with return size, parameter signature and flags) (generated) | `generate_host_protocols.py` -> `VgpuHostProtocolTables.hpp`, `VgpuGfxstreamGlTables.hpp` | VgpuCrossDomainTest, VgpuGfxstreamTest | complete |
+| 10, HostProtocols section 1: cross-domain contexts (capset 5, 2 rings, GUEST or shareable HOST3D rings, INIT, image requirements, blobs from items, SEND with read-pipe prediction, WRITE, POLL/RECEIVE/READ, sentinels, virtio-fs, socket UUIDs) | `VgpuCrossDomain.hpp/.cpp` | VgpuCrossDomainTest | complete against the host model; no consumer until `graphics_device()` / the uAPI |
+| GfxstreamGl companion, HostProtocols section 2: GL/renderControl packets with the version-1 checksum and reply checks; Vulkan packets (seqno, dropped command-buffer handle, big-endian optionals and strings, pNext chains) | `VgpuGfxstreamEncoding.hpp/.cpp` | VgpuGfxstreamTest | complete against the companions (pNext size and seqno start: see Open gaps) |
+| HostProtocols section 2: the ASG stream (capset 3, HOST3D blob, CONTEXT_CREATE, configuration, small transfers with chunk cycling and the descriptor limit, large transfers, doorbell rules, replies, in_error) | `VgpuGfxstream.hpp/.cpp` | VgpuGfxstreamTest | complete against the host model; no consumer until `graphics_device()` |
 | Registration | `VgpuRegistration.hpp/.cpp` | VgpuRegistrationTest, VgpuBlobsTest | complete for start/stop/suspend/resume, `display()` and `vgpu_parts()` (pass 5: `VgpuParts::mapper`, the mapper native contexts and rings need) |
-| Model the tests rely on | `tests/FakeVgpuDevice.hpp`, `tests/FakeVgpuNativeHost.hpp` | all | written from the document (pass 2: cursor state, assumption 10, and the UNREF-while-shown count, 11; pass 3: MSI-X, 12, 3D contexts and resources, 13, a stand-in allocation stream, 14, blobs with a real window, 15; pass 5: submit and blob hooks, cached/uncached window mappings, 16, and the vdrm host of virglrenderer's drm_context with its checks 1-7; pass 6: `tests/FakeVgpuVenusHost.hpp`, a Venus host with ring checks 2-6, a host thread on the test clock, IDLE/FATAL/ALIVE, replies, indirect streams, virtqueue and ring seqno waits) |
+| Model the tests rely on | `tests/FakeVgpuDevice.hpp`, `tests/FakeVgpuNativeHost.hpp`, `tests/FakeVgpuCrossDomainHost.hpp`, `tests/FakeVgpuGfxstreamHost.hpp` | all | written from the document (pass 2: cursor state, assumption 10, and the UNREF-while-shown count, 11; pass 3: MSI-X, 12, 3D contexts and resources, 13, a stand-in allocation stream, 14, blobs with a real window, 15; pass 5: submit and blob hooks, cached/uncached window mappings, 16, and the vdrm host of virglrenderer's drm_context with its checks 1-7; pass 6: `tests/FakeVgpuVenusHost.hpp`, a Venus host with ring checks 2-6, a host thread on the test clock, IDLE/FATAL/ALIVE, replies, indirect streams, virtqueue and ring seqno waits; wave 2: `write_blob_locked`, `attached_locked`, `refuse_this_submit` in the device model, a cross-domain host with INIT/SEND/POLL checks and an ASG host that consumes on the doorbell) |
 
 Structural decision: the display owns its `VgpuResources` and `VgpuCursor`; the instance owns the device, the capsets and the display, and
 stops them in the order display shutdown (UNREF answered), device reset, display destroyed, so that memory the device held is freed only
@@ -235,9 +243,32 @@ Legend: [x] implemented and tested on the host against the model; [ ] remaining;
       GEM_CREATE, GEM_CREATE_EXT, GEM_CONTEXT_CREATE, GEM_EXECBUFFER2, GEM_SET_MMAP_MODE, GEM_BUSY), asahi (NOP, IOCTL_SIMPLE, GET_PARAMS,
       GEM_NEW, VM_BIND, GEM_BIND_OBJECT, SUBMIT with its extres); every response decoder checks the response's own len against its structure
       and bounds payloads by what was copied (truncation and bit-flip tests).
-- [ ] L6 Cross-domain (HostProtocols companion).
-- [ ] L7 gfxstream transport (HostProtocols, GfxstreamGl companions).
-- [ ] L8 virgl video (VirglVideo companion).
+- [x] L6 Cross-domain (`VgpuCrossDomain`, generated `VgpuHostProtocolTables.hpp`): capset 5 (20 bytes, version at least 1, the channel's
+      bit), a context with capset 5 and 2 rings, the query ring and (with a channel) the channel ring as one-block GUEST blobs, or HOST3D
+      MAPPABLE blob_id-0 blobs mapped by their caching when use_shareable_ring_blob is 1 and a window exists, attached before INIT (36-byte
+      form, UUID only for INTERNAL_SOCKET) waited on ring 0; GET_IMAGE_REQUIREMENTS waited on ring 0 and its 64-byte answer checked (item at
+      least 2, a size, a known caching and access bits); HOST3D blobs from requirement or received items (size rounded to blob_alignment,
+      attached); SEND with at most 28 identifiers (blobs of the context, imported virtio-fs items consumed once, READ_PIPE IDs predicted from
+      the 0x80000000 counter and committed only when the host took the SEND); WRITE; POLL on ring 1 with a fence and RECEIVE/READ decoded
+      within the 4096-byte limit (a timed-out poll stays outstanding); the sentinel (0x40000000-0x7fffffff), READ_CREATE_EVENT,
+      IMPORT_VIRTIOFS_HANDLE and ASSIGN_SOCKET_UUID commands; commands above the inline limit from a DMA staging buffer, waited; refused
+      submissions reported (crosvm answers ERR_UNSPEC); close destroys blobs, rings, context (truncation and bit-flip tests of RECEIVE/READ).
+- [x] L7 gfxstream (`VgpuGfxstreamEncoding`, `VgpuGfxstream`, generated `VgpuGfxstreamGlTables.hpp`, `VgpuHostProtocolTables.hpp`): GL,
+      GLES 1 and renderControl packets checked parameter by parameter against the generated signature (scalars 1/2/4/8 bytes unpadded, in
+      pointers with count, NULL only where nullAllowed, out pointers as counts, inout, DMA addresses), unsupported commands refused, the reply
+      size (buffers, return value, checksum), checksum version 1 (bit-reversed size before it, packet and reply counters, min(N, 1) from the
+      host-extensions string) with mismatches fatal; Vulkan packets for the 386 opcodes (seqno only with QUEUE_SUBMIT_WITH_COMMANDS and not on
+      vkCmd*, the command-buffer handle left out with it, big-endian optional pointers, strings and string arrays, pNext chains with a
+      big-endian size and terminating 0); the ASG stream: Vulkan capset (ringSize at least the three ring pages, bufferSize a power of two),
+      a capset-3 context, a HOST3D MAPPABLE blob of ringSize + bufferSize rounded to max(blobAlignment, 4096, blob_alignment), CONTEXT_CREATE
+      waited, MAP_BLOB, transfer_mode 1, host configuration checked; small transfers through cycling flush_interval chunks with at most
+      chunks - 1 descriptors, large transfers in mode 3 through quarter pieces with wrap, the doorbell rules, replies from the from-host view
+      after the host consumed everything, in_error ending the stream, bounded waits.
+- [x] L8 virgl video (`VgpuVirglVideo`, generated `VgpuVirglVideoTables.hpp`): the eight video commands encoded by `VgpuVirglStream` (gated on
+      a reported video capability, the host's CREATE_VIDEO_CODEC checks, the caps entry and its maximum size, 8 dwords only from
+      feature-check version 14), the Mesa/host numbering translation of profiles, entrypoints and chroma formats (section 16), picture
+      descriptors per codec family at the companion's offsets, encode feedback decoding, and the section 13 order per codec (begin once, decode
+      only a bitstream codec on its frame buffer, encode only an encode codec, no destroy inside a frame).
 
 ### M. Power (section 15, 18 item 6)
 - [x] M1 suspend(): cursor and scanouts off, completion work finished, each queue drained (5 s), reset, queues freed; a queue that does
@@ -268,7 +299,7 @@ Legend: [x] implemented and tested on the host against the model; [ ] remaining;
 | +1 token per BARRIER | `VgpuVirglStream::create_shader`, `barrier_count` | VgpuVirglStreamTest |
 | GETPARAM writes 32 bits | uAPI level, not the device | - |
 | QEMU has no CROSS_DEVICE / RESOURCE_UUID | CROSS_DEVICE blobs need RESOURCE_UUID (K3) | VgpuBlobsTest |
-| Video profile numbering | belongs to L8 (virgl video), not done | - |
+| Video profile numbering | `vgpu_video_profile_to_host` / `_to_mesa` (and entrypoint, chroma): the unit takes and sends host numbers; `VgpuVirglStream::create_video_codec` refuses what the host would refuse | VgpuVirglVideoTest |
 | MOVE_CURSOR carries the current resource ID | `VgpuCursor` (H1) | VgpuDisplayTest |
 | SUBMIT_3D result not trusted | `VgpuContexts::submit` reports only that the stream was taken (J2) | VgpuContextsTest |
 | Bochs registers region 1 vs BAR 2 | the unit uses neither | - |
@@ -276,7 +307,14 @@ Legend: [x] implemented and tested on the host against the model; [ ] remaining;
 
 ### O. Upper interfaces and registration
 - [ ] O3 `graphics_device()` over the 3D part (virgl and Venus adapters to `Graphics/Graphics3D`, the DRM uAPI of section 17), then its
-      integration request.
+      integration request. Not started in wave-2 pass 1 (L6-L8 came first, in dependency order). Plan: `VgpuGraphicsDevice` in the unit
+      folder (contract 4.3) deriving from `graphics::IGraphicsDevice` with the mandatory methods over a virgl context (`VgpuContexts`),
+      3D resources (`VgpuResources::create_3d*`, transfers) and `VgpuVirglStream` (TGSI shaders, blend/DSA/rasterizer/vertex elements,
+      framebuffer state, clears, draws), every optional `DeviceInfo` bit clear until implemented; `present()` through `VgpuDisplay`. The
+      pre-existing `graphics::VirglDevice` cannot be reused: it takes the pre-existing driver's concrete `hardware::VirtioGpu&`
+      (`command`, `allocate_resource_id`, `show_resource`, `work_sent/work_done`, the `virgl_*` caps); reusing it needs an interface
+      extracted from that class (integration request to be written with the device). Then R4: one branch in
+      `graphics::RenderNode::build_accelerated` for `GpuNode::unit->graphics_device()`.
 - [x] O1 `VgpuRegistration.cpp`: PCI 1af4:1050 and `virtio,mmio`; a virtio-mmio node of another device ID is refused in start().
 - [x] O2 `IDriverInstance` start/stop/suspend/resume, status texts naming the failed step.
 
@@ -318,6 +356,10 @@ and RISC-V kernels reach the unit through `arch::driver_units_bringup` and the d
 | Venus: Vulkan registry structures | The companion tabulates only the Venus structures; the members of the Vulkan core and extension structures the other 330 commands take are "those of the Vulkan registry", which the document does not reproduce. The unit encodes those commands' framing and gives every primitive; the structures themselves are the caller's (the upper Vulkan layer), and vkWriteSamplerDescriptorMESA / vkWriteResourceDescriptorMESA (VkSamplerCreateInfo, VkResourceDescriptorInfoEXT) have no typed encoder for that reason. |
 | Venus: SUBMIT_3D-only commands | A command's length follows only from its type and parameters, so the unit cannot walk a caller's multi-command buffer: it refuses a ring submission whose first command is one of the five SUBMIT_3D-only commands; later commands in the same buffer are the caller's responsibility. |
 | Venus: waits | Mesa aborts the process after about 895 s; the kernel cannot wait that long, so every wait takes the caller's timeout (5 s by default) and returns Timeout, the ring staying usable. The host model checks rule 1 of vkCreateRingMESA only as "a host blob" (it cannot see the context's attachments from inside the device model's hook). |
+| gfxstream capset IDs | Only the Vulkan capset has a documented ID (3); the GLES, composer and magma capsets have layouts but no ID in the hardware document, so `VgpuGfxstream` always opens with capset 3 (GLES and renderControl packets share the stream). |
+| gfxstream facts the document leaves open | The start value of the Vulkan sequence number (the unit starts at 1), whether a pNext extension's size word counts its sType (the unit counts everything after the size word), and whether the guest updates `guest_write_pos` after initialising it (the unit only sets it to 0) are not in the document; none was taken from the reference trees. The optional-pointer marker is written as 1 (the document only requires non-zero). |
+| gfxstream replies and the data buffer | The document puts the from-host view in the same data buffer as the small chunks; the unit therefore reads replies only after the host consumed every write (`flush()` first), so a reply never meets a chunk still being read. |
+| Cross-domain host messages | The document does not say whether the host fills `cmd_size` of RECEIVE/READ; the unit accepts 0 and otherwise requires it to cover the message. It treats the received identifier types 1-7 as valid. |
 | Reset read-back has no timeout in Linux | The unit bounds it at 1 s (1 ms interval) and fails start: an unbounded wait would hang the boot. |
 
 ## Integration requests
@@ -353,12 +395,13 @@ and RISC-V kernels reach the unit through `arch::driver_units_bringup` and the d
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu --clean
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu --test VgpuDeviceTest
 python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_protocol.py     # regenerates the two device tables
-python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_companions.py   # regenerates the three companion tables
+python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_companions.py   # regenerates the four companion tables
 python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_venus.py        # regenerates the Venus tables
+python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_host_protocols.py   # cross-domain, ASG, Vulkan and GL opcode tables
 ```
 
 Tests: VgpuDeviceTest, VgpuControlTest, VgpuRegistrationTest, VgpuResourcesTest, VgpuMsixTest and VgpuVenusThreadsTest run with real threads
-(`tests/HostThreads.cpp`); VgpuDevicePumpTest, VgpuDisplayTest, VgpuCapsetsTest, VgpuContextsTest, VgpuBlobsTest, VgpuCapsetLayoutsTest, VgpuVirglStreamTest, VgpuNativeTest and VgpuVenusTest run with no thread (`tests/KernelStubs.cpp`, the completion work pumped from the
+(`tests/HostThreads.cpp`); VgpuDevicePumpTest, VgpuDisplayTest, VgpuCapsetsTest, VgpuContextsTest, VgpuBlobsTest, VgpuCapsetLayoutsTest, VgpuVirglStreamTest, VgpuNativeTest, VgpuVenusTest, VgpuVirglVideoTest, VgpuCrossDomainTest and VgpuGfxstreamTest run with no thread (`tests/KernelStubs.cpp`, the completion work pumped from the
 wait loops) and no interrupt line; VgpuModesTest is pure. On a real machine look first at the instance's status text ("running", or the
 step that failed: "no display information within 5 s", "no display mode could be set", ...).
 

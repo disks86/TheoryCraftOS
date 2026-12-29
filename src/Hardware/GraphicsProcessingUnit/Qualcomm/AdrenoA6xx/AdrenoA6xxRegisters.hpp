@@ -2389,4 +2389,9 @@ inline constexpr uint32_t kMem0 = 0x00000;   // MEM_0
 inline constexpr uint32_t kRegisterRows = 1;
 }  // namespace pdc_seq
 
+// Registers AdrenoA6xx.md uses that its Registers companion does not list, from AdrenoA7xx.Registers.md (the same CP block).
+namespace gpu {
+inline constexpr uint32_t kCpLpacProgFifoSize = 0x00b34;   // CP_LPAC_PROG_FIFO_SIZE (AdrenoA7xx.Registers.md)
+}  // namespace gpu
+
 }  // namespace hardware::adreno_a6xx::reg

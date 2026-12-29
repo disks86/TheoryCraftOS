@@ -45,11 +45,7 @@ bool equals(const char* a, const char* b) {
   return *a == *b;
 }
 
-const formats::Format* find_format(uint16_t value) {
-  for (const formats::Format& f : formats::kFormats)
-    if (f.value == value) return &f;
-  return nullptr;
-}
+const formats::Format* find_format(uint16_t value) { return find_surface_format(value); }
 
 // Section 11: these formats must be interleaved when multisampled.
 bool must_interleave(const formats::Format& f) {
@@ -57,7 +53,7 @@ bool must_interleave(const formats::Format& f) {
          equals(f.name, "R24_UNORM_X8_TYPELESS");
 }
 
-uint32_t chip_bit(const Gen7Variant& v) { return v.ivb() ? formats::kIvb : v.byt() ? formats::kByt : formats::kHsw; }
+uint32_t chip_bit(const Gen7Variant& v) { return format_chip_bit(v); }
 
 uint32_t tile_width(SurfaceTiling t) {
   switch (t) {
@@ -77,6 +73,19 @@ uint32_t tile_rows(SurfaceTiling t) {
 }
 
 }  // namespace
+
+const formats::Format* find_surface_format(uint16_t value) {
+  for (const formats::Format& f : formats::kFormats)
+    if (f.value == value) return &f;
+  return nullptr;
+}
+
+uint32_t format_chip_bit(const Gen7Variant& v) { return v.ivb() ? formats::kIvb : v.byt() ? formats::kByt : formats::kHsw; }
+
+bool format_supports(const Gen7Variant& variant, uint16_t value, formats::Use use) {
+  const formats::Format* f = find_surface_format(value);
+  return f != nullptr && (f->chips[use] & format_chip_bit(variant)) != 0;
+}
 
 MemStatus plan_surface(const Gen7Variant& variant, const SurfaceDesc& d, SurfaceLayout* out) {
   SurfaceLayout l;

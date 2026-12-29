@@ -89,16 +89,14 @@ AmdNavi2xPsp::AmdNavi2xPsp(driver::IFirmwareSource& source, amd_fw::IAmdFwDevice
       device_(device),
       psp_(device, time),
       loader_(device, psp_, hooks),
-      files_{ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator),
-             ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator),
-             ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator)} {}
+      allocator_(allocator) {}
 
 AmdNavi2xPsp::~AmdNavi2xPsp() { device_.release(buffer_); }
 
 void AmdNavi2xPsp::reset_state() {
   ready_ = false;
   device_.release(buffer_);
-  for (ByteBuffer& f : files_) f.clear();
+  free_files();
   for (FirmwareVersion& v : versions_) v = FirmwareVersion{};
   sos_ = amd_fw::PspContainer{};
   ta_ = amd_fw::TaContainer{};
@@ -111,6 +109,18 @@ void AmdNavi2xPsp::reset_state() {
   header_error_ = HeaderError::None;
   failed_file_ = FwFile::kCount;
   missing_name_.clear();
+}
+
+ByteBuffer& AmdNavi2xPsp::file_buffer(FwFile f) {
+  Optional<ByteBuffer>& slot = files_[static_cast<uint32_t>(f)];
+  if (!slot) slot.emplace(allocator_);
+  ByteBuffer& b = slot.value();
+  b.clear();
+  return b;
+}
+
+void AmdNavi2xPsp::free_files() {
+  for (Optional<ByteBuffer>& f : files_) f.reset();
 }
 
 CpFirmwareVersions AmdNavi2xPsp::cp_versions() const {
@@ -129,7 +139,7 @@ PspFwStatus AmdNavi2xPsp::read(FwFile which, const char* name, bool required, bo
     failed_file_ = which;
     return PspFwStatus::kBadArgument;
   }
-  ByteBuffer& out = files_[static_cast<uint32_t>(which)];
+  ByteBuffer& out = file_buffer(which);
   if (!source_.read(path.view(), out)) {
     out.clear();
     if (!required) return PspFwStatus::kOk;   // an optional image (MEC2, CAP) that is not installed
@@ -326,6 +336,13 @@ PspFwStatus AmdNavi2xPsp::stage(bool virtual_function) {
 }
 
 PspFwStatus AmdNavi2xPsp::init(const ChipInfo& chip, const PspFirmwareRequest& request) {
+  const PspFwStatus s = init_files(chip, request);
+  // A failed init gives the host-side copies of the files back at once (they can be megabytes); the status fields stay for the report.
+  if (s != PspFwStatus::kOk) [[unlikely]] free_files();
+  return s;
+}
+
+PspFwStatus AmdNavi2xPsp::init_files(const ChipInfo& chip, const PspFirmwareRequest& request) {
   reset_state();
   mp0_ = fw_ip(request.mp0);
   sriov_ = request.virtual_function;
@@ -362,7 +379,7 @@ PspFwStatus AmdNavi2xPsp::init(const ChipInfo& chip, const PspFirmwareRequest& r
       return PspFwStatus::kBadArgument;
     }
     // graphics_firmware_name() gives the whole "amdgpu/<prefix>_<image>.bin" path, so the source is asked directly.
-    ByteBuffer& out = files_[static_cast<uint32_t>(g.file)];
+    ByteBuffer& out = file_buffer(g.file);
     if (!source_.read(path.view(), out)) {
       out.clear();
       if (g.required) {

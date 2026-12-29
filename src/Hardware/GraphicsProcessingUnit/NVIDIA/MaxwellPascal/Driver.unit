@@ -33,6 +33,7 @@ source: NvMaxwellGrInit.cpp
 source: NvMaxwellGrContext.cpp
 source: NvMaxwellVpr.cpp
 source: NvMaxwellGrStart.cpp
+source: NvMaxwellSecureBoot.cpp
 
 test: NvMaxwellChipTest tests/NvMaxwellChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp
 test: NvMaxwellMcTest tests/NvMaxwellMcTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellMc.cpp -pthread
@@ -57,3 +58,4 @@ test: NvMaxwellGrInitTest tests/NvMaxwellGrInitTest.cpp tests/HostThreads.cpp sr
 test: NvMaxwellGrContextTest tests/NvMaxwellGrContextTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellGrContext.cpp
 test: NvMaxwellVprTest tests/NvMaxwellVprTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellMemFifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellFifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellVpr.cpp @needs -pthread
 test: NvMaxwellGrStartTest tests/NvMaxwellGrStartTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellGrStart.cpp @needs -pthread
+test: NvMaxwellSecureBootTest tests/NvMaxwellSecureBootTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellMemFifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellFifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellSecureBoot.cpp @needs -pthread

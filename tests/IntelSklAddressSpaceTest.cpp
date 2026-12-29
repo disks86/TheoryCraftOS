@@ -105,6 +105,20 @@ void test_mappings() {
     CHECK(s.map(0x10000000, 0x9000, 4096, ObjectKind::Default) == MemStatus::Busy);
   }
   CHECK(arena.live_device_allocations() == 0 && arena.live_heap_allocations() == heap_before);
+  // 15.8 rule 2: a vGPU without the huge-page capability maps 4 KiB pages only.
+  {
+    IntelSklAddressSpace s(identity(0x1912, 0x9), arena, false);
+    CHECK(!s.allows_64k());
+    CHECK(s.initialize() == MemStatus::Ok);
+    CHECK(s.page_size_for(0x10000, 0x20000, 0x30000) == PageSize::Size4K);
+    CHECK(s.map(4 * MiB, 0x40000000, MiB, ObjectKind::Default, PageSize::Size64K) == MemStatus::Unsupported);
+    CHECK(!s.ppgtt().translate(4 * MiB).has_value() || *s.ppgtt().translate(4 * MiB) != 0x40000000ull);
+    CHECK(s.map(4 * MiB, 0x40000000, MiB, ObjectKind::Default) == MemStatus::Ok && !s.ppgtt().ips(4 * MiB));
+    IntelSklAddressSpace native(identity(0x1912, 0x9), arena);
+    CHECK(native.allows_64k() && native.page_size_for(0x10000, 0x20000, 0x30000) == PageSize::Size64K);
+    CHECK(native.page_size_for(0x10000, 0x21000, 0x30000) == PageSize::Size4K);
+  }
+  CHECK(arena.live_device_allocations() == 0);
   // Not Gen9.
   {
     IntelSklIdentity fake = identity(0x1912, 0x9);

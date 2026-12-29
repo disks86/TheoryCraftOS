@@ -23,8 +23,13 @@
 // resources of section 4 (the GMU node through `qcom,gmu`), maps the GPU, GMU and CX_MEM windows, asks the SoC provider for the services
 // DriverServices does not carry (AdrenoA8xxRegistration.hpp) and starts the device. Every failure leaves nothing mapped, attached or on, and the
 // status names its cause.
+//
+// Upper interfaces (DriverArchitecture.md section 4): probe() (identification for the GPU pool: the chip, that it runs; no memory of its own,
+// no temperature in this block) and shader_backend() (the Ir3 compiler for the chip, by its slice-adjusted chip id) while the device runs. A
+// chip the Ir3 table does not list (A845, A850: status file) runs without a shader backend; graphics_device() is not offered yet (status file).
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxRegistration.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
 
 namespace hardware::adreno_a8xx {
@@ -48,7 +53,7 @@ void append_hex(FixedString<160>& text, uint32_t value) {
 class AdrenoA8xxDriver final : public driver::IDriverInstance {
  public:
   AdrenoA8xxDriver(const driver::DriverBindContext& context, const Identity& identity)
-      : services_(context.services), node_(context.platform_device), identity_(identity) {}
+      : services_(context.services), node_(context.platform_device), identity_(identity), probe_(*this) {}
   ~AdrenoA8xxDriver() { stop(); }
 
   const char* name() const override { return "Qualcomm Adreno A8xx"; }
@@ -76,6 +81,12 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
     driver::IRegisterSpace* gmu = driver::driver_register_space(services_, resources_.gmu.base, resources_.gmu.bytes, gmu_storage_);
     driver::IRegisterSpace* cx_mem = driver::driver_register_space(services_, resources_.cx_mem.base, resources_.cx_mem.bytes, cx_storage_);
     if (!gpu || !gmu || !cx_mem) [[unlikely]] return fail("a register window (GPU, GMU or CX_MEM) could not be mapped");
+    if (resources_.cx_mem.base < resources_.gpu.base) [[unlikely]] return fail("cx_mem lies below the GPU block (section 4 puts it above)");
+    // The optional cx_dbgc region (the state capture's CX debug bus): a node without it, or one below the GPU block, captures without it.
+    driver::IRegisterSpace* cx_dbgc = nullptr;
+    if (resources_.cx_dbgc.bytes != 0 && resources_.cx_dbgc.base >= resources_.gpu.base) {
+      cx_dbgc = driver::driver_register_space(services_, resources_.cx_dbgc.base, resources_.cx_dbgc.bytes, dbgc_storage_);
+    }
     // The services of the SoC.
     IAdrenoA8xxSoc* soc = soc_provider();
     if (!soc) [[unlikely]] {
@@ -98,6 +109,9 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
     config.gmu = gmu;
     config.gmu_offset = resources_.gmu_offset;
     config.cx_mem = cx_mem;
+    config.cx_mem_offset = resources_.cx_mem.base - resources_.gpu.base;
+    config.cx_dbgc = cx_dbgc;
+    if (cx_dbgc) config.cx_dbgc_offset = resources_.cx_dbgc.base - resources_.gpu.base;
     config.smmu_bank = binding.smmu_bank;
     config.lines.has_gpu = config.lines.has_hfi = config.lines.has_gmu = true;
     config.lines.gpu = resources_.gpu_irq;
@@ -132,13 +146,19 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
       return false;
     }
     started_ = true;
-    running_status("running");
+    // The shader compiler for this chip (by the chip id with the slice count, as the Ir3 table lists it).
+    backend_ = make_a8xx_shader_backend(*services_.allocator, device_.chip_id());
+    running_status(backend_ ? "running" : "running (no shader backend for this chip)");
     return true;
   }
+
+  IGpuProbe* probe() override { return &probe_; }
+  gpu::IShaderBackend* shader_backend() override { return started_ ? backend_.get() : nullptr; }
 
   void stop() override {
     if (!started_) return;
     started_ = false;
+    backend_ = UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend>();
     device_.stop();
     release_soc();
     (void)status_.assign("stopped");
@@ -165,6 +185,22 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
   AdrenoA8xxDevice* device() { return &device_; }
 
  private:
+  // Identification for the GPU pool: the chip, and that it runs.
+  class Probe final : public IGpuProbe {
+   public:
+    explicit Probe(AdrenoA8xxDriver& owner) : owner_(owner) {}
+    const char* name() const override { return owner_.identity_.chip->name; }
+    const char* status() const override { return owner_.started_ ? "identified" : owner_.status(); }
+    // The pool's first contact: the device runs (start() brought it up), or this is not a GPU the probe can watch.
+    bool start() override { return owner_.started_ && owner_.device_.state() == DeviceState::Running; }
+    bool resume() override { return owner_.started_ && owner_.device_.state() == DeviceState::Running; }
+    uint64_t vram_bytes() const override { return 0; }           // no memory of its own: the GPU uses system memory (UMA)
+    int32_t temperature_millicelsius() override { return -1; }   // the SoC's TSENS sensors, not this block (status file)
+
+   private:
+    AdrenoA8xxDriver& owner_;
+  };
+
   bool fail(const char* why) {
     (void)status_.assign(why);
     return false;
@@ -187,9 +223,11 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
   const driver::PlatformDevice* node_;
   Identity identity_;
   Resources resources_;
-  driver::MmioRegisterSpace gpu_storage_, gmu_storage_, cx_storage_;
+  driver::MmioRegisterSpace gpu_storage_, gmu_storage_, cx_storage_, dbgc_storage_;
   IAdrenoA8xxSoc* bound_ = nullptr;
   AdrenoA8xxDevice device_;
+  Probe probe_;
+  UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> backend_;
   FixedString<160> status_{"not started"};
   bool started_ = false;
 };
@@ -210,6 +248,14 @@ UniquePointer<driver::IDriverInstance> create(const driver::DriverBindContext& c
 }
 
 }  // namespace
+
+UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> make_a8xx_shader_backend(allocators::IAllocator& allocator, uint32_t chip_id) {
+  const Optional<adreno_ir3::ChipInfo> isa = adreno_ir3::identify_chip(chip_id);
+  if (!isa.has_value() || isa.value().generation != adreno_ir3::Generation::A8xx) [[unlikely]] {
+    return UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend>();
+  }
+  return UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend>::make(allocator, allocator, isa.value());
+}
 
 void set_adreno_a8xx_soc(IAdrenoA8xxSoc* soc) { __atomic_store_n(&g_soc, soc, __ATOMIC_RELEASE); }
 

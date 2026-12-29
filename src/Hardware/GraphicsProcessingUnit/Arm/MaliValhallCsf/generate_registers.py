@@ -15,8 +15,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-# Writes MaliCsfRegisters.hpp and MaliCsfCommands.hpp from docs/Hardware/Arm/MaliValhallCsf.md and MaliValhallCsf.Commands.md, so that
-# the constants and the document cannot drift. Run from anywhere:
+# Writes MaliCsfRegisters.hpp, MaliCsfCommands.hpp and MaliCsfDescriptors.hpp from docs/Hardware/Arm/MaliValhallCsf.md and its Commands and
+# Descriptors companions, so that the constants and the document cannot drift. Run from anywhere:
 #   python3 -I src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/generate_registers.py
 import os
 import re
@@ -25,6 +25,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.abspath(os.path.join(here, '..', '..', '..', '..', '..'))
 doc = open(os.path.join(repo, 'docs/Hardware/Arm/MaliValhallCsf.md')).read().splitlines()
 commands = open(os.path.join(repo, 'docs/Hardware/Arm/MaliValhallCsf.Commands.md')).read().splitlines()
+descriptors = open(os.path.join(repo, 'docs/Hardware/Arm/MaliValhallCsf.Descriptors.md')).read().splitlines()
 
 LICENSE = '''/*
  * TheoryCraftOS - a minimal UEFI x86_64 operating system.
@@ -352,53 +353,200 @@ out.append('')
 open(os.path.join(here, 'MaliCsfRegisters.hpp'), 'w').write('\n'.join(out))
 
 # ===================================================================================================================================
+# The companions: every "### Name" block is an enum ("### Enum: X"), an aggregate ("### Aggregate: X") or a structure (a table of word, bits,
+# field, type, notes), each with a "Versions: vA[-vB][; size N bytes (W words)][; alignment N bytes]" line.
+
+
+def parse_blocks(lines):
+    blocks = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith('### '):
+            title = line[4:].strip()
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith('Versions:'):
+                if lines[j].startswith('### '):
+                    break
+                j += 1
+            if j < len(lines) and lines[j].startswith('Versions:'):
+                head = lines[j]
+                m = re.match(r'Versions: v(\d+)(?:-v(\d+))?', head)
+                lo = int(m.group(1))
+                hi = int(m.group(2)) if m.group(2) else lo
+                size = re.search(r'size (\d+) bytes', head)
+                align = re.search(r'alignment (\d+) bytes', head)
+                k = j + 1
+                while k < len(lines) and not lines[k].startswith('|') and not lines[k].startswith('### '):
+                    k += 1
+                rows = []
+                if k < len(lines) and lines[k].startswith('|'):
+                    k += 2
+                    while k < len(lines) and lines[k].startswith('|'):
+                        rows.append([c.strip() for c in lines[k].strip().strip('|').split('|')])
+                        k += 1
+                blocks.append({'title': title, 'lo': lo, 'hi': hi, 'size': int(size.group(1)) if size else 0,
+                               'align': int(align.group(1)) if align else 0, 'rows': rows})
+                i = k
+                continue
+        i += 1
+    return blocks
+
+
+def enum_table(blocks):
+    """{enum name: [(lo, hi, value, name)]}"""
+    enums = {}
+    for b in blocks:
+        if b['title'].startswith('Enum: '):
+            name = b['title'][len('Enum: '):]
+            for r in b['rows']:
+                enums.setdefault(name, []).append((b['lo'], b['hi'], int(r[0].split()[0]), r[1]))
+    return enums
+
+
+def bit_range(word, bits):
+    m = re.match(r'(\d+)(?::(\d+))?$', bits)
+    hib = int(m.group(1))
+    lob = int(m.group(2)) if m.group(2) else hib
+    return word * 32 + lob, hib - lob + 1
+
+
+# Constants the companions name in a default that the document defines elsewhere: "no workgroup memory" is the WLS instance count 0x80000000
+# (MaliValhallJm.md 11.10, which the CSF document's descriptors share).
+NAMED_DEFAULTS = {'MALI_LOCAL_STORAGE_NO_WORKGROUP_MEM': 0x80000000}
+
+
+def resolve_default(text, type_cell, enums, lo, hi):
+    """The value (before the modifiers) a default stands for, or None."""
+    if text in ('true', 'false'):
+        return 1 if text == 'true' else 0
+    if re.match(r'^-?(0x[0-9A-Fa-f]+|\d+)$', text):
+        return int(text, 0) & 0xFFFFFFFFFFFFFFFF
+    if re.match(r'^-?\d+\.\d+$', text) and float(text) == 0.0:
+        return 0   # 0.0 is the all-zero bit pattern (an IEEE single)
+    if text in NAMED_DEFAULTS:
+        return NAMED_DEFAULTS[text]
+    if type_cell.startswith('enum '):
+        values = set(v for (a, b, v, n) in enums.get(type_cell[5:], []) if n.lower() == text.lower() and a <= hi and b >= lo)
+        assert len(values) == 1, (type_cell, text, lo, hi)
+        return values.pop()
+    raise SystemExit('unresolved default %r of %r' % (text, type_cell))
+
+
+def parse_notes(notes, type_cell, enums, lo, hi):
+    """(default or None, [(op, arg)]) from a notes cell: ops are 'align' (multiple of arg), 'shr' (value >> arg), 'minus' (value - arg),
+    'log2', in the order the note gives them."""
+    default = None
+    ops = []
+    for part in [x.strip() for x in notes.split(';') if x.strip()]:
+        m = re.match(r'default (.*)$', part)
+        if m:
+            default = resolve_default(m.group(1).strip(), type_cell, enums, lo, hi)
+            continue
+        m = re.match(r'value aligned to (\d+)$', part)
+        if m:
+            ops.append(('align', int(m.group(1))))
+            continue
+        m = re.match(r'stored as value>>(\d+)$', part)
+        if m:
+            ops.append(('shr', int(m.group(1))))
+            continue
+        m = re.match(r'stored as value-(\d+)$', part)
+        if m:
+            ops.append(('minus', int(m.group(1))))
+            continue
+        if part == 'stored as log2(value)':
+            ops.append(('log2', 0))
+            continue
+        raise SystemExit('unknown note %r' % part)
+    assert len(ops) <= 3, notes
+    return default, ops
+
+
+KINDS = {'uint': 'Uint', 'int': 'Int', 'bool': 'Bool', 'address': 'Address', 'hex': 'Hex', 'float': 'Float', 'ulod': 'Uint', 'slod': 'Int',
+         'uint/float': 'Hex'}
+
+
+def kind_of(type_cell):
+    if type_cell.startswith('enum '):
+        return 'Enum'
+    return KINDS.get(type_cell, 'Struct')
+
+
+def op_text(ops):
+    names = {'align': 'Op::Align', 'shr': 'Op::Shr', 'minus': 'Op::Minus', 'log2': 'Op::Log2'}
+    cells = ['{%s, %d}' % (names[o], a) for o, a in ops] + ['{}'] * (3 - len(ops))
+    return '{' + ', '.join(cells) + '}'
+
+
+# ===================================================================================================================================
 # MaliCsfCommands.hpp from the Commands companion.
 
-
-def versions(text):
-    m = re.match(r'Versions: v(\d+)(?:-v(\d+))?', text)
-    lo = int(m.group(1))
-    return lo, int(m.group(2)) if m.group(2) else lo
-
-
+command_blocks = parse_blocks(commands)
+command_enums = enum_table(command_blocks)
+desc_blocks = parse_blocks(descriptors)
+desc_enums = enum_table(desc_blocks)
+# Instruction fields name enums of both companions (RUN_IDVS2's Stage is an IDVS Pipeline Stage of the Descriptors file).
+all_enums = dict(desc_enums)
+all_enums.update(command_enums)
 opcodes = []
 fields = []
-i = 0
-while i < len(commands):
-    line = commands[i]
-    if line.startswith('### Enum: CS Opcode'):
-        lo, hi = versions(commands[i + 2])
-        for r in table_after(commands[i:], '### Enum: CS Opcode'):
-            opcodes.append((lo, hi, int(r[0].split()[0]), r[1]))
-    elif line.startswith('### CS ') and not line.startswith('### CS Base'):
-        name = line[len('### CS '):].strip()
-        lo, hi = versions(commands[i + 2])
-        for r in table_after(commands[i:], '### CS '):
-            word = int(r[0])
-            m = re.match(r'(\d+)(?::(\d+))?$', r[1])
-            hib = int(m.group(1))
-            lob = int(m.group(2)) if m.group(2) else hib
-            fields.append((name, lo, hi, r[2], word * 32 + lob, hib - lob + 1))
-    i += 1
-assert len(opcodes) > 200 and len(fields) > 400, (len(opcodes), len(fields))
+staging = []
+for b in command_blocks:
+    t = b['title']
+    if t == 'Enum: CS Opcode':
+        for lo, hi, v, n in [(b['lo'], b['hi'], int(r[0].split()[0]), r[1]) for r in b['rows']]:
+            opcodes.append((lo, hi, v, n))
+    elif t.startswith('Enum: ') and t.endswith(' SR'):
+        for r in b['rows']:
+            staging.append((t[len('Enum: '):-len(' SR')], b['lo'], b['hi'], int(r[0].split()[0]), r[1]))
+    elif t.startswith('CS ') and t != 'CS Base':
+        name = t[len('CS '):]
+        for r in b['rows']:
+            shift, bits = bit_range(int(r[0]), r[1])
+            default, ops = parse_notes(r[4], r[3], all_enums, b['lo'], b['hi'])
+            assert all(o == 'shr' for o, a in ops) and len(ops) <= 1, (name, r)
+            fields.append((name, b['lo'], b['hi'], r[2], shift, bits, default, ops[0][1] if ops else 0))
+assert len(opcodes) > 200 and len(fields) > 400 and len(staging) > 150, (len(opcodes), len(fields), len(staging))
 
 c = [LICENSE, '',
-     '// Command-stream (CS) instruction encodings of the Mali Valhall CSF GPUs, v10 to v15: every opcode table and every instruction field of',
-     '// docs/Hardware/Arm/MaliValhallCsf.Commands.md. Generated by generate_registers.py beside this file: change the document and generate',
-     '// again; do not edit.',
+     '// Command-stream (CS) instruction encodings of the Mali Valhall CSF GPUs, v10 to v15: every opcode table, every instruction field (with its',
+     '// default), every enum and the staging-register tables (COMPUTE, IDVS, FRAGMENT, FULLSCREEN SR) of docs/Hardware/Arm/MaliValhallCsf.Commands.md.',
+     '// Generated by generate_registers.py beside this file: change the document and generate again; do not edit.',
      '//',
      '// Every instruction is one 64-bit word; a field is `bits` bits at `shift` of that word (the companion\'s "Word w, Bits h:l" is shift 32 * w + l).',
      '// The lookups are constexpr: resolve the fields an encoder needs once for the GPU\'s architecture (MaliCsfRing does), not per instruction.',
      '#pragma once', '#include <stdint.h>', '', 'namespace hardware::mali_csf::cs {', '',
      'struct Opcode {', '  uint8_t first_arch, last_arch;', '  uint8_t value;', '  const char* name;', '};',
-     'struct Field {', '  const char* instruction;', '  uint8_t first_arch, last_arch;', '  const char* name;', '  uint8_t shift, bits;', '};',
+     'struct Field {', '  const char* instruction;', '  uint8_t first_arch, last_arch;', '  const char* name;', '  uint8_t shift, bits;',
+     '  bool has_default = false;', '  uint32_t default_value = 0;   // the companion\'s default (an enum default resolved to its value)',
+     '  uint8_t shr = 0;               // "stored as value >> shr" (PROT_REGION\'s size)', '};',
+     '// The staging registers of a RUN_* instruction (10.9, 11): `set` is COMPUTE, IDVS, FRAGMENT or FULLSCREEN; `reg` the first register (a',
+     '// 64-bit value takes reg and reg + 1).',
+     'struct StagingRegister {', '  const char* set;', '  uint8_t first_arch, last_arch;', '  uint8_t reg;', '  const char* name;', '};',
+     'struct EnumValue {', '  const char* enumeration;', '  uint8_t first_arch, last_arch;', '  uint32_t value;', '  const char* name;', '};',
      '', 'inline constexpr Opcode kOpcodes[] = {']
 for lo, hi, v, n in opcodes:
     c.append('    {%d, %d, %d, "%s"},' % (lo, hi, v, n))
 c.append('};')
 c.append('inline constexpr Field kFields[] = {')
-for name, lo, hi, f, shift, bits in fields:
-    c.append('    {"%s", %d, %d, "%s", %d, %d},' % (name, lo, hi, f.replace('"', ''), shift, bits))
+for name, lo, hi, f, shift, bits, default, shr in fields:
+    if default is None and not shr:
+        c.append('    {"%s", %d, %d, "%s", %d, %d},' % (name, lo, hi, f.replace('"', ''), shift, bits))
+    else:
+        c.append('    {"%s", %d, %d, "%s", %d, %d, %s, %d, %d},' % (name, lo, hi, f.replace('"', ''), shift, bits,
+                                                                'true' if default is not None else 'false', default or 0, shr))
+c.append('};')
+c.append('inline constexpr StagingRegister kStagingRegisters[] = {')
+for st, lo, hi, v, n in staging:
+    c.append('    {"%s", %d, %d, %d, "%s"},' % (st, lo, hi, v, n))
+c.append('};')
+c.append('inline constexpr EnumValue kEnums[] = {')
+for en, rows in command_enums.items():
+    if en == 'CS Opcode' or en.endswith(' SR'):
+        continue
+    for lo, hi, v, n in rows:
+        c.append('    {"%s", %d, %d, %d, "%s"},' % (en, lo, hi, v, n.replace('"', '')))
 c.append('};')
 c += ['',
       '// Names compare without regard to ASCII case (the companion spells "Wait Mask" and "Wait mask").',
@@ -426,7 +574,85 @@ c += ['',
       '    if (arch >= f.first_arch && arch <= f.last_arch && text_equal(f.instruction, instruction) && text_equal(f.name, field)) return {f.shift, f.bits};',
       '  return {};',
       '}',
+      '// The staging register `name` of `set` on architecture `arch`; -1 if there is none.',
+      'constexpr int cs_staging_register(const char* set, const char* name, uint32_t arch) {',
+      '  for (const StagingRegister& r : kStagingRegisters)',
+      '    if (arch >= r.first_arch && arch <= r.last_arch && text_equal(r.set, set) && text_equal(r.name, name)) return r.reg;',
+      '  return -1;',
+      '}',
+      '// The value of `name` in the enum `enumeration` (without the "Enum: " prefix) on `arch`; -1 if there is none.',
+      'constexpr int64_t cs_enum(const char* enumeration, const char* name, uint32_t arch) {',
+      '  for (const EnumValue& e : kEnums)',
+      '    if (arch >= e.first_arch && arch <= e.last_arch && text_equal(e.enumeration, enumeration) && text_equal(e.name, name)) return e.value;',
+      '  return -1;',
+      '}',
       'inline constexpr Placement kOpcodeField{56, 8};', '',
       '}  // namespace hardware::mali_csf::cs', '']
 open(os.path.join(here, 'MaliCsfCommands.hpp'), 'w').write('\n'.join(c))
-print('MaliCsfRegisters.hpp: %d lines; MaliCsfCommands.hpp: %d opcodes, %d fields' % (len(out), len(opcodes), len(fields)))
+
+# ===================================================================================================================================
+# MaliCsfDescriptors.hpp from the Descriptors companion.
+
+layouts = []
+dfields = []
+aggregates = []
+for b in desc_blocks:
+    t = b['title']
+    if t.startswith('Enum: '):
+        continue
+    if t.startswith('Aggregate: '):
+        for r in b['rows']:
+            aggregates.append((t[len('Aggregate: '):], b['lo'], b['hi'], b['align'], int(r[0]), r[1], r[2]))
+        continue
+    first = len(dfields)
+    for r in b['rows']:
+        shift, bits = bit_range(int(r[0]), r[1])
+        default, ops = parse_notes(r[4], r[3], desc_enums, b['lo'], b['hi'])
+        kind = kind_of(r[3])
+        type_name = r[3][5:] if kind == 'Enum' else (r[3] if kind == 'Struct' else '')
+        dfields.append((r[2], shift, bits, kind, ops, default, type_name))
+    layouts.append((t, b['lo'], b['hi'], b['size'], b['align'], first, len(dfields) - first))
+assert len(layouts) == 116 and len(dfields) > 1200, (len(layouts), len(dfields))
+
+d = [LICENSE, '',
+     '// The in-memory descriptors of the Mali Valhall CSF GPUs, v10 to v15: every structure, aggregate and enum of',
+     '// docs/Hardware/Arm/MaliValhallCsf.Descriptors.md. Generated by generate_registers.py beside this file: change the document and generate',
+     '// again; do not edit.',
+     '//',
+     '// A layout is one structure for a range of architectures (`size` and `align` in bytes, 0 when the companion gives none); its fields are',
+     '// kFields[first_field .. first_field + field_count). A field is `bits` bits at bit `shift` of the descriptor (the companion\'s "Word w, Bits h:l"',
+     '// is shift 32 * w + l; a field may run into the next words). `ops` are the companion\'s modifiers in their order: Align (the value must be a',
+     '// multiple of arg), Shr (value >> arg is stored), Minus (value - arg is stored), Log2 (log2 of the value is stored). `type_name` names the enum',
+     '// (Kind::Enum) or the nested structure (Kind::Struct). MaliCsfPack.hpp packs and reads descriptors through these tables.',
+     '#pragma once', '#include <stdint.h>', '', 'namespace hardware::mali_csf::desc {', '',
+     'enum class Kind : uint8_t { Uint, Int, Bool, Enum, Address, Hex, Float, Struct };',
+     'enum class Op : uint8_t { None, Align, Shr, Minus, Log2 };',
+     'struct Modifier {', '  Op op = Op::None;', '  uint16_t arg = 0;', '};',
+     'struct Field {', '  const char* name;', '  uint16_t shift, bits;', '  Kind kind;', '  Modifier ops[3];', '  bool has_default;',
+     '  uint64_t default_value;   // before the modifiers', '  const char* type_name;', '};',
+     'struct Layout {', '  const char* name;', '  uint8_t first_arch, last_arch;', '  uint16_t size, align;', '  uint16_t first_field, field_count;', '};',
+     'struct AggregateSection {', '  const char* aggregate;', '  uint8_t first_arch, last_arch;', '  uint16_t align;', '  uint16_t offset;',
+     '  const char* section;', '  const char* layout;', '};',
+     'struct EnumValue {', '  const char* enumeration;', '  uint8_t first_arch, last_arch;', '  uint32_t value;', '  const char* name;', '};', '',
+     'inline constexpr Field kFields[] = {']
+for name, shift, bits, kind, ops, default, type_name in dfields:
+    d.append('    {"%s", %d, %d, Kind::%s, %s, %s, %d, "%s"},' % (name.replace('"', ''), shift, bits, kind, op_text(ops),
+                                                                 'true' if default is not None else 'false', default or 0, type_name))
+d.append('};')
+d.append('inline constexpr Layout kLayouts[] = {')
+for t, lo, hi, size, align, first, count in layouts:
+    d.append('    {"%s", %d, %d, %d, %d, %d, %d},' % (t, lo, hi, size, align, first, count))
+d.append('};')
+d.append('inline constexpr AggregateSection kAggregates[] = {')
+for a in aggregates:
+    d.append('    {"%s", %d, %d, %d, %d, "%s", "%s"},' % a)
+d.append('};')
+d.append('inline constexpr EnumValue kEnums[] = {')
+for en, rows in desc_enums.items():
+    for lo, hi, v, n in rows:
+        d.append('    {"%s", %d, %d, %d, "%s"},' % (en, lo, hi, v, n.replace('"', '').replace('\\', '')))
+d.append('};')
+d += ['', '}  // namespace hardware::mali_csf::desc', '']
+open(os.path.join(here, 'MaliCsfDescriptors.hpp'), 'w').write('\n'.join(d))
+print('MaliCsfRegisters.hpp: %d lines; MaliCsfCommands.hpp: %d opcodes, %d fields, %d staging registers; MaliCsfDescriptors.hpp: %d layouts, '
+      '%d fields' % (len(out), len(opcodes), len(fields), len(staging), len(layouts), len(dfields)))

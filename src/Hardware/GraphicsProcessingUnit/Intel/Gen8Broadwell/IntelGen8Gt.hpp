@@ -34,6 +34,14 @@
 //   steps 11-12 after IntelMemGt: the RPS limits, RC6 (15.1), RPS enabled (15.2); step 13 the wells released (IntelMemGt)
 // A failing step undoes everything before it (IntelMemGt's undo, then the engines' memory freed); failed_step() names it.
 //
+// GVT-g (17.2): before step 2 the PVINFO page is read (gen8_detect_vgpu). On a guest: a host that lacks full PPGTT or HWSP emulation
+// is refused (failure Guest, Unsupported); forcewake runs over IntelGen8GuestBar (no forcewake register reaches the device); stolen
+// memory is not used; right after the GGTT is set up (the load_firmware hook, before the first GGTT allocation) everything outside
+// the guest's mappable and non-mappable shares is reserved (a share outside the real aperture or GGTT fails with Guest, Invalid); RC6
+// is never enabled; the kernel PPGTT, every address space made by create_address_space() and every context (the default-image
+// contexts, the kernel contexts and those of create_context()) are announced through g2v_notify when created, and their destroy
+// messages are sent before their memory is freed. The unit maps only 4 KiB pages, so rule 2 needs nothing.
+//
 // Default image recording (10.6, F7). For each engine: a context A built fresh (restore inhibit) runs one request whose privileged
 // GGTT batch, on the render engine, loads the 16.1 registers (barrier, LRI, NOOP, barrier) and chains with MI_BATCH_BUFFER_START into
 // the golden state batch (relocated to its GGTT address, padded, MI_BATCH_BUFFER_END; GoldenState "Rules for using it"); on the other
@@ -61,11 +69,13 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Access.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8I915.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Interrupts.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Oa.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Objects.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Rc6.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Reset.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Rps.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Topology.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Vgpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemGt.hpp"
@@ -96,6 +106,15 @@ struct Gen8GtOptions {
   bool standalone_interrupts = true;                 // false: a display object owns the master register (14.4)
 };
 
+// One OA session (17.1). `set` from gen8_oa_find_set / gen8_oa_set for this GT's platform.
+struct Gen8OaOptions {
+  const oa::MetricSet* set = nullptr;
+  Gen8OaFormat format = Gen8OaFormat::A32u40A4u32B8C8;
+  uint32_t exponent = 16;                 // timer period 2^(exponent + 1) x 80 ns; 16: about 10.5 ms
+  bool timer = true;                      // periodic reports
+  uint64_t buffer_bytes = 16ull << 20;    // 128 KiB to 16 MiB, a power of two (i915 uses 16 MiB)
+};
+
 // Which part of the bring-up failed.
 enum class Gen8GtFailure : uint8_t {
   None,
@@ -104,6 +123,7 @@ enum class Gen8GtFailure : uint8_t {
   FrequencyLimits,  // 15.2 step 1
   Rc6,              // 15.1
   Rps,              // 15.2 enable
+  Guest,            // 17.2: the PVINFO page refuses the guest (Unsupported), its GGTT shares are bad (Invalid), or a balloon failed
 };
 
 class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8ContextRebuild {
@@ -150,6 +170,30 @@ class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8Cont
   // out or the GT is not running. The GT keeps a pointer to it (for a reset rebuild) until it is destroyed through destroy_context().
   UniquePointer<IntelGen8Context> create_context(Gen8Engine engine, IntelGen8AddressSpace* vm = nullptr, uint32_t ring_bytes = 16 * 1024);
   void destroy_context(UniquePointer<IntelGen8Context>& context);
+  // A user address space (9.3) for create_context(), initialised and, on a GVT-g guest, announced (17.2 rule 6). Null when memory runs
+  // out, the GT is not running, or the announcement is refused. destroy_address_space() sends the destroy message first; every context
+  // using it must have been destroyed before.
+  UniquePointer<IntelGen8AddressSpace> create_address_space();
+  void destroy_address_space(UniquePointer<IntelGen8AddressSpace>& vm);
+  // 17.2 rule 6 for one context (the descriptor's lower dword: the image's GGTT address and the addressing mode; the context ID of the
+  // upper dword is given per submission on Gen8, 10.3, so it is announced as 0). Nothing on bare metal or for a context not built.
+  void announce_context(const IntelGen8Context& context, bool create);
+  // OA (17.1). open_oa(): forcewake held and RC6 off for the session (step 1), the buffer allocated and pinned in the GGTT aligned to
+  // its size (step 2), the render engine drained, OACTXCONTROL and the seven EU_PERF_CNT_CTL values written into every render
+  // context image (and into each render context created while the session lasts) with a forced restore, then one request on the
+  // render engine's kernel context loading the same values and the set's NOA, OA and FLEX writes by MI_LOAD_REGISTER_IMM (steps 3, 4),
+  // the mux settle delay, and the buffer started (steps 5, 6). Busy when a session is open; BadArgument for a set of the other platform
+  // or bad options; NotReady when the GT is not running or has no render engine. On failure nothing of the session is left.
+  [[nodiscard]] MemStatus open_oa(const Gen8OaOptions& options);
+  // Complete reports into `out` (17.1 "Reading"). NotReady without a session.
+  [[nodiscard]] MemStatus read_oa(ByteView out, Gen8OaReadResult* result);
+  // "Disabling": OACONTROL 0 and its wait, the context values cleared (images and running context), NOA enable cleared, the buffer
+  // freed, RC6 and forcewake as before the session. Ok without a session. The session is gone afterwards even when a step failed.
+  [[nodiscard]] MemStatus close_oa();
+  bool oa_open() const { return oa_.has_value(); }
+  uint64_t oa_buffer_ggtt() const { return oa_buffer_.ggtt(); }
+  static constexpr uint64_t kOaMuxSettleUs = 1'000;   // after the mux writes (17.1 step 4; the document gives no length: status file)
+
   // One periodic hang check of every engine (15.4) and the reset of those found hung. `*hung` gets them.
   [[nodiscard]] MemStatus heartbeat(Gen8EngineMask* hung);
 
@@ -163,6 +207,14 @@ class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8Cont
   // region, and the system memory the caller gives. NotReady while the GT is not running; BadArgument as make_gen8_i915_facts.
   [[nodiscard]] MemStatus i915_facts(uint64_t system_memory_bytes, uint64_t system_memory_free, intel_mem::I915DeviceFacts* out) const;
   bool rc6_enabled() const { return rc6_on_; }
+  // 17.2: whether the last initialize() found a GVT-g host, and what its PVINFO page said.
+  bool guest() const { return guest_; }
+  const Gen8VgpuInfo& vgpu() const { return vgpu_info_; }
+  // The guest-to-host messages (display_ready for the display, 17.2 rule 7); null on bare metal.
+  IntelGen8VgpuNotifier* vgpu_notifier() { return guest_ && notifier_.has_value() ? &notifier_.value() : nullptr; }
+  // The GGTT ranges reserved for the host's other guests (17.2 rule 3).
+  uint32_t balloon_count() const { return balloon_count_; }
+  Gen8GgttRange balloon(uint32_t index) const { return index < balloon_count_ ? balloons_[index] : Gen8GgttRange{}; }
   bool rps_enabled() const { return rps_on_; }
   bool engine_reset_at_start(Gen8Engine engine) const;   // 9.3's ESR check found an error and the engine was reset
   ConstByteView default_image(Gen8Engine engine) const;   // empty before step 10 or for an engine the device lacks
@@ -222,12 +274,19 @@ class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8Cont
   void forget_context(IntelGen8Context* context);
   [[nodiscard]] MemStatus fail(Gen8GtFailure failure, MemStatus status);
   [[nodiscard]] bool register_context(IntelGen8Context* context);
+  [[nodiscard]] MemStatus detect_guest();
+  [[nodiscard]] MemStatus oa_configure_contexts(uint32_t context_control, const uint32_t (&flex)[7], ArrayView<const oa::RegisterWrite> writes);
+  [[nodiscard]] MemStatus oa_write_image(IntelGen8Context& context, uint32_t context_control, const uint32_t (&flex)[7]);
+  void oa_end_session();
+  [[nodiscard]] MemStatus balloon_ggtt();
+  [[nodiscard]] MemStatus announce_vm(IntelGen8AddressSpace& vm, bool create);
   Engine& slot(Gen8Engine engine) { return engines_[static_cast<uint32_t>(engine)]; }
 
   const Gen8DeviceInfo& device_;
   intel_mem::IntelMemDevice mem_device_;
   Gen8GtPlatform platform_;
   Gen8GtOptions options_;
+  IntelGen8GuestBar guest_bar_;   // BAR 0 as forcewake, the uncore and pcode see it (17.2 rule 4)
   intel_mem::IntelMemForcewake forcewake_;
   intel_mem::IntelMemUncore uncore_;
   intel_mem::IntelMemTlb tlb_;
@@ -242,6 +301,20 @@ class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8Cont
   Optional<IntelGen8Rps> rps_;
   Optional<IntelGen8Rc6> rc6_;
   Optional<IntelGen8Recovery> recovery_;
+  Optional<IntelGen8VgpuNotifier> notifier_;
+  // The OA session (17.1): its unit, buffer, LRI batch, the per-context values new render contexts get, and what it changed.
+  Optional<IntelGen8OaUnit> oa_;
+  Gen8GgttBuffer oa_buffer_, oa_batch_;
+  uint32_t oa_context_control_ = 0;
+  uint32_t oa_flex_[7] = {};
+  bool oa_rc6_was_on_ = false;
+  bool oa_forcewake_held_ = false;
+  Gen8VgpuInfo vgpu_info_;
+  Gen8GgttRange balloons_[4];
+  uint32_t balloon_count_ = 0;
+  bool guest_ = false;
+  bool kernel_vm_announced_ = false;
+  bool guest_failed_ = false;   // the balloons of load_firmware failed: initialize() reports Guest
   driver::DmaBuffer scratch_;
   Gen8GgttBuffer batches_;
   Engine engines_[kGen8EngineCount];

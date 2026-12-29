@@ -3,15 +3,15 @@
 The unit `src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra` (manifest `Driver.unit`, name `NvTegra`, registered as `nv-tegra-host1x`,
 namespace `hardware::nv_tegra`, built into the AArch64 kernel only: every Tegra SoC this unit covers is an Arm SoC and is described by a
 devicetree) is written from [docs/Hardware/Nvidia/Tegra.md](../../Nvidia/Tegra.md) and its companions. **It has never run on hardware.**
-It is in progress (implementation pass 6 of at most 6): what exists today is the host1x core (identification, bring-up, syncpoints and
+It is in progress (wave 2, implementation pass 1 of at most 6; the first run had 6 passes): what exists today is the host1x core (identification, bring-up, syncpoints and
 their interrupts, channels, push buffer, CDMA, both submit sequences, job tracking with timeout recovery, relocations and both software
 firewalls, MLOCKs and hang dumps), the Tegra DRM user interface on top of it (GEM objects, the legacy and the new channel and syncpoint
 ioctls, format modifiers), and the engines on host1x as its clients (gr2d, gr3d, VIC, NVDEC, NVJPG, NVENC, OFA and NVJPG1: power, the
 Falcon image parser and boot, the Tegra264 VIC RISC-V start, the Tegra234 NVDEC boot ROM, stream IDs, gating), tested against register and
 engine models written from the document, and (pass 4) the display controllers: the legacy DC of Tegra20-210 and the Tegra186/194
 nvdisplay heads with their display hub (power, CRTC, windows, blending, cursor, interrupts, the RGB output), tested against a display
-register model, and (pass 5) the HDMI block of Tegra20-124 with its audio, the MIPI pad calibration block and the DPAUX channel, and (pass 6) the DSI controllers of Tegra20-210 and the SOR arithmetic and tables. The DC objects are not yet built from the devicetree: the DC and hub nodes are claimed together with the platform display
-instance of D15. The engines' method sets behind `IVideoCodecDevice`, the SOR outputs and the integrated GPUs are
+register model, and (pass 5) the HDMI block of Tegra20-124 with its audio, the MIPI pad calibration block and the DPAUX channel, and (pass 6) the DSI controllers of Tegra20-210 and the SOR arithmetic and tables, and (wave 2, pass 1) the SOR output of Tegra124-194 (HDMI with HDMI 2.0 SCDC and audio, DP and eDP with link training). The DC objects are not yet built from the devicetree: the DC and hub nodes are claimed together with the platform display
+instance of D15. The engines' method sets behind `IVideoCodecDevice`, HDCP and LVDS, and the integrated GPUs are
 not written yet (checklist below). The DRM device (`NvTegraDrmDevice`, found with `nv_tegra_drm_device(instance)`) is
 not yet reachable from a process: wiring it to the render node is an integration request below.
 
@@ -93,12 +93,15 @@ recorded under "Open gaps" with its cause.
 - [x] D11 DSI: D-PHY timing, packet sequences, video and command mode, host transfers with generic read responses, RGB666 table, ganged
       mode, bootloader-enabled quirk, clock (12.9, 16).
 - [x] D12 DPAUX: transfers and pad mux (12.12).
-- [ ] D13 SOR: state updates, power-up/-down (with the power-down tail), HDMI 2.0 with SCDC, DP/eDP link configure, lane sequencer with
+- [x] D13 SOR: state updates, power-up/-down (with the power-down tail), HDMI 2.0 with SCDC, DP/eDP link configure, lane sequencer with
       timeouts, precharge, termination calibration, training with rate fallback and the AUX read interval, TU and watermark (downstream
-      formula), PWM, audio (6.3, 12.11, 16). Done in pass 6: the arithmetic and tables only (`NvTegraSorMath`, NvTegraSorMathTest):
-      HDMI production settings and DP drive tables generated from Tegra.Tables.md, head timing words, pixel depth, HDMI 2.0 link and
-      MAX_AC_PACKET, audio NVAL/AVAL, DP link choice, rate downgrade, bandwidth and LOADADJ codes, the corrected AUX read interval, TU
-      and the downstream watermark. The SOR register sequences, the model and the output object are not written.
+      formula), PWM, audio (6.3, 12.11, 16). The arithmetic and tables in pass 6 (`NvTegraSorMath`, NvTegraSorMathTest); the output
+      object `NvTegraSor` in wave 2 pass 1 (NvTegraSorTest against `tests/FakeNvTegraSor.hpp`): per-SoC constants and moved registers,
+      init order, HDMI enable steps 2-35 with the production row, crossbar, reference clock, head state and the head's SOR bits, HDMI 2.0
+      SCDC with the 5 s recheck, HDA audio through the codec scratch interrupt, the DP/eDP enable steps 1-20 (probe, eDP revision and rate
+      table, link choice, termination calibration, lane sequencer, precharge, training with the sink's adjust requests, post cursor,
+      rate fallback, TU), CSTM, PWM, CRC, the pad clock mux, both disables with the power-down tail, suspend and resume. The SOR is not
+      yet built from the devicetree (D15).
 - [ ] D14 HDCP 1.x on the HDMI block and the Tegra124/210 SOR (12.13); LVDS through the Tegra124 SOR (12.14).
 - [ ] D15 The display offered upward (`FramebufferGpu`/`IMonitorSource`) through a platform display instance.
 - [ ] D16 Tegra234/264 display through the DCE (Tegra.Display234.md section 12).
@@ -155,7 +158,9 @@ recorded under "Open gaps" with its cause.
 | 5.7, 6.6, 7.6 MIPI pad calibration: per-SoC table, bias pad power by client count, calibration and its 250 ms timeout | `NvTegraMipi.hpp/.cpp` | NvTegraMipiTest | complete against the MIPI model |
 | 12.6, 12.9, 15.1, 16 DSI: corrected format table, PLL_D and shift divider, D-PHY timing and its encoding, the three packet sequences, packet lengths, SOL delay, timeouts, pads and their MIPI calibration, enable/disable with the boot-loader quirk, ganged mode, host transfers (DCS and generic, every read response type, acknowledgements and error reports), panel hooks, suspend and resume | `NvTegraDsi.hpp/.cpp` | NvTegraDsiTest | complete against the DSI model |
 | 12.12, 15.1 DPAUX: power, pad modes, native and I2C-over-AUX transfers, reply decoding, `IDpcdAux` with retries, hot-plug events, suspend and resume | `NvTegraDpaux.hpp/.cpp` | NvTegraDpauxTest | complete against the DPAUX model |
-| 12.11, 16 SOR arithmetic: HDMI production rows and DP drive tables by chip (generated by `generate_tables.py`), head timing, pixel depth, HDMI 2.0 link speed and scrambling threshold, MAX_AC_PACKET, audio pairs, DP link choice, rates, AUX read interval (corrected), TU and downstream watermark with its caps | `NvTegraSorMath.hpp/.cpp` | NvTegraSorMathTest | complete; the SOR output that uses it (D13) is not written |
+| 12.11, 16 SOR arithmetic: HDMI production rows and DP drive tables by chip (generated by `generate_tables.py`), head timing, pixel depth, HDMI 2.0 link speed and scrambling threshold, MAX_AC_PACKET, audio pairs, DP link choice, rates, AUX read interval (corrected), TU and downstream watermark with its caps | `NvTegraSorMath.hpp/.cpp` | NvTegraSorMathTest | complete |
+| 5.5, 6.3, 12.11, 15.1, 15.6, 16 SOR output (Tegra124-194): per-SoC chip table and moved registers, init, state update, attach/detach/wake-up, power up and down with the corrected tail, lane sequencer, HDMI (production settings, crossbar, REFCLK, infoframes, head state), HDMI 2.0 SCDC and its recheck, HDA audio, DP/eDP probe, link choice, termination calibration, precharge, training with rate fallback and post cursor, TU, CSTM, PWM, CRC, pad clock mux, suspend and resume | `NvTegraSor.hpp/.cpp` | NvTegraSorTest | complete against the SOR model; not built from the devicetree (D15) |
+| the SOR model, a training DP sink, an SCDC sink, the clock-parent switch, an eDP panel | `tests/FakeNvTegraSor.hpp` | NvTegraSorTest | - |
 | the HDMI, MIPI, DPAUX and DSI models | `tests/FakeNvTegraHdmi.hpp`, `tests/FakeNvTegraMipi.hpp`, `tests/FakeNvTegraDpaux.hpp`, `tests/FakeNvTegraDsi.hpp` | NvTegraHdmiTest, NvTegraMipiTest, NvTegraDpauxTest, NvTegraDsiTest | - |
 | the display model and board | `tests/FakeNvTegraDisplay.hpp`, `tests/FakeNvTegraDisplayBoard.hpp` | NvTegraDcTest, NvTegraDisplayHubTest, NvTegraDcThreadsTest | - |
 | the engine model, made-up firmware images | `tests/FakeNvTegraEngine.hpp`, `tests/FakeNvTegraFirmware.hpp` | NvTegraEngineTest, NvTegraEngineThreadsTest, NvTegraEngineRegistrationTest | - |
@@ -178,13 +183,22 @@ engine aperture that moves the DMA chunks out of the test's device memory into i
 and boot-ROM handshakes) with made-up images in the layout of 8.2 (`tests/FakeNvTegraFirmware.hpp`); no real NVIDIA firmware file was
 parsed or booted. The display heads and the hub were run only against `tests/FakeNvTegraDisplay.hpp`; no mode was ever shown on a panel. The DSI controllers were run only
 against `tests/FakeNvTegraDsi.hpp` (a register file whose host trigger clears after a few reads and hands back queued read responses); no DSI panel
-was ever driven, and the expected register values in NvTegraDsiTest were worked out by hand from 12.9.
+was ever driven, and the expected register values in NvTegraDsiTest were worked out by hand from 12.9. The SOR was run only against `tests/FakeNvTegraSor.hpp` (sequencers that finish after a few reads, a comparator that flips at a fixed
+TERMADJ, a DP sink whose lane status follows the drive levels, an SCDC sink); no HDMI or DP sink was ever driven, and the expected values in
+NvTegraSorTest were worked out by hand from 12.11.
 
 ## Open gaps
 
 | Gap | Cause |
 |---|---|
-| Everything under "Checklist" that is not ticked | not written: the implementation passes ended (pass 6 of 6) before them |
+| Everything under "Checklist" that is not ticked | not written yet: the first run's passes ended (pass 6 of 6) before them; wave 2 pass 1 wrote D13 |
+| SOR clock parents | `IResourceControl` has no parent selection (R7). The SOR takes an `INvTegraClockParents` (sor <- safe/pad, out <- parent); without one the parent switches are skipped and the clocks stay as the firmware left them. NvTegraSorTest checks every switch through a fake. |
+| SOR I/O pad names | The PMC pad is powered through `power_on`/`power_off` of the SOR's device with the domain name `hdmi-dp<index>` (Tegra186/194), `hdmi` (Tegra210 SOR1) or `lvds` (Tegra124/132, Tegra210 SOR); the document names the pads, not how the platform exposes them. |
+| SCDC offsets | TMDS_CONFIG 0x20 (bit 1 clock ratio 1/40, bit 0 scrambling enable), SCRAMBLER_STATUS 0x21 bit 0, DDC address 0x54: from the HDMI 2.0 specification (12.11 names the steps, not the offsets). A mode from 340 MHz on a sink without SCDC, or with no DDC bus, is refused (EINVAL). |
+| SOR DP training details | Swing/pre-emphasis "max reached" flags are set at level 3; post cursor is taken from ADJUST_REQUEST_POST_CURSOR2 (0x20C) and written to TRAINING_LANE0_1_SET2 (0x10F) only at 5.4 Gbps on DPCD 1.2+ sinks, and LANE_POSTCURSOR0 only with TPS3. A training that fails at every rate leaves the link configured at the chosen rate and the output running, with status `running (DP, link training failed)` (12.11 step 15). A downgraded rate that no longer carries the mode fails the enable with ERANGE and is undone. Needs a hardware test. |
+| SOR eDP panel order | The panel is prepared before the AUX probe (an eDP sink answers AUX only when powered) and enabled last; the document gives the panel hooks without their place among the steps. |
+| SOR audio off and DVI | Audio is stopped by its infoframe only (the document gives no other audio-off step); DP audio is not described and is not written. A DVI sink on the SOR still gets HDMI framing (12.11 sets HDMI_CTRL ENABLE unconditionally). |
+| `NvTegraDpaux` as the SOR's AUX | The SOR takes an `INvTegraSorAux` (`IDpcdAux` plus `aux_enable`/`aux_disable`); the adapter from `NvTegraDpaux` (pad mode AUX, power down) is part of D15, which builds the SOR. |
 | DSI peripheral timeout (DSI_TIMEOUT_1 PR) | 12.9 quotes the reference's "2 ms peripheral timeout" as PR(2 x bclk / 512 x 1000); evaluated left to right with bclk in Hz (as the reference does) the value is about 2 s and overflows the 16-bit field. The unit writes the 2 ms the comment means, 2 x bclk / 512 / 1000 (435 at 1080p60 RGB888 on four lanes), capped at 0xffff. Needs a hardware test. |
 | DSI transfer while the video runs | 12.9 host-transfer step 5 writes DSI_CONTROL = LANES(0) \| HOST_ENABLE, which clears VIDEO_ENABLE; the panel's enable hook sends its display-on command after the video starts. The unit puts DSI_CONTROL and DSI_HOST_CONTROL back after such a transfer. Whether the controller interleaves host packets with a running video stream is not documented; needs a hardware test. |
 | DSI ganged mode | Each controller takes the panel's lane count, so the clock formulas, the SOL delay and the timeouts count both controllers' lanes (as the reference's lane sum does). The video lengths are the halved byte counts (12.9 step 4: "halved when ganged"), halved after the mul/div ratio and before the sync width is added to the back porch without sync pulses; the document does not fix that order (it changes a result by at most one byte). Both halves are hdisplay / 2 wide; an odd width is refused. Never run on two controllers. |
@@ -257,7 +271,7 @@ was ever driven, and the expected register values in NvTegraDsiTest were worked 
 | MIPI clock-lane words | The document lists DSIA_CLK, DSIB_CLK, CSIAB_CLK, CSICD_CLK, CSIE_CLK for words 0x19-0x1d without pairing them on Tegra210; the unit takes 0x19 DSIA, 0x1a DSIB, 0x1b CSIAB, 0x1c CSICD/DSIC, 0x1d CSIE/DSID (resolved against the reference driver's register names). A clock-lane word shared by two pads (CSIA/CSIB, CSIC/CSID) is selected when either pad is requested; the reference zeroes it when the pad listed first is not requested. |
 | MIPI clock | The block's clock is enabled around each register sequence (power-up, power-down, calibration) and is not named (the binding has one clock). A client must hold a reference (`get`) to calibrate (EPERM otherwise). |
 | DPAUX pad values | DRVI 0x18 (Tegra124/132), 0x30 (Tegra210/186), 0x2c (Tegra194); CMH 2, DRVZ 4 on every SoC (12.12). Tegra234/264 DPAUX goes through the DCE (D16). |
-| DPAUX replies | A reply type other than ACK, NACK, DEFER, I2C NACK, I2C DEFER is EIO; an acknowledged read that returned another number of bytes than asked is EBUSY (retried by `dpcd_read`). The sink IRQ event is counted, not acted on (no MST or sink-IRQ handling yet: that is the SOR's link code, D13). `dpcd_read`/`dpcd_write` retry 32 times with 500 us between tries. |
+| DPAUX replies | A reply type other than ACK, NACK, DEFER, I2C NACK, I2C DEFER is EIO; an acknowledged read that returned another number of bytes than asked is EBUSY (retried by `dpcd_read`). The sink IRQ event is counted, not acted on (no MST or sink-IRQ handling: the document describes neither). `dpcd_read`/`dpcd_write` retry 32 times with 500 us between tries. |
 | DPAUX interrupt routine | AUX_DONE is taken from the fast routine (registers and atomics only); without a line, the transfer polls DPAUX_INTR_AUX every 50 us. |
 
 ## Integration requests
@@ -353,7 +367,13 @@ words, every AUXSTAT error and reply, the timeout, `IDpcdAux` retries, hot plug 
 resume), NvTegraDsiTest (the format table, clocks, D-PHY timing and its words, packet sequences, lengths, SOL delay and timeouts as hand-worked
 literals; the Tegra124 enable and disable order, command mode, sync-event RGB565, the boot-loader quirk, Tegra20 pads, ganged mode on two
 controllers, every host-transfer path and read response, every power, calibration and panel failure undone, the idle timeout, suspend and
-resume; no threads), NvTegraSorMathTest (literal rows of the generated tables, the row choice per chip, head timing words, the HDMI 2.0
+resume; no threads), NvTegraSorTest (the per-SoC SOR table and moved words; init order and its failures; the Tegra210 SOR1 HDMI enable as
+literal register values worked out by hand from 12.11 and its order (PD_TXD before the lane sequencer, PAD_CAL_PD around the production
+settings, power up before attach); HDA audio through the scratch interrupt, with and without the line; HDMI 2.0 on Tegra186 with SCDC and
+the 5 s recheck; every HDMI refusal and timeout undone; the Tegra124 eDP enable (two HBR lanes for 1080p, termination calibration, training
+with adjust requests, drive words through the lane map, TU, CSTM, PWM, panel) and its disable with the power-down tail; the AUX read
+interval; rate fallback with post cursor to ERANGE; training that fails everywhere; DPCD, AUX, panel, PWM and lane failures; Tegra194 eDP 1.4
+rate table; CRC, the pad clock mux, suspend and resume; no threads), NvTegraSorMathTest (literal rows of the generated tables, the row choice per chip, head timing words, the HDMI 2.0
 threshold, MAX_AC_PACKET, audio pairs at 48 kHz, 44.1 kHz and 0, link choice and rates, AUX intervals, and the transfer unit worked out by
 hand for 1080p60 on four HBR lanes (exact fit at TU 56, watermark 18, CONFIG0 0x840A1712) and 1280x1024 on four RBR lanes (the zero-fraction
 case), the watermark caps, impossible and malformed modes, and a clock sweep that keeps every field in range).
@@ -364,7 +384,7 @@ interrupts` (or `polled`), or the step that failed (`clock host1x: timed out`, `
 it claimed; an engine's own state (`running`, `off`, or `vic: no firmware nvidia/tegra210/vic04_ucode.bin`, `vic: boot did not become
 idle`, `nvdec: carveout 1 unknown (memory controller)`) is `NvTegraEngine::status()`.
 
-Last result of the unit check (pass 6): `compile aarch64: ok (24 sources, 0 warnings)`; NvTegraSyncpointTest, NvTegraSubmitTest,
+Last result of the unit check (wave 2, pass 1): `compile aarch64: ok (25 sources, 0 warnings)`; NvTegraSyncpointTest, NvTegraSubmitTest,
 NvTegraFirewallTest, NvTegraHost1xTest, NvTegraHost1xPumpTest, NvTegraDebugTest, NvTegraDrmTest, NvTegraFalconImageTest, NvTegraEngineTest,
 NvTegraEngineRegistrationTest, NvTegraEngineThreadsTest, NvTegraDcTest, NvTegraDisplayHubTest, NvTegraDcThreadsTest, NvTegraHdmiTest,
-NvTegraMipiTest, NvTegraDpauxTest, NvTegraDsiTest and NvTegraSorMathTest passed under ASan and UBSan.
+NvTegraMipiTest, NvTegraDpauxTest, NvTegraDsiTest, NvTegraSorMathTest and NvTegraSorTest passed under ASan and UBSan.

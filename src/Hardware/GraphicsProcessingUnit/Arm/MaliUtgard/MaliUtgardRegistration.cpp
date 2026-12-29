@@ -21,6 +21,7 @@
 // and 4.3, and its `operating-points` give the core clock's points (15.2). The instance runs a MaliUtgardDevice; status() says what came up.
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardRegistration.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpCompiler.hpp"
 #include "Utility/FixedString.hpp"
 
@@ -40,10 +41,19 @@ class MaliUtgardInstance final : public driver::IDriverInstance {
   const char* status() const override { return status_.c_str(); }
   // The fragment-shader compiler (F4), for the family's graphics device; the vertex stage comes with the GP compiler (F3).
   gpu::IShaderBackend* shader_backend() override { return started_ ? &backend_ : nullptr; }
+#if defined(MALI_UTGARD_GRAPHICS_DEVICE)
+  // The 3D device over the jobs of sections 10 and 11; not offered in the AArch64 image (status file: integration request R5).
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   bool start() override {
     if (started_) return true;
     if (!bring_up()) [[unlikely]] return false;
+#if defined(MALI_UTGARD_GRAPHICS_DEVICE)
+    // The 3D device; a GPU where it cannot be made (no memory) still runs jobs for other users.
+    graphics_ = UniquePointer<MaliUtgardGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_);
+    if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<MaliUtgardGraphicsDevice>();
+#endif
     started_ = true;
     return true;
   }
@@ -51,6 +61,9 @@ class MaliUtgardInstance final : public driver::IDriverInstance {
   void stop() override {
     if (!started_) return;
     started_ = false;
+#if defined(MALI_UTGARD_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<MaliUtgardGraphicsDevice>();   // (its memory goes while the GPU still runs)
+#endif
     device_.stop();
     (void)status_.assign("stopped");
   }
@@ -166,6 +179,9 @@ class MaliUtgardInstance final : public driver::IDriverInstance {
   OppTable points_;
   const char* points_note_ = nullptr;
   MaliUtgardDevice device_;
+#if defined(MALI_UTGARD_GRAPHICS_DEVICE)
+  UniquePointer<MaliUtgardGraphicsDevice> graphics_;   // (declared after the device it uses)
+#endif
   FixedString<160> status_;
   bool started_ = false;
 };

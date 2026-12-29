@@ -25,6 +25,7 @@ source: AmdNavi4xSdma.cpp
 source: AmdNavi4xSdmaPackets.cpp
 source: AmdNavi4xCp.cpp
 source: AmdNavi4xReset.cpp
+source: AmdNavi4xPsp.cpp
 source: AmdNavi4xRegistration.cpp
 
 test: AmdNavi4xIdentifyTest tests/AmdNavi4xIdentifyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xIdentify.cpp
@@ -43,3 +44,4 @@ test: AmdNavi4xUcodeTest tests/AmdNavi4xUcodeTest.cpp tests/HostThreads.cpp @uni
 test: AmdNavi4xSdmaTest tests/AmdNavi4xSdmaTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: AmdNavi4xCpTest tests/AmdNavi4xCpTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: AmdNavi4xResetTest tests/AmdNavi4xResetTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: AmdNavi4xPspTest tests/AmdNavi4xPspTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread

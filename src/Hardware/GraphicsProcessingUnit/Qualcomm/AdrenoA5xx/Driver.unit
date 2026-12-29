@@ -1,5 +1,5 @@
 # Qualcomm Adreno 5xx (A505 to A540): identification, power, init, GPMU, CP, submission, interrupts, recovery, registration, parameters, scaling,
-# rendering and compute command streams, shader program state through the ir3 unit
+# rendering and compute command streams, shader program state through the ir3 unit, the 3D device (graphics::IGraphicsDevice)
 # (docs/Hardware/Qualcomm/AdrenoA5xx.md; state: docs/Hardware/Status/Qualcomm/AdrenoA5xx.md).
 name: AdrenoA5xx
 register: hardware::adreno_a5xx::register_adreno_a5xx
@@ -32,6 +32,8 @@ source: AdrenoA5xxDraw.cpp
 source: AdrenoA5xxPipelineState.cpp
 source: AdrenoA5xxQuery.cpp
 source: AdrenoA5xxProgram.cpp
+source: AdrenoA5xxRaster.cpp
+source: AdrenoA5xxGraphicsDevice.cpp
 
 test: AdrenoA5xxChipTest tests/AdrenoA5xxChipTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA5xxHwInitTest tests/AdrenoA5xxHwInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
@@ -55,4 +57,6 @@ test: AdrenoA5xxDescriptorsTest tests/AdrenoA5xxDescriptorsTest.cpp tests/Kernel
 test: AdrenoA5xxDrawTest tests/AdrenoA5xxDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA5xxPipelineStateTest tests/AdrenoA5xxPipelineStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA5xxProgramTest tests/AdrenoA5xxProgramTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxRasterTest tests/AdrenoA5xxRasterTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxGraphicsDeviceTest tests/AdrenoA5xxGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA5xxDeviceThreadsTest tests/AdrenoA5xxDeviceThreadsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread

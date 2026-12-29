@@ -80,20 +80,47 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
   }
   void stop() override { tear_down(); }
   bool suspend() override {
-    // 15.5: nothing in VRAM is relied on across a sleep; the device is stopped and started again on resume.
-    // The devinit state does not survive the sleep (VideoBios resume rule): resume runs the init scripts again.
+    // 15.5: the device keeps its channels across the sleep (Nv50Device::suspend saves the instance heap), then the PCI side: the
+    // configuration header saved, the function disabled and in D3hot. A device that cannot be suspended that way (not running, no
+    // memory for the copy) is stopped and started again on resume.
+    // The devinit state does not survive the sleep (VideoBios resume rule): resume runs the init scripts again where it says so.
+    repost_ = nv_vbios::resume_action(chipset_, nv_vbios::NvVbiosSleep::Suspend) == nv_vbios::NvVbiosResumeAction::Post;
+    if (device_ && device_->running() && device_->suspend()) {
+      const uint16_t pm = context_.services.pci != nullptr
+                              ? context_.services.pci->find_capability(context_.pci_device.address, kPciCapPowerManagement)
+                              : 0;
+      if (!nv50_pci_suspend(config_, *context_.services.time, pm, &pci_saved_)) [[unlikely]] {
+        // The function stopped answering: nothing to resume.
+        tear_down();
+        status_ = "suspended (device lost)";
+        return true;
+      }
+      return true;
+    }
     tear_down();
     status_ = "suspended";
-    repost_ = nv_vbios::resume_action(chipset_, nv_vbios::NvVbiosSleep::Suspend) == nv_vbios::NvVbiosResumeAction::Post;
     return true;
   }
   bool resume() override {
+    if (device_ && device_->suspended()) {
+      Nv50DeviceConfig config = device_config_;
+      config.force_post = repost_;
+      if (nv50_pci_resume(config_, *context_.services.time, pci_saved_) && device_->resume(config)) {
+        repost_ = false;
+        // The message was lost with the function's state: program it again before arming.
+        INv50MessageTarget* messages = nullptr;
+        if (msi_.has_value() && msi_.value().program_message(vector_)) messages = &msi_.value();
+        if (device_->enable_interrupts(messages)) return true;
+      }
+      // Whatever failed, start from scratch.
+      tear_down();
+    }
     if (device_) return device_->running();
     const bool ok = bring_up();
     if (ok) repost_ = false;
     return ok;
   }
-  IGpuProbe* probe() override { return device_ ? this : nullptr; }
+  IGpuProbe* probe() override { return device_ && !device_->suspended() ? this : nullptr; }
 
   // IGpuProbe: the device is already running when the pool asks.
   uint64_t vram_bytes() const override { return device_ ? device_->fb().vram.size : 0; }
@@ -137,6 +164,7 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     // The video falcons read their images from the system's firmware folder (8.2); SEC and CE need nvkm's microcode, which no
     // source here has (status file, gap list): they stay in reset.
     config.falcons.source = context_.services.firmware;
+    device_config_ = config;
     if (!device_->start(config)) [[unlikely]] {
       // Keep the device's own text (static) for status() after the device is gone.
       const char* text = device_->status();
@@ -145,7 +173,11 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     chipset_ = device_->chip().chipset;
     const Nv50Row* row = device_->chip().row;
     name_ = row != nullptr ? row->code_name : "NV50";
-    device_->enable_interrupts(attach_messages());
+    if (!device_->enable_interrupts(attach_messages())) [[unlikely]] {
+      // (a scheduler that cannot start the deferred-work or the poll thread: nothing would service the device)
+      const char* text = device_->status();
+      return refuse(text);
+    }
     return true;
   }
 
@@ -158,6 +190,7 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     if (!line.has_value()) return nullptr;
     if (!services.interrupts->attach(line.value().number, false, true, &Nv50Device::interrupt_entry, device_.get(), "nv50")) return nullptr;
     line_ = line.value().number;
+    vector_ = line.value().vector;
     attached_ = true;
     msi_.emplace(*services.pci, context_.pci_device.address, kernel::core_hardware_id(0));
     if (!msi_.value().program_message(line.value().vector)) {
@@ -192,7 +225,10 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
   UniquePointer<Nv50Device> device_;
   Optional<Nv50PciMsi> msi_;
   uint32_t line_ = 0;
+  uint32_t vector_ = 0;
   bool attached_ = false;
+  Nv50DeviceConfig device_config_;   // the configuration of the last start, for resume
+  Nv50PciSaved pci_saved_;           // the PCI header across a suspend (15.5 step 5)
   uint16_t chipset_ = 0;     // of the last start, for the resume rule
   bool repost_ = false;      // the next start runs the VBIOS scripts again (after a suspend)
   const char* name_ = "NVIDIA NV50 family";

@@ -34,6 +34,19 @@ the alignment table. No differences were found. `IntelGen7Unclaimed::read_and_cl
 complete: B2, B3, D4, D5, E2, F8, G6 to G8, G12, G13, H1, I2 to I4, K2, K7 and N1 below are still open. They are implementable,
 not gaps with an outside cause.
 
+Wave 2 review, implementation pass 1 (the reviewer's open items, in dependency order): B2 and B3 (the MediaCommands, Video and
+PerfCounters companions generated into `IntelGen7MediaLayouts.hpp`, `IntelGen7VideoTables.hpp` and `IntelGen7OaMetrics.hpp`;
+IntelGen7TablesTest), E2 (the unit's own aliasing and per-process PPGTTs with the scratch table: `IntelGen7Ppgtt`), F8 (batch
+selection, scanning with the shadow and trampoline, SECURE / SOL reset / 256 KiB rules, the parser tables cross-checked:
+`IntelGen7BatchScan`), D4 (the GT hooks and the Gen7 ring bring-up: `IntelGen7Gt`) and D5 (the default render context:
+`IntelGen7DefaultContext`). Still open: G6 to G8, G12, G13, H1, I2 to I4, K2, K7 and N1.
+
+Wave 2 review, implementation pass 2: K2 (hang detection, blame, banning and the hang report with its memory copies:
+`IntelGen7Hang`), G7 (depth, stencil and HiZ binding and the three HiZ operations: `IntelGen7Depth`) and G8 (fast colour clear, MCS
+and resolve: `IntelGen7FastClear`), both drawn through the shared rectangle draw `IntelGen7RectDraw`, which also covers part of G6
+(constant slots per generation, the GS enable change on Ivy Bridge GT2, the VS-state workaround, the SF depth format, the vertex
+buffer padding). Still open: G6 (the rest), G12, G13, H1, I2 to I4, K7 and N1.
+
 ## Checklist
 
 Section numbers are those of the hardware document. An item is ticked only when the document's behaviour for it is implemented in full
@@ -48,8 +61,16 @@ and covered by a host test (exact register or command sequences, every timeout, 
       execution resources, residual-clear parameters, L3 configurations, URB limits, the 65-register Bay Trail S0ix save list, the 17
       blitter commands of section 13 and the 12 pipeline-statistics registers of section 5). Each table is checked by the script (counts,
       order, the Haswell ID rule, the golden batch's stated length and relocations).
-- [ ] B2 MediaCommands companion (MFX layouts) and the generated part of the Video companion (VEBOX state), for I2 to I4.
-- [ ] B3 PerfCounters companion (the six Haswell OA metric sets), for K7.
+- [x] B2 MediaCommands companion (MFX layouts) and the generated part of the Video companion (VEBOX state), for I2 to I4.
+      Done: `IntelGen7MediaLayouts.hpp` (53 commands and inline structures, 845 fields; namespaces `media::gen7` / `media::gen75`, the
+      definitions both share in `media::common`; fields wider than 255 bits as dword groups), `IntelGen7VideoTables.hpp` (the three
+      VEBOX command headers, the 14 surface formats, the DN/DI fields and defaults, the IECP block offsets with the ACE, TCC and AOI
+      values, the STD/STE fields and defaults, the four STE curves). The script checks the counts, that every default dword is covered
+      by its fields, and the block offsets. IntelGen7TablesTest rebuilds default dwords from their fields by hand.
+- [x] B3 PerfCounters companion (the six Haswell OA metric sets), for K7.
+      Done: `IntelGen7OaMetrics.hpp` (per set the NOA and OA register programming and the counters with their RPN equations, units,
+      semantics, maxima and availability); IntelGen7TablesTest. The companion's prose says SamplerBalance names its clock counter
+      `GpuClocks`; its table says `GpuCoreClocks` (the table is generated).
 
 ### A. Identification and resources (1, 3, 4)
 
@@ -87,10 +108,18 @@ and covered by a host test (exact register or command sequences, every timeout, 
       the Haswell entry form (0x7f0) against section 9; write integration requests for any difference.
       Done: checked in IntelGen7MemoryTest; differences R2, R3.
 - [x] D3 Engine workarounds (16, render engine MMIO) and the context workarounds as one `MI_LOAD_REGISTER_IMM` (16).
-- [ ] D4 `IIntelMemGtHooks` for Gen7 over `IntelMemGt`: engines (status page and ring of the four engines through
+- [x] D4 `IIntelMemGtHooks` for Gen7 over `IntelMemGt`: engines (status page and ring of the four engines through
       `IntelMemRingEngine`), workarounds, the default render context (D5); the order of section 7 and its undo.
-- [ ] D5 Default render context (7 step 11): image size (`GEN7_CXT_SIZE` or 17 pages), recording with the context workarounds and the
+      Done: `IntelGen7Gt` (`IntelGen7GtHooks`: start_engines = steps 6, 7, 8 with the PPGTT made once and kept over suspend, then
+      step 9's ring bring-up of each engine; apply_workarounds = the engine workarounds, plus step 10 on resume; create_golden_contexts
+      = steps 10 and 11 through `IIntelGen7GtStages`; stop_engines in reverse order; each hook undoes its own part on failure;
+      `reinit_gt` / `restart_engine` for the reset hooks of K1). The rings are this unit's `IntelGen7Rings` (the 11 steps of section 10
+      exactly), not `IntelMemRingEngine`, whose Gen7 path differs (R10). IntelGen7GtTest (every engine of every chip, the dropped HEAD
+      write, timeouts, an access failing at every point, suspend / resume).
+- [x] D5 Default render context (7 step 11): image size (`GEN7_CXT_SIZE` or 17 pages), recording with the context workarounds and the
       golden batch (relocated), the switch away that saves it, the kept copy every context starts from.
+      Done: `IntelGen7DefaultContext` (size, `write_golden_batch`, the recording, the kept copy, `fill_new_image`; GGTT objects and the
+      render ring through interfaces the registration provides); IntelGen7DefaultContextTest.
 - [x] D6 Power-up (7 step 12): RC6 and RPS through the wave 1 unit with the Gen7 values, the ring/IA frequency table.
       Done: `IntelGen7Power` (Bay Trail clocks first, RC6, RPS limits and enable, the ring / IA table from DCLK, the RPS events to the
       interrupt code; RC6 switched off again when RPS fails; park / unpark in their orders; power_down); IntelGen7PowerTest. RPS is the
@@ -100,7 +129,13 @@ and covered by a host test (exact register or command sequences, every timeout, 
 
 - [x] E1 GGTT entries for the three chips (wave 1 encoders checked against section 9), scratch fill, the Bay Trail flush.
       Done: `IntelGen7Memory` (`encode_pte`, `decode_pte`, scratch entries); wave 1 compared, difference R1.
-- [ ] E2 Aliasing PPGTT and per-process PPGTTs (one directory of 512 GGTT slots each), the scratch table.
+- [x] E2 Aliasing PPGTT and per-process PPGTTs (one directory of 512 GGTT slots each), the scratch table.
+      Done: `IntelGen7Ppgtt` (the 2 GiB space on `driver::PageTableBuilder`, directory in 512 GGTT slots from a 64 KiB-aligned GGTT
+      allocation through `IntelGen7GgttDirectorySlots`, only changed PDEs written (read back and flushed by `IntelMemGgtt::bind_raw`),
+      PTEs from `encode_pte` with `ppgtt = true` (Haswell eDRAM below 8, Bay Trail read-only bit), the shared scratch page and table
+      (`IntelGen7PpgttScratch`, read-only on Bay Trail), a generation counter for address-space switches; the enable values of 7 step 8
+      and the per-engine directory load). Replaces wave 1's `IntelMemAliasingPpgtt` on Gen7 (R2, R3). IntelGen7PpgttTest (the
+      hardware's walk from the slots, the real GGTT, every allocation failure, six threads).
 - [x] E3 Fence registers (wave 1) with the Gen7 counts and pitch rules; rewritten after reset and resume.
       Done: wave 1 `IntelMemFences` checked in IntelGen7MemoryTest (count 16, 0x100000 + 8n, pitch limit, write order, restore).
 - [x] E4 MOCS values per chip (section 9) for the state the unit emits.
@@ -127,8 +162,11 @@ and covered by a host test (exact register or command sequences, every timeout, 
       kernel of the chip, run after switching to the kernel context.
       Done: `IntelGen7ResidualClear` (`residual_clear_layout`, `build_residual_clear`), the ring side in `IntelGen7Requests`;
       IntelGen7ResidualClearTest (all six chips, the stream walked command by command).
-- [ ] F8 Batch scanning: the wave 1 parser for the Gen7 engines (cross-checked with the generated part 2 tables), the parser version,
+- [x] F8 Batch scanning: the wave 1 parser for the Gen7 engines (cross-checked with the generated part 2 tables), the parser version,
       the shadow and trampoline submission; I915_EXEC_SECURE and SOL-reset rules; relocated batches at or above 256 KiB.
+      Done: `IntelGen7BatchScan` (`plan_batch`, `scan_batch`, `emit_batch`, `parser_table_mismatches`: all 71 rows agree both ways);
+      the Haswell trampoline is rewritten to bit 13 alone (R11). The parser version (10) is wave 1's `command_parser_version`, reported
+      by M1. IntelGen7BatchScanTest (4000 bit-flipped and truncated batches per chip).
 - [x] F9 Per-engine completion: fence timeline, waiters through the user interrupt, polling without interrupts.
       Done: `IntelGen7Completion` (64-bit `driver::FenceTimeline` per engine widened from the 32-bit status-page seqno, waits in slices
       with the user interrupt unmasked only while waiting, the re-read after unmasking, lost-interrupt recovery, polling fallback);
@@ -150,8 +188,21 @@ and covered by a host test (exact register or command sequences, every timeout, 
       Done: `IntelGen7Urb` (steps 1 to 8, the default push split, the VS-state workaround for G6/G12); IntelGen7UrbTest.
 - [ ] G6 Draw-time rules (constants slots, primitive restart, vertex padding, vertex fix-ups, GS enable change, SF depth format,
       samplers, texture swizzle, PS without render targets, stream output, indirect draws, end of batch).
-- [ ] G7 Depth, stencil and HiZ binding, the three HiZ operations.
-- [ ] G8 Fast colour clear and MCS (single and multisampled), resolve, MCS initial values.
+      Partly done in `IntelGen7RectDraw` (`encode_constants`: Ivy Bridge slots from 0, Haswell from the highest; the GT2 CS stall on a
+      GS enable change; the VS-state workaround; the SF depth format; the Ivy Bridge vertex padding `rect_vertex_allocation`), tested in
+      IntelGen7DepthTest. Open: primitive restart, vertex fix-ups, samplers, texture swizzle, PS without render targets, stream output,
+      indirect draws, end of batch; these belong with the state encoders of G12.
+- [x] G7 Depth, stencil and HiZ binding, the three HiZ operations.
+      Done: `IntelGen7Depth` (the HiZ layout, the clear value in the buffer's format, the binding group with its three PIPE_CONTROLs and
+      Haswell's stencil enable, null buffers, the depth clear / depth resolve / HiZ resolve states and rectangles, the operations as
+      rectangle draws with the closing depth flush, `IntelGen7HizState` saying which resolve a use needs) and `IntelGen7RectDraw`;
+      IntelGen7DepthTest (every field from the Commands companion's bit positions, the clear value against a double reference over
+      400000 values, all-or-nothing writes at every writer size, both generations).
+- [x] G8 Fast colour clear and MCS (single and multisampled), resolve, MCS initial values.
+      Done: `IntelGen7FastClear` (the single-sampled block table on X and Y tiles with Haswell's doubled alignment, the multisampled MCS
+      at 1 and 4 bytes per pixel, the refusals, RENDER_SURFACE_STATE DW6 and the DW7 clear colour bits, the clear and resolve
+      rectangles, the blend state, the fast clear and resolve as rectangle draws with the closing render-target flush,
+      `IntelGen7FastClearState`); IntelGen7FastClearTest.
 - [x] G9 Surface layout (alignment, QPitch, multisample layouts, sample positions, tiling and size limits).
       Done: `IntelGen7Surface` (`plan_surface`: the alignment table and its RENDER_SURFACE_STATE fields, the valign-2-only formats, the
       2D mip chain, ARYSPC_LOD0 / ARYSPC_FULL, 3D levels in rows of 2^l slices, cubes, compressed blocks, interleaved and array
@@ -214,7 +265,12 @@ and covered by a host test (exact register or command sequences, every timeout, 
       Done: `IntelGen7Reset` (section 10 stop-ring procedure, the 20 ms retry, GDRST bits 0 to 4 written twice with the 2 ms polls and
       the 50 us settle, `recover_full` / `recover_engines` running the `IIntelGen7ResetHooks` in the order of section 15 steps 4 and 5);
       IntelGen7ResetTest (threads, TSan clean). The hooks are implemented by the parts of D4, D6 and N1. Difference from wave 1: R7.
-- [ ] K2 Hang detection: heartbeat, declaring a hang, engine then full reset, blame and blanking of the guilty request, replay, banning.
+- [x] K2 Hang detection: heartbeat, declaring a hang, engine then full reset, blame and blanking of the guilty request, replay, banning.
+      Done: `IntelGen7Hang` (heartbeat only while busy, the RING_WAIT kick, a missed heartbeat that cannot be submitted, the guilty
+      request found from the breadcrumbs, the hang report with the registers, the cleared error registers and the batch, ring and
+      context image copies capped at 4 MiB, the heads restarted after the guilty request, its payload blanked, engine reset then full
+      reset, the device marked lost with every fence failed when both fail, the ban rules per context and client);
+      IntelGen7HangTest (allocation failure at every index, 8 threads on the lock-free missed-tick path, TSan clean by a hand build).
 - [x] K3 RC6 (Ivy Bridge / Haswell values, Bay Trail with its power context and counters) through `IntelMemRc6`.
       Done: `IntelGen7Rc6` (wave 1 columns checked register by register against section 15; park = RC_CONTROL bit 18 and RC_STATE 5
       (Ivy Bridge, RC6p) or 4 (Haswell), unpark = the final control value; Bay Trail power context and CZ clock; residency summed over
@@ -264,7 +320,12 @@ and covered by a host test (exact register or command sequences, every timeout, 
 | 6 unclaimed registers, Bay Trail sideband | `IntelGen7Access.hpp/.cpp`, `IntelGen7Mmio.hpp` | IntelGen7AccessTest (with real threads) | complete |
 | 4 bus resources, stolen layout, eDRAM | `IntelGen7Resources.hpp/.cpp`, `tests/FakeIntelGen7Pci.hpp` | IntelGen7ResourcesTest | complete; BAR mapping in N1 |
 | 15/16 concurrent-MMIO quirk | `IntelGen7Serialized.hpp/.cpp` | IntelGen7SerializedTest (threads, TSan clean) | complete |
-| 9 PTE / PDE / MOCS, fences, aliasing PPGTT enable | `IntelGen7Memory.hpp/.cpp` | IntelGen7MemoryTest | complete; per-process PPGTTs are E2 |
+| 9 PTE / PDE / MOCS, fences, aliasing PPGTT enable | `IntelGen7Memory.hpp/.cpp` | IntelGen7MemoryTest | complete |
+| 9 aliasing and per-process PPGTTs, scratch table | `IntelGen7Ppgtt.hpp/.cpp` | IntelGen7PpgttTest (threads) | complete against the GGTT model |
+| 10 batch scanning, SECURE, SOL reset, batch placement | `IntelGen7BatchScan.hpp/.cpp` | IntelGen7BatchScanTest | complete |
+| 7 steps 6 to 11, 10 ring bring-up | `IntelGen7Gt.hpp/.cpp` | IntelGen7GtTest | complete against the register model |
+| 7 step 11, 10 context image | `IntelGen7DefaultContext.hpp/.cpp` | IntelGen7DefaultContextTest | complete; the GGTT objects and the ring come from N1 |
+| MediaCommands, Video, PerfCounters companions | `IntelGen7MediaLayouts.hpp`, `IntelGen7VideoTables.hpp`, `IntelGen7OaMetrics.hpp` | IntelGen7TablesTest | generated |
 | 6 forcewake and GT FIFO | wave 1 `IntelMemForcewake` / `IntelMemUncore` | IntelGen7ForcewakeTest | checked; R4, R5 |
 | 6 pcode, 15 ring / IA table | `IntelGen7Pcode.hpp/.cpp` | IntelGen7PcodeTest | complete |
 | 4 / 9 / 15 stolen allocator, power context | `IntelGen7Stolen.hpp/.cpp` | IntelGen7StolenTest (threads, TSan clean) | complete |
@@ -283,6 +344,11 @@ and covered by a host test (exact register or command sequences, every timeout, 
 | 11 surface layout | `IntelGen7Surface.hpp/.cpp` | IntelGen7SurfaceTest | complete for the layouts of section 11 |
 | 11 compute dispatch | `IntelGen7Compute.hpp/.cpp` | IntelGen7ComputeTest | complete for GPGPU_WALKER dispatch |
 | 11 queries | `IntelGen7Query.hpp/.cpp` | IntelGen7QueryTest | complete |
+| 11 rectangle draw (the HiZ and colour operations), part of the draw-time rules | `IntelGen7RectDraw.hpp/.cpp` | IntelGen7DepthTest, IntelGen7FastClearTest | complete for the operations |
+| 11 depth, stencil and HiZ | `IntelGen7Depth.hpp/.cpp` | IntelGen7DepthTest | complete |
+| 11 fast colour clear and MCS | `IntelGen7FastClear.hpp/.cpp` | IntelGen7FastClearTest | complete |
+| 15 hang detection and recovery | `IntelGen7Hang.hpp/.cpp` | IntelGen7HangTest (threads, TSan clean) | complete; the timer that calls `tick()` is N1 |
+| the command stream splitter of the tests | `tests/FakeIntelGen7CommandStream.hpp` | (used by the tests) | header lengths from the Commands companion |
 | the GT register model | `tests/FakeIntelGen7Gt.hpp` | (used by the tests) | assumptions listed in its header |
 | the Bay Trail sideband model | `tests/FakeIntelGen7Sideband.hpp` | (used by the tests) | plain storage per unit and register |
 
@@ -297,6 +363,13 @@ integrator lists the unit.
 
 | Gap | Cause |
 |---|---|
+| HiZ operation vertex header | Section 11 says the rectangle draw sends a VUE header and the position but not the header's element layout; the unit sends four zeros (`STORE_0`) as the header element and the position with W stored as 1.0. Unverified on hardware. |
+| SBE for the HiZ and colour operations | The document gives no SBE values for a draw without attributes; the unit reads one row from offset 1 with no attributes. |
+| Cube depth buffers | Section 11 does not say how a cube depth buffer is bound; the unit binds it as a 2D array of its faces (depth = 6 x cubes). |
+| Single-sampled MCS initial value | The document gives "all ones" only for the multisampled MCS; a fast-clear MCS is filled with zero (no block clear), so the colour data is read as it is until the first fast clear. |
+| Flushes after HiZ and colour operations | The document does not name the flushes after the operation; the unit adds a depth-cache flush with depth and CS stalls after a HiZ operation, and a render-target flush with a CS stall after a fast clear or resolve. |
+| Client ban threshold | Section 15 bans contexts (not recoverable, or the third hang within 120 s) and counts bans per client, but gives no number of bans after which a client is refused; the unit counts (`Gen7ClientHangState::bans`) and leaves the refusal to the caller. |
+| Unorm depth clear rounding | The conversion of the clear depth to D16 / D24 is not spelled out; the unit rounds to nearest (half up), clamps to [0, 1] and turns NaN into 0. |
 | Non-render breadcrumb length | Section 10 gives the first `MI_FLUSH_DW` of the breadcrumb without the trailing `MI_NOOP` that its command table mentions for `MI_FLUSH_DW`; with it the breadcrumb would be 105 dwords, without it 104. The unit follows the breadcrumb's own text (no `MI_NOOP` after the first flush; 104 dwords, even). Unverified on hardware. |
 | `HSW_IDICR` field width | Section 5 names bits 21:16 the IDI hash mask, section 7 step 7 says "set bits 19:16 (0xf << 16) by read-modify-write". The unit ORs 0xf << 16 in (bits 21:20 keep their value), as step 7 says. |
 | `GEN7_HALF_SLICE_CHICKEN1` on Bay Trail | Section 16 writes "masked-enable (8 << 12) \| bit 3": the unit writes that value with its mask (bits 15 and 3 set, bits 14:12 untouched), literally. Whether bits 14:12 should be cleared (a masked field) is not said. |
@@ -364,6 +437,8 @@ pinned by a test so the fix shows up as a test to update.
 | R7 | `IntelMemReset` gen 7 | `reset_full` writes GDRST without stopping the rings first (section 15 step 1, section 10 "Stopping a ring"); `reset_engines` returns Unsupported before gen 8 although Gen7 has GDRST bits 1 to 4. The unit uses `IntelGen7Reset`. | not pinned (the unit does not use it on Gen7) |
 | R8 | DisplayLegacy `DisplayInterrupts` (Vlv and Ivb layouts) | (a) Bay Trail: section 14 reads GTIIR, GEN6_PMIIR and VLV_IIR first and returns without a write when all are 0; `handle_vlv` toggles the master unconditionally. (b) `handle()` runs in the interrupt routine with waiting register accesses; on Gen7 the BAR is the serialized one (C5) whose lock a thread on the same core may hold: the display handler needs try-forms (or a non-blocking `DisplayIo`) to be safe. (c) SDEIER is saved and restored on Haswell too (section 14 names Ivy Bridge with a PCH); harmless. | not pinned |
 | R9 | `IntelMemRps` on gen 7 | Against section 15: (a) the power band is chosen from the frequency alone (`band_of`: RPe and the soft maximum), without the Gen7 hysteresis (Low to Between when f > RPe + 1 and f > cur; Between to Low when f <= RPe and f < cur, to High when f >= RP0 and f > cur; High to Between when f < (RP1 + RP0) / 2 and f < cur; then forced Low at the minimum, High at the maximum, High while interactive); (b) GEN6_PMINTRMSK is a fixed value instead of ~(wanted events for f) with bit 2 clear; (c) GEN6_RP_INTERRUPT_LIMITS always carries min << 16 (section 15: only when f <= min); (d) enable requests the idle frequency, section 15 the efficient one; (e) no park / unpark that keeps the frequency to come back to. The unit uses `IntelGen7Rps`. | not pinned (the unit does not use it on Gen7) |
+| R10 | `IntelMemRingEngine::start` on gen 7 | Against section 10 "Ring bring-up": the status page register is not read back (step 2), the TLB flush runs whether or not the ring is idle (step 4), RING_PP_DIR_DCLV / PP_DIR_BASE / RING_MODE_GEN7 bit 9 are not loaded (step 6), and HEAD is not written again until it reads back (step 7, Haswell). The unit uses `IntelGen7Rings`. | not pinned (the unit does not use it on Gen7) |
+| R11 | `IntelMemCommandParser` gen 7 trampoline | On Haswell the trampoline's chained `MI_BATCH_BUFFER_START` must carry bit 13 alone (section 10 step 3; MemoryAndSubmission.md 17.1 says the same); `parse_batch` writes the ring's form (bits 8 and 13). `scan_batch` rewrites that dword. | IntelGen7BatchScanTest (the bit 8 check after the rewrite) |
 | R5 | `IntelMemForcewake` Ivy Bridge legacy mode | `FORCEWAKE` 0xa18c is not a masked register: write 1 and 0 (section 6), not 0x00010001 / 0x00010000. Bit 0 is the same, so the effect matches; upper bits are reserved. | IntelGen7ForcewakeTest `test_ivybridge_legacy` |
 
 ## How to check
@@ -379,20 +454,21 @@ real threads), IntelGen7ResourcesTest, IntelGen7SerializedTest (threads), IntelG
 IntelGen7PcodeTest, IntelGen7StolenTest (threads), IntelGen7L3Test, IntelGen7UrbTest, IntelGen7StateTest, IntelGen7ParityTest
 (threads), IntelGen7InterruptsTest (threads), IntelGen7ResetTest (threads), IntelGen7ErrorStateTest (threads), IntelGen7CompletionTest
 (threads), IntelGen7ResidualClearTest, IntelGen7RequestsTest, IntelGen7RpsTest (threads), IntelGen7PowerTest, IntelGen7PmuTest
-(threads), IntelGen7I915Test, IntelGen7S0ixTest, IntelGen7BlitterTest, IntelGen7ComputeTest, IntelGen7QueryTest, IntelGen7SurfaceTest. The threaded tests (Access, Serialized, Stolen, Parity, Interrupts, Reset, ErrorState,
-Completion, Rps, Pmu) were also built by hand with `-fsanitize=thread` under
+(threads), IntelGen7I915Test, IntelGen7S0ixTest, IntelGen7BlitterTest, IntelGen7ComputeTest, IntelGen7QueryTest, IntelGen7SurfaceTest,
+IntelGen7PpgttTest (threads), IntelGen7BatchScanTest, IntelGen7TablesTest, IntelGen7GtTest, IntelGen7DefaultContextTest,
+IntelGen7HangTest (threads), IntelGen7DepthTest, IntelGen7FastClearTest. The threaded tests (Access, Serialized, Stolen, Parity,
+Interrupts, Reset, ErrorState, Completion, Rps, Pmu, Hang) were also built by hand with `-fsanitize=thread` under
 `build/hosttmp/IntelGen7` (TMPDIR there): no reports.
 
-Last check output (pass 6):
+Last check output (wave 2 review, implementation pass 2):
 
 ```
-compile x86_64: ok (31 sources, 0 warnings)
+compile x86_64: ok (39 sources, 0 warnings)
 test IntelGen7PlatformTest: passed
-... (the 26 tests of pass 5: passed)
-test IntelGen7S0ixTest: passed
-test IntelGen7BlitterTest: passed
-test IntelGen7ComputeTest: passed
-test IntelGen7QueryTest: passed
-test IntelGen7SurfaceTest: passed
+... (the 35 tests of pass 1: passed)
+test IntelGen7DefaultContextTest: passed
+test IntelGen7HangTest: passed
+test IntelGen7DepthTest: passed
+test IntelGen7FastClearTest: passed
 driver-unit-check: IntelGen7 passed
 ```

@@ -31,6 +31,8 @@ source: PvrRogueControlStream.cpp
 source: PvrRogueFloat.cpp
 source: PvrRoguePppState.cpp
 source: PvrRogueRenderTarget.cpp
+source: PvrRoguePds.cpp
+source: PvrRogueUsc.cpp
 
 test: PvrRogueDeviceInfoTest tests/PvrRogueDeviceInfoTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp
 test: PvrRogueFirmwareTest tests/PvrRogueFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmware.cpp
@@ -51,3 +53,5 @@ test: PvrRogueQueryTest tests/PvrRogueQueryTest.cpp tests/KernelStubs.cpp src/Ke
 test: PvrRogueControlStreamTest tests/PvrRogueControlStreamTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueControlStream.cpp
 test: PvrRoguePppStateTest tests/PvrRoguePppStateTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueControlStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFloat.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRoguePppState.cpp
 test: PvrRogueRenderTargetTest tests/PvrRogueRenderTargetTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFloat.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueRenderTarget.cpp
+test: PvrRoguePdsTest tests/PvrRoguePdsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRoguePds.cpp
+test: PvrRogueUscTest tests/PvrRogueUscTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueUsc.cpp

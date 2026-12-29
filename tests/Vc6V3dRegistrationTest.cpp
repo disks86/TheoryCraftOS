@@ -27,6 +27,7 @@
 #include "FakeVc6V3dGpu.hpp"
 #include "FakeVc6V3dMailbox.hpp"
 #include "FakeVc6V3dPm.hpp"
+#include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/Vc4Display/Vc4DisplayFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dFirmwareClock.hpp"
@@ -206,6 +207,8 @@ void test_2712_own_power() {
     CHECK(instance && !contains(instance->status(), "left to"));
     // The QPU compiler of the identified core is offered with the started instance.
     CHECK(instance && instance->shader_backend() && std::string(instance->shader_backend()->name()) == "V3D 7.1 QPU");
+    // ... and the 3D device over it (graphics::IGraphicsDevice).
+    CHECK(instance && instance->graphics_device() && std::string(instance->graphics_device()->info().name) == "Broadcom V3D 7.1");
     // The clock went through the firmware (section 15.1: on before the sub-domain comes up).
     CHECK(logged(rig.board.log, "firmware clock 5 on"));
     if (!logged(rig.board.log, "firmware clock 5 on")) rig.board.log.dump();
@@ -282,6 +285,7 @@ void test_2711_lent_resources() {
   driver::IDriverInstance* instance = host.instance(0);
   CHECK(instance && starts_with(instance->status(), "running: V3D 4.2.14, 8 QPUs, interrupts"));
   CHECK(instance && instance->shader_backend() && std::string(instance->shader_backend()->name()) == "V3D 4.2 QPU");
+  CHECK(instance && instance->graphics_device() && instance->graphics_device()->info().accelerated);
   CHECK(logged(rig.board.log, "power_on") && logged(rig.board.log, "clock_enable"));
   CHECK(rig.pm.pm.writes().empty() && rig.mailbox.messages == 0);   // its own PM path is not used
   CHECK(rig.board.lines.attached(74));
@@ -325,6 +329,7 @@ void test_set_top_box() {
     CHECK(instance && starts_with(instance->status(), "running: V3D 3.3") && contains(instance->status(), "power left to the board"));
     CHECK(instance && !contains(instance->status(), "no reset controller"));
     CHECK(instance && !instance->shader_backend());   // no 3.3 QPU encoding in the document (item 42)
+    CHECK(instance && !instance->graphics_device());   // (nor a 3D device without it)
     host.stop_all();
     CHECK(rig.clean("3.3"));
   }

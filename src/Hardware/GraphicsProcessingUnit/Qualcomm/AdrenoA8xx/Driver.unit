@@ -6,6 +6,7 @@ arch: aarch64
 register: hardware::adreno_a8xx::register_adreno_a8xx
 needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
 needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3
 
 source: AdrenoA8xxCatalog.cpp
 source: AdrenoA8xxAperture.cpp
@@ -28,25 +29,28 @@ source: AdrenoA8xxResources.cpp
 source: AdrenoA8xxBusy.cpp
 source: AdrenoA8xxPerfCounters.cpp
 source: AdrenoA8xxGmu.cpp
+source: AdrenoA8xxCrashDumper.cpp
+source: AdrenoA8xxSnapshot.cpp
 source: AdrenoA8xxDevice.cpp
 source: AdrenoA8xxRegistration.cpp
 
 test: AdrenoA8xxCatalogTest tests/AdrenoA8xxCatalogTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuCatalog.cpp
-test: AdrenoA8xxApertureTest tests/AdrenoA8xxApertureTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxHwInitTest tests/AdrenoA8xxHwInitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxFirmwareTest tests/AdrenoA8xxFirmwareTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxPowerTest tests/AdrenoA8xxPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxInterruptsTest tests/AdrenoA8xxInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxCpTest tests/AdrenoA8xxCpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxSubmitTest tests/AdrenoA8xxSubmitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxUserInfoTest tests/AdrenoA8xxUserInfoTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxDescriptorsTest tests/AdrenoA8xxDescriptorsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxFaultTest tests/AdrenoA8xxFaultTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxPacketsTest tests/AdrenoA8xxPacketsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxResourcesTest tests/AdrenoA8xxResourcesTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxBusyTest tests/AdrenoA8xxBusyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxPerfCountersTest tests/AdrenoA8xxPerfCountersTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxGmuTest tests/AdrenoA8xxGmuTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxDeviceTest tests/AdrenoA8xxDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
-test: AdrenoA8xxDevicePumpTest tests/AdrenoA8xxDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -DADRENO_A8XX_DEVICE_PUMP
-test: AdrenoA8xxRegistrationTest tests/AdrenoA8xxRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxApertureTest tests/AdrenoA8xxApertureTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxHwInitTest tests/AdrenoA8xxHwInitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxFirmwareTest tests/AdrenoA8xxFirmwareTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPowerTest tests/AdrenoA8xxPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxInterruptsTest tests/AdrenoA8xxInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxCpTest tests/AdrenoA8xxCpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxSnapshotTest tests/AdrenoA8xxSnapshotTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxSubmitTest tests/AdrenoA8xxSubmitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxUserInfoTest tests/AdrenoA8xxUserInfoTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDescriptorsTest tests/AdrenoA8xxDescriptorsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxFaultTest tests/AdrenoA8xxFaultTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPacketsTest tests/AdrenoA8xxPacketsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxResourcesTest tests/AdrenoA8xxResourcesTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxBusyTest tests/AdrenoA8xxBusyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPerfCountersTest tests/AdrenoA8xxPerfCountersTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxGmuTest tests/AdrenoA8xxGmuTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDeviceTest tests/AdrenoA8xxDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDevicePumpTest tests/AdrenoA8xxDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -DADRENO_A8XX_DEVICE_PUMP
+test: AdrenoA8xxRegistrationTest tests/AdrenoA8xxRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread

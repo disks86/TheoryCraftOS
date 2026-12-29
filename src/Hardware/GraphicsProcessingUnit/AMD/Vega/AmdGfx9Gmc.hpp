@@ -32,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Gc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Hub.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Nbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9VramAccess.hpp"
 #include "Utility/ArrayView.hpp"
 
 namespace hardware::amd_gfx9 {
@@ -118,8 +119,10 @@ uint64_t user_pte_flags(Chip chip, const MappingRequest& request);
 // 9.1: a kernel GART entry: MTYPE UC | EXECUTABLE | VALID | READABLE (| WRITEABLE) (| SYSTEM | SNOOPED for system pages).
 uint64_t gart_pte_flags(bool system, bool writeable);
 
-// 9.1: the GART table: one level of 8-byte PTEs covering the aperture, in memory the caller allocated (VRAM, or system memory on a part
-// without VRAM) and maps for the CPU. Unbound entries are 0 (not VALID): with the fault default on, accesses there go to the dummy page.
+// 9.1: the GART table: one level of 8-byte PTEs covering the aperture. The table lives either in memory the caller maps for the CPU
+// (attach) or in VRAM (attach_vram, 7.2 step 4: the normal place on a part with VRAM), written through AmdGfx9VramAccess. Unbound entries
+// are 0 (not VALID): with the fault default on, accesses there go to the dummy page. After bind / unbind of a table in VRAM the caller
+// flushes the HDP (10.4) before it flushes the TLB (9.6), so that the walker reads what the CPU wrote.
 class AmdGfx9Gart {
  public:
   // The table size for an aperture of `gart_bytes` (gart_bytes / 4096 entries of 8 bytes).
@@ -127,20 +130,33 @@ class AmdGfx9Gart {
 
   // `table` must hold table_bytes(gart_bytes) bytes (one entry per GPU page), `table_mc` is its MC address (4 KiB aligned).
   [[nodiscard]] GmcStatus attach(ArrayView<uint64_t> table, uint64_t table_mc, uint64_t gart_start, uint64_t gart_bytes);
+  // The same with the table at VRAM byte offset `table_offset` (4 KiB aligned, inside VRAM): every entry is cleared through `vram`.
+  [[nodiscard]] GmcStatus attach_vram(AmdGfx9VramAccess& vram, uint64_t table_offset, uint64_t table_mc, uint64_t gart_start,
+                                      uint64_t gart_bytes);
+  bool attached() const { return pages_ != 0; }
+  bool in_vram() const { return vram_ != nullptr; }
+  uint64_t table_offset() const { return vram_offset_; }
   uint64_t pages() const { return pages_; }
   uint64_t gart_start() const { return gart_start_; }
+  uint64_t gart_bytes() const { return pages_ << 12; }
   // CONTEXT0_PAGE_TABLE_BASE_ADDR: the table's MC address with VALID.
   uint64_t pde() const { return table_mc_ | amd_core::pte::kValid; }
   // Writes one PTE per page from `first_page` (bus or VRAM addresses, 4 KiB aligned, inside the PTE address mask). Nothing is written
   // when any page is out of range or misaligned.
   [[nodiscard]] GmcStatus bind(uint64_t first_page, ArrayView<const uint64_t> page_addresses, bool system, bool writeable);
+  // `count` contiguous pages from `first_address` (the form of one DMA block).
+  [[nodiscard]] GmcStatus bind_contiguous(uint64_t first_page, uint64_t first_address, uint64_t count, bool system, bool writeable);
   [[nodiscard]] GmcStatus unbind(uint64_t first_page, uint64_t count);
   // The MC address of a GART page.
   uint64_t page_mc(uint64_t page) const { return gart_start_ + (page << 12); }
-  uint64_t entry(uint64_t page) const { return page < pages_ ? table_[page] : 0; }
+  uint64_t entry(uint64_t page) const;
 
  private:
+  [[nodiscard]] bool put(uint64_t page, uint64_t value);
+
   ArrayView<uint64_t> table_;
+  AmdGfx9VramAccess* vram_ = nullptr;
+  uint64_t vram_offset_ = 0;
   uint64_t table_mc_ = 0;
   uint64_t gart_start_ = 0;
   uint64_t pages_ = 0;

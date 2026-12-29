@@ -30,7 +30,6 @@ constexpr uint32_t kTestInitial = 0xCAFEDEAD;
 constexpr uint32_t kTestValue = 0xDEADBEEF;
 constexpr uint32_t kRptrBlockLog2 = 9;               // log2(4096 / 8): the read-pointer report block (7.8 step 2)
 constexpr uint64_t kRingSettleUs = 1000;             // 7.8 step 2: 1 ms before the second control write
-constexpr uint64_t kIbFenceTimeoutUs = 1000000;      // 7.11: 1 s
 constexpr uint32_t kCePartitionGfx6[2] = {0xC000, 0xE000};
 constexpr uint32_t kCePartitionGfx7[2] = {0x8000, 0x8000};
 constexpr uint32_t kFillerGfx6 = 0x80000000u;        // type-2 packet (10.1)
@@ -226,7 +225,7 @@ RingTestStatus ring_test(AmdSiRegisterAccess& access, AmdSiCpRing& ring) {
 }
 
 RingTestStatus ib_test(AmdSiRegisterAccess& access, AmdSiCpRing& ring, allocators::IAllocator& allocator, AmdSiGart& gart,
-                       AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, uint8_t ib_opcode) {
+                       AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, uint8_t ib_opcode, const IbFenceWaiter* waiter) {
   if (fence_slot >= AmdSiWriteback::kFenceSlots || !writeback.ready()) [[unlikely]] return RingTestStatus::SubmitFailed;
   const Generation generation = access.generation();
   driver::DmaBuffer ib;
@@ -256,13 +255,19 @@ RingTestStatus ib_test(AmdSiRegisterAccess& access, AmdSiCpRing& ring, allocator
   if (!body.ok() || !packets.ok() || !ring.submit(packets.written())) [[unlikely]] {
     status = RingTestStatus::SubmitFailed;
   } else {
-    // The fence interrupt is the IH's business; here the word itself is polled, 1 us per step for 1 s.
-    uint64_t waited = 0;
-    while (writeback.read32(fence_offset) != sequence && waited < kIbFenceTimeoutUs) {
-      access.time().delay_us(1);
-      ++waited;
+    bool arrived = false;
+    if (waiter && waiter->wait) {
+      arrived = waiter->wait(waiter->context, kIbFenceTimeoutUs);   // the fence interrupt, through the device's fence driver
+    } else {
+      // No fence driver: the word itself is polled, 1 us per step for 1 s.
+      uint64_t waited = 0;
+      while (writeback.read32(fence_offset) != sequence && waited < kIbFenceTimeoutUs) {
+        access.time().delay_us(1);
+        ++waited;
+      }
+      arrived = writeback.read32(fence_offset) == sequence;
     }
-    if (writeback.read32(fence_offset) != sequence) [[unlikely]] {
+    if (!arrived) [[unlikely]] {
       status = RingTestStatus::Timeout;
     } else if (access.read(scratch) != kTestValue) [[unlikely]] {
       status = RingTestStatus::WrongValue;

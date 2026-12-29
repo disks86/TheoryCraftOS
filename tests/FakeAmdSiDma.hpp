@@ -30,6 +30,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <functional>
 #include <mutex>
 #include <vector>
 #include "DmaArena.hpp"
@@ -129,8 +130,25 @@ class FakeAmdSiDma {
     memcpy(p, &v, 4);
   }
 
+  // A TRAP packet raises the engine's interrupt (5.6): `on_trap` runs for each one after the engine's lock is released, so that it may post
+  // an IH entry and raise the line (the board model does).
+  std::function<void(uint32_t engine)> on_trap;
+
   void run(uint32_t e) {
-    std::lock_guard<std::recursive_mutex> g(mutex_);
+    int before = 0, after = 0;
+    {
+      std::lock_guard<std::recursive_mutex> g(mutex_);
+      before = traps[e];
+      run_locked(e);
+      after = traps[e];
+    }
+    if (on_trap) {
+      for (int i = before; i < after; ++i) on_trap(e);
+    }
+  }
+
+ private:
+  void run_locked(uint32_t e) {
     if (stalled || !enabled_[e] || (bar_.peek(reg(e, cntl_offset())) & 1) == 0) return;
     if (gfx7_) {
       if (bar_.peek(reg(e, 0x48)) & 1) return;                          // halted
@@ -157,6 +175,7 @@ class FakeAmdSiDma {
     }
   }
 
+ public:
   // Packets from `s`; `position` is the ring (or IB) word index of s[0], for the INDIRECT_BUFFER end rule.
   void execute(uint32_t e, const std::vector<uint32_t>& s, bool from_ib, uint32_t position) {
     size_t k = 0;

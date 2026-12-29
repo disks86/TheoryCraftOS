@@ -29,7 +29,8 @@ using adreno_cs::Generation;
 
 namespace {
 
-constexpr uint32_t kStreamReserveDwords = 80 + kMaxBuffersPerJob * 4;
+// The job's buffers, the table switch, and a context save and restore (at most 25 and 18 dwords).
+constexpr uint32_t kStreamReserveDwords = 80 + kMaxBuffersPerJob * 4 + 48;
 
 // Atomic helpers for the interrupt-side counters (the fast routine writes them; status readers load them).
 inline void bump(uint32_t& counter) { __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED); }
@@ -55,6 +56,7 @@ const char* gpu_error_name(GpuError error) {
     case GpuError::Suspended: return "suspended";
     case GpuError::Power: return "clocks did not come back";
     case GpuError::BadSpace: return "not an address space of this GPU";
+    case GpuError::BadContext: return "not a context of this GPU and address space";
   }
   return "?";
 }
@@ -156,8 +158,9 @@ GpuError AdrenoA2xxGpu::hardware_init() {
 }
 
 GpuError AdrenoA2xxGpu::start_cp() {
-  // 21. Software ring state.
+  // 21. Software ring state. The CP's state after a reset belongs to no context: the next job restores its own.
   ring_.reset();
+  current_context_ = nullptr;
   memptrs_memory_.view().fill(0);
   memptrs_.clean();
   // 22-23. The ring.
@@ -212,6 +215,8 @@ void AdrenoA2xxGpu::release_memory() {
   if (helper_gpu_) (void)space_.unmap(helper_gpu_);
   ring_gpu_ = memptrs_gpu_ = helper_gpu_ = 0;
   current_table_ = 0;
+  current_context_ = nullptr;
+  context_programs_ = UniquePointer<ContextSwitchPrograms>();
   ring_ = adreno_cs::Ring();
   memptrs_ = adreno_cs::Memptrs();
   ring_memory_.release();
@@ -277,12 +282,37 @@ void AdrenoA2xxGpu::emit_tlb_flush(adreno_cs::StreamWriter& writer) {
   if (protection) writer.set_protected_mode(true);
 }
 
+SwitchEnvironment AdrenoA2xxGpu::switch_environment() const {
+  SwitchEnvironment e;
+  e.protection = firmware_->supports_protection();
+  e.scratch_address = helper_gpu_;
+  e.context_id_address = memptrs_gpu_ + adreno_cs::kMemptrsContextId;
+  return e;
+}
+
 GpuError AdrenoA2xxGpu::emit_job(const Job& job) {
   stream_.clear();
   adreno_cs::StreamWriter writer(Generation::A2xx, stream_);
+  const ChipInfo& info = chip_.info();
+  const SwitchEnvironment environment = switch_environment();
+  // The context switch works on copies of the states, kept only once the stream is in the ring.
+  AdrenoA2xxContext* const old_context = current_context_;
+  const bool context_change = job.context != old_context;
+  ContextSwitchState old_state = old_context ? old_context->state_ : ContextSwitchState();
+  ContextSwitchState new_state = job.context ? job.context->state_ : ContextSwitchState();
+  uint32_t switches_without_draw = switches_without_draw_;
+  // The old context is saved in its own table, before the switch.
+  if (context_change && old_context && !old_context->options_.preamble) {
+    emit_context_save(writer, info, old_context->commands_, environment, old_context->options_.save_shaders, old_context->options_.preserve_gmem,
+                      old_state, switches_without_draw);
+  }
   const bool switching = job.table != current_table_;
   if (switching) emit_table_switch(writer, job.table);
-  else if (chip_.info().a20x) emit_tlb_flush(writer);
+  else if (info.a20x) emit_tlb_flush(writer);
+  if (context_change && job.context && !job.context->options_.preamble) {
+    emit_context_restore(writer, info, job.context->commands_, environment, job.context->id_, job.context->options_.bin_base_offset, new_state);
+  }
+  new_state.ran_since_save = new_state.ran_since_save || job.context != nullptr;
   for (uint32_t i = 0; i < job.count; ++i) {
     const CommandBuffer& buffer = job.buffers[i];
     // Context-restore buffers run only after a context switch; IB targets are reached from other IBs and never called here.
@@ -302,10 +332,122 @@ GpuError AdrenoA2xxGpu::emit_job(const Job& job) {
     current_table_ = job.table;
     __atomic_add_fetch(&table_switches_, 1u, __ATOMIC_RELAXED);
   }
+  if (old_context) old_context->state_ = old_state;
+  if (job.context) job.context->state_ = new_state;
+  switches_without_draw_ = switches_without_draw;
+  if (context_change) {
+    current_context_ = job.context;
+    __atomic_add_fetch(&context_switches_, 1u, __ATOMIC_RELAXED);
+  }
   return GpuError::None;
 }
 
-GpuError AdrenoA2xxGpu::submit(ArrayView<const CommandBuffer> buffers, bool context_switched, uint64_t* fence_out, AdrenoA2xxAddressSpace* space) {
+GpuError AdrenoA2xxGpu::save_current_context_locked() {
+  AdrenoA2xxContext* const context = current_context_;
+  if (!context) return GpuError::None;
+  if (context->options_.preamble) {
+    current_context_ = nullptr;
+    return GpuError::None;
+  }
+  stream_.clear();
+  adreno_cs::StreamWriter writer(Generation::A2xx, stream_);
+  ContextSwitchState state = context->state_;
+  uint32_t switches_without_draw = switches_without_draw_;
+  emit_context_save(writer, chip_.info(), context->commands_, switch_environment(), context->options_.save_shaders, context->options_.preserve_gmem,
+                    state, switches_without_draw);
+  if (!writer.ok()) [[unlikely]] return GpuError::Stream;
+  if (ring_.write_stream(Generation::A2xx, stream_.view(), *this, time_) != adreno_cs::RingStatus::Ok) [[unlikely]] return GpuError::RingFull;
+  w(reg::kCpRbWptr, ring_.commit());
+  context->state_ = state;
+  switches_without_draw_ = switches_without_draw;
+  current_context_ = nullptr;
+  __atomic_add_fetch(&context_switches_, 1u, __ATOMIC_RELAXED);
+  return GpuError::None;
+}
+
+// --- Hardware contexts ---
+
+AdrenoA2xxContext::~AdrenoA2xxContext() {
+  if (space_ && gpustate_mapping_) (void)space_->unmap(gpustate_mapping_);
+  if (space_ && gmem_gpu_) (void)space_->unmap(gmem_gpu_);
+}
+
+GpuError AdrenoA2xxGpu::create_context(const ContextOptions& options, UniquePointer<AdrenoA2xxContext>& out, AdrenoA2xxAddressSpace* space) {
+  out = UniquePointer<AdrenoA2xxContext>();
+  kernel::ScopedMutex guard(mutex_);
+  if (state_ == State::Off || state_ == State::Lost) [[unlikely]] return GpuError::NotReady;
+  if (space == &space_) space = nullptr;
+  if (space) {
+    const Optional<uint64_t> ring = space->ready() ? space->translate(ring_gpu_) : Optional<uint64_t>();
+    if (!ring || *ring != ring_memory_.bus()) [[unlikely]] return GpuError::BadSpace;
+  }
+  const ChipInfo& info = chip_.info();
+  if (!context_programs_) {
+    UniquePointer<ContextSwitchPrograms> programs = UniquePointer<ContextSwitchPrograms>::make(allocator_, allocator_);
+    if (!programs || programs->build() != isa::ProgramError::None) [[unlikely]] return GpuError::OutOfMemory;
+    context_programs_ = static_cast<UniquePointer<ContextSwitchPrograms>&&>(programs);
+  }
+  UniquePointer<AdrenoA2xxContext> context = UniquePointer<AdrenoA2xxContext>::make(allocator_);
+  if (!context) [[unlikely]] return GpuError::OutOfMemory;
+  AdrenoA2xxContext& c = *context;
+  c.gpu_ = this;
+  c.options_ = options;
+  c.layout_ = context_layout(info, options.shadow_writes);
+  AdrenoA2xxAddressSpace& target = space ? *space : space_;
+  // The state buffer's GPU address must be 8 KiB aligned: one page more is mapped, and the image starts on the aligned page.
+  const uint32_t bytes = c.layout_.total_bytes + kPageBytes;
+  if (!c.gpustate_.allocate(allocator_, bytes, kPageBytes, driver::DmaZone::Below4G)) [[unlikely]] return GpuError::OutOfMemory;
+  if (target.map(c.gpustate_.bus(), c.gpustate_.size(), Access::ReadWrite, &c.gpustate_mapping_) != MapStatus::Done) [[unlikely]] return GpuError::MmuMap;
+  c.space_ = &target;
+  c.job_space_ = space;
+  c.gpustate_gpu_ = (c.gpustate_mapping_ + kGpustateAlignment - 1) & ~(kGpustateAlignment - 1);
+  c.gpustate_view_ = c.gpustate_.view().subview(c.gpustate_gpu_ - c.gpustate_mapping_, c.layout_.total_bytes);
+  c.gpustate_view_.fill(0);
+  if (options.preserve_gmem) {
+    const Optional<GmemShadowSize> size = gmem_shadow_size(info.gmem_bytes);
+    if (!size) [[unlikely]] return GpuError::OutOfMemory;
+    if (!c.gmem_.allocate(allocator_, size->bytes, kPageBytes, driver::DmaZone::Below4G)) [[unlikely]] return GpuError::OutOfMemory;
+    c.gmem_.view().fill(0);
+    if (target.map(c.gmem_.bus(), c.gmem_.size(), Access::ReadWrite, &c.gmem_gpu_) != MapStatus::Done) [[unlikely]] return GpuError::MmuMap;
+  }
+  ContextBuildOptions build;
+  build.gmem_shadow_address = c.gmem_gpu_;
+  switch (build_context_commands(allocator_, info, c.layout_, c.gpustate_gpu_, c.gpustate_view_, *context_programs_, build, c.commands_)) {
+    case ContextBuildError::None: break;
+    case ContextBuildError::OutOfMemory: return GpuError::OutOfMemory;
+    default: return GpuError::Stream;
+  }
+  c.id_ = ++next_context_id_;
+  out = static_cast<UniquePointer<AdrenoA2xxContext>&&>(context);
+  return GpuError::None;
+}
+
+GpuError AdrenoA2xxGpu::release_context(AdrenoA2xxContext& context, uint64_t timeout_us) {
+  if (context.gpu_ != this) [[unlikely]] return GpuError::BadContext;
+  uint64_t last = 0;
+  {
+    kernel::ScopedMutex guard(mutex_);
+    if (queue_) {
+      for (uint32_t i = 0; i < queue_->count; ++i) {
+        const Job& job = queue_->jobs[(queue_->head + i) % kMaxJobsInFlight];
+        if (job.context == &context) last = job.fence;
+      }
+    }
+  }
+  if (last != 0 && wait(last, timeout_us) == driver::FenceStatus::TimedOut) [[unlikely]] return GpuError::Busy;
+  kernel::ScopedMutex guard(mutex_);
+  // Nothing is saved: the context goes away. The CP only has to stop naming it as the owner of its state.
+  if (current_context_ == &context) current_context_ = nullptr;
+  return GpuError::None;
+}
+
+uint32_t AdrenoA2xxGpu::current_context_id() const {
+  kernel::ScopedMutex guard(mutex_);
+  return current_context_ ? current_context_->id_ : 0;
+}
+
+GpuError AdrenoA2xxGpu::submit(ArrayView<const CommandBuffer> buffers, bool context_switched, uint64_t* fence_out, AdrenoA2xxAddressSpace* space,
+                               AdrenoA2xxContext* context) {
   kernel::ScopedMutex guard(mutex_);
   if (state_ == State::Suspended) [[unlikely]] return GpuError::Suspended;
   if (state_ != State::Running && state_ != State::Idle) [[unlikely]] return GpuError::NotReady;
@@ -318,6 +460,7 @@ GpuError AdrenoA2xxGpu::submit(ArrayView<const CommandBuffer> buffers, bool cont
     const Optional<uint64_t> ring = space->ready() ? space->translate(ring_gpu_) : Optional<uint64_t>();
     if (!ring || *ring != ring_memory_.bus()) [[unlikely]] return GpuError::BadSpace;
   }
+  if (context && (context->gpu_ != this || context->job_space_ != space)) [[unlikely]] return GpuError::BadContext;
   if (queue_->count == kMaxJobsInFlight) [[unlikely]] return GpuError::QueueFull;
   if (state_ == State::Idle) {
     const GpuError error = power_up_locked();
@@ -329,6 +472,7 @@ GpuError AdrenoA2xxGpu::submit(ArrayView<const CommandBuffer> buffers, bool cont
   job.fence = timeline_.last_created() + 1;
   job.count = static_cast<uint32_t>(buffers.size());
   job.context_switched = context_switched;
+  job.context = context;
   job.space = space;
   job.table = space ? space->table().base() : space_.table().base();
   for (uint32_t i = 0; i < job.count; ++i) job.buffers[i] = buffers[i];
@@ -427,6 +571,11 @@ void AdrenoA2xxGpu::idle_check_locked(uint64_t now) {
   // Every job retired, but the CP may still be finishing the tail of the last one (CP_INTERRUPT after the fence): power down only once the ring is
   // drained and the GPU idle; otherwise look again next time.
   if (read_rptr() != ring_.committed() || !idle()) return;
+  // The context's state goes with the clocks: save it first, and power down once that has run (a later look).
+  if (current_context_) {
+    if (save_current_context_locked() != GpuError::None) [[unlikely]] current_context_ = nullptr;
+    return;
+  }
   power_down_locked();
   if (power_) power_->power_off();
   state_ = State::Idle;
@@ -713,6 +862,11 @@ GpuError AdrenoA2xxGpu::suspend() {
   }
   kernel::ScopedMutex guard(mutex_);
   if (state_ != State::Running) [[unlikely]] return GpuError::NotReady;
+  // The current context's state is saved before the clocks go (an unsaved one is lost: resume restores from its images).
+  if (current_context_ && save_current_context_locked() == GpuError::None) {
+    (void)adreno_cs::wait_idle(*this, ring_.committed(), *this, time_, kIdleWaitUs);
+  }
+  current_context_ = nullptr;
   fail_all_locked();
   power_down_locked();
   state_ = State::Suspended;

@@ -124,7 +124,7 @@ ROW_VALUE = re.compile(r'^\| ([A-Za-z][A-Za-z0-9_]*) \| (-?\d+)(?: \(0x[0-9a-f]+
 ROW_FIELD = re.compile(r'^\| ([A-Z][A-Z0-9_]*)\(\w+\) \| bits? (\d+)(?::(\d+))? \|$')
 ROW_EXPR = re.compile(r'^\| ([A-Z][A-Z0-9_]*)\(([\w, ]+)\) \| `(.+)` \|$')
 ROW_MEMBER = re.compile(r'^\| 0x([0-9a-f]{3}) \| (?:(\d+)|bits (\d+):(\d+)) \| ([^|]+?) \| [^|]+ \|$')
-ROW_STRIDE = re.compile(r'^\| \| \| \(element stride of (\w+): (\d+)\) \| \|$')
+ROW_STRIDE = re.compile(r'^\| \| \| \(element stride of ([\w.]+): (\d+)\) \| \|$')
 
 
 def constants(text, table):
@@ -187,7 +187,7 @@ def structures(text, prefixes, out):
                 continue
             s = ROW_STRIDE.match(line)
             if s:
-                out.append('inline constexpr uint32_t k%sElementBytes = %s;   // array element stride' % (pascal(s.group(1)), s.group(2)))
+                out.append('inline constexpr uint32_t k%sElementBytes = %s;   // array element stride' % (pascal(s.group(1).replace('.', '_')), s.group(2)))
         out.append('}  // namespace %s' % ns)
         count += 1
     return count
@@ -256,6 +256,51 @@ header('VgpuNativeTables.hpp',
        '// request/response headers and shared page, and every per-driver request layout. Offsets are bytes; fields are in native byte order.',
        'native', body)
 
+# ---------------------------------------------------------------- VirglVideo
+video = read('VirtioGpu.VirglVideo.md')
+a, b, c = video.index('## Constants'), video.index('## Codec enumerations'), video.index('## Structures')
+t = Table(['VIRGL_'])
+n_video_constants = constants(video[a:b], t)
+body = list(t.lines) + ['']
+# The three Gallium enumerations with the guest's (Mesa) and the host's (virglrenderer) number of each name; -1 where a side lacks it.
+ROW_ENUM = re.compile(r'^\| ([A-Z0-9_]+) \| (\d+|-) \| (\d+|-) \| (yes|no) \|$')
+n_enum_rows = 0
+for block in re.split(r'^#### (?=pipe_video_)', video[b:c], flags=re.M)[1:]:
+    name = block.split()[0]
+    entries = []
+    for line in block.splitlines():
+        m = ROW_ENUM.match(line)
+        if not m:
+            assert not (line.startswith('| ') and not line.startswith('| Name')), 'unparsed row: ' + line
+            continue
+        mesa = -1 if m.group(2) == '-' else int(m.group(2))
+        host = -1 if m.group(3) == '-' else int(m.group(3))
+        assert (m.group(4) == 'yes') == (mesa == host and mesa >= 0), line
+        entries.append((m.group(1), mesa, host))
+    ns = pascal(name.replace('pipe_video_', ''))
+    body.append('namespace %s {   // enum %s: Mesa (guest) and virglrenderer (host) numbering' % (ns, name))
+    body.append('struct Entry {\n  const char* name;\n  int32_t mesa, host;   // -1: that side has no such value\n};')
+    body.append('inline constexpr Entry kEntries[] = {')
+    for e in entries:
+        body.append('    {"%s", %d, %d},' % e)
+    body.append('};')
+    for e in entries:
+        if e[1] >= 0:
+            body.append('inline constexpr int32_t kMesa%s = %d;' % (pascal(e[0]) if not e[0][0].isdigit() else 'N' + e[0], e[1]))
+        if e[2] >= 0:
+            body.append('inline constexpr int32_t kHost%s = %d;' % (pascal(e[0]) if not e[0][0].isdigit() else 'N' + e[0], e[2]))
+    body.append('}  // namespace %s' % ns)
+    n_enum_rows += len(entries)
+assert n_enum_rows == 31 + 6 + 6, n_enum_rows
+body.append('')
+n_video_structs = structures(video[c:], ['virgl_'], body)
+assert n_video_structs == 29, n_video_structs
+header('VgpuVirglVideoTables.hpp',
+       '// virgl video (docs/Hardware/Virtual/VirtioGpu.VirglVideo.md, VIRGL_ prefix dropped): the encode status values, the profile, entrypoint\n'
+       '// and chroma-format enumerations with both numberings, and the picture descriptors and encode feedback written into resources.',
+       'virgl_video', body)
+
 print('VgpuVirglCapsTables.hpp: %d constants, %d structures' % (n_caps_constants, n_caps_structs))
+print('VgpuVirglVideoTables.hpp: %d constants, %d enumeration rows, %d structures' % (n_video_constants, n_enum_rows, n_video_structs))
 print('VgpuVirglTables.hpp: %d constants, %d structures' % (n_proto_constants, n_proto_structs))
 print('VgpuNativeTables.hpp: %d constants, %d structures' % (n_native_constants, n_native_structs))

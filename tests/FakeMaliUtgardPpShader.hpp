@@ -185,13 +185,12 @@ class PpShaderModel {
           uint32_t k = 0;
           for (uint32_t c = 0; c < 4; ++c)
             if (mask >> c & 1u) placed[c] = value[k++];
-          if (dest == vec4_reg::kDiscard) {
-            coords = placed;
-            coord_mask = mask;
-            coord_cube = source == pp_varying_source::kCubeVarying;
-          } else {
-            write_vec4(dest, mask, placed);
-          }
+          // The sampler of the instruction takes the varying unit's result as its coordinates whatever the destination (the reload program of
+          // MaliUtgard.md 11.10 loads varying 0 into $1 and samples with it in the same instruction); a register destination also keeps it.
+          coords = placed;
+          coord_mask = mask;
+          coord_cube = source == pp_varying_source::kCubeVarying;
+          if (dest != vec4_reg::kDiscard) write_vec4(dest, mask, placed);
         }
       }
       // Sampler.

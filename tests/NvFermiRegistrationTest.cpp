@@ -21,6 +21,7 @@
 // of NvFermiDevice), the probe (name, VRAM, temperature), suspend and resume, and the refusals (no PCI bus, wrong BARs, a chip BOOT0 does
 // not name, a board that was not POSTed, a dead bus, out of memory) with the command register and the engine enables given back.
 #include "FakeNvFermiCheck.hpp"
+#include <vector>
 #include "FakeNvFermiGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiRegistration.hpp"
@@ -75,34 +76,45 @@ void bound_through_host() {
   CHECK(instance != nullptr && host.count() == 1);
   if (instance == nullptr) return;
   CHECK(StringView(instance->name()) == StringView("GF100"));
-  CHECK(StringView(instance->status()).starts_with("identified"));
-  CHECK((board.pci.command() & 0x2) == 0x2);
+  // The driving tier: BAR1's start lent, the instance BAR mapped; no MSI in a host test (no APIC id), so the device polls.
+  CHECK(StringView(instance->status()).starts_with("running: PFIFO and channels (polled)"));
+  CHECK((board.pci.command() & 0x6) == 0x6);
+  CHECK(board.mapper.maps == 1);
   IGpuProbe* probe = instance->probe();
   CHECK(probe != nullptr);
   if (probe == nullptr) return;
-  CHECK(probe->vram_bytes() == 1024ull << 20 && probe->temperature_millicelsius() == 48000);
+  CHECK(probe->vram_bytes() == nvfermitest::kVramBytes && probe->temperature_millicelsius() == 48000);
   CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
   // The sequence of 7.1 steps 1, 3 and 4: engines on, both interrupt trees disarmed, PBUS, PTIMER from the 27 MHz crystal.
-  CHECK(board.bar0.peek(0x000200) == 0xffffffffu && board.bar0.peek(0x000640) == 0 && board.bar0.peek(0x000644) == 0);
-  CHECK(board.bar0.wrote_in_order({{0x000200, 0xffffffffu}, {0x001100, 0xffffffffu}, {0x001140, 0x0000000e}}));
-  CHECK(!board.bar0.writes_to(0x009200).empty() && !board.bar0.writes_to(0x009210).empty());
+  CHECK(board.bar0.regs.peek(0x000200) == 0xffffffffu && board.bar0.regs.peek(0x000644) == 0);
+  CHECK(board.bar0.regs.wrote_in_order({{0x000200, 0xffffffffu}, {0x001100, 0xffffffffu}, {0x001140, 0x0000000e}}));
+  CHECK(!board.bar0.regs.writes_to(0x009200).empty() && !board.bar0.regs.writes_to(0x009210).empty());
+  // PFIFO is up (10.2 step 6) and the PMC trees armed with the serviced units only: PFIFO, PTIMER, GPIO, LTC, PBUS, PRIVRING (14.1).
+  CHECK(board.bar0.regs.peek(0x002200) == 1 && board.bar0.regs.peek(0x000140) == 1);
+  CHECK(board.bar0.regs.peek(0x000640) == 0x52300100u);
   // Temperature follows the sensor.
-  board.bar0.poke(0x020400, 61);
+  board.bar0.regs.poke(0x020400, 61);
   CHECK(probe->temperature_millicelsius() == 61000);
-  // Suspend stops the device (no probe meanwhile); resume starts it again.
+  // Suspend stops the device (no probe meanwhile, PFIFO and the trees off); resume runs the init scripts again (VideoBios section 7:
+  // the devinit state is lost) and starts it again. Without a VBIOS the resume fails.
   CHECK(instance->suspend());
-  CHECK(instance->probe() == nullptr && StringView(instance->status()) == StringView("stopped"));
+  CHECK(instance->probe() == nullptr && StringView(instance->status()) == StringView("suspended"));
+  CHECK(board.bar0.regs.peek(0x000140) == 0 && board.bar0.regs.peek(0x002140) == 0);
+  CHECK(!instance->resume() && StringView(instance->status()).starts_with("not posted: no VBIOS"));
+  CHECK(instance->probe() == nullptr && board.pci.command() == 0);
+  board.bar0.prom = nvfermitest::boot_script_image(0x00b000, 0x77, true);
   CHECK(instance->resume() && instance->probe() != nullptr);
+  CHECK(board.bar0.regs.writes_to(0x00b000) == std::vector<uint64_t>{0x77});
   // A GPU that is gone after the wake: resume fails, the instance gives everything back.
   CHECK(instance->suspend());
-  board.bar0.set_dead(true);
+  board.bar0.regs.set_dead(true);
   CHECK(!instance->resume() && instance->probe() == nullptr);
-  board.bar0.set_dead(false);
+  board.bar0.regs.set_dead(false);
   host.stop_all();
   CHECK(board.pci.command() == 0);
   CHECK(board.arena.live_heap_allocations() == 0);
-  CHECK(board.bar0.violations().empty());
-  for (const std::string& v : board.bar0.violations()) printf("  violation: %s\n", v.c_str());
+  CHECK(board.bar0.regs.violations().empty());
+  for (const std::string& v : board.bar0.regs.violations()) printf("  violation: %s\n", v.c_str());
 }
 
 UniquePointer<driver::IDriverInstance> make(FakeFermiBoard& board, const driver::DriverServices& services) {
@@ -118,12 +130,12 @@ void expect_refusal(FakeFermiBoard& board, const char* starts) {
   UniquePointer<driver::IDriverInstance> instance = make(board, board.services());
   CHECK(instance);
   if (!instance) return;
-  const uint32_t enables = static_cast<uint32_t>(board.bar0.peek(0x000200));
+  const uint32_t enables = static_cast<uint32_t>(board.bar0.regs.peek(0x000200));
   CHECK(!instance->start());
   CHECK(StringView(instance->status()).starts_with(starts));
   if (!StringView(instance->status()).starts_with(starts)) printf("  status: %s\n", instance->status());
   CHECK(instance->probe() == nullptr && board.pci.command() == 0);
-  CHECK(static_cast<uint32_t>(board.bar0.peek(0x000200)) == enables || board.bar0.peek(0x000000) == 0);
+  CHECK(static_cast<uint32_t>(board.bar0.regs.peek(0x000200)) == enables || board.bar0.regs.peek(0x000000) == 0);
 }
 
 void refusals() {
@@ -135,6 +147,7 @@ void refusals() {
     CHECK(!make(board, s));
     s = board.services();
     s.register_spaces = nullptr;
+    s.registers = nullptr;
     CHECK(!make(board, s));
     s = board.services();
     s.time = nullptr;
@@ -151,12 +164,24 @@ void refusals() {
     FakeFermiBoard board(0xe4, 0x06c0);
     expect_refusal(board, "not a Fermi chip");
   }
-  // Not POSTed: 0x02240c bit 1 clear and no VGA mode left in CR00/CR1A.
+  // Not POSTed (0x02240c bit 1 clear, no VGA mode left in CR00/CR1A) and no VBIOS anywhere: refused before the engines are touched.
   {
     FakeFermiBoard board(0xc4, 0x0e22);
-    board.bar0.poke(0x02240c, 0);
-    expect_refusal(board, "not posted");
-    CHECK(board.bar0.writes_to(0x000200).empty());
+    board.unposted(false);
+    expect_refusal(board, "not posted: no VBIOS");
+    CHECK(board.bar0.regs.writes_to(0x000200).empty());
+  }
+  // Not POSTed with a VBIOS in the PROM window: the boot script runs (7.1 step 2), then the bring-up goes on.
+  {
+    FakeFermiBoard board(0xc4, 0x0e22);
+    board.unposted();
+    UniquePointer<driver::IDriverInstance> instance = make(board, board.services());
+    CHECK(instance && instance->start());
+    CHECK(board.bar0.regs.writes_to(FakeFermiBoard::kMarker) == std::vector<uint64_t>{FakeFermiBoard::kMarkerValue});
+    CHECK(board.bar0.regs.peek(0x02240c) == 2 && board.bar0.regs.peek(0x000200) == 0xffffffffu);
+    if (instance) instance->stop();
+    instance.reset();
+    CHECK(board.arena.live_heap_allocations() == 0 && board.arena.live_device_allocations() == 0);
   }
   // BAR0 not lent and nothing maps it.
   {
@@ -173,13 +198,22 @@ void refusals() {
   // A dead bus behind a live configuration space.
   {
     FakeFermiBoard board(0xc0, 0x06c0);
-    board.bar0.set_dead(true);
+    board.bar0.regs.set_dead(true);
     expect_refusal(board, "no device");
+  }
+  // Without the instance BAR mapping (or BAR1): the probe tier only.
+  {
+    FakeFermiBoard board(0xc0, 0x06c0);
+    board.mapper.refuse = true;
+    UniquePointer<driver::IDriverInstance> instance = make(board, board.services());
+    CHECK(instance && instance->start() && instance->probe() != nullptr);
+    if (instance) CHECK(StringView(instance->status()).starts_with("identified") && board.bar0.regs.writes_to(0x002200).empty());
+    if (instance) instance->stop();
   }
   // The temperature without the calibration fuse: -1.
   {
     FakeFermiBoard board(0xd9, 0x1040);
-    board.bar0.poke(0x0212a8, 0);
+    board.bar0.regs.poke(0x0212a8, 0);
     UniquePointer<driver::IDriverInstance> instance = make(board, board.services());
     CHECK(instance && instance->start() && instance->probe() != nullptr);
     if (instance && instance->probe()) CHECK(instance->probe()->temperature_millicelsius() == -1 && StringView(instance->name()) == StringView("GF119"));
@@ -193,6 +227,29 @@ void refusals() {
     board.arena.fail_after(0, false);
     CHECK(instance && !instance->start() && StringView(instance->status()) == StringView("out of memory"));
     CHECK(board.pci.command() == 0);
+  }
+  // Memory running out at every allocation of start() (device object, memory manager, page tables, PFIFO buffers, the VBIOS buffers of
+  // a board that needs DEVINIT): refused each time with everything given back, until it succeeds.
+  for (int unposted = 0; unposted < 2; ++unposted) {
+    bool started = false;
+    for (uint32_t n = 0; n < 400 && !started; ++n) {
+      FakeFermiBoard board(0xc0, 0x06c0);
+      if (unposted) board.unposted();
+      UniquePointer<driver::IDriverInstance> instance = make(board, board.services());
+      CHECK(instance);
+      if (!instance) break;
+      const uint64_t heap = board.arena.live_heap_allocations(), device = board.arena.live_device_allocations();
+      board.arena.fail_after(n, false);
+      started = instance->start();
+      board.arena.clear_failures();
+      if (!started) {
+        CHECK(board.pci.command() == 0 && instance->probe() == nullptr);
+        CHECK(board.arena.live_heap_allocations() == heap && board.arena.live_device_allocations() == device);
+        CHECK(board.bar0.regs.peek(0x000140) == 0 && board.bar0.regs.peek(0x002140) == 0);
+      }
+      instance->stop();
+    }
+    CHECK(started);
   }
 }
 

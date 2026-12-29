@@ -24,6 +24,11 @@
 // suspend and resume of 15.7 (the MQDs kept and restored verbatim); and the graphics recovery of 15.6 (soft reset, then step 8: the
 // graphics bring-up again, the GPR initialisation and the gating).
 //
+// In an SR-IOV virtual function (13.5, Tonga and Fiji: detected when the engines are made) the bring-up runs inside the init access
+// the host grants and is released after it, a stop or suspend inside the fini access; the guest golden tables replace the native ones,
+// the MC firmware and all gating are skipped, the MC is given the guest's address map, the SMU table of contents takes the SR-IOV form
+// and SDMA polls its write pointers; the mailbox interrupts (sources 135 and 138) are attached with the others.
+//
 // What is not here: identification, the video BIOS and posting, the reset on init, the common block and ASPM, bus mastering and the
 // interrupt line. Those are AmdPolarisDevice's, which owns the PCI function.
 //
@@ -38,6 +43,7 @@
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisAccess.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisVirt.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisCp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisFirmwareSet.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisGfx.hpp"
@@ -99,6 +105,11 @@ uint64_t kernel_vram_bytes(const ChipInfo& info);
 struct EngineCounters {
   uint64_t interrupts = 0, vm_faults = 0, recoveries = 0;
   VmFault last_fault;
+  // Gating steps (15.2 to 15.4) that did not finish as asked: the block stays as it was left and the chip runs on (not fatal). The
+  // last failure is kept with the step that reported it.
+  uint64_t gating_failures = 0;
+  GatingStatus last_gating_status = GatingStatus::Done;
+  const char* last_gating_step = nullptr;
 };
 
 class AmdPolarisEngines {
@@ -135,7 +146,12 @@ class AmdPolarisEngines {
   uint32_t process_interrupts();
   EngineCounters counters() const {
     kernel::ScopedMutex guard(interrupt_mutex_);
-    return counters_;
+    EngineCounters copy = counters_;
+    kernel::ScopedMutex gating_guard(gating_mutex_);   // order: interrupt_mutex_, then gating_mutex_
+    copy.gating_failures = gating_record_.gating_failures;
+    copy.last_gating_status = gating_record_.last_gating_status;
+    copy.last_gating_step = gating_record_.last_gating_step;
+    return copy;
   }
 
   AmdPolarisFirmwareSet& firmware() { return firmware_; }
@@ -143,6 +159,8 @@ class AmdPolarisEngines {
   AmdPolarisSdma& sdma() { return sdma_; }
   AmdPolarisIh& ih() { return ih_; }
   AmdPolarisGart* gart() { return gart_.has_value() ? &gart_.value() : nullptr; }
+  AmdPolarisVirt& virt() { return virt_; }
+  bool virtual_function() const { return virt_.active(); }
   const GfxConstants& constants() const { return constants_; }
   const GatingContext& gating() const { return gating_; }
   const GartPlacement& gart_placement() const { return placement_; }
@@ -161,6 +179,8 @@ class AmdPolarisEngines {
   void apply_gating(bool gate);
   void shutdown_blocks();
   void release_memory();
+  void save_gart_table();
+  [[nodiscard]] bool recover_virtual_locked(bool host);
   static void on_vm_fault(void* context, const IhEntry& entry);
 
   allocators::IAllocator& allocator_;
@@ -181,6 +201,10 @@ class AmdPolarisEngines {
   Optional<AmdPolarisGart> gart_;
   bool gart_enabled_ = false;
   ByteBuffer saved_table_;              // 15.7: the GART table across a suspend (VRAM may lose power)
+
+  // SR-IOV guest (13.5).
+  AmdPolarisVirt virt_;
+  bool virt_attached_ = false;
 
   // Interrupts (14).
   AmdPolarisIhMemory ih_memory_;
@@ -212,6 +236,11 @@ class AmdPolarisEngines {
   // Power (15).
   GatingContext gating_;
   bool gated_ = false;
+  // Gating results: apply_gating() runs with and without interrupt_mutex_ held (the recovery holds it), so they have their own lock,
+  // always taken last.
+  void record_gating(const char* step, GatingStatus status);
+  mutable kernel::Mutex gating_mutex_;
+  EngineCounters gating_record_;
 
   // Serialises process_interrupts() and recover_graphics(); guards counters_ and faults_seen_.
   mutable kernel::Mutex interrupt_mutex_;

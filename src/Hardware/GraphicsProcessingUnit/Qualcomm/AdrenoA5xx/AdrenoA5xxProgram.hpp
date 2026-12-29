@@ -38,6 +38,7 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxLimits.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsWriter.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.hpp"
 #include "Utility/ArrayView.hpp"
@@ -63,7 +64,6 @@ inline constexpr uint32_t kMaxComputeConstVec4 = 192;
 inline constexpr uint32_t kMaxVaryingLocations = 128;   // VPC_VAR_DISABLE[0..3], 2-bit modes in 8 registers of 16
 inline constexpr uint32_t kMaxOutputEntries = 32;       // SP_VS_OUT_REG[16] x 2, SP_VS_VPC_DST_REG[8] x 4
 inline constexpr uint32_t kMaxVertexElements = 32;
-inline constexpr uint32_t kMaxRenderTargets = 8;
 
 // --- Compiling through ir3 ---
 

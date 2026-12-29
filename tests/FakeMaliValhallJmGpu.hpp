@@ -609,6 +609,20 @@ class FakeMaliValhallJmGpu {
   uint32_t malloc_vertex_jobs() const { std::lock_guard<std::mutex> guard(mutex_); return malloc_vertex_jobs_; }
   MallocVertexSeen last_malloc_vertex() const { std::lock_guard<std::mutex> guard(mutex_); return last_malloc_vertex_; }
 
+  // --- Fullscreen jobs (11.5, type 12). The model reads the 128-byte job and checks it: a draw mode the enumeration has, 1..64 vertices, no index
+  // type, the scissor array disabled, a 64-byte aligned Draw record that reads and whose vertex array is in memory (packet flag clear) at a 64-byte
+  // aligned address with all 2048 bytes of the fullscreen vertex array readable, a 64-byte aligned Tiler Context that reads, a scissor that is not
+  // upside down, and the Draw record's fragment parts (check_fragment_draw). Nothing is rasterized.
+  struct FullscreenSeen {
+    uint32_t draw_mode, index_type, vertex_count;
+    bool low_cull, high_cull, scissor_array;
+    uint64_t draw, tiler, vertex_array, fragment_shader, depth_stencil;
+    uint32_t scissor[4];
+    uint32_t first_position[4], first_texcoord[4];   // vertex 0 of the vertex array
+  };
+  uint32_t fullscreen_jobs() const { std::lock_guard<std::mutex> guard(mutex_); return fullscreen_jobs_; }
+  FullscreenSeen last_fullscreen() const { std::lock_guard<std::mutex> guard(mutex_); return last_fullscreen_; }
+
  private:
   static uint32_t model_u_interleaved(uint32_t x, uint32_t y) {
     // Index bits from most to least significant: y3, x3^y3, y2, x2^y2, y1, x1^y1, y0, x0^y0 (9.6).
@@ -885,6 +899,60 @@ class FakeMaliValhallJmGpu {
       }
     return 0;
   }
+  uint32_t run_fullscreen(uint32_t as, uint64_t job, bool* mmu_fault, uint32_t* fault_code, uint64_t* fault_va) {
+    uint32_t code = 0;
+    auto memory_fault = [&](uint64_t va) {
+      *mmu_fault = true;
+      *fault_code = code;
+      *fault_va = va;
+      return code;
+    };
+    uint8_t rec[128] = {};
+    if (!gpu_read(as, job, rec, 128, &code)) return memory_fault(job);
+    FullscreenSeen seen{};
+    const uint8_t* prim = rec + 32;
+    seen.draw_mode = static_cast<uint32_t>(field(prim, 0, 8));
+    seen.index_type = static_cast<uint32_t>(field(prim, 8, 3));
+    seen.low_cull = field(prim, 16, 1) != 0;
+    seen.high_cull = field(prim, 17, 1) != 0;
+    seen.scissor_array = field(prim, 21, 1) != 0;
+    seen.vertex_count = static_cast<uint32_t>(field(prim, 96, 32));
+    seen.draw = field(rec + 48, 0, 64);
+    seen.tiler = field(rec + 56, 0, 64);
+    for (uint32_t i = 0; i < 4; ++i) seen.scissor[i] = static_cast<uint32_t>(field(rec + 104, 16 * i, 16));
+    auto publish = [&] {
+      std::lock_guard<std::mutex> guard(mutex_);
+      last_fullscreen_ = seen;
+      ++fullscreen_jobs_;
+    };
+    const bool mode_ok = (seen.draw_mode >= 1 && seen.draw_mode <= 6) || (seen.draw_mode >= 8 && seen.draw_mode <= 14);
+    if (!mode_ok || seen.vertex_count == 0 || seen.vertex_count > 64) { publish(); violation("fullscreen job: draw mode or vertex count"); return 0x58; }
+    if (seen.index_type != 0) violation("fullscreen job with an index type");
+    if (seen.scissor_array) violation("fullscreen job with the scissor array enabled");
+    if (seen.scissor[0] > seen.scissor[2] || seen.scissor[1] > seen.scissor[3]) violation("scissor minimum above its maximum");
+    if (seen.draw == 0 || (seen.draw & 63) != 0) { publish(); violation("fullscreen job without a 64-byte aligned Draw record"); return 0x58; }
+    if (seen.tiler == 0 || (seen.tiler & 63) != 0) { publish(); violation("fullscreen job without a 64-byte aligned Tiler Context"); return 0x58; }
+    uint8_t tiler[192] = {};
+    if (!gpu_read(as, seen.tiler, tiler, 192, &code)) { publish(); return memory_fault(seen.tiler); }
+    uint8_t draw[128] = {};
+    if (!gpu_read(as, seen.draw, draw, 128, &code)) { publish(); return memory_fault(seen.draw); }
+    seen.depth_stencil = field(draw, 320, 64);
+    seen.fragment_shader = field(draw + 64, 320, 64);
+    if (field(draw, 64, 1) != 0) { publish(); violation("fullscreen Draw record names the vertex packet"); return 0x58; }
+    seen.vertex_array = field(draw, 64 + 6, 58) << 6;
+    if (seen.vertex_array == 0) { publish(); violation("fullscreen Draw record without a vertex array"); return 0x58; }
+    uint8_t vertices[2048] = {};
+    if (!gpu_read(as, seen.vertex_array, vertices, 2048, &code)) { publish(); return memory_fault(seen.vertex_array); }
+    for (uint32_t c = 0; c < 4; ++c) {
+      seen.first_position[c] = static_cast<uint32_t>(field(vertices, 32 * c, 32));
+      seen.first_texcoord[c] = static_cast<uint32_t>(field(vertices + 1024, 32 * c, 32));
+    }
+    publish();
+    uint64_t fault_at = 0;
+    const uint32_t result = check_fragment_draw(as, draw, "fullscreen", &code, &fault_at);
+    if (result == kMemoryFault) return memory_fault(fault_at);
+    return result;
+  }
   uint32_t run_malloc_vertex(uint32_t as, uint64_t job, bool* mmu_fault, uint32_t* fault_code, uint64_t* fault_va) {
     uint32_t code = 0;
     auto memory_fault = [&](uint64_t va) {
@@ -1140,6 +1208,8 @@ class FakeMaliValhallJmGpu {
         fail = run_fragment(as, job, &mmu_fault, &fault_code, &fault_va);
       } else if (fail == 0 && type == 11) {
         fail = run_malloc_vertex(as, job, &mmu_fault, &fault_code, &fault_va);
+      } else if (fail == 0 && type == 12) {
+        fail = run_fullscreen(as, job, &mmu_fault, &fault_code, &fault_va);
       } else if (fail == 0 && type != 1 && type != 0) {
         std::lock_guard<std::mutex> guard(mutex_);
         ++unmodelled_jobs_;
@@ -1313,6 +1383,8 @@ class FakeMaliValhallJmGpu {
   uint32_t fragment_jobs_ = 0;
   MallocVertexSeen last_malloc_vertex_{};
   uint32_t malloc_vertex_jobs_ = 0;
+  FullscreenSeen last_fullscreen_{};
+  uint32_t fullscreen_jobs_ = 0;
   std::vector<std::string> violations_;
 };
 

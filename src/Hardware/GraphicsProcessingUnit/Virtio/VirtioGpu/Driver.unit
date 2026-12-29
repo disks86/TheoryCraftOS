@@ -13,6 +13,10 @@ source: VgpuModes.cpp
 source: VgpuCapsets.cpp
 source: VgpuCapsetLayouts.cpp
 source: VgpuVirglStream.cpp
+source: VgpuVirglVideo.cpp
+source: VgpuCrossDomain.cpp
+source: VgpuGfxstreamEncoding.cpp
+source: VgpuGfxstream.cpp
 source: VgpuContexts.cpp
 source: VgpuBlobs.cpp
 source: VgpuHostMemory.cpp
@@ -39,3 +43,6 @@ test: VgpuVirglStreamTest tests/VgpuVirglStreamTest.cpp tests/KernelStubs.cpp sr
 test: VgpuNativeTest tests/VgpuNativeTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
 test: VgpuVenusTest tests/VgpuVenusTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
 test: VgpuVenusThreadsTest tests/VgpuVenusThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuVirglVideoTest tests/VgpuVirglVideoTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuCrossDomainTest tests/VgpuCrossDomainTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuGfxstreamTest tests/VgpuGfxstreamTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp

@@ -48,12 +48,16 @@
 //  7. GDRST bits clear themselves at once (unless `gdrst_stuck`), RING_RESET_CTL answers a request with ready-for-reset, MI_MODE
 //     STOP_RING sets MODE_IDLE; a reset forgets the engine's context registers and resets its CSB write pointer. An error in RING_ESR
 //     (`esr_at_enable`) is cleared only by a reset of that engine, not by the full reset (the case section 7's ESR check is for).
+//  8. The render engine's fixed slots of 10.5 for OA (OACTXCONTROL at register-state dwords 0x120 / 0x121, EU_PERF_CNT_CTL0..6 at
+//     0x2ce + 2n / 0x2cf + 2n) are part of what the hardware saves in page 1: written on switch-out with the register address and the
+//     context's value (0 if never loaded), and loaded from there on a restore that is not inhibited (after page 2's registers).
 #pragma once
 #include <stdint.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
@@ -359,6 +363,9 @@ class FakeIntelGen8Gpu {
     raise_event(e, 1u << 8);   // context switch
   }
 
+  static constexpr std::pair<uint32_t, uint32_t> kOaSlots[8] = {{0x2360, 0x120}, {0xe458, 0x2ce}, {0xe558, 0x2d0}, {0xe658, 0x2d2},
+                                                                 {0xe758, 0x2d4}, {0xe45c, 0x2d6}, {0xe55c, 0x2d8}, {0xe65c, 0x2da}};
+
   bool run_context(EngineModel& e, uint64_t lrca) {
     ++e.contexts_run;
     e.lrcas.push_back(lrca);
@@ -388,6 +395,8 @@ class FakeIntelGen8Gpu {
           e.context_registers.clear();
           for (uint32_t i = 0; i < saved[0] && 2 + 2 * i < 1024; ++i) e.context_registers[saved[1 + 2 * i]] = saved[2 + 2 * i];
         }
+        for (const auto& [address, dword] : kOaSlots)   // assumption 8
+          if (state[dword] == address) e.context_registers[address] = state[dword + 1];
       }
     }
     const uint32_t start = state[start_slot] & 0xFFFFF000u;
@@ -401,6 +410,11 @@ class FakeIntelGen8Gpu {
     if (!run_ring(e, start, size, head, tail)) return false;
     state[head_slot] = tail;   // assumption 3
     if (render) {
+      for (const auto& [address, dword] : kOaSlots) {   // assumption 8
+        const auto found = e.context_registers.find(address);
+        state[dword] = address;
+        state[dword + 1] = found != e.context_registers.end() ? found->second : 0;
+      }
       uint32_t* saved = reinterpret_cast<uint32_t*>(gtt.host(lrca + 2 * 4096));
       if (saved) {
         uint32_t n = 0;

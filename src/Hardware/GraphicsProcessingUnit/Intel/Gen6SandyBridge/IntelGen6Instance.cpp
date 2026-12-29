@@ -21,6 +21,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Interrupts.hpp"
 #include "Hardware/Iommu/DmaOwnership.hpp"
+#include "Hardware/RegisterMapper.hpp"
 #include "Kernel/Thread.hpp"
 
 namespace hardware::intel_gen6 {
@@ -204,7 +205,7 @@ bool IntelGen6Instance::on_interrupt(void* context) {
   if (snapshot.dead) return true;
   __atomic_fetch_or(&self->pending_gt_, snapshot.gt, __ATOMIC_ACQ_REL);
   __atomic_fetch_or(&self->pending_pm_, snapshot.pm, __ATOMIC_ACQ_REL);
-  self->work_.signal();
+  self->work_.signal();   // the display's flag was set by its handler (IntelGen6Display::display_interrupt)
   return true;
 }
 
@@ -216,6 +217,38 @@ void IntelGen6Instance::on_work(void* context) {
   if (gt_bits && requests) requests->on_interrupt(split_gt_events(gt_bits));
   IntelGen6Gt* gt = __atomic_load_n(&self->live_gt_, __ATOMIC_ACQUIRE);
   if (pm_bits && gt) (void)gt->rps().on_events(pm_bits);
+  IntelGen6Display* display = __atomic_load_n(&self->live_display_, __ATOMIC_ACQUIRE);
+  if (display && display->take_service_request()) (void)display->service();
+}
+
+void IntelGen6Instance::start_display() {
+  display_error_ = Gen6DisplayError::None;
+  if (!display_wanted_) return;
+  const driver::DriverServices& services = context_.services;
+  display_link_ = UniquePointer<IntelGen6DisplayGtLink>::make(*services.allocator, *gt_);
+  Gen6DisplayConfig dc;
+  dc.allocator = services.allocator;
+  dc.registers = registers_;
+  dc.time = services.time;
+  dc.pci = services.pci;
+  dc.device = config_.function();
+  dc.device_id = identity_.device_id;
+  dc.gt = display_link_.get();
+  dc.mapper = services.registers;
+  dc.vtd = __atomic_load_n(&g_dma_ownership, __ATOMIC_ACQUIRE) != nullptr;   // an IOMMU translates the display's reads
+  if (!display_link_ || !(display_ = UniquePointer<IntelGen6Display>::make(*services.allocator, dc))) [[unlikely]] {
+    display_error_ = Gen6DisplayError::OutOfMemory;
+    return;
+  }
+  display_error_ = display_->start();
+  if (display_error_ == Gen6DisplayError::None) {
+    __atomic_store_n(&live_display_, display_.get(), __ATOMIC_RELEASE);
+  }
+}
+
+IGraphicsProcessingUnit* IntelGen6Instance::display() {
+  IntelGen6Display* part = running_ ? display_part() : nullptr;
+  return part ? part->device() : nullptr;
 }
 
 void IntelGen6Instance::poll() {
@@ -310,13 +343,17 @@ bool IntelGen6Instance::start() {
   __atomic_store_n(&heartbeat_stop_, false, __ATOMIC_RELEASE);
   // heartbeat_us 0: no heartbeat thread (the owner calls requests()->heartbeat()); a null thread: no hang detection between waits.
   heartbeat_ = config.heartbeat_us != 0 ? kernel::spawn(&heartbeat_main, this, "intel-gen6-heartbeat") : nullptr;
+  start_display();
   running_ = true;
-  status_ = attached ? "running" : "running (polling)";
+  const bool shown = !display_wanted_ || display_error_ == Gen6DisplayError::None;
+  status_ = attached ? (shown ? "running" : "running (no display)") : (shown ? "running (polling)" : "running (polling, no display)");
   return true;
 }
 
 void IntelGen6Instance::stop() {
   running_ = false;
+  __atomic_store_n(&live_display_, static_cast<IntelGen6Display*>(nullptr), __ATOMIC_RELEASE);
+  if (display_) display_->stop();   // detached from the interrupt before the line goes
   stop_heartbeat();
   if (requests_) requests_->stop();
   detach_interrupt();
@@ -325,6 +362,8 @@ void IntelGen6Instance::stop() {
   requests_ = UniquePointer<IntelGen6Requests>();
   __atomic_store_n(&live_gt_, static_cast<IntelGen6Gt*>(nullptr), __ATOMIC_RELEASE);
   if (gt_) (void)gt_->stop();
+  display_ = UniquePointer<IntelGen6Display>();   // its scan-out buffer is unbound before the GT goes
+  display_link_ = UniquePointer<IntelGen6DisplayGtLink>();
   gt_ = UniquePointer<IntelGen6Gt>();
   if (command_changed_ && config_.valid()) config_.write16(kPciCommand, saved_command_);
   command_changed_ = false;
@@ -336,6 +375,8 @@ void IntelGen6Instance::stop() {
 
 bool IntelGen6Instance::suspend() {
   if (!running_ || !requests_) [[unlikely]] return false;
+  // DisplayLegacy 15.7 before the GT's 15.7 (the display's interrupts go first).
+  if (IntelGen6Display* part = display_part(); part && part->suspend() != Gen6DisplayError::None) [[unlikely]] return false;
   if (requests_->suspend() != MemStatus::Ok) [[unlikely]] return false;
   detach_interrupt();   // the MSI capability does not survive a power cut; attached again on resume
   return true;
@@ -348,6 +389,11 @@ bool IntelGen6Instance::resume() {
   config_.write16(kPciCommand, static_cast<uint16_t>(command | kPciCommandMemory | kPciCommandBusMaster | kPciCommandIntxDisable));
   if (requests_->resume() != MemStatus::Ok) [[unlikely]] {
     status_ = "resume failed";
+    return false;
+  }
+  // The display after the GT (whose 14.3 reset cleared the display bank as well).
+  if (IntelGen6Display* part = display_part(); part && part->resume() != Gen6DisplayError::None) [[unlikely]] {
+    status_ = "resume failed: display";
     return false;
   }
   (void)attach_interrupt();   // polling otherwise: the waits keep working

@@ -110,8 +110,9 @@ void stop_dma_engine(AmdSiRegisterAccess& access, uint32_t engine);
 [[nodiscard]] RingTestStatus dma_ring_test(AmdSiRegisterAccess& access, AmdSiDmaRing& ring, AmdSiWriteback& writeback);
 // The same WRITE in an indirect buffer (system memory through `gart`, 8-word padded) followed by the fence of 10.8 / 10.9 into fence slot
 // `fence_slot` with `sequence`; the fence word is polled for up to 1 s, then the test word checked.
+// `waiter` as for ib_test (the trap interrupt through the device's fence driver); without one the fence word is polled.
 [[nodiscard]] RingTestStatus dma_ib_test(AmdSiRegisterAccess& access, AmdSiDmaRing& ring, allocators::IAllocator& allocator, AmdSiGart& gart,
-                           AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence);
+                           AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, const IbFenceWaiter* waiter = nullptr);
 
 struct DmaStartResult {
   bool ok = false;

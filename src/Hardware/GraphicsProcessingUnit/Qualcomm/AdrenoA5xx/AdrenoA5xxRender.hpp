@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxLayout.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA5xx/AdrenoA5xxLimits.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsWriter.hpp"
 
 namespace hardware::adreno_a5xx {
@@ -63,7 +64,6 @@ struct GpuRect {
   uint32_t x = 0, y = 0, width = 0, height = 0;
 };
 
-inline constexpr uint32_t kMaxRenderTargets = 8;
 inline constexpr uint32_t kGmemAlignment = 16 * 1024;
 inline constexpr uint32_t kBinWidthAlign = 64, kBinHeightAlign = 32, kMaxBinExtent = 1024;
 inline constexpr uint32_t kMaxVscPipes = 16, kMaxPipeExtent = 15, kMaxBinsPerPipe = 32;

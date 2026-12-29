@@ -45,8 +45,30 @@ constexpr SpeedBinEntry kBinsA702[] = {{0, 0}, {236, 1}, {178, 2}, {142, 3}};
 constexpr uint32_t kCc4g = kQuirkCachedCoherent | kQuirk4GbVa;
 constexpr uint32_t kCcApriv = kQuirkCachedCoherent | kQuirkHwApriv;
 
-// Section 1.2, the kernel's catalog in match order.
+// The GMU side of the KGSL-only rows (AdrenoA6xx.Kgsl.md section 1), written like the AdrenoGmu rows of the Linux part each one shares its tables
+// with: A616 the A615 (a615 HWCG, A630-style HFI), A620 the A621 (a620 HWCG; A630-style HFI as KGSL says, so LegacyGmu), A662 the A660 (a660
+// HWCG). Firmware and zap names are KGSL's; the CGC mode is the one 7.6 step 21 gives (A615 family 0x222, A620/A621/A662 0x20200), with Linux's
+// delay and hysteresis of the neighbouring part.
+namespace gmu_tables = adreno_gmu::tables;
+constexpr adreno_gmu::ChipInfo kGmuA616{.chip_id = 0x06010600, .chip = Chip::A615, .name = "A616", .family = adreno_gmu::Family::A6xxGen1,
+                                        .power = adreno_gmu::PowerControl::LegacyGmu, .sqe_firmware = "a630_sqe.fw",
+                                        .gmu_firmware = "a630_gmu.bin", .zap_firmware = "a615_zap.mdt", .cgc = {0x222, 0x111, 0x555},
+                                        .clock_gating = &gmu_tables::kA615Hwcg, .fixed_bandwidth = &gmu_tables::kBandwidthDefault};
+constexpr adreno_gmu::ChipInfo kGmuA620{.chip_id = 0x06020000, .chip = Chip::A621, .name = "A620", .family = adreno_gmu::Family::A6xxGen3,
+                                        .power = adreno_gmu::PowerControl::LegacyGmu, .sqe_firmware = "a650_sqe.fw",
+                                        .gmu_firmware = "a650_gmu.bin", .zap_firmware = "a620_zap.mdt", .cgc = {0x20200, 0x10111, 0x5555},
+                                        .clock_gating = &gmu_tables::kA620Hwcg, .gbif = &gmu_tables::kA640Gbif, .fixed_bandwidth = &gmu_tables::kBandwidthDefault};
+constexpr adreno_gmu::ChipInfo kGmuA662{.chip_id = 0x06060201, .chip = Chip::A660, .name = "A662", .family = adreno_gmu::Family::A6xxGen4,
+                                        .power = adreno_gmu::PowerControl::Gmu, .sqe_firmware = "a660_sqe.fw", .gmu_firmware = "a662_gmu.bin",
+                                        .zap_firmware = "a662_zap.mdt", .cgc = {0x20200, 0x10111, 0x5555}, .clock_gating = &gmu_tables::kA660Hwcg,
+                                        .gbif = &gmu_tables::kA640Gbif, .fixed_bandwidth = &gmu_tables::kBandwidthA660};
+
+// Section 1.2, the kernel's catalog in match order, then the KGSL-only rows (the A662 first: it matches any chip id on its compatible). The
+// KGSL rows take the rules of the Linux part they share tables with (the `chip` value); the mainline driver follows Linux (section 1.2), so
+// KGSL's own hang-detect, ROQ and CGC delay values (7.6) are not used, as for every other part.
 constexpr ChipEntry kCatalog[] = {
+    {{0x06060201, 0}, nullptr, Chip::A660, "A662", Family::Gen4, 0, "a660_sqe.fw", "a662_gmu.bin", "a662_zap.mdt", 1536 * kKiB, kCcApriv,
+     0x00020200, 0x00300000, {}, 0, "qcom,adreno-gpu-a662", &kGmuA662},
     {{0x06010000, 0}, nullptr, Chip::A610, "A610", Family::Gen1, 610, "a630_sqe.fw", nullptr, "a610_zap.mdt", 128 * kKiB + 4 * kKiB, kQuirk4GbVa,
      0x00020202, 0x00080000, kBinsA610},
     {{0x06010200, 0}, nullptr, Chip::A612, "A612", Family::Gen1, 0, "a630_sqe.fw", "a612_rgmu.bin", nullptr, 128 * kKiB + 4 * kKiB, 0, 0x00000022,
@@ -85,6 +107,10 @@ constexpr ChipEntry kCatalog[] = {
      0x00800200, {}},
     {{0x07000200, 0x07000400}, nullptr, Chip::A702, "A702", Family::Gen1, 0, "a702_sqe.fw", nullptr, "a702_zap.mbn", 128 * kKiB, kQuirkHwApriv,
      0x00020202, 0x0000c000, kBinsA702},
+    {{0x06010600, 0}, nullptr, Chip::A615, "A616", Family::Gen1, 616, "a630_sqe.fw", "a630_gmu.bin", "a615_zap.mdt", 512 * kKiB, kQuirk4GbVa,
+     0x00000222, 0x00018000, {}, 0xffffff00u, nullptr, &kGmuA616},
+    {{0x06020000, 0}, nullptr, Chip::A621, "A620", Family::Gen3, 620, "a650_sqe.fw", "a650_gmu.bin", "a620_zap.mdt", 512 * kKiB, kCcApriv,
+     0x00020200, 0x00010000, {}, 0xffffff00u, nullptr, &kGmuA620},
 };
 
 bool machine_has(ArrayView<const StringView> machine, const char* soc) {
@@ -92,6 +118,14 @@ bool machine_has(ArrayView<const StringView> machine, const char* soc) {
     if (compatible.equals(soc)) return true;
   }
   return false;
+}
+
+// KGSL's chip-id match: the fields the mask keeps must agree (a mask of 0 takes any chip id; chip id 0 is never a chip).
+bool chip_id_matches(const ChipEntry& entry, uint32_t chip_id) {
+  const uint32_t mask = entry.match_mask;
+  bool hit = false;
+  for (const uint32_t id : entry.chip_ids) hit |= id != 0 && (id & mask) == (chip_id & mask);
+  return hit;
 }
 
 // Mesa's GPU id of a chip id that has none (core * 100 + major * 10 + minor), used for the device-table match of a part without revn.
@@ -131,19 +165,20 @@ const char* family_name(Family family) {
 
 ArrayView<const ChipEntry> catalog() { return kCatalog; }
 
-const ChipEntry* find_entry(uint32_t chip_id, ArrayView<const StringView> machine) {
+const ChipEntry* find_entry(uint32_t chip_id, ArrayView<const StringView> machine, ArrayView<const StringView> gpu_compatibles) {
   if (chip_id == 0) return nullptr;
   for (const ChipEntry& entry : kCatalog) {
-    if (entry.chip_ids[0] != chip_id && entry.chip_ids[1] != chip_id) continue;
+    if (!chip_id_matches(entry, chip_id)) continue;
+    if (entry.gpu_compatible != nullptr && !machine_has(gpu_compatibles, entry.gpu_compatible)) continue;
     if (entry.soc == nullptr || machine_has(machine, entry.soc)) return &entry;
   }
   return nullptr;
 }
 
-bool find_chip(uint32_t chip_id, ArrayView<const StringView> machine, ChipInfo* out) {
-  const ChipEntry* entry = find_entry(chip_id, machine);
+bool find_chip(uint32_t chip_id, ArrayView<const StringView> machine, ChipInfo* out, ArrayView<const StringView> gpu_compatibles) {
+  const ChipEntry* entry = find_entry(chip_id, machine, gpu_compatibles);
   if (!entry) return false;
-  const adreno_gmu::ChipInfo* gmu = adreno_gmu::find_chip(chip_id, machine);
+  const adreno_gmu::ChipInfo* gmu = entry->gmu != nullptr ? entry->gmu : adreno_gmu::find_chip(chip_id, machine);
   // Both catalogs are the same Linux rows; a mismatch would be a bug in one of them (the catalog test checks every row).
   if (!gmu || gmu->chip != entry->chip) [[unlikely]] return false;
   *out = ChipInfo{entry, gmu, chip_id};

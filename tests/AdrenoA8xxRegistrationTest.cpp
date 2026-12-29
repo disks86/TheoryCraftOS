@@ -27,6 +27,7 @@
 #include "FakeAdrenoA8xxDeviceBoard.hpp"
 #include "FakePlatformBus.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxRegistration.hpp"
 
 using namespace hardware;
@@ -169,6 +170,9 @@ void test_start_stop() {
   CHECK(strcmp(instance->status(), "not started") == 0);
   AdrenoA8xxDevice* device = adreno_a8xx_device(*instance);
   CHECK(device != nullptr && device->state() == DeviceState::Off);
+  // Before start: the probe does not take the GPU, no shader backend.
+  CHECK(instance->probe() != nullptr && !instance->probe()->start());
+  CHECK(instance->shader_backend() == nullptr && instance->graphics_device() == nullptr);
   // The CP model reads GPU memory through the instance's device.
   rig.board.active = device;
   const bool started = instance->start();
@@ -179,6 +183,15 @@ void test_start_stop() {
   CHECK(rig.soc.seen.gmu_offset == FakeAdrenoA8xxDeviceBoard::kGmuOffset);
   CHECK(std::string(instance->status()).find("running: A830 chip 0x44050001, interrupts") == 0);
   CHECK(instance->start());   // twice: nothing happens
+  // The upper interfaces while it runs: the probe (no memory of its own, no sensor) and the Ir3 compiler for the A830.
+  IGpuProbe* probe = instance->probe();
+  CHECK(probe && strcmp(probe->name(), "A830") == 0 && strcmp(probe->status(), "identified") == 0);
+  CHECK(probe && probe->start() && probe->resume() && probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1);
+  CHECK(instance->shader_backend() != nullptr);
+  if (instance->shader_backend()) {
+    CHECK(strcmp(instance->shader_backend()->name(), "ir3 a8xx") == 0);
+    CHECK(instance->shader_backend()->supports(gpu::ShaderBackendStage::Vertex));
+  }
   if (started) {
     const cs::SubmitCmd cmd{0x10000000, 16, cs::CmdType::Buffer};
     SubmitRequest request;
@@ -200,6 +213,7 @@ void test_start_stop() {
   CHECK(std::string(instance->status()).find("running: resumed") == 0);
   instance->stop();
   CHECK(strcmp(instance->status(), "stopped") == 0);
+  CHECK(instance->shader_backend() == nullptr && !instance->probe()->start());
   CHECK(rig.soc.unbinds == 1);
   CHECK(rig.nothing_left());
   CHECK(device->state() == DeviceState::Off);
@@ -207,6 +221,20 @@ void test_start_stop() {
   rig.board.active = nullptr;
   instance.reset();
   set_adreno_a8xx_soc(nullptr);
+}
+
+void test_shader_backend_table() {
+  drivertest::DmaArena arena(1u << 20);
+  // The ids the Ir3 table lists (with the slice nibble on GEN2), and those it does not.
+  CHECK(make_a8xx_shader_backend(arena, 0x44050001));   // A830
+  CHECK(make_a8xx_shader_backend(arena, 0x44010000));   // A810
+  CHECK(make_a8xx_shader_backend(arena, 0x44050a31));   // A840, 3 slices
+  CHECK(make_a8xx_shader_backend(arena, 0x44070041));   // X2-90, 4 slices
+  CHECK(!make_a8xx_shader_backend(arena, 0x44041400));  // A845: not in the Ir3 table (status file)
+  CHECK(!make_a8xx_shader_backend(arena, 0x07030001));  // an A730: not an A8xx
+  arena.fail_after(0);
+  CHECK(!make_a8xx_shader_backend(arena, 0x44050001));
+  arena.fail_after(~0u);
 }
 
 void test_refusals() {
@@ -260,6 +288,7 @@ void test_refusals() {
 int main() {
   test_matching();
   test_start_stop();
+  test_shader_backend_table();
   test_refusals();
   if (g_failed) {
     printf("AdrenoA8xxRegistrationTest: %d failed\n", g_failed);

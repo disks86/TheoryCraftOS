@@ -20,6 +20,7 @@ source: AdrenoA2xxTiling.cpp
 source: AdrenoA2xxDraw.cpp
 source: AdrenoA2xxBinning.cpp
 source: AdrenoA2xxCompiler.cpp
+source: AdrenoA2xxContextSwitch.cpp
 source: AdrenoA2xxSnapshot.cpp
 source: AdrenoA2xxGpu.cpp
 source: AdrenoA2xxGraphicsDevice.cpp
@@ -42,3 +43,4 @@ test: AdrenoA2xxDrawTest tests/AdrenoA2xxDrawTest.cpp tests/KernelStubs.cpp src/
 test: AdrenoA2xxCompilerTest tests/AdrenoA2xxCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
 test: AdrenoA2xxGraphicsDeviceTest tests/AdrenoA2xxGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
 test: AdrenoA2xxBinningTest tests/AdrenoA2xxBinningTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxContextSwitchTest tests/AdrenoA2xxContextSwitchTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver

@@ -185,6 +185,27 @@ void test_enable_failures() {
     IntelGen4Drps drps(ilk.rig.mmio, ilk.irq, nullptr, ilk.rig.row.group, ilk.rig.row.mobile);
     CHECK(drps.enable() == MemStatus::Dead && !drps.enabled());
   }
+  // Step 12 fails (DEIMR answers all-ones after the unmask): software mode and the evaluation interrupts are put back, the event is
+  // masked again, DRPS stays off.
+  {
+    Ilk ilk;
+    ilk.rig.regs.poke(0x11180, 0x0002);   // MEMINTREN as the firmware left it
+    ilk.rig.regs.define(0x44004).on_read([](uint64_t) { return uint64_t{0xFFFFFFFFu}; });
+    IntelGen4Drps drps(ilk.rig.mmio, ilk.irq, nullptr, ilk.rig.row.group, ilk.rig.row.mobile);
+    CHECK(drps.enable() == MemStatus::Dead && !drps.enabled());
+    CHECK(ilk.rig.regs.writes_to(0x11190).back() == kModectl);
+    CHECK(ilk.rig.regs.writes_to(0x11180).back() == 0x0002);
+    CHECK(ilk.rig.regs.peek(0x11190) == kModectl);
+    CHECK(!ilk.irq.pcu_event_unmasked());
+  }
+  // MEMSWCTL dead during step 9: the same roll-back.
+  {
+    Ilk ilk;
+    ilk.rig.regs.define(0x11170).width(2).on_read([](uint64_t) { return uint64_t{0xFFFF}; });
+    IntelGen4Drps drps(ilk.rig.mmio, ilk.irq, nullptr, ilk.rig.row.group, ilk.rig.row.mobile);
+    CHECK(drps.enable() == MemStatus::Dead && !drps.enabled());
+    CHECK(ilk.rig.regs.peek(0x11190) == kModectl && ilk.rig.regs.peek(0x11180) == 0);
+  }
   // Chips without DRPS.
   for (uint16_t id : {kIlkD, kG45, kG965}) {
     IntelGen4Rig rig(id);

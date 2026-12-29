@@ -133,6 +133,9 @@ inline constexpr uint32_t kVgprGranuleWave64 = 4, kVgprGranuleWave32 = 8;
 const ChipInfo& chip_info(Chip chip);
 // 1.1: the chip of a PCI device ID (vendor 0x1002 assumed), or nullptr.
 const ChipInfo* chip_for_device(uint16_t device);
+// 1.1: the PCI device IDs of the family, for the registration's match list.
+inline constexpr uint32_t kPciDeviceCount = 21;
+uint16_t pci_device_id(uint32_t index);
 // 1.1/7.1: Cyan Skillfish "2" (devices 0x13FE and 0x143F) has a discovery table and loads firmware through the PSP; the other Cyan Skillfish
 // IDs have neither. Discrete chips always have both.
 bool has_discovery_table(uint16_t device);

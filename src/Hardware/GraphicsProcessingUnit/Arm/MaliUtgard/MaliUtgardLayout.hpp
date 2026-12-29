@@ -95,6 +95,19 @@ Product pp_product(uint16_t product_id);
 // product's, since its own is unknown.
 bool products_match(Model model, Product gp, Product pp);
 
+// --- Revision-dependent workarounds (16). Both rows name "Mali-400 r0p0/r0p1" (DX920); the points erratum is taken from the PP's revision (the
+// rasterizer), the attribute-stream one from the GP's (the vertex fetch): a Mali-400 GP and PP of one GPU carry the same revision.
+// DX920 716303: points drawn after a draw with zero-area triangles can disappear; a full-screen transparent quad between the draws avoids it.
+constexpr bool erratum_points_after_degenerate(uint32_t pp_version) {
+  const Version v = decode_version(pp_version);
+  return v.product_id == 0xCD07 && v.major == 0 && v.minor <= 1;
+}
+// DX920 724627: the last attribute stream the GP reads can be corrupted when its data cross a 16-byte boundary; read it as vec4 with default strides.
+constexpr bool erratum_last_attribute_stream(uint32_t gp_version) {
+  const Version v = decode_version(gp_version);
+  return v.product_id == 0x0B07 && v.major == 0 && v.minor <= 1;
+}
+
 // --- The devicetree (1.2).
 // The model a compatible string selects: the generic `arm,mali-400` / `arm,mali-450`, the vendor driver's `arm,mali400`, `arm,mali-300` (as Mali-400)
 // and `arm,mali-470`, and every SoC compatible of the binding. Empty for anything else.

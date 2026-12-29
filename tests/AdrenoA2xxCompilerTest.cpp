@@ -386,11 +386,80 @@ void test_fragment_linkage() {
   e.exports[0] = v4(9, 9, 9, 9);
   CHECK(execute(empty, e) && e.exported[0] && near4(e.exports[0], 0, 0, 0, 0));
   // Refused inputs and outputs.
-  CHECK(compile("FRAG\nDCL IN[0], POSITION\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n").error == ShaderError::Unsupported);
-  CHECK(compile("FRAG\nDCL IN[0], FACE\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n").error == ShaderError::Unsupported);
   CHECK(compile("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[1]\n0: MOV OUT[0], IN[0]\n1: END\n").error == ShaderError::Unsupported);
   CHECK(compile("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], GENERIC[0]\n0: MOV OUT[0], IN[0]\n1: END\n").error == ShaderError::Unsupported);
   CHECK(compile("FRAG\nDCL IN[0], FOG\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n").error == ShaderError::Unsupported);
+}
+
+// gl_FragCoord and FACE from the param input R(n) (n = the interpolated inputs).
+void test_param_input() {
+  gpu::ShaderOptions a22x;
+  a22x.target_revision = kRevisionA22x;
+  const std::string coord = "FRAG\nDCL IN[0], POSITION\nDCL IN[1], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+                            "0: MOV OUT[0].xy, IN[0].xyxy\n1: MOV OUT[0].zw, IN[1]\n2: END\n";
+  for (const bool a20x : {true, false}) {
+    const Compiled c = compile(coord, a20x ? gpu::ShaderOptions() : a22x);
+    CHECK(c.error == ShaderError::None);
+    if (c.error != ShaderError::None) continue;
+    const gpu::ShaderMetadata& m = c.binary->metadata;
+    CHECK_EQ(m.target[kTargetParamGen], 1);
+    CHECK_EQ(m.target[kTargetParameters], 3);   // GENERIC[0] is location 2: R0-R2 interpolated, R3 the param input
+    CHECK_EQ(m.inputs[0].location, gpu::ShaderLink::kNoLocation);
+    CHECK_EQ(m.inputs[1].location, 2);
+    CHECK_EQ(m.target[kTargetFlatInputs], 0);
+    for (const bool back : {false, true}) {
+      ShaderCore core;
+      core.r[2] = v4(0.25f, 0.5f, 0.75f, 1.0f);
+      core.preload_param(3, 10, 7, back);
+      core.c[kPsTileOffsetRow] = v4(32, 64, 0, 0);   // the A20x tile origin; never read on A22x
+      CHECK(execute(c, core) && core.exported[0]);
+      const float x = a20x ? 42.5f : 10.5f, y = a20x ? 71.5f : 7.5f;
+      CHECK(near4(core.exports[0], x, y, 0.75f, 1.0f));
+      if (!near4(core.exports[0], x, y, 0.75f, 1.0f)) print4("gl_FragCoord", core.exports[0]);
+    }
+  }
+  // FACE: +1 front, -1 back, (., 0, 0, 1); a zero x keeps its sign through RECIP_IEEE.
+  const Compiled face = compile("FRAG\nDCL IN[0], FACE\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n");
+  CHECK(face.error == ShaderError::None && face.binary->metadata.target[kTargetParamGen] == 1 && face.binary->metadata.target[kTargetParameters] == 0);
+  struct FaceCase {
+    float x;
+    bool back;
+    float want;
+  };
+  for (const FaceCase& fc : {FaceCase{5, false, 1}, FaceCase{5, true, -1}, FaceCase{0, false, 1}, FaceCase{0, true, -1}, FaceCase{1023, true, -1}}) {
+    ShaderCore core;
+    core.preload_param(0, fc.x, 3, fc.back);
+    CHECK(execute(face, core) && near4(core.exports[0], fc.want, 0, 0, 1));
+    if (!near4(core.exports[0], fc.want, 0, 0, 1)) print4("FACE", core.exports[0]);
+  }
+  // Both, after the highest location that leaves R15 for the param input (GENERIC[12] is location 14), with the facing value used in arithmetic.
+  const Compiled both = compile("FRAG\nDCL IN[0], GENERIC[12], PERSPECTIVE\nDCL IN[1], FACE\nDCL IN[2], POSITION\nDCL OUT[0], COLOR\nDCL TEMP[0]\n"
+                                "0: MUL TEMP[0].x, IN[1].xxxx, IN[2].yyyy\n1: MOV TEMP[0].yzw, IN[0]\n2: MOV OUT[0], TEMP[0]\n3: END\n", a22x);
+  CHECK(both.error == ShaderError::None && both.binary->metadata.target[kTargetParameters] == 15);
+  if (both.error == ShaderError::None) {
+    ShaderCore core;
+    core.r[14] = v4(1, 2, 3, 4);
+    core.preload_param(15, 0, 20, true);
+    CHECK(execute(both, core) && near4(core.exports[0], -20.5f, 2, 3, 4));
+  }
+  // No register left for it: location 15 (GENERIC[13]) is interpolated.
+  CHECK(compile_quiet("FRAG\nDCL IN[0], GENERIC[13], PERSPECTIVE\nDCL IN[1], FACE\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[1]\n1: END\n").error ==
+        ShaderError::TooLarge);
+  // gl_FragCoord.z and .w have no documented source: reading them is refused; x and y alone (whatever the unused channels name) are not.
+  const char* kHead = "FRAG\nDCL IN[0], POSITION\nDCL OUT[0], COLOR\nDCL TEMP[0]\n";
+  const char* refused[] = {"0: MOV OUT[0], IN[0]\n", "0: MOV OUT[0].x, IN[0].zzzz\n", "0: DP4 OUT[0], IN[0], IN[0]\n", "0: DP3 OUT[0], IN[0].xyww, IN[0]\n",
+                           "0: RCP OUT[0], IN[0].wxyz\n", "0: ADD OUT[0].w, IN[0], IN[0]\n"};
+  for (const char* body : refused) CHECK(compile_quiet(std::string(kHead) + body + "1: END\n").error == ShaderError::Unsupported);
+  const char* accepted[] = {"0: MOV OUT[0].xy, IN[0]\n", "0: DP2 OUT[0], IN[0], IN[0]\n", "0: RCP OUT[0], IN[0].yzwx\n", "0: MOV OUT[0].zw, IN[0].xxxy\n",
+                            "0: DP3 OUT[0], IN[0].xyxw, IN[0].yxyz\n"};
+  for (const char* body : accepted) CHECK(compile(std::string(kHead) + body + "1: END\n").error == ShaderError::None);
+  // One POSITION and one FACE, index 0.
+  CHECK(compile_quiet("FRAG\nDCL IN[0], POSITION\nDCL IN[1], POSITION\nDCL OUT[0], COLOR\n0: MOV OUT[0].xy, IN[1]\n1: END\n").error == ShaderError::Unsupported);
+  CHECK(compile_quiet("FRAG\nDCL IN[0], FACE\nDCL IN[1], FACE\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[1]\n1: END\n").error == ShaderError::Unsupported);
+  CHECK(compile_quiet("FRAG\nDCL IN[0], POSITION[1]\nDCL OUT[0], COLOR\n0: MOV OUT[0].xy, IN[0]\n1: END\n").error == ShaderError::Unsupported);
+  // Programs without the param input do not ask for it.
+  const Compiled plain = compile("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n");
+  CHECK(plain.error == ShaderError::None && plain.binary->metadata.target[kTargetParamGen] == 0);
 }
 
 void test_constants_and_limits() {
@@ -518,6 +587,7 @@ int main() {
   test_textures();
   test_vertex_shader();
   test_fragment_linkage();
+  test_param_input();
   test_constants_and_limits();
   test_refusals_and_backend();
   CHECK_EQ(arena.live_heap_allocations(), heap);

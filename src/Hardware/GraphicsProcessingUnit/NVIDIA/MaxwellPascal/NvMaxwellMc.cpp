@@ -87,20 +87,20 @@ void nvmaxwell_msi_rearm(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0
 
 void NvMaxwellInterrupts::publish_mask(uint32_t leaf) {
   // The allow mask is written whole from the published value, and written again if another thread published a new value meanwhile.
-  uint32_t value = __atomic_load_n(&allowed_[leaf], __ATOMIC_ACQUIRE);
+  uint32_t value = allowed_[leaf].load();
   for (;;) {
     bar0_.write32(reg::kPmcIntrMask + 4 * leaf, value);
-    const uint32_t again = __atomic_load_n(&allowed_[leaf], __ATOMIC_ACQUIRE);
+    const uint32_t again = allowed_[leaf].load();
     if (again == value) return;
     value = again;
   }
 }
 
 void NvMaxwellInterrupts::set_pascal(uint32_t leaf) {
-  uint32_t value = __atomic_load_n(&allowed_[leaf], __ATOMIC_ACQUIRE);
+  uint32_t value = allowed_[leaf].load();
   bar0_.write32(reg::kPmcIntrEnSet + 4 * leaf, value);
   for (;;) {
-    const uint32_t again = __atomic_load_n(&allowed_[leaf], __ATOMIC_ACQUIRE);
+    const uint32_t again = allowed_[leaf].load();
     if (again == value) return;
     // A block() ran between the load and the write: take away what it removed, give what it (or an allow()) added.
     if (const uint32_t removed = value & ~again) bar0_.write32(reg::kPmcIntrEnClear + 4 * leaf, removed);
@@ -111,14 +111,14 @@ void NvMaxwellInterrupts::set_pascal(uint32_t leaf) {
 
 void NvMaxwellInterrupts::allow(uint32_t leaf, uint32_t bits) {
   if (leaf >= 2 || bits == 0) [[unlikely]] return;
-  (void)__atomic_fetch_or(&allowed_[leaf], bits, __ATOMIC_ACQ_REL);
+  allowed_[leaf].add(bits);
   if (pascal_) bar0_.write32(reg::kPmcIntrEnSet + 4 * leaf, bits);
   else publish_mask(leaf);
 }
 
 void NvMaxwellInterrupts::block(uint32_t leaf, uint32_t bits) {
   if (leaf >= 2 || bits == 0) [[unlikely]] return;
-  (void)__atomic_fetch_and(&allowed_[leaf], ~bits, __ATOMIC_ACQ_REL);
+  allowed_[leaf].remove(bits);
   if (pascal_) bar0_.write32(reg::kPmcIntrEnClear + 4 * leaf, bits);
   else publish_mask(leaf);
 }

@@ -34,7 +34,7 @@ namespace hardware::nv_tegra {
 
 namespace uapi_err {
 inline constexpr int kEperm = -1, kEnoent = -2, kEnxio = -6, kE2big = -7, kEagain = -11, kEnomem = -12, kEfault = -14, kEbusy = -16, kEnodev = -19,
-                     kEinval = -22, kEnotty = -25, kEtimedout = -110, kEopnotsupp = -95, kEio = -5, kEnospc = -28, kEproto = -71;
+                     kEinval = -22, kEnotty = -25, kEtimedout = -110, kEopnotsupp = -95, kEio = -5, kEnospc = -28, kEproto = -71, kErange = -34;
 }  // namespace uapi_err
 
 // Driver ioctl numbers, relative to DRM_COMMAND_BASE (17.1, 17.2).

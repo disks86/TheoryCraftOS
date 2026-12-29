@@ -25,7 +25,11 @@ source: NvKeplerVm.cpp
 source: NvKeplerChannel.cpp
 source: NvKeplerCeMethods.cpp
 source: NvKeplerGrEngine.cpp
+source: NvKeplerVbios.cpp
+source: NvKeplerClock.cpp
+source: NvKeplerVolt.cpp
 source: NvKeplerDevice.cpp
+source: NvKeplerUapi.cpp
 source: NvKeplerRecovery.cpp
 source: NvKeplerGpio.cpp
 source: NvKeplerPci.cpp
@@ -57,3 +61,6 @@ test: NvKeplerRegistrationTest tests/NvKeplerRegistrationTest.cpp tests/KernelSt
 test: NvKeplerInstanceThreadTest tests/NvKeplerInstanceThreadTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: NvKeplerRecoveryTest tests/NvKeplerRecoveryTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
 test: NvKeplerGpioTest tests/NvKeplerGpioTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
+test: NvKeplerVbiosTest tests/NvKeplerVbiosTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
+test: NvKeplerClockTest tests/NvKeplerClockTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
+test: NvKeplerVoltTest tests/NvKeplerVoltTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp

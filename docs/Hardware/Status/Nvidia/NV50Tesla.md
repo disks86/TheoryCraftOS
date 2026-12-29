@@ -22,9 +22,11 @@ clock tree (I1, with the GT215/MCP89 source-control read that I3 builds on), the
 reclock script (I2), and PTHERM with the fan (I5), wired into the device and the probe. Pass 6 (the last) added PMPEG and PCRYPT
 (H1, H2), the falcon engines MSVLD, MSPDEC, MSPPP, SEC and CE0 through the Falcon unit (H4), the generated method and format tables
 with their lookup (G2), and the pushbuffer writer with the copy engine's method stream (H5), all wired into the device's start, stop,
-interrupt service, storm handling and object creation. Still open: the compression tag pool (D3b), the 3D/2D/M2MF state and the upper
-interface (G3, G4), the VP2 xtensa engines (H3), the GT215 PMU and memory reclocking (I3, I4), the rest of suspend (I6), the display
-(J1) and PCOUNTER (K1).
+interrupt service, storm handling and object creation. The first pass after the review added the compression tag pool (D3b), the VP2
+xtensa engines PVP and PBSP (H3), suspend and resume that keep the channels (I6: the instance heap saved and written back, the channels
+stopped, kicked and started again, the PCI header saved with D3hot through the PM capability), the fall-back to polling when the
+interrupt thread cannot be started, and the full-register temperature read of 15.4. Still open: the 3D/2D/M2MF state and the upper
+interface (G3, G4), the GT215 PMU and memory reclocking (I3, I4), the display (J1) and PCOUNTER (K1).
 
 ## Checklist
 
@@ -71,7 +73,7 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       consecutive passes is handled by the unit that owns it: PGRAPH is reset (F6); an engine with PMC.ENABLE bits is held in reset and
       its bit masked; anything else (display, PMU, ...) makes the device stop arming and poll. All-ones INTR_0 = device lost, never
       re-armed. Without an MSI line the device polls (a 1 ms thread in the kernel, `poll()` on the host). The video engines' handlers
-      come with H1-H5; until then their bits are unclaimed and the engines are held in reset.
+      are those of H1-H5 (and H3's xtensa engines); an engine that does not start keeps its bits unclaimed and is held in reset.
 
 ### C. VBIOS and devinit (2, 15.5, 16; checklist 2)
 
@@ -98,8 +100,10 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] D3 channel VM (9.2, 9.3): a 40-bit `NvMemFifoAddressSpace` per channel joined to the channel's instance block (the page directory
       copy at 0x1400 / 0x200), `vm_map`/`vm_unmap` with kinds through MemoryAndFifo, then a TLB flush for every engine bound to the
       channel (PGRAPH with the idle wait of D4, the others by client id)
-- [ ] D3b the compression tag pool of 9.2 (`0x100320`) behind the channel VM's `comptag_first`: MemoryAndFifo has the NV50 tag scheme;
-      the unit does not yet allocate tags for compressed kinds
+- [x] D3b the compression tag pool of 9.2 (`0x100320` = count - 1, MemoryAndFifo's `NvMemFifoTagAllocator`, none on the IGPs):
+      `Nv50Device::allocate_comptags(bytes, mode)` (one cell per 64 KiB in SINGLE mode, two in DOUBLE), `release_comptags`; `map()` refuses
+      a tagged request that is not VRAM, has no valid mode, or whose cells do not lie in one allocation of the pool; the PTE carries the
+      tag and the mode (checked through the channel VM's translation for both modes)
 - [x] D4 PGRAPH TLB flush with the idle wait (9.3): `0x400500` bit 0 off, wait for no busy 3-bit unit in `0x400380/4/8`, flush client 0
       through `nvmf_nv50_tlb_flush`, intake back on; MCP79/7A and G80 flush without the wait; timeout paths
 - [x] D5 tiling math of 9.6 (`Nv50Tiling`): tile-mode fields and validity, Mesa's tile-mode choice (2D and 3D with the 0x20 cap and
@@ -169,7 +173,13 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] H1 PMPEG (13.2): init with the busy wait, the 512-byte context with its two words, the interrupt with the bind acknowledge
       (`0xb308 = 0x100`) and the error count per channel; started and stopped by the device (`Nv50Media.hpp/.cpp`)
 - [x] H2 PCRYPT (13.4): init, fini, the interrupt with the channel from 0x102188, QUERY as an event and every other bit as an error
-- [ ] H3 xtensa loading for VP2 PVP and PBSP (8.3)
+- [x] H3 xtensa loading for VP2 PVP and PBSP (8.3, 13.3; `Nv50Xtensa.hpp/.cpp`): `nouveau/nv84_xuc00f` / `nv84_xuc103` from the owner's
+      firmware source (at most 0x40000 bytes) into a 0x1000-aligned 0x40000-byte instance-memory buffer (rest zero, write path flushed),
+      steps 2-7 word by word (0xd10/0xd08, CG 0x9c544/0x90044, INTR/INTR_EN 0x3f, region 12 = buffer physical VRAM, SCRATCH_H2X = BOOT_0,
+      region 15 through DMA slot 15, INTR/INTR_EN again); the interrupt (CHANNEL_CUR, 0xd04/0xd0c, INTR acknowledged and read again,
+      FIFO_CTRL ORed with 0x111 / 0x1111 once the microcode reports itself booted, also on a pass with INTR already clear), watchdog
+      (engine hung), VM and limit faults counted against the channel; the 0x10000-byte zeroed context (10.8); stop (INTR_EN = 0,
+      FIFO_CTRL = 0, buffer freed); an engine without its image, with one too large or without room is held in reset; storms drop it
 - [x] H4 falcon loading for VP3/VP4, SEC and CE through the Falcon unit (8.2), their interrupts and contexts (`Nv50Falcon.hpp/.cpp`:
       the secret SEC boot-ROM wait, PIO uploads below version 3, the self-bootstrap DMA from a 256-aligned VRAM buffer, the start and
       the video interrupt routing; 13.5 interrupts with the SEC/CE dispatch error, QUERY, halt; 256-byte contexts; a missing image
@@ -193,7 +203,17 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
   and the hysteresis emulation through PBUS bit 16 on G84-GT200/MCP7x, software comparison on the GT215 family); fan PWM on lines
   4/9/16 with each PWM clock rule and the inversion, the tachometer; `Nv50Device::temperature` and the probe's
   `temperature_millicelsius`
-- [ ] I6 suspend and resume (15.5)
+- [x] I6 suspend and resume (15.5): `Nv50Device::suspend` (disarm, the interrupt thread ended, every running channel stopped and taken
+  off the runlist, every engine context kicked so the engines save it, the six context words kept, the table entries unbound; the media
+  engines stopped and held in reset, PTHERM off; the whole instance heap copied to system memory through BAR3, the BARs disabled; every
+  channel call NotReady meanwhile) and `Nv50Device::resume` (the same chip identified, devinit with `force_post` from the VideoBios
+  resume rule, PMC, PTIMER, PTHERM, PFB with the VRAM size checked, the bootstrap area back through PRAMIN, the BAR registers and the BAR
+  TLB flush, the rest back through BAR3, PFIFO init and every channel that ran bound in two steps and on the runlist, PGRAPH with the
+  context program, the media engines loaded again); the instance's PCI side (`nv50_pci_suspend`/`nv50_pci_resume`: the header saved,
+  decoding and bus mastering off, D3hot through the PM capability, 200 us; D0 with the 10 ms recovery, the header written back from the
+  top down, the command register last; the MSI programmed again and the device armed again). A suspend that cannot copy the heap stops
+  the device; a resume that fails at any step (PCI or device) starts it from scratch. Tested on G80, G84, G94, GT215 and MCP79 with the
+  heap overwritten during the sleep
 
 ### J-L. Display, performance counters, tests (12, 16, 18; checklist 14, 16, 17)
 
@@ -208,8 +228,10 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       for all 248 ids), the factory (refuses without allocator, time, PCI or a way to reach BAR0), `register:` line
 - [x] M2 the driver instance (`Nv50Instance`) and the device (`Nv50Device`): start in the order of 7.1 (identify, posted test, PMC
       with the undriven engines held in reset, PTIMER, PFB, instance memory, PFIFO, PGRAPH), every step undone on failure (INTR_EN
-      only written if the device was touched), stop, suspend (stop) and resume (start again), the ISR (B6), the channel API under the
-      device lock. The steps of C, H, I and J are not in the start yet (those items are open).
+      only written if the device was touched), stop, suspend and resume (I6), the ISR (B6), the channel API under the device lock.
+      `enable_interrupts` reports failure: with a scheduler, a deferred-work thread that cannot be started falls back to the poll thread,
+      and a poll thread that cannot be started either leaves the device unarmed with a status saying so (the registration then refuses
+      the start); without a scheduler (early boot, host tests) the owner runs `poll()`. The display (J1) is not in the start.
 - [x] M3 the board model `tests/FakeNv50Board.hpp` (BAR0 with INTR_0 computed from the units, the PFB trap index pair, the VGA CRTC
       for the posted test, the PGRAPH reset through PMC.ENABLE, the VRAM windows, a PCI function with sizable BARs) and the end-to-end
       tests Nv50DeviceTest (every chip) and Nv50RegistrationTest (through `DriverHost::bind_pci`)
@@ -228,19 +250,20 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 2, 15.5, 16 (devinit) | `Nv50Vbios.hpp/.cpp` (on the VideoBios unit) | Nv50VbiosTest (with `tests/FakeNv50VbiosImage.hpp`) | complete against an image built from the VideoBios formats |
 | 7.2 | `Nv50Fb.hpp/.cpp` | Nv50FbTest | complete against the register model |
 | 6, 7.1 steps 9-10, 9.4 | `Nv50Instmem.hpp/.cpp` | Nv50InstmemTest (with `tests/FakeNv50Vram.hpp`) | complete against the VRAM model |
-| 9.2, 9.3, 10, 7.5 objects | `Nv50Fifo.hpp/.cpp` | Nv50FifoTest | complete against the register and VRAM models; D3b open |
+| 9.2, 9.3, 10, 7.5 objects | `Nv50Fifo.hpp/.cpp` | Nv50FifoTest | complete against the register and VRAM models |
+| 9.2 tags | `Nv50Device.hpp/.cpp` (on MemoryAndFifo's tag allocator) | Nv50DeviceTest | D3b complete |
 | 4 (PCI) | `Nv50Pci.hpp/.cpp` | Nv50PciTest | complete against a configuration-space model |
-| 7.1, 14, 15.5 recovery | `Nv50Device.hpp/.cpp` | Nv50DeviceTest (with `tests/FakeNv50Board.hpp`) | complete against the board model; C1, C2, I5, H1, H2 and H4 in the start; H3, I3, I4, J not yet |
+| 7.1, 14, 15.5 recovery, suspend and resume | `Nv50Device.hpp/.cpp`, `Nv50Instmem` (heap save), `Nv50Fifo` (channel suspend), `Nv50Pci` (header, D3hot) | Nv50DeviceTest (with `tests/FakeNv50Board.hpp`), Nv50PciTest, Nv50RegistrationTest | complete against the board model; C1, C2, I5, H1-H4 in the start; I3, I4, J not yet |
 | Methods, Formats | `generate_methods.py`, `Nv50Methods.hpp` (generated), `Nv50MethodTable.hpp/.cpp` | Nv50MethodTableTest | G2 complete |
 | 7.5, 11 | not started | | G3, G4 |
 | 13.2, 13.4 | `Nv50Media.hpp/.cpp` | Nv50MediaTest, Nv50DeviceTest | complete against the register model |
 | 8.2, 13.5 | `Nv50Falcon.hpp/.cpp` (on the Falcon unit) | Nv50DeviceTest | complete against the register model; microcode not available |
 | 10.4 headers, 13.6 | `Nv50CopyEngine.hpp/.cpp` | Nv50CopyEngineTest | complete against a class model written from 13.6 |
-| 8.3 | not started | | H3 |
+| 8.3, 13.3 | `Nv50Xtensa.hpp/.cpp` | Nv50DeviceTest | H3 complete against the register model; microcode not available (H6) |
 | 15.1, 15.3 clock read | `Nv50Clock.hpp/.cpp` | Nv50ClockTest | I1 and I2 complete against the register model; I3 has the read only |
 | 15.2 | `Nv50Hwsq.hpp/.cpp` | Nv50ClockTest (with `tests/FakeNv50Hwsq.hpp`) | complete against a sequencer model written from 15.2 |
 | 15.4 | `Nv50Therm.hpp/.cpp` | Nv50ThermTest, Nv50DeviceTest | complete against the register model |
-| 15.3 PMU, 15.6, 15.5 suspend | not started | | I3, I4, I6 |
+| 15.3 PMU, 15.6 | not started | | I3, I4 |
 | 12 | DisplayEvo unit | | J1 |
 | Registration, driver instance | `Nv50Registration.cpp` | Nv50RegistrationTest | complete against the board model |
 | Concurrency (the device mutex, the poll thread, the fast routine) | `Nv50Device.hpp/.cpp` | Nv50ThreadTest (real threads, also run under TSan) | complete against the board model |
@@ -255,8 +278,9 @@ Structural decisions:
 - Interrupt handling is split into one function per unit that reads, decodes into a report structure and acknowledges; the device's
   deferred pass (B6) only dispatches and applies the recovery and storm policy. The fast routine touches only `0x140`/`0x100` and
   atomics; everything else runs under the device mutex in deferred work (or a polling thread), never in the interrupt.
-- Engines this unit does not drive (PVP, PBSP) and falcons without microcode are held in reset by PMC.ENABLE so that they cannot raise
-  interrupts nobody handles. PMPEG, PCRYPT and every falcon that starts are taken out of reset in the start, after PGRAPH; an engine
+- Media engines without microcode (falcons and xtensa engines whose images the owner lacks) are held in reset by PMC.ENABLE so that they
+  cannot raise interrupts nobody handles. PMPEG, PCRYPT and every falcon or xtensa engine that starts are taken out of reset in the
+  start, after PGRAPH; an engine
   that fails its init goes back into reset unless an active engine shares its bits (GT215 PMPEG and MSPPP). A storm on a shared bit
   drops every engine behind it. Every handler returns false when its unit had nothing pending and then writes nothing.
 
@@ -270,10 +294,12 @@ adds `register_nv50` to the generated unit list (integration request R6).
 
 | Gap | Cause |
 |---|---|
-| Checklist items marked `[ ]` | Not done in the six implementation passes: D3b (tag pool behind the VM), G3 and G4 (the 3D/2D/M2MF state and the upper interface: the largest part left), H3 (xtensa), I3 and I4 (the GT215 PMU and memory reclocking: both need PMU microcode that does not exist here, see H6), I6, J1 (needs the DisplayEvo unit), K1 (optional). |
+| Checklist items marked `[ ]` | Not done yet (remaining work, not gaps): G3 and G4 (the 3D/2D/M2MF state and the upper interface: the largest part left), I3 (GT215/MCP89 clocks through the PMU: needs PMU microcode that does not exist here, see H6), I4 (memory reclocking: the GT215 PMU MEMX path needs that microcode; the G80-GT200 HWSQ path needs the VBIOS performance / memory-map / timing entries from the VideoBios unit, and step 9's rebuild of `0x100710`-`0x10071c` from ramcfg bits is not given bit by bit in the document), J1 (the display through the DisplayEvo unit), K1 (optional). |
 | Devinit only as good as the VideoBios unit | The boot scripts, the IED output scripts and the GPIO reset run through the VideoBios interpreter; they were checked against images built from the VideoBios formats (`tests/FakeNv50VbiosImage.hpp`), never a real NV50 VBIOS. A board that is not posted and has no readable image fails at step "post" with "devinit: board not posted and no VBIOS image". |
 | PCI expansion ROM | The registration does not map the PCI ROM BAR; the PCI ROM and platform sources are offered only when the owner passes them in `Nv50DeviceConfig::vbios`. PRAMIN and PROM, read through BAR0, are always tried. |
-| Suspend and resume | Suspend stops the device (undo of the start) and records `resume_action`; resume runs the whole start again with `force_post` when the VideoBios unit says the board needs a POST after suspend, so the scripts run again. I6 (the rest of 15.5) is still open. |
+| Suspend and resume | 15.5 steps 1-2 are the owner's: the display (J1, not driven by this unit) and the owner's own VRAM buffers (only the instance heap is this unit's) must be saved before `suspend()`. The heap copy is the whole heap (16-32 MiB of system memory while asleep), since the heap allocator does not list its allocations. The D3hot to D0 wait is the PCI power-management 10 ms (the document gives only the 200 us after entering D3hot). The MSI is programmed again on resume. A failed copy stops the device and a failed resume starts it from scratch: the channels are then lost (the owner sees `failed_step()`). Never tried on hardware. |
+| Xtensa engines | 8.3 step 2's `0xd10`/`0xd08` words and the step-8 status words `0xd04`/`0xd0c` are undocumented and written / compared as the document gives them. Region 12's LIMIT is the buffer size (0x40000 >> 8), the "size" of step 5. CHANNEL_CUR is taken as an instance address >> 12 (bits 29:0), the form of the other engines' channel registers (10.8); the document does not give its format, so a fault is only counted against a channel when that reading matches an instance block. An image that cannot be read for lack of memory is reported as NoFirmware (the firmware source does not tell the two apart). No microcode (H6): the boot path was checked only against the register model. |
+| Compression tag count | 0x100320 reads count - 1 with 0 meaning no tags (5.5 table, MemoryAndFifo); 9.2's "0x100320 + 1 cells" is read with that exception. Tags are neither cleared on allocation nor saved over a suspend (the document describes no tag clear on NV50); compressed contents across a sleep are the owner's to re-create. |
 | Reference PLL at 0xe810 | The G80 dom6 reference PLL (`0xe810/0xe814`) is taken to run from the crystal; the document does not name its input. |
 | Shader at least twice the core | `nv50_clock_plan` refuses a shader clock below twice the core clock on every chip (15.1 states the rule without a chip list). |
 | MCP77 post-divider 0 | A post-divider field of 0 reads as a stopped PLL (0 kHz), since 15.1 step 6 turns a PLL off that way. |
@@ -284,7 +310,7 @@ adds `register_nv50` to the generated unit list (integration request R6).
 | MSI re-arm byte | Configuration byte `0x68` is written as a dword read-modify-write (the bus has 32-bit accesses only); the other three bytes are written back unchanged. |
 | Channel fault recovery | 15.5 names stop, runlist removal and context kick; the unit also detaches and frees the channel's engine contexts and leaves the channel faulted (start and attach refused) until the owner closes it. A PGRAPH trap or DATA_ERROR only counts against the channel (`graph_errors`), since PGRAPH recovers by its own acknowledge; only a storm resets PGRAPH. |
 | Storm threshold | 16 consecutive passes with a bit still pending is the unit's choice (the document gives no number). |
-| Temperature | `IGpuProbe::temperature_millicelsius` returns -1 on a board without a usable sensor (G80 without calibration, G84+ without fuse 0x1a8 = 1). |
+| Temperature | `IGpuProbe::temperature_millicelsius` returns -1 on a board without a usable sensor (G80 without calibration, G84+ without fuse 0x1a8 = 1). On G84+ the whole of `0x20400` is the temperature (15.4); a value above INT32_MAX is reported as no sensor. |
 | PTE runs (9.2) | The document says every PTE of a contiguous run is identical (the first page's address); MemoryAndFifo writes each page's own address into the later PTEs of a run. Both resolve the same way if the MMU reads only the run's first PTE, which is what the VRAM model does; if the MMU reads the PTE it lands on and adds the position, MemoryAndFifo's form would double the offset. Needs a hardware check or a MemoryAndFifo change (integration request R2). |
 | Channel bind and unbind | 10.3 binds with RAMFC >> 12 / >> 8 and then sets bit 31, and stops by clearing bit 31 before writing 0. MemoryAndFifo's `nvmf_channel_bind` writes both in one write and `nvmf_channel_unbind` writes only 0, so the unit writes the document's two-step sequences itself. |
 | PFIFO pause on NV50 | `nvmf_nv04_fifo_pause`/`_resume` refuse NV50 (pre-GPFIFO only); the unit implements 10.10 itself (integration request R1). |
@@ -313,9 +339,9 @@ adds `register_nv50` to the generated unit list (integration request R6).
 | PGRAPH TLB idle timeout | The document does not say what to do when PGRAPH never idles; the unit restores method intake, skips the flush (a flush of a busy PGRAPH can hang the chip, 9.3) and returns `Timeout`. |
 | MP execution errors | The unit visits every enabled MP of a TP whose MP trap status has bit 16, 17 or 26 set, and keeps at most 64 error records per interrupt (16 TPs x 4 MPs); every MP is still cleared. |
 | Texture and PROP detail words | Logged into the report, not decoded beyond the PROP fault address and CUDA access word: no source decodes them (document 19). |
-| loongarch64 compiler notes | The cross toolchain prints "triple-implied ABI conflicts with provided target-abi 'lp64s'" twice per source (40 for the 20 sources); this is the toolchain's note, not from this unit's code. |
+| loongarch64 compiler notes | The cross toolchain prints "triple-implied ABI conflicts with provided target-abi 'lp64s'" twice per source (42 for the 21 sources); this is the toolchain's note, not from this unit's code. |
 | Not measured | No performance measurement: nothing runs on hardware. |
-| Interrupt thread that cannot be started | `enable_interrupts` ignores a failed start of the deferred-work thread (MSI) or of the poll thread: the host tests rely on that (KernelStubs has no threads, `poll()` stands in). In the kernel a failed thread allocation then leaves the device armed once with nobody servicing it, and the status still says "running". It should fall back to polling or report the failure; not changed in the review because the host tests depend on the current behaviour. |
+| Storm with no poll thread | When a storm switches the device to polling and no poll thread can be started (with a scheduler), the device stays unarmed and its status says "interrupt service stopped"; the owner has to call `poll()` or restart it. |
 
 ## Integration requests
 
@@ -409,6 +435,17 @@ engine reclock script executed by `tests/FakeNv50Hwsq.hpp` with the clocks read 
 programming, the hysteresis walked up and down, shutdown, GT215 polling and fini, the fan PWM on each line and clock rule, inversion,
 tachometer, refusals).
 
+Review pass 1 tests: in Nv50DeviceTest the xtensa engines (the load word by word with the image and the zero tail in VRAM, the boot
+interrupt before and after the status words, VM and limit faults per channel, the watchdog, the 0x10000-byte context, the stop, an image
+one byte too large, one of exactly 0x40000 bytes with the BSP values, the FIFO opened on a pass with INTR clear, allocation failure at
+every index), the compression tags (pool size, SINGLE and DOUBLE through the PTE, every refusal, release, IGP and no-tag boards),
+suspend and resume on five chips (the heap overwritten during the sleep and found intact, the channel stopped / kicked / rebound, BARs,
+PFIFO, ctxprog and PVP again, calls refused while suspended) and their failures (no memory for the copy, another chip, a dead device, a
+POST without a VBIOS, stop while suspended); Nv50PciTest the PCI suspend and resume (D3hot, header order, refusals); Nv50RegistrationTest
+the instance's suspend with D3hot and a lost BAR, and the fall-back when the function stays in D3hot; Nv50ThreadTest the MSI path with a
+real deferred-work thread and `enable_interrupts` failing when no thread can be started (RLIMIT_NPROC 0); Nv50ThermTest the unmasked
+temperature register.
+
 Pass 6 tests: Nv50MediaTest (PMPEG init word by word, the busy timeout, a dead device, the context words, bind and error interrupts,
 PCRYPT init, interrupt, query, dead device), Nv50MethodTableTest (every generated row and field, lookups per class and chip, the common
 fallback, refusals), Nv50CopyEngineTest (every header form and refusal, overflow kept all-or-nothing, the tile shifts, linear, remapped
@@ -417,8 +454,8 @@ and tiled copies with both queries run through the class model, each field one b
 the SEC dispatch error and QUERY, an MSVLD halt, bits routed to the microcode, the stop, GT215 CE0, an image too large, a boot ROM that
 never halts).
 
-Last run (review after pass 6, `--clean`): compile x86_64, aarch64, riscv64: ok (20 sources), 0 warnings; loongarch64: ok, 40 toolchain
-notes (above, two per source); the nineteen tests passed; Nv50ThreadTest also passed under `-fsanitize=thread` with no report. Since the
+Last run (review pass 1): compile x86_64, aarch64, riscv64: ok (21 sources), 0 warnings; loongarch64: ok, 42 toolchain notes (two per
+source, see Open gaps); the nineteen tests passed. Earlier (after pass 6, `--clean`): Nv50ThreadTest also passed under `-fsanitize=thread` with no report. Since the
 unit needs the Falcon unit, whose objects take a `kernel::Mutex`, every test that links `@needs` also links `src/Kernel/Sync.cpp` (or, for
 Nv50ThreadTest, `tests/HostThreads.cpp`).
 

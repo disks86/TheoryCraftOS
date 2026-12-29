@@ -5,6 +5,7 @@
 #   AmdNavi2xSdmaPackets.hpp  the SDMA opcodes, GCR bits, packet layouts (2.1, 2.2) and SDMA MQD words (3.2) of Navi2x.Packets.md
 #   AmdNavi2xCpPackets.hpp    the PM4 type-3 opcodes (1) and the graphics and compute MQD words (3.1, 3.3) of Navi2x.Packets.md
 #   AmdNavi2xRegisters.hpp  every register of Navi2x.KernelRegisters.md (ten blocks), with segment, index, MMIO byte offset and fields
+#   AmdNavi2xPipeRegisters.hpp  every pipeline register of Navi2x.Registers.md with offset, write path and fields, and its enumerations
 #   AmdNavi2xTables.hpp     the PCI IDs of Navi2x.md 1.1, the product names of Navi2x.ProductNames.md, the golden tables of
 #                           Navi2x.GoldenRegisters.md, the clear-state extents and the cleaner shader of Navi2x.ClearState.md
 #
@@ -634,6 +635,153 @@ def emit_cp(opcodes, gfx, compute):
     return '\n'.join(out)
 
 
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Pipeline registers (Navi2x.Registers.md): every register with its byte offset, write path and fields, and the enumerations
+# ---------------------------------------------------------------------------------------------------------------------------------------
+PIPE_ROW = re.compile(r'^\| (0x[0-9A-Fa-f]{5}) \| `(\w+)` \| (.*) \|$')
+PIPE_FIELD = re.compile(r'^(\w+) \[(\d+)(?::(\d+))?\](?:=(\w+))?$')
+ENUM_ROW = re.compile(r'^\| (\w+) \| (.*) \|$')
+ENUM_VALUE = re.compile(r'^(\d+) = (\w+)$')
+
+
+def enum_name(name):
+    # CamelCase names of the companion (BlendOp, ColorFormat) stay as they are; UPPER_SNAKE ones become PascalCase.
+    if re.match(r'^[A-Za-z0-9]+$', name) and re.search(r'[a-z]', name) and name[0].isupper():
+        return name
+    return pascal(name)
+
+
+def pipe_space(offset):
+    if 0x8000 <= offset < 0xB000:
+        return 'kConfig'
+    if 0xB000 <= offset < 0xC000:
+        return 'kSh'
+    if 0x28000 <= offset < 0x2A000:
+        return 'kContext'
+    if 0x30000 <= offset < 0x40000:
+        return 'kUconfig'
+    return 'kOther'
+
+
+def pipe_registers():
+    md = read('Navi2x.Registers.md')
+    regs = []
+    enums = []
+    in_enums = False
+    names = {}
+    for line in md.splitlines():
+        if line.startswith('## Enumerations'):
+            in_enums = True
+            continue
+        if in_enums:
+            if not line.startswith('| ') or line.startswith('| Enumeration') or line.startswith('|---'):
+                continue
+            m = ENUM_ROW.match(line)
+            if not m:
+                fail('Registers: bad enumeration row: ' + line[:120])
+            values = []
+            seen = {}
+            for part in m.group(2).split(';'):
+                mv = ENUM_VALUE.match(part.strip())
+                if not mv:
+                    fail('Registers: bad enumeration value "%s" in %s' % (part, m.group(1)))
+                key = pascal(mv.group(2))
+                if key in seen:
+                    if seen[key] != int(mv.group(1)):
+                        fail('Registers: %s value %s listed twice' % (m.group(1), mv.group(2)))
+                    continue
+                seen[key] = int(mv.group(1))
+                values.append((key, int(mv.group(1))))
+            enums.append((enum_name(m.group(1)), m.group(1), values))
+            continue
+        if not line.startswith('| 0x'):
+            continue
+        m = PIPE_ROW.match(line)
+        if not m:
+            fail('Registers: bad row: ' + line[:120])
+        offset, name, text = int(m.group(1), 16), m.group(2), m.group(3).strip()
+        if offset % 4:
+            fail('Registers: %s at an unaligned offset' % name)
+        key = pascal(name)
+        if key in names:
+            fail('Registers: %s listed twice' % name)
+        names[key] = offset
+        fields = []
+        fseen = {}
+        if text:
+            for part in text.split(';'):
+                mf = PIPE_FIELD.match(part.strip())
+                if not mf:
+                    fail('Registers: %s: bad field "%s"' % (name, part))
+                hi = int(mf.group(2))
+                lo = int(mf.group(3)) if mf.group(3) else hi
+                if lo > hi or hi > 31:
+                    fail('Registers: %s: bad bit range in "%s"' % (name, part))
+                fname = mf.group(1)
+                fkey = pascal(fname)
+                if fname.upper().startswith(('RESERVED', 'UNUSED', 'RSVD')):
+                    continue
+                if fkey in fseen:
+                    if fseen[fkey] != (lo, hi):
+                        fail('Registers: %s.%s listed twice with different bits' % (name, fname))
+                    continue
+                fseen[fkey] = (lo, hi)
+                fields.append((fkey, lo, hi - lo + 1))
+        regs.append((key, name, offset, pipe_space(offset), fields))
+    if len(regs) < 1000 or len(enums) < 50:
+        fail('Registers: only %d registers and %d enumerations found' % (len(regs), len(enums)))
+    return regs, enums
+
+
+def emit_pipe(regs, enums):
+    out = [LICENSE, '',
+           '// The pipeline registers of GFX10.3 (docs/Hardware/AMD/Navi2x.Registers.md): byte offset, the packet that writes the register from a',
+           '// command stream (Navi2x.md 11: SET_CONFIG_REG, SET_SH_REG, SET_CONTEXT_REG, SET_UCONFIG_REG by offset range), its fields, and the',
+           '// enumerations the fields take. Generated by generate_tables.py beside this file: change the document and generate again; do not edit',
+           '// this file. A field is a driver::RegisterField {shift, bits}; fields named RESERVED or UNUSED and whole-register fields are left out.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '#include "Hardware/Driver/RegisterSpace.hpp"',
+           '',
+           'namespace hardware::amd_navi2x::pipe {',
+           '',
+           'using Field = driver::RegisterField;',
+           '',
+           '// Where a register is written from a command stream: kOther registers (below 0x8000) are not written by packets.',
+           'enum class Space : uint8_t { kOther, kConfig, kSh, kContext, kUconfig };',
+           '',
+           'struct PipeReg {',
+           '  uint32_t offset;   // byte offset in the register BAR',
+           '  Space space;',
+           '  constexpr uint32_t word() const { return offset / 4; }',
+           '};',
+           '']
+    nfields = 0
+    for key, name, offset, space, fields in regs:
+        out.append('inline constexpr PipeReg k%s{0x%05X, Space::%s};' % (key, offset, space))
+        for fkey, shift, bits in fields:
+            if bits == 32:
+                continue
+            out.append('inline constexpr Field k%s_%s{%d, %d};' % (key, fkey, shift, bits))
+            nfields += 1
+    out.append('')
+    out.append('inline constexpr uint32_t kGeneratedRegisterCount = %d;' % len(regs))
+    out.append('inline constexpr uint32_t kGeneratedFieldCount = %d;' % nfields)
+    out.append('')
+    out.append('// The enumerations of the companion, one namespace each.')
+    out.append('namespace en {')
+    for key, name, values in enums:
+        out.append('namespace %s {   // %s' % (key, name))
+        for vkey, value in values:
+            out.append('inline constexpr uint32_t k%s = %d;' % (vkey, value))
+        out.append('}  // namespace %s' % key)
+    out.append('}  // namespace en')
+    out.append('inline constexpr uint32_t kGeneratedEnumerationCount = %d;' % len(enums))
+    out += ['', '}  // namespace hardware::amd_navi2x::pipe', '']
+    return '\n'.join(out), nfields
+
+
 def main():
     opcodes_cp, gfx_mqd, compute_mqd = cp_packets()
     with open(os.path.join(here, 'AmdNavi2xCpPackets.hpp'), 'w', encoding='utf-8') as f:
@@ -655,6 +803,11 @@ def main():
         f.write(emit_tables(fixed, seen, product_names(), tables, declared, extents, flat, cleaner))
     print('registers %d, PCI IDs %d (+%d seen), golden tables %d, clear-state values %d, cleaner words %d'
           % (total, len(fixed), len(seen), len(tables), len(flat), len(cleaner)))
+    pregs, enums = pipe_registers()
+    ptext, pfields = emit_pipe(pregs, enums)
+    with open(os.path.join(here, 'AmdNavi2xPipeRegisters.hpp'), 'w', encoding='utf-8') as f:
+        f.write(ptext)
+    print('pipeline registers %d (%d fields), enumerations %d' % (len(pregs), pfields, len(enums)))
 
 
 if __name__ == '__main__':

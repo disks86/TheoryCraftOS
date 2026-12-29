@@ -61,6 +61,7 @@ const char* skl_gt_step_name(SklGtStep step) {
     case SklGtStep::Topology: return "fuses";
     case SklGtStep::Clocks: return "timestamp clock";
     case SklGtStep::Memory: return "GGTT and stolen memory";
+    case SklGtStep::Vgpu: return "GVT-g ranges";
     case SklGtStep::Buffers: return "buffers";
     case SklGtStep::BringUp: return "GT bring-up";
     case SklGtStep::Rc6: return "RC6";
@@ -134,9 +135,25 @@ void IntelSklGt::release(GpuBuffer& buffer) {
 
 MemStatus IntelSklGt::prepare() {
   allocators::IAllocator& a = *resources_.allocator;
+  policy_ = resources_.vgpu ? vgpu_policy(resources_.vgpu_info) : native_policy();
   intel_mem::IntelMemForcewake::Config fw;
   fw.device = device_;
-  forcewake_ = UniquePointer<intel_mem::IntelMemForcewake>::make(a, *resources_.bar0, *resources_.time, fw);
+  driver::IRegisterSpace* well_space = resources_.bar0;
+  if (!policy_.forcewake) {
+    // 15.8 rule 5: the host handles the wells. The shared forcewake code runs as usual over a space that answers the handshake itself;
+    // the request/acknowledge pairs come from the same code (a probe object that touches no register).
+    const intel_mem::IntelMemForcewake probe(*resources_.bar0, *resources_.time, fw);
+    IntelSklVgpuWells::Well wells[IntelSklVgpuWells::kMaxWells];
+    uint32_t n = 0;
+    for (uint32_t d = 0; d < intel_mem::kDomainCount && n < IntelSklVgpuWells::kMaxWells; ++d) {
+      intel_mem::ForcewakeRegisters r;
+      if (probe.registers_of(static_cast<intel_mem::Domain>(d), &r)) wells[n++] = IntelSklVgpuWells::Well{r.request, r.ack};
+    }
+    wells_ = UniquePointer<IntelSklVgpuWells>::make(a, *resources_.bar0, ArrayView<const IntelSklVgpuWells::Well>(wells).first(n));
+    if (!wells_) [[unlikely]] return MemStatus::OutOfMemory;
+    well_space = wells_.get();
+  }
+  forcewake_ = UniquePointer<intel_mem::IntelMemForcewake>::make(a, *well_space, *resources_.time, fw);
   if (!forcewake_) [[unlikely]] return MemStatus::OutOfMemory;
   uncore_ = UniquePointer<intel_mem::IntelMemUncore>::make(a, *resources_.bar0, *resources_.time, *forcewake_, device_);
   pcode_ = UniquePointer<intel_mem::IntelMemPcode>::make(a, *resources_.bar0, *resources_.time, device_);
@@ -144,7 +161,14 @@ MemStatus IntelSklGt::prepare() {
   if (!uncore_ || !pcode_ || !split_) [[unlikely]] return MemStatus::OutOfMemory;
   tlb_ = UniquePointer<intel_mem::IntelMemTlb>::make(a, *uncore_);
   if (!tlb_) [[unlikely]] return MemStatus::OutOfMemory;
-  ggtt_ = UniquePointer<intel_mem::IntelMemGgtt>::make(a, split_->gtt(), *uncore_, *tlb_, a);
+  driver::IRegisterSpace* gtt = &split_->gtt();
+  if (resources_.vgpu) {
+    vgpu_gtt_ = UniquePointer<IntelSklVgpuGtt>::make(a, split_->gtt(), resources_.vgpu_info);
+    channel_ = UniquePointer<IntelSklVgpuChannel>::make(a, *resources_.bar0);
+    if (!vgpu_gtt_ || !channel_) [[unlikely]] return MemStatus::OutOfMemory;
+    gtt = vgpu_gtt_.get();
+  }
+  ggtt_ = UniquePointer<intel_mem::IntelMemGgtt>::make(a, *gtt, *uncore_, *tlb_, a);
   golden_ = UniquePointer<intel_mem::IntelMemGoldenContext>::make(a, a);
   if (!ggtt_ || !golden_) [[unlikely]] return MemStatus::OutOfMemory;
   return MemStatus::Ok;
@@ -202,8 +226,9 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   IntelSklGgttOptions options;
   options.scratch_bus = scratch_.memory.bus();
   options.aperture_bytes = resources_.aperture_bytes;
-  options.framebuffer_start = resources_.framebuffer_start;
-  options.framebuffer_bytes = resources_.framebuffer_bytes;
+  // A guest's planes are the host's virtual display: there is no firmware framebuffer of its own to keep.
+  options.framebuffer_start = resources_.vgpu ? 0 : resources_.framebuffer_start;
+  options.framebuffer_bytes = resources_.vgpu ? 0 : resources_.framebuffer_bytes;
   // IntelMemGgtt keeps the first two pages for itself (error capture) and refuses a preserved range over them, but the firmware's
   // framebuffer usually starts at GGTT 0. Keep what lies above them; the first 8 KiB of the image (its top rows) then scan scratch
   // until the display driver takes the plane over (status file: integration request to IntelMemGgtt).
@@ -215,6 +240,16 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   }
   st = ggtt_config(identity_, layout_, options, &ggtt_config_);
   if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::Memory, st);
+  if (resources_.vgpu) {
+    // 15.8 rule 3, against the GGTT the configuration word describes (capped at 4 GiB as IntelMemGgtt caps it).
+    const uint64_t entries = ggtt_config_.entries;
+    const uint64_t cap = (uint64_t{4} << 30) / kPage;
+    const uint64_t ggtt_bytes = (entries < cap ? entries : cap) * kPage;
+    if (check_vgpu_ranges(resources_.vgpu_info, resources_.aperture_bytes, ggtt_bytes) != VgpuRefusal::None) [[unlikely]] {
+      return fail(SklGtStep::Vgpu, MemStatus::Invalid);
+    }
+    balloon_count_ = balloon_spans(resources_.vgpu_info, resources_.aperture_bytes, ggtt_bytes, ArrayView<VgpuSpan>(balloon_));
+  }
 
   // The lists and parts that need the topology.
   gt_list_ = IntelSklWaList{};
@@ -244,11 +279,12 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   config.stolen.aperture_bytes = resources_.aperture_bytes;
   config.ggtt = ggtt_config_;
   config.engines = engine_set_of(topology_.engines);
-  config.uses_64k_pages = true;   // IntelSklAddressSpace maps 64 KiB pages (9.2)
+  config.uses_64k_pages = policy_.pages_64k;   // IntelSklAddressSpace maps 64 KiB pages (9.2) unless a vGPU forbids them
   st = gt_->initialize(config);
   if (st != MemStatus::Ok) [[unlikely]] {
     mem_step_ = gt_->failed_step();
-    // An allocation of the hooks reports itself as its GT step; say Buffers where memory ran out.
+    // An allocation of the hooks reports itself as its GT step; say Buffers where memory ran out, Vgpu where the ballooning failed.
+    if (balloon_failed_) [[unlikely]] return fail(SklGtStep::Vgpu, st);
     return fail(st == MemStatus::OutOfMemory ? SklGtStep::Buffers : SklGtStep::BringUp, st);
   }
   st = power_up();
@@ -272,10 +308,13 @@ MemStatus IntelSklGt::power_up_held(SklGtStep* step) {
   if (hold.status() != MemStatus::Ok) [[unlikely]] return hold.status();
   rc6_on_ = false;
   rps_on_ = false;
-  MemStatus st = rc6_->enable();
-  // NotReady: an LP part whose firmware did not set RC6 up (15.2): the GT runs without it.
-  if (st == MemStatus::Ok) rc6_on_ = true;
-  else if (st != MemStatus::NotReady) [[unlikely]] return st;
+  MemStatus st = MemStatus::Ok;
+  if (policy_.rc6) {   // 15.8 rule 5: never as a guest
+    st = rc6_->enable();
+    // NotReady: an LP part whose firmware did not set RC6 up (15.2): the GT runs without it.
+    if (st == MemStatus::Ok) rc6_on_ = true;
+    else if (st != MemStatus::NotReady) [[unlikely]] return st;
+  }
   *step = SklGtStep::Interrupts;
   st = interrupts_->install(lines_, target_, this);
   if (st != MemStatus::Ok) [[unlikely]] return st;
@@ -307,6 +346,8 @@ void IntelSklGt::teardown() {
   }
   release(golden_batch_);
   release(indirect_);
+  if (ppgtt_announced_ && channel_ && vm_) (void)channel_->notify_ppgtt4(false, vm_->pml4());   // code 5 before the tables go
+  ppgtt_announced_ = false;
   vm_.reset();
   for (uint32_t i = 0; i < kEngineCount; ++i) {
     engines_[i].reset();
@@ -324,6 +365,11 @@ void IntelSklGt::teardown() {
   pcode_.reset();
   uncore_.reset();
   forcewake_.reset();
+  channel_.reset();
+  vgpu_gtt_.reset();
+  wells_.reset();
+  balloon_count_ = 0;
+  balloon_failed_ = false;
   scratch_.memory.release();
   indirect_bytes_ = 0;
   state_ = State::Stopped;
@@ -366,6 +412,14 @@ MemStatus IntelSklGt::start_engines(bool resume) {
   MemStatus st = program_gt();
   if (st != MemStatus::Ok) [[unlikely]] return st;
   if (!resume && !engines_[index_of(Engine::Rcs0)]) {
+    // 15.8 rule 3: the GGTT outside the vGPU's ranges is reserved before the first object is placed.
+    if (resources_.vgpu) {
+      st = balloon_ggtt(*ggtt_, balloon());
+      if (st != MemStatus::Ok) [[unlikely]] {
+        balloon_failed_ = true;
+        return st;
+      }
+    }
     for (Engine e : kEngines) {
       if ((topology_.engines & engine_bit(e)) == 0) continue;
       GpuBuffer& page = status_pages_[index_of(e)];
@@ -386,7 +440,7 @@ MemStatus IntelSklGt::apply_workarounds(bool resume) {
   if (st != MemStatus::Ok) [[unlikely]] return st;
   st = verify_pat(*uncore_, identity_);
   if (st != MemStatus::Ok) [[unlikely]] return st;
-  return verify_walker_workarounds(*uncore_, identity_, true, false);
+  return verify_walker_workarounds(*uncore_, identity_, policy_.pages_64k, false);
 }
 
 MemStatus IntelSklGt::create_kernel_context(Engine engine) {
@@ -463,10 +517,16 @@ MemStatus IntelSklGt::run_kernel_context(Engine engine, bool force_restore) {
 // Step 10.
 MemStatus IntelSklGt::create_golden_contexts() {
   allocators::IAllocator& a = *resources_.allocator;
-  vm_ = UniquePointer<IntelSklAddressSpace>::make(a, identity_, a);
+  vm_ = UniquePointer<IntelSklAddressSpace>::make(a, identity_, a, policy_.pages_64k);
   if (!vm_) [[unlikely]] return MemStatus::OutOfMemory;
   MemStatus st = vm_->initialize();
   if (st != MemStatus::Ok) [[unlikely]] return st;
+  if (channel_) {
+    // 15.8: the host shadows the page tables when it is told of them (code 4, the PML4 in PDP0).
+    st = channel_->notify_ppgtt4(true, vm_->pml4());
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+    ppgtt_announced_ = true;
+  }
   const intel_mem::IntelMemCommands commands(device_);
 
   // 10.4: the render engine's indirect-context batch; L3SQCREG4 is saved to the page's last dword (beyond the 63 lines a batch may take).
@@ -641,7 +701,7 @@ MemStatus IntelSklGt::reprogram_after_reset(SklGtStep* step) {
   if (st != MemStatus::Ok) [[unlikely]] return st;
   *step = SklGtStep::BringUp;
   st = program_pat(*uncore_, identity_);
-  if (st == MemStatus::Ok) st = apply_walker_workarounds(*uncore_, identity_, true, false);
+  if (st == MemStatus::Ok) st = apply_walker_workarounds(*uncore_, identity_, policy_.pages_64k, false);
   if (st == MemStatus::Ok) st = start_engines(true);
   if (st == MemStatus::Ok) st = apply_workarounds(true);
   return st;

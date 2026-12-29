@@ -152,6 +152,22 @@ void test_enable_disable() {
   CHECK_EQ(irq.allowed(0), 0u);
   CHECK(buffer.disable(bar0, irq) == NvMaxwellStatus::BadArgument);
 
+  // A PRI error on the read of 0x002a70 during the disable: the interrupt is blocked, the bit stays as it is in hardware and the buffer
+  // still reports itself enabled, so a later disable clears it.
+  bar0.poke(kFaultBufferPut, 7);
+  CHECK(buffer.enable(chip(0x134), bar0, irq, ByteView(memory.data(), memory.size()), 0x1234567000ull, 0x100) == NvMaxwellStatus::Ok);
+  bar0.poke(kFaultBufferLo, 0xbadf1300);
+  bar0.clear_log();
+  CHECK(buffer.disable(bar0, irq) == NvMaxwellStatus::PrivError);
+  CHECK(bar0.wrote_exactly({{kPascalIntrEnClear, reg::kIntrReplayableFault}}));
+  CHECK(buffer.enabled());
+  CHECK_EQ(irq.allowed(0), 0u);
+  bar0.poke(kFaultBufferLo, 0x34567001);
+  bar0.clear_log();
+  CHECK(buffer.disable(bar0, irq) == NvMaxwellStatus::Ok);
+  CHECK(bar0.wrote_exactly({{kPascalIntrEnClear, reg::kIntrReplayableFault}, {kFaultBufferLo, 0x34567000}}));
+  CHECK(!buffer.enabled());
+
   // Refusals, before any write.
   bar0.clear_log();
   CHECK(buffer.enable(chip(0x124), bar0, irq, ByteView(memory.data(), memory.size()), 0x1000, 0x100) == NvMaxwellStatus::Unsupported);

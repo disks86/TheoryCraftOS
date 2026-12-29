@@ -37,13 +37,6 @@ constexpr uint64_t kPage = 4096;
 
 }  // namespace
 
-bool is_gvt_guest(driver::IRegisterSpace& bar0) {
-  if (bar0.length() < pvinfo::kPage + 0x10) [[unlikely]] return false;
-  const uint64_t magic = bar0.read64_split(pvinfo::kPage);
-  const uint16_t major = bar0.read16(pvinfo::kPage + pvinfo::kVersionMajor);
-  return magic == pvinfo::kMagic && major >= 1;
-}
-
 bool firmware_framebuffer(driver::IRegisterSpace& bar0, uint64_t* start, uint64_t* bytes) {
   if (!start || !bytes) [[unlikely]] return false;
   uint64_t low = ~uint64_t{0}, high = 0;
@@ -76,6 +69,7 @@ const char* gt_failure_text(SklGtStep step) {
     case SklGtStep::Topology: return "start failed: fuses";
     case SklGtStep::Clocks: return "start failed: timestamp clock";
     case SklGtStep::Memory: return "start failed: GGTT and stolen memory";
+    case SklGtStep::Vgpu: return "start failed: GVT-g GGTT ranges";
     case SklGtStep::Buffers: return "start failed: out of memory";
     case SklGtStep::BringUp: return "start failed: GT bring-up";
     case SklGtStep::Rc6: return "start failed: RC6";
@@ -145,8 +139,15 @@ bool IntelSklInstance::start() {
   // Step 2.
   driver::IRegisterSpace* mmio = driver::driver_register_space(services, bar0.base, kBar0Bytes, mmio_storage_);
   if (!mmio) [[unlikely]] return fail("BAR 0 not mapped");
-  // 15.8 rule 1: a vGPU is not real hardware; running as a GVT-g guest is not implemented (status file I6).
-  if (is_gvt_guest(*mmio)) [[unlikely]] return fail("GVT-g vGPU: guest mode not supported");
+  // 15.8 rules 1 and 2: a vGPU is not real hardware; it runs in guest mode when the host emulates what the guest needs.
+  vgpu_ = false;
+  vgpu_info_ = IntelSklVgpuInfo{};
+  const MemStatus pv = read_vgpu_info(*mmio, &vgpu_info_);
+  if (pv == MemStatus::Ok) {
+    const VgpuRefusal refusal = check_vgpu_caps(vgpu_info_);
+    if (refusal != VgpuRefusal::None) [[unlikely]] return fail(vgpu_refusal_text(refusal));
+    vgpu_ = true;
+  }
   claim_device_dma(address);   // before the device gets its first address (DriverArchitecture.md 3.10)
   dma_claimed_ = true;
 
@@ -158,7 +159,9 @@ bool IntelSklInstance::start() {
   resources.allocator = services.allocator;
   resources.aperture_bytes = bar2.bytes;
   uint64_t fb_start = 0, fb_bytes = 0;
-  if (firmware_framebuffer(*mmio, &fb_start, &fb_bytes)) {
+  resources.vgpu = vgpu_;
+  resources.vgpu_info = vgpu_info_;
+  if (!vgpu_ && firmware_framebuffer(*mmio, &fb_start, &fb_bytes)) {
     resources.framebuffer_start = fb_start;
     resources.framebuffer_bytes = fb_bytes;
   }
@@ -187,7 +190,8 @@ bool IntelSklInstance::start() {
   if (make_skl_i915_facts(identity_, gt_->topology(), inputs, facts_.get()) != MemStatus::Ok) [[unlikely]] {
     return fail("start failed: device facts");
   }
-  status_ = gt_->interrupts_delivered() ? "running" : "running (polling: no message interrupt)";
+  if (vgpu_) apply_vgpu_facts(vgpu_info_, identity_, facts_.get());
+  status_ = running_text();
   return true;
 }
 
@@ -213,8 +217,14 @@ bool IntelSklInstance::resume() {
     status_ = "lost on resume";
     return false;
   }
-  status_ = gt_->interrupts_delivered() ? "running" : "running (polling: no message interrupt)";
+  status_ = running_text();
   return true;
+}
+
+const char* IntelSklInstance::running_text() const {
+  const bool delivered = gt_ && gt_->interrupts_delivered();
+  if (vgpu_) return delivered ? "running (GVT-g vGPU)" : "running (GVT-g vGPU, polling: no message interrupt)";
+  return delivered ? "running" : "running (polling: no message interrupt)";
 }
 
 }  // namespace hardware::intel_skl

@@ -87,6 +87,10 @@ bool append(FirmwareName* out, const char* text) {
 
 }  // namespace
 
+static_assert(sizeof(kDevices) / sizeof(kDevices[0]) == kPciDeviceCount);
+
+uint16_t pci_device_id(uint32_t index) { return index < kPciDeviceCount ? kDevices[index].device : uint16_t{0}; }
+
 const ChipInfo& chip_info(Chip chip) { return kChips[static_cast<uint8_t>(chip)]; }
 
 const ChipInfo* chip_for_device(uint16_t device) {

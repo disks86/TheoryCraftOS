@@ -17,11 +17,11 @@ packets, stencil and TLB words, texture parameters, the format table, the raster
 split, job budget). Pass 5 added the registration (`Vc4V3dRegistration.hpp/.cpp`): the instance finds the register block, the SoC's DMA window,
 and its power either from the platform or from the unit's own path (the firmware mailbox through the Vc4Display unit's `RegisterMailboxPort` and
 `DmaMessageMemory`, the PM block as the provider of the V3D reset), starts the device, and offers stop, suspend, resume and a status text; it is
-tested through `DriverRegistry`/`DriverHost` on a modelled Raspberry Pi 3 with the real DMA window. **The unit offers no upper interface yet**:
-the only one that fits, `graphics::IGraphicsDevice`, cannot be compiled into the AArch64 kernel (it takes `float`s, and that image is built with
-`-mgeneral-regs-only` and has no Graphics3D layer at all; integration request R2), but the backend itself (R5) is **not written**: the AdrenoA2xx
-and VivGc units, in the same position, build theirs on the host only (`#if !defined(__aarch64__)`) and test it there, and this unit has not done so.
-Everything below the interface is there (`Vc4V3dDevice`: buffers, submit, wait, perfmons; the state, shader and draw helpers).
+tested through `DriverRegistry`/`DriverHost` on a modelled Raspberry Pi 3 with the real DMA window. Pass 6 added the upper interface:
+`Vc4V3dGraphicsDevice` (`graphics::IGraphicsDevice`) on `Vc4V3dDevice`, offered by the registration's `graphics_device()`. Like the AdrenoA2xx and
+VivGc backends it is built where `IGraphicsDevice.hpp` compiles (`#if !defined(__aarch64__)`, macro `VC4_V3D_GRAPHICS_DEVICE`): the AArch64 kernel is
+built with `-mgeneral-regs-only` and has no Graphics3D layer (integration request R2), so in the AArch64 image `graphics_device()` stays null until
+R2 is done. It is tested on the host against the block model (Vc4V3dGraphicsDeviceTest).
 
 ## Parts
 
@@ -41,11 +41,11 @@ Everything below the interface is there (`Vc4V3dDevice`: buffers, submit, wait, 
 | 9 GPU buffers (contiguous, bus addresses through the window, size cache, purgeable, held by jobs), CREATE_SHADER_BO | `Vc4V3dBuffers.hpp/.cpp` | Vc4V3dBuffersTest (threads; out of memory at every allocation) | complete |
 | 6, 7 bind/unbind, 10.1-10.5 queues and fences, 10.7 throttle, 14 thread half and out-of-memory worker, 15 runtime PM and hang recovery, 17 perfmons | `Vc4V3dDevice.hpp/.cpp` | Vc4V3dDevicePumpTest (no threads: everything through poll()), Vc4V3dDeviceTest (threads, also under TSan) | complete against the block model |
 | 11.8 register-access rules as a checker | `Vc4V3dQpuChecker.hpp/.cpp` | Vc4V3dQpuRulesTest (every rule passing and failing at its instruction, every prefix and bit flip) | complete for the unit's own shaders |
-| 11.3, 11.4, 11.6 the unit's shaders: coordinate, vertex (n varyings), constant-colour, textured and clear fragment shaders | `Vc4V3dShaders.hpp/.cpp` | Vc4V3dQpuRulesTest (every variant through the 11.9 validator and the checker; VPM counts; out of memory at every allocation) | complete; never run on a QPU |
+| 11.3, 11.4, 11.6 the unit's shaders: coordinate, vertex (n varyings), constant-colour, varying-colour, textured and clear fragment shaders (varying-colour and textured optionally with source-over blending through COLOR_LOAD) | `Vc4V3dShaders.hpp/.cpp` | Vc4V3dQpuRulesTest (every variant through the 11.9 validator and the checker; VPM counts; out of memory at every allocation) | complete; never run on a QPU |
 | 11.2 shader and attribute records, 11.5 fixed-function packets, 11.4 stencil and TLB words, 11.7 texture parameters and formats | `Vc4V3dState.hpp/.cpp` | Vc4V3dStateTest (bytes against the bit tables, viewport against host floats, every refusal, shadow copy against the layout functions) | complete |
 | 16 array split (GFXH-515), two-vertex line loop, HW-2116 and 128 MiB job budget | `Vc4V3dDraw.hpp/.cpp` | Vc4V3dStateTest (the primitives of every piece equal those of the draw, for lists and strips at many starts and counts) | complete |
 | 3.14 registration: `vc4-v3d` on both compatibles, start with every step undone, stop, suspend, resume, status | `Vc4V3dRegistration.hpp/.cpp` | Vc4V3dRegistrationTest (threads; also under TSan), Vc4V3dRegistrationPumpTest (no threads): firmware path with a job, autosuspend, a hang reset through the PM block, suspend/resume through the host; the platform's resources; polling; BCM2835 window; Cygnus 2.6 and a Cygnus node over a 2.1; failures (no register block, silent or refusing firmware, missing clock, wrong IDENT0, platform power failing, no PM block, a provider without BRDG_ID, no mailbox); memory running out at every allocation | complete against the models |
-| 4 upper interfaces (`graphics_device()`) | none | | not written (R5, U2); in the AArch64 image it would wait on R2 |
+| 4 upper interface: `graphics::IGraphicsDevice` (buffers, images with T/LT mip chains, the built-in modules, pipelines, command buffers, submit, present), 10.3 binning lists, 11.2 records, 11.5 uniforms, 16 GFXH-515 split and HW-2116/128 MiB job budget applied to every draw; `graphics_device()` of the registration | `Vc4V3dGraphicsDevice.hpp/.cpp` (host builds only: `VC4_V3D_GRAPHICS_DEVICE`) | Vc4V3dGraphicsDeviceTest (no threads: info; resources and their refusals; TGSI refused; pipeline refusals; a clear-only pass; coloured, textured, blended, depth-tested, line and point draws with every packet, record, uniform and staged vertex checked and the jobs run by the block model through the 10.6 validator; 16-bit, 32-bit, rebased and expanded indexed draws; a 70002-vertex split; a pass of 7921 draws in two jobs; every command failure; a hung job; memory running out at every allocation of a submit and of `initialize()`), Vc4V3dRegistrationTest (`graphics_device()` on the started instance) | complete for what `info()` announces; in the AArch64 image waits on R2 |
 | fakes | `tests/FakeVc4V3dRig.hpp` (a Raspberry Pi 3 for the registration: the platform bus with root, V3D, mailbox, PM and firmware nodes; the block, PM/ASB and firmware models behind real mailbox registers; memory below 1 GiB so that the real DMA window is used), `tests/FakeVc4V3dPower.hpp` (PM_GRAFX, ASB and a pretend firmware), `tests/FakeVc4V3dBlock.hpp` (the V3D register block: interrupts, control threads, binner overflow, counters, power and reset; its assumptions are listed at its top), `tests/FakeVc4V3dBoard.hpp` (the block with its line, a resource control that powers and resets it, the arena, the clock, and the two jobs the device tests submit) | | |
 
 ## Checklist
@@ -93,14 +93,14 @@ In bring-up order. `[x]` done and tested; `[ ]` remaining; `[gap]` recorded unde
 - [x] Q1. QPU encoder: ALU (ADD/MUL ops, muxes, conditions, SF, WS, pack/unpack, PM), small immediate, load immediate, branch (relative target arithmetic), NOP constant; decoder of the same fields.
 - [x] Q2. Shader validator of 11.9 (size, PROG_END and delay slots, rejected signals and write addresses, branches, texture tracking per TMU, direct-access clamp pattern, uniform-stream resets, threading rules, uniforms count) and the four-offset placement.
 - [x] Q3. Register-access rules of 11.8 as a checker for the unit's own shaders (`check_qpu_rules`; choices under Open gaps).
-- [x] Q4. Built-in shaders: coordinate and vertex shaders (screen-space transform, n varyings), constant-colour, textured and clear fragment shaders (optional Z and stencil writes), each passing the 11.9 validator and the 11.8 checker.
+- [x] Q4. Built-in shaders: coordinate and vertex shaders (screen-space transform, n varyings), constant-colour, varying-colour, textured and clear fragment shaders (optional Z and stencil writes; source-over blending for the varying-colour and textured ones), each passing the 11.9 validator and the 11.8 checker.
 
 ### Rendering state (section 11)
 - [x] R1. Shader record and attribute records (11.2), attribute VPM layout, the dummy attribute.
 - [x] R2. Fixed-function packets: CONFIGURATION_BITS with the early-Z rules, DEPTH_OFFSET half floats (units * 2), point size clamp, CLIP_WINDOW at least 1x1, viewport packets, flat-shade flags.
 - [x] R3. Stencil setup words and TLB Z/colour conventions (11.4).
 - [x] R4. Texture parameters P0..P3 and the format table (11.7).
-- [ ] R5. `graphics::IGraphicsDevice` backend (`Vc4V3dGraphicsDevice`) over the above, built on the host only (`#if !defined(__aarch64__)`, as AdrenoA2xx and VivGc do) with a host test against the block model: not written. In the AArch64 image it needs R2.
+- [x] R5. `graphics::IGraphicsDevice` backend (`Vc4V3dGraphicsDevice`) over the above, built on the host only (`#if !defined(__aarch64__)`, as AdrenoA2xx and VivGc do), tested against the block model in Vc4V3dGraphicsDeviceTest. In the AArch64 image it needs R2.
 
 ### Hang recovery, perfmon (sections 15, 17)
 - [x] H1. Hang timer: 100 ms, CT0CA/CT1CA progress, the GFXH-16 ICC/UCC clear before declaring a hang, hang-state capture.
@@ -112,7 +112,7 @@ In bring-up order. `[x]` done and tested; `[ ]` remaining; `[gap]` recorded unde
 
 ### Registration and upper interface
 - [x] U1. Registration (`vc4-v3d` on both compatibles), start with every step undone on failure, stop, suspend, resume, status text.
-- [ ] U2. Upper interface `graphics_device()` (host builds once R5 exists; AArch64 after R2).
+- [x] U2. Upper interface `graphics_device()`: the registration creates `Vc4V3dGraphicsDevice` after the device starts and drops it before the device stops (host builds; null in the AArch64 image until R2).
 
 ## Never run on hardware
 
@@ -153,8 +153,10 @@ built, not booted, in this workflow. The AArch64 kernel reaches the unit through
 | Formats with unspecified swizzles | The document names A1B5G5R5, A8, L8, I8, R8, L8A8 and R8G8 texture types without the swizzles a format needs; the format table leaves them out rather than guess. |
 | Fans and loops past 65535 vertices | Not split: a rebased piece cannot keep the fan's first vertex or close the loop, and the document gives no way to. `IGraphicsDevice` has no fans, strips or loops, so the backend never meets them; a direct caller gets NotSplittable. |
 | Viewport orientation, 565 channel order, VPM setup latency | Unverified on hardware: the screen-space Y sign of the shaders, the 565 clear as `A R G B` 8888 (document 16), and that a VPM read may follow its setup word in the next instruction. |
-| Built-in shaders never on a QPU | They pass the unit's validator and checker; no QPU model executes them. |
-| No upper interface (R5, U2) | `graphics::IGraphicsDevice` (`src/Graphics/Graphics3D/IGraphicsDevice.hpp`) uses `float`, `Vec4` and float parameters throughout; compiled with the AArch64 kernel flags (`-mgeneral-regs-only`) a file that only includes it fails with 21 errors ("requires 'float' type support"), and the AArch64 image has no Graphics3D sources at all (no `RenderNode`, `ScheduledDevice` or `CommandRecorder` to drive a backend). The unit's `arch` is `aarch64` only (V3D 2.x exists only on BCM283x and Cygnus), so a backend would be built into no image until R2. That does not stop the backend being written and host-tested now (AdrenoA2xx and VivGc do it): R5 is missing work, not a gap with an outside cause. `graphics_device()` stays null; the device API (`Vc4V3dDevice`) is what the backend builds on. |
+| Built-in shaders never on a QPU | They pass the unit's validator and checker; no QPU model executes them. Unverified in particular: the MUL unit's 8a..8d packs into one register-file register keeping the other byte lanes (the varying-colour shader builds its colour that way), the rounding of `v8muld` in the blend tail, and that TMU type 0 (RGBA8888) returns the bytes of a B8G8R8A8 image in the order the TLB stores them (the backend stores images as B8G8R8A8 memory and samples them as type 0). |
+| What the graphics backend does not offer | `info()` announces only lines (`kFeatureLines`), one texture unit, one colour target and one vertex buffer; everything else is refused (pipeline creation fails, or the submit fails with Unsupported): instancing, strips and fans and patches, custom blend state, stencil, more than one viewport, queries, compute, copies, resolves, storage. Modules are only the built-in programs (`QpuProgram::ColoredVertex/ColoredFragment`, and the textured pair recognised by `EuProgram::TexturedVertex/TexturedFragment` until R3); a TGSI module is refused (`last_shader_message()`): the unit has no TGSI-to-QPU compiler. The vertex half of the programs (the matrix transform) runs on the CPU in software floats at submit; the QPU vertex shaders only scale to screen space. |
+| Graphics backend decisions | Decisions of the unit: vertex and index buffers live in CPU memory (the CPU reads them for the transform); R8G8B8A8 images are kept with the B8G8R8A8 layout of the other colour images; depth images are D32Float stored as the tile buffer's 24-bit Z with stencil (not readable by the CPU, not sampleable); images with more than one mip level need power-of-two sides (where Mesa's level rule and the interface's halving agree); indexed draws whose indices span more than 65536 vertices are expanded into array draws; a draw that does not fit the job budget ends the job and the pass goes on in a new job that loads its targets; every submit waits for its jobs (10 s). |
+| Upper interface in the AArch64 image | `graphics::IGraphicsDevice` (`src/Graphics/Graphics3D/IGraphicsDevice.hpp`) uses `float`, `Vec4` and float parameters throughout; compiled with the AArch64 kernel flags (`-mgeneral-regs-only`) a file that only includes it fails ("requires 'float' type support"), and the AArch64 image has no Graphics3D sources at all. The backend is therefore compiled only where the header compiles (`VC4_V3D_GRAPHICS_DEVICE`); in the AArch64 image, the only one the unit is in, `graphics_device()` is null until R2. |
 | Registration: SoC and PM block discovery | Decisions of the unit: the SoC is the first of `brcm,bcm2835`/`-2836`/`-2837` found on the bus (BCM2837 when none is, as an AArch64 kernel can only run on a BCM2837); the PM block is the provider node of the V3D `resets` entry (else of `power-domains`), its windows by the names `pm`/`asb` or in that order, and it is used only if ASB BRDG_ID reads `brdg`. The PM sequences pulse the firmware's V3D clock, so without a mailbox the PM block is not used for power or reset (Unsupported) and the block stays as the firmware left it. |
 | Registration: clock reference | Without a lent resource control the unit switches firmware clock 5 whatever the `clocks` entry points at (on upstream non-firmware trees that is `BCM2835_CLOCK_V3D` of the clock manager, which no unit drives). |
 | Registration model | `tests/FakeVc4V3dRig.hpp` takes SET_DOMAIN_STATE(11) to perform the whole GRAFX sequence including V3DRSTN (the document: "the firmware performs the sequence above"); what the real firmware leaves in PM_GRAFX is unverified. |
@@ -173,6 +175,12 @@ built, not booted, in this workflow. The AArch64 kernel reaches the unit through
 - Why: the unit cannot offer its 3D engine upward: the interface does not compile with the AArch64 kernel flags, and that image has no consumer of a graphics device.
 - Without it: the device works through its own API (`Vc4V3dDevice::create_buffer`, `submit`, `wait`, perfmons), tested in Vc4V3dDevicePumpTest, Vc4V3dDeviceTest and Vc4V3dRegistrationTest; nothing in the OS calls it.
 
+### R3: built-in program identifiers for the textured pair
+- File: src/Graphics/Graphics3D/IGraphicsDevice.hpp (`enum class QpuProgram`)
+- Change: add `TexturedVertex` and `TexturedFragment` (position plus texture coordinate, one sampled texture), as `ColoredVertex`/`ColoredFragment` are for the coloured pair.
+- Why: `QpuProgram` names only the coloured pair; the backend recognises the textured pair by `EuProgram::TexturedVertex/TexturedFragment`, the Intel EU identifiers.
+- Without it: a caller that sets only `eu_program` for the textured pair gets it; nothing else is missing.
+
 ## How to check
 
 ```
@@ -182,7 +190,7 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Broadcom/VideoC
 
 Tests: Vc4V3dTablesTest, Vc4V3dChipTest, Vc4V3dPowerTest, Vc4V3dTilingTest, Vc4V3dBinnerPoolTest, Vc4V3dCoreTest, Vc4V3dControlListTest,
 Vc4V3dShaderTest, Vc4V3dJobTest, Vc4V3dBuffersTest, Vc4V3dDevicePumpTest, Vc4V3dDeviceTest, Vc4V3dQpuRulesTest, Vc4V3dStateTest,
-Vc4V3dRegistrationTest, Vc4V3dRegistrationPumpTest (the same source with `tests/KernelStubs.cpp` and `src/Kernel/Sync.cpp`; the hang reset through the
+Vc4V3dRegistrationTest, Vc4V3dGraphicsDeviceTest (no threads: `tests/KernelStubs.cpp`, `src/Kernel/Sync.cpp`), Vc4V3dRegistrationPumpTest (the same source with `tests/KernelStubs.cpp` and `src/Kernel/Sync.cpp`; the hang reset through the
 PM block runs only there, where the fake clock drives the hang timer)
 (the state test links `src/Emulation/SoftFloat.cpp`: the state code computes floats in software, as the AArch64 kernel has no FP registers). Vc4V3dPowerTest, Vc4V3dBuffersTest,
 Vc4V3dDeviceTest and Vc4V3dRegistrationTest run with threads (`tests/HostThreads.cpp`); Vc4V3dBuffersTest and Vc4V3dDeviceTest were also built
@@ -192,6 +200,8 @@ On real hardware look first at the boot-log line of the instance: `running: V3D 
 expected one on a Raspberry Pi 3; `no power: ...` names the firmware or the PM block, `the block does not identify as V3D 2.1` means IDENT0 did not
 read back (the block is not powered or clocked), `, polled` that the interrupt line could not be attached.
 
-Last `--clean` run (review after pass 5): compile aarch64 ok (17 sources, 0 warnings), all sixteen tests passed. The review found Vc4V3dDeviceTest
+Last run (pass 6, after the graphics backend): compile aarch64 ok (18 sources, 0 warnings), all seventeen tests passed.
+
+Earlier `--clean` run (review after pass 5): compile aarch64 ok (17 sources, 0 warnings), all sixteen tests passed. The review found Vc4V3dDeviceTest
 failing about one run in seven (a stale OUTOMEM given a second slot, see I4); after the fix it passed 80 runs in a row, and 5 runs built with
 `-fsanitize=thread` were clean.

@@ -19,7 +19,7 @@
 // One Kepler GPU brought up in the order of docs/Hardware/Nvidia/NVE0Kepler.md 7 and 18 (checklist items 1 and 3-7, 11, 15), from the
 // parts of this unit:
 //
-//    1. identify (7.1: BOOT_1, BOOT_0, crystal), refuse a board the system firmware did not post (7.2; see below);
+//    1. identify (7.1: BOOT_1, BOOT_0, crystal); the VBIOS and devinit (7.2; see below);
 //    2. PRIV ring timing, PCIe speed and extended tags (7.3 steps 1-3); PTOP engines (5.3); PMC_ENABLE and the per-source enables of the
 //       units this device handles (7.3 step 4); PTIMER loaded with the host time (7.4 step 1); the PBUS enables (14.2);
 //    3. VRAM size (7.4 step 2), the FB init with a 4 KiB system flush page (7.4 step 3.2-3.4), the LTC counts, the tag RAM below the
@@ -33,10 +33,13 @@
 // A failure at any step undoes every earlier one: what was allocated is given back, both PMC leaves are disarmed and PMC_ENABLE gets the
 // value it had before start(). stop() does the same for a running device.
 //
-// The posted test is 7.2's whole rule, through the VideoBios unit's `posted_state`: 0x02240c bit 1, and when it is clear the VGA
-// CRTC registers 0x00 and 0x1a (a mode the x86 ROM set counts as posted when a display engine exists). A board that still needs
-// posting is refused ("not posted") rather than guessed at, because devinit (running the VBIOS init scripts) is not wired in yet
-// (status file, B1) and running scripts twice can harm a board.
+// 7.2 runs between steps 1 and 2 through NvKeplerVbios (the VideoBios unit): the image is shadowed and parsed, then the posted test
+// (0x02240c bit 1, and when it is clear the VGA CRTC registers 0x00 and 0x1a when a display engine exists) decides whether the boot
+// scripts run (devinit). A board that needs posting and has no usable image is refused (NoFirmware): running scripts twice, or from a
+// wrong image, can harm a board, so nothing is guessed. With an image, 7.4 step 3.1 (the gk104 rammap scripts and, on GDDR5, the training
+// upload) runs before the FB init. A posted board without any image is still driven: its firmware did devinit and the RAM init, and
+// vbios_loaded() says the tables of 7.2 step 3 are missing. `resumed` (15.8: resume after suspend) forces the boot scripts when an image
+// is there, as VideoBios section 15 says every NV04 - GV100 board needs (`resume_action` Post).
 //
 // Interrupts are serviced by poll() (the PMC dispatch of 14.1 with the handlers of 14.2-14.4 and 14.6); attaching it to the PCI
 // interrupt line is the registration's job. The recovery of 15.7 runs in poll() after the PFIFO pass that reported the fault (a fatal
@@ -49,12 +52,15 @@
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/Driver/FirmwareSource.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerBoot.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerClock.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVolt.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGpio.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrIntr.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerLtc.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVm.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -84,6 +90,8 @@ struct NvKeplerDeviceConfig {
   uint16_t pci_device = 0, subsystem_vendor = 0, subsystem_device = 0;
   bool clock_gating = true;                      // FB and PGRAPH BLCG (15.5)
   bool msi = false;                              // the function uses MSI: poll() re-arms it (14.1)
+  NvKeplerVbiosSources vbios;                    // copies of the VBIOS other layers have (PRAMIN and PROM are read through BAR0)
+  bool resumed = false;                          // a start after suspend (15.8): devinit is forced when an image is there
 };
 
 // What poll() saw, summed over the device's life.
@@ -103,6 +111,22 @@ struct NvKeplerDeviceCounters {
   uint32_t triggered_faults = 0;                 // MMU faults that recovery raised on purpose
   uint32_t bar_rebind_failures = 0;
   uint32_t gpio_events = 0, aux_events = 0;       // GPIO edges and AUX bits acknowledged (14.5)
+};
+
+// One performance-level change (15.1: raise the voltage if needed, memory reclock, domain clocks, lower the voltage if possible; 15.1a:
+// the level's PCIe speed).
+struct NvKeplerLevelChange {
+  uint32_t perf_index = 0;
+  uint8_t pstate = 0;
+  uint32_t khz[kNvKeplerClockIndices] = {};   // the level's targets by register index
+  NvKeplerClockLevel level;                   // the settings programmed
+  bool voltage = false;                       // the level names a voltage
+  uint32_t voltage_uv = 0, voltage_before_uv = 0, voltage_set_uv = 0;
+  // Memory reclock needs a PMU program (status file K3): the memory clock stays where it is.
+  uint32_t memory_wanted_khz = 0, memory_khz = 0;
+  bool memory_kept = true;
+  bool pcie = false;                          // the level names a PCIe speed and the link was asked for it
+  NvKeplerPcieSpeedChange pcie_change;
 };
 
 class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifoEvents {
@@ -145,7 +169,32 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   NvKeplerFifoManager* fifo() { return fifo_.get(); }
   NvKeplerGrEngine* gr() { return gr_.get(); }
   NvKeplerTagPool& tags() { return tags_; }
+  // 7.2 and 7.4 step 3.1, as the last start() left them (the image itself is given back at stop()).
+  bool vbios_loaded() const { return vbios_status_ == NvKeplerStatus::Ok; }
+  NvKeplerStatus vbios_status() const { return vbios_status_; }
+  nv_vbios::NvVbiosShadowKind vbios_source() const { return vbios_source_; }
+  const NvKeplerDevinitReport& devinit() const { return devinit_; }
+  const NvKeplerRamInitReport& ram_init() const { return ram_init_; }
+  NvKeplerMemoryType memory_type() const { return memory_type_; }
+
+  // 15.1 and 15.2: the clock of a domain now, and the regulator found in the VBIOS (Unsupported, mode None, without one).
+  [[nodiscard]] NvKeplerStatus clock_khz(NvKeplerClockDomain domain, uint32_t* khz);
+  NvKeplerVoltMode voltage_mode() const { return volt_ ? volt_->mode() : NvKeplerVoltMode::None; }
+  [[nodiscard]] NvKeplerStatus voltage_uv(uint32_t* uv);
+  // The VBIOS performance level `perf_index` (its entry in the performance table): the voltage raised first when the level needs more,
+  // the domain clocks of 15.1, the voltage lowered after when it needs less, then the level's PCIe speed. BadState when not running;
+  // NoFirmware without an image or a performance table; BadArgument for an unused or missing entry; Unsupported when the level names a
+  // voltage and the board has no regulator this unit can set (nothing is changed then). The memory clock is kept (K3).
+  [[nodiscard]] NvKeplerStatus set_performance_level(uint32_t perf_index, NvKeplerLevelChange* out = nullptr);
   uint64_t instance_heap() const { return heap_address_; }
+  uint64_t instance_heap_bytes() const { return heap_bytes_; }
+  uint16_t pci_device() const { return config_.pci_device; }
+  uint64_t bar1_bytes() const { return config_.bar1_bytes; }
+  // The VRAM the device holds while running: the compression tag RAM and the instance heap above it (BAR page tables, channels,
+  // contexts and every other object live in the heap). 0 when not running.
+  uint64_t vram_in_use() const { return running_ ? heap_address_ + heap_bytes_ - tag_address_ : 0; }
+  // PTIMER in nanoseconds (7.4 step 1); empty when not running or on an all-ones read.
+  Optional<uint64_t> gpu_time_ns();
   uint64_t tag_ram() const { return tag_address_; }
 
  private:
@@ -178,12 +227,21 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   NvKeplerLtcCounts ltc_;
   NvKeplerTagPool tags_;
   driver::DmaBuffer flush_page_;
+  UniquePointer<NvKeplerVbios> vbios_;
+  NvKeplerVoltConfig volt_config_;
+  Optional<NvKeplerVolt> volt_;
+  NvKeplerPllLimitSet pll_limits_;
+  NvKeplerStatus vbios_status_ = NvKeplerStatus::NoFirmware;
+  nv_vbios::NvVbiosShadowKind vbios_source_ = nv_vbios::NvVbiosShadowKind::Count;
+  NvKeplerDevinitReport devinit_;
+  NvKeplerRamInitReport ram_init_;
+  NvKeplerMemoryType memory_type_ = NvKeplerMemoryType::Unknown;
   UniquePointer<NvKeplerInstmem> instmem_;
   UniquePointer<NvKeplerFifoManager> fifo_;
   UniquePointer<NvKeplerGrEngine> gr_;
   UniquePointer<NvKeplerGrFirmware> firmware_;
   NvKeplerObject mmu_scratch_[2];
-  uint64_t heap_address_ = 0, tag_address_ = 0;
+  uint64_t heap_address_ = 0, heap_bytes_ = 0, tag_address_ = 0;
   uint32_t pmc_enable_before_ = 0;
   uint32_t elcg_engines_ = 0;   // engines whose ELCG is on (15.5); put back to RUN at stop (15.8 step 5)
   bool touched_ = false;      // PMC_ENABLE was written

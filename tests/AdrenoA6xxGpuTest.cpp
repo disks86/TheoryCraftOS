@@ -365,9 +365,17 @@ void test_hang_recovery(uint32_t id, const char* soc, uint32_t sqe_version) {
   CHECK(gpu.timeline().wait(f2, 0) == driver::FenceStatus::Failed);
   CHECK(gpu.recoveries() == 1 && gpu.global_faults() == 1 && gpu.last_recovery().blamed_found && gpu.last_recovery().blamed_cookie == f2);
   CHECK(gpu.last_recovery().resubmitted == 1 && gpu.last_recovery().reinitialized);
+  // Step 1 captured the state first (6.4-6.6): the plain list, the clusters and the debug bus are in the snapshot.
+  CHECK(gpu.last_capture().ok() && gpu.last_capture().sections == gpu.last_snapshot().sections().size());
+  CHECK(gpu.last_snapshot().find(SectionKind::Registers, uint16_t(PlainList::A6xx), 0, 0) != nullptr);
+  CHECK(gpu.last_snapshot().find(SectionKind::Cluster, 0, 1, snapshot::kClusters[0].ranges[0].first) != nullptr);
+  CHECK(gpu.last_snapshot().find(SectionKind::DebugBus, uint16_t(snapshot::DebugBusBlock::Cp)) != nullptr);
   // Two 250 ms periods without progress (the first one only records the state).
   CHECK(w.time.now_us() - before >= 250'000 && w.time.now_us() - before <= 1'100'000);
-  CHECK(w.cp->halts == halts + 1 && w.power_ops.forced == 1 && w.power_ops.ups == ups + 1 && w.cp->resets >= 2);
+  // (A crash-dumper run after a hang halts the SQE itself first, 6.5; the fake has no dumper, so the one run times out and the capture reads
+  // directly.)
+  CHECK(gpu.last_capture().dumper_runs <= 1);
+  CHECK(w.cp->halts == halts + 1 + gpu.last_capture().dumper_runs && w.power_ops.forced == 1 && w.power_ops.ups == ups + 1 && w.cp->resets >= 2);
   const bool wrapper = !w.gmu_part();
   const bool a610 = is_a610_family(*w.chip.entry) && w.chip.entry->chip == Chip::A610;
   const std::vector<uint64_t> resets = w.gpu.writes_to(W(kRbbmSwResetCmd));

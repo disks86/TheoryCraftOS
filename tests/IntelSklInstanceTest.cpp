@@ -27,9 +27,11 @@
 //  - suspend (master off, RC6 and RPS off, forcewake cleared) and resume (every engine's kernel context loaded, the render engine's first);
 //  - the full GT reset with the re-initialisation of 7.5;
 //  - start() failing at each step with the function left as it was and every allocation given back: a dead function, a foreign or
-//    unknown ID, a wrong BAR 0, a GVT-g vGPU, a well that never wakes, a golden batch that never completes, an engine whose ESR does not
+//    unknown ID, a wrong BAR 0, a GVT-g vGPU without full PPGTT or status-buffer emulation or with ranges outside the GGTT, a well that never wakes, a golden batch that never completes, an engine whose ESR does not
 //    clear, and memory running out at every allocation;
-//  - an LP part (Broxton) whose firmware did not set RC6 up: it runs without RC6 and without the ring table.
+//  - an LP part (Broxton) whose firmware did not set RC6 up: it runs without RC6 and without the ring table;
+//  - a GVT-g guest (15.8): no forcewake, the GGTT ballooned and only the vGPU's entries written, RC6 off, the address space announced
+//    and withdrawn, the guest's facts.
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -237,6 +239,89 @@ void test_message_interrupt() {
 }
 
 // A start that fails must leave the function as it was.
+// 15.8: the PVINFO page a GVT-g host shows (ranges in MiB, four fences).
+void pvinfo_page(FakeIntelSklBoard& board, uint32_t caps, uint32_t mbase, uint32_t msize, uint32_t hbase, uint32_t hsize) {
+  drivertest::RegisterModel& bar0 = board.bar0();
+  bar0.poke(0x78000, 0x76544776u);
+  bar0.poke(0x78004, 0x47765447u);
+  bar0.poke(0x78008, 1);
+  bar0.poke(0x7800C, 3);
+  bar0.poke(0x78010, caps);
+  bar0.poke(0x78040, mbase << 20);
+  bar0.poke(0x78044, msize << 20);
+  bar0.poke(0x78048, hbase << 20);
+  bar0.poke(0x7804C, hsize << 20);
+  bar0.poke(0x78050, 4);
+}
+
+// A GVT-g guest (15.8): started in guest mode. No forcewake request reaches the device, no GGTT entry outside the vGPU's ranges is
+// written, every object lies inside them, RC6 stays off, the kernel address space is announced (code 4 with the PML4 in PDP0) and
+// withdrawn at stop (code 5), and the i915 facts carry the four fences and no preemption or semaphores. With the huge-page capability
+// the kernel address space allows 64 KiB pages.
+void test_gvt_guest(bool huge) {
+  FakeIntelSklBoard board(0x1912, 0x7);
+  pvinfo_page(board, huge ? 0x1C : 0x0C, 64, 64, 512, 256);
+  board.firmware_plane(7680, 1080, 0);   // a plane the host's virtual display shows: not kept by a guest
+  DriverRegistry registry;
+  DriverHost host(registry, board.services());
+  IntelSklInstance* instance = start_on(board, registry, host);
+  CHECK(instance != nullptr);
+  if (!instance) return;
+  CHECK(strcmp(instance->status(), "running (GVT-g vGPU, polling: no message interrupt)") == 0);
+  CHECK(instance->vgpu() && instance->vgpu_info().instance_id == 3 && instance->vgpu_info().fences == 4);
+  IntelSklGt* gt = instance->gt();
+  CHECK(gt && gt->running() && gt->vgpu());
+  if (!gt) return;
+  const IntelSklVgpuInfo& vgpu = instance->vgpu_info();
+  drivertest::RegisterModel& bar0 = board.bar0();
+  // Rule 5: the wells were never asked for; the handshake was answered on the guest's side.
+  for (uint32_t offset : {0xA278u, 0xA188u, 0xA270u, 0x0D84u, 0x130044u, 0x0D88u}) {
+    CHECK(bar0.writes_to(offset).empty() && bar0.read_count(offset) == 0);
+  }
+  CHECK(gt->vgpu_wells() && gt->vgpu_wells()->absorbed_writes() > 0);
+  CHECK(!gt->policy().forcewake && !gt->policy().rc6 && !gt->policy().semaphores && !gt->policy().preemption && !gt->policy().time_slicing);
+  CHECK(gt->policy().pages_64k == huge && gt->kernel_vm() && gt->kernel_vm()->allows_64k() == huge);
+  // Rule 3: four spans reserved, and no entry write outside the ranges (the framebuffer's entries included).
+  CHECK(gt->balloon().size() == 4);
+  bool inside = true;
+  uint64_t entry_writes = 0;
+  for (const auto& a : bar0.accesses()) {
+    if (!a.write || a.offset < 0x800000) continue;
+    ++entry_writes;
+    inside &= vgpu.owns(((a.offset - 0x800000) / 8) * 4096, 4096);
+  }
+  CHECK(inside && entry_writes >= (64u + 256u) * 256u);
+  CHECK(gt->vgpu_gtt() && gt->vgpu_gtt()->dropped_writes() > 0);
+  for (Engine e : {Engine::Rcs0, Engine::Bcs0, Engine::Vcs0, Engine::Vecs0}) {
+    IntelSklGt::KernelContextView view;
+    CHECK(gt->kernel_context(e, &view));
+    CHECK(vgpu.owns(view.image_ggtt, view.image.size() * 4) && vgpu.owns(view.ring_ggtt, view.ring.size() * 4));
+  }
+  // Rule 5: RC6 never enabled; RPS runs (the host emulates its registers).
+  CHECK(!gt->rc6_enabled() && bar0.writes_to(kRcControl).empty());
+  // The address space announced: PDP0 = the PML4, then code 4.
+  const uint64_t pml4 = gt->kernel_vm()->pml4();
+  CHECK(bar0.wrote_in_order({{0x78838, static_cast<uint32_t>(pml4)}, {0x7883C, static_cast<uint32_t>(pml4 >> 32)}, {0x78818, 4}}));
+  CHECK(bar0.writes_to(0x78804).empty());   // the display is not taken over (K1)
+  // Rules 4 and 5 in the facts.
+  const hardware::intel_mem::I915DeviceFacts* facts = instance->i915();
+  CHECK(facts && facts->fence_count == 4);
+  namespace u = hardware::intel_mem::uapi_i915;
+  CHECK(facts && (facts->scheduler_caps & (u::kI915SchedulerCapPreemption | u::kI915SchedulerCapSemaphores)) == 0);
+  CHECK(facts && (facts->scheduler_caps & u::kI915SchedulerCapEnabled) != 0);
+  // Suspend and resume keep guest mode (no RC6 after resume either).
+  CHECK(instance->suspend());
+  CHECK(instance->resume());
+  CHECK(!gt->rc6_enabled() && bar0.writes_to(kRcControl).empty());
+  CHECK(strcmp(instance->status(), "running (GVT-g vGPU, polling: no message interrupt)") == 0);
+  // Stop: the address space withdrawn (code 5 with the same root) before it is freed.
+  host.stop_all();
+  const std::vector<uint64_t> codes = bar0.writes_to(0x78818);
+  CHECK(codes.size() == 2 && codes[0] == 4 && codes[1] == 5);
+  CHECK(bar0.peek(0x78838) == static_cast<uint32_t>(pml4));
+  CHECK(board.arena().live_device_allocations() == 0);
+}
+
 void expect_failure(FakeIntelSklBoard& board, const char* status) {
   const uint16_t command = board.pci().command();
   DriverRegistry registry;
@@ -280,11 +365,24 @@ void test_failures() {
     expect_failure(board, "memory decoding and bus mastering would not switch on");
   }
   {
-    FakeIntelSklBoard board(0x1912, 0x7);   // 15.8: the PVINFO page of a vGPU
-    board.bar0().poke(0x78000, 0x76544776u);
-    board.bar0().poke(0x78004, 0x47765447u);
-    board.bar0().poke(0x78008, 1);
-    expect_failure(board, "GVT-g vGPU: guest mode not supported");
+    FakeIntelSklBoard board(0x1912, 0x7);   // 15.8 rule 2: a vGPU without full PPGTT
+    pvinfo_page(board, 0x08, 64, 64, 512, 256);
+    expect_failure(board, "GVT-g vGPU without full PPGTT");
+  }
+  {
+    FakeIntelSklBoard board(0x1912, 0x7);   // without status-buffer emulation
+    pvinfo_page(board, 0x04, 64, 64, 512, 256);
+    expect_failure(board, "GVT-g vGPU without status-buffer emulation");
+  }
+  {
+    FakeIntelSklBoard board(0x1912, 0x7);   // rule 3: the mappable range beyond the 256 MiB aperture
+    pvinfo_page(board, 0x0C, 224, 64, 512, 256);
+    expect_failure(board, "start failed: GVT-g GGTT ranges");
+  }
+  {
+    FakeIntelSklBoard board(0x1912, 0x7);   // the non-mappable range beyond the 1 GiB GGTT
+    pvinfo_page(board, 0x0C, 64, 64, 896, 256);
+    expect_failure(board, "start failed: GVT-g GGTT ranges");
   }
   {
     FakeIntelSklBoard board(0x1912, 0x7);
@@ -307,9 +405,10 @@ void test_failures() {
 }
 
 // Memory running out at every allocation of start(): each failure leaves nothing behind, and the start that succeeds is clean.
-void test_allocation_failures() {
+void test_allocation_failures(bool guest) {
   for (uint32_t n = 0;; ++n) {
     FakeIntelSklBoard board(0x1912, 0x7);
+    if (guest) pvinfo_page(board, 0x0C, 64, 64, 512, 256);
     const uint64_t heap = board.arena().live_heap_allocations();
     DriverRegistry registry;
     register_intel_skl(registry);
@@ -325,7 +424,7 @@ void test_allocation_failures() {
     if (started) {
       owned->stop();
       CHECK(board.arena().live_device_allocations() == 0);
-      printf("  start succeeded after %u allocations\n", n);
+      printf("  %sstart succeeded after %u allocations\n", guest ? "guest " : "", n);
       return;
     }
     CHECK(board.arena().live_device_allocations() == 0);
@@ -370,7 +469,10 @@ int main() {
   test_message_interrupt();
   test_failures();
   test_broxton();
-  test_allocation_failures();
+  test_gvt_guest(false);
+  test_gvt_guest(true);
+  test_allocation_failures(false);
+  test_allocation_failures(true);
   if (g_failed != 0) {
     printf("IntelSklInstanceTest: %d failed\n", g_failed);
     return 1;

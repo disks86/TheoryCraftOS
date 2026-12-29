@@ -31,9 +31,16 @@
 // - Checked against 10.4: reserved bytes and bits zero, direction 3 never used, bulk set on every transfer, force MSI never set (single vector, 16.4),
 //   at most one presync command, a fence only on an enabled command (16.8), a doorbell address aligned to its width, every host address inside a
 //   live device allocation of the arena, every card address inside the card memory.
+// - Thread-safe (one recursive mutex over the queues, the card memory and every record), so a test may run the device on its own thread (run() in
+//   a loop with `auto_run` off) against submitters, waiters and the interrupt thread. Set `status_for` and `on_msi` before the threads start and
+//   read the records after they end. deconfigure() is the device's side of DEACTIVATE (10.2.5) or of a subsystem restart (15.4): it stops using
+//   the queue memory at once, so the host may free it afterwards. A host write of REQTP or RSPHP on a DBC the device no longer serves is ignored
+//   and counted (`late_writes`): the consumer may finish a round, or a submitter its tail write, after the deactivate or the restart crossed it.
+//   On a DBC that was never configured such a write is still a violation.
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -64,7 +71,7 @@ class FakeQcomAicDbc {
   };
 
   RegisterModel regs{"dbc", kBarBytes};
-  bool auto_run = true;
+  std::atomic<bool> auto_run{true};
   std::map<uint16_t, uint16_t> status_for;
   std::function<void(uint32_t dbc)> on_msi;
   std::vector<uint8_t> card = std::vector<uint8_t>(1u << 20);   // card addresses 0 .. 1 MiB
@@ -73,6 +80,7 @@ class FakeQcomAicDbc {
   std::vector<std::string> violations;
   uint32_t msi[16] = {};
   int32_t semaphores[16][32] = {};
+  uint32_t late_writes = 0;
 
   explicit FakeQcomAicDbc(DmaArena& arena) : arena_(arena) {
     for (uint32_t i = 0; i < 16; ++i) {
@@ -81,7 +89,11 @@ class FakeQcomAicDbc {
       regs.define(w + kRsptp).on_write([this](uint64_t) { violation("host wrote RSPTP"); });
       regs.define(w + kReqtp).on_write([this, i](uint64_t v) { tail_written(i, static_cast<uint32_t>(v)); });
       regs.define(w + kRsphp).on_write([this, i](uint64_t v) {
-        if (v >= queue_[i].elements) violation("RSPHP outside the queue");
+        {
+          std::lock_guard<std::recursive_mutex> guard(mutex_);
+          if (queue_[i].elements == 0 && gone_[i]) ++late_writes;
+          else if (v >= queue_[i].elements) violations.push_back("RSPHP outside the queue");
+        }
         if (auto_run) run();   // room in the response queue may let a stalled queue go on
       });
     }
@@ -90,10 +102,17 @@ class FakeQcomAicDbc {
   void configure(uint32_t dbc, uint64_t queue_bus, uint32_t elements, uint64_t response_offset) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     queue_[dbc] = Queue{queue_bus, elements, response_offset};
+    gone_[dbc] = false;
     regs.poke(window(dbc) + kReqhp, 0);
     regs.poke(window(dbc) + kReqtp, 0);
     regs.poke(window(dbc) + kRsphp, 0);
     regs.poke(window(dbc) + kRsptp, 0);
+  }
+  // DEACTIVATE seen by the device: the queue memory is no longer touched.
+  void deconfigure(uint32_t dbc) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    queue_[dbc] = Queue{};
+    gone_[dbc] = true;
   }
   // Consumes what every queue holds.
   void run() {
@@ -109,7 +128,19 @@ class FakeQcomAicDbc {
   uint32_t reqhp(uint32_t dbc) { return static_cast<uint32_t>(regs.peek(window(dbc) + kReqhp)); }
   uint32_t rsptp(uint32_t dbc) { return static_cast<uint32_t>(regs.peek(window(dbc) + kRsptp)); }
   static uint64_t window(uint32_t dbc) { return kWindowBase + dbc * kWindowStride; }
-  void card_fill(uint64_t at, const std::vector<uint8_t>& bytes) { memcpy(card.data() + at, bytes.data(), bytes.size()); }
+  void card_fill(uint64_t at, const std::vector<uint8_t>& bytes) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    memcpy(card.data() + at, bytes.data(), bytes.size());
+  }
+  // A copy of card memory, taken under the lock (for a test that reads it while the device runs).
+  std::vector<uint8_t> card_read(uint64_t at, size_t bytes) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return std::vector<uint8_t>(card.begin() + static_cast<std::ptrdiff_t>(at), card.begin() + static_cast<std::ptrdiff_t>(at + bytes));
+  }
+  size_t seen_count() {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return seen.size();
+  }
 
  private:
   struct Queue {
@@ -129,7 +160,8 @@ class FakeQcomAicDbc {
   void tail_written(uint32_t dbc, uint32_t tail) {
     {
       std::lock_guard<std::recursive_mutex> guard(mutex_);
-      if (queue_[dbc].elements == 0) violations.push_back("REQTP written on a DBC that was not activated");
+      if (queue_[dbc].elements == 0 && gone_[dbc]) ++late_writes;   // a submission that crossed the device's subsystem restart (15.4)
+      else if (queue_[dbc].elements == 0) violations.push_back("REQTP written on a DBC that was not activated");
       else if (tail >= queue_[dbc].elements) violations.push_back("REQTP outside the queue");
     }
     if (auto_run) run();
@@ -237,6 +269,7 @@ class FakeQcomAicDbc {
   DmaArena& arena_;
   std::recursive_mutex mutex_;
   Queue queue_[16];
+  bool gone_[16] = {};   // deconfigured: host writes are late, not violations
 };
 
 }  // namespace drivertest

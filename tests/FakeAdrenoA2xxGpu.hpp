@@ -24,6 +24,13 @@
 // CP_ME_INIT dword 15 enabled it) drops a type-0 write below 0x200 and raises PROTECTED_MODE_ERROR (T0_PACKET_IN_IB inside an IB), the range the
 // document tells a driver to assume (10). MASTER_INT_SIGNAL is computed from the three status registers and their enables; the ACK/CLEAR registers clear them.
 //
+// With `model_context` set the CP also keeps the state the context switch moves (ContextSwitch companion): CP_SET_CONSTANT into the constant files
+// and context registers (in the register model at 0x4000 ALU, 0x4800 fetch, 0x4900 boolean, 0x4908 loop, 0x2000 registers), CP_LOAD_CONSTANT_CONTEXT
+// (the load from the image and, with bit 24, the shadowing of later CP_SET_CONSTANT writes to the image; count 0 stops it), CP_REG_TO_MEM, CP_MEM_WRITE,
+// CP_REG_RMW, the instruction store of the three stages (CP_IM_LOAD, CP_IM_LOAD_IMMEDIATE, CP_IM_STORE), and the GMEM copies the save and restore
+// draw: with RB_MODECONTROL 6 a CP_DRAW_INDX copies the rectangle the fetch-slot 11.2 quad covers from GMEM to RB_COPY_DEST, with 4 it draws texture
+// constant 0's surface into GMEM over it (`gmem` is the GMEM; empty: no copies).
+//
 // Physical addresses are host pointers: DmaArena hands out memory below 4 GiB, so a page-table entry's bits 31:12 name the host page directly.
 //
 // Faults the tests can inject: an IB that starts with CP_NOP [kHangMarker] stops the CP there (RPTR stays at the IB call, IB1_BASE/BUFSZ hold it) until a
@@ -123,6 +130,21 @@ class FakeAdrenoA2xxGpu {
   bool protect = false;
   uint32_t protection_faults = 0;
   uint32_t bin_draws = 0, bin_draw_faults = 0;
+  // The context-switch model.
+  bool model_context = false;
+  std::vector<uint8_t> gmem;
+  std::vector<uint32_t> istore[3];   // the program each stage last loaded
+  uint32_t istore_start[3] = {};
+  uint32_t shader_bases = 0;
+  std::vector<uint32_t> invalidates;
+  uint32_t gmem_copies_out = 0, gmem_copies_in = 0;
+  struct ShadowRange {
+    uint32_t first, count;
+  };
+  bool shadow_on[5] = {};
+  uint32_t shadow_base[5] = {};
+  std::vector<ShadowRange> shadow_ranges;
+  static constexpr uint32_t kSpaceBase[5] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
 
  private:
   uint8_t* fault(uint32_t address, bool write) {
@@ -211,6 +233,7 @@ class FakeAdrenoA2xxGpu {
     if (type != 3) return true;
     const uint32_t opcode = (header >> 8) & 0xFF;
     packets.push_back({3, opcode, payload, in_ib});
+    if (model_context) context_packet(opcode, payload);
     switch (opcode) {
       case 0x48: me_init = payload; break;                                  // CP_ME_INIT
       case 0x5f:                                                            // CP_SET_PROTECTED_MODE
@@ -243,6 +266,134 @@ class FakeAdrenoA2xxGpu {
       default: break;
     }
     return true;
+  }
+
+  void context_packet(uint32_t opcode, const std::vector<uint32_t>& p) {
+    namespace reg = hardware::adreno_a2xx::reg;
+    switch (opcode) {
+      case 0x2d: {   // CP_SET_CONSTANT
+        if (p.empty()) return;
+        const uint32_t space = (p[0] >> 16) & 0xFF, offset = p[0] & 0x7FF;
+        if (space > 4) return;
+        for (uint32_t i = 1; i < p.size(); ++i) {
+          const uint32_t o = offset + i - 1;
+          model.poke(b(kSpaceBase[space] + o), p[i]);
+          if (!shadow_on[space] || space == 2 || space == 3) continue;
+          bool in = space != 4;
+          for (const ShadowRange& r : shadow_ranges) in |= o >= r.first && o < r.first + r.count;
+          if (in) (void)write32(shadow_base[space] + o * 4, p[i]);
+        }
+        return;
+      }
+      case 0x2e: {   // CP_LOAD_CONSTANT_CONTEXT
+        if (p.size() < 3) return;
+        const uint32_t base = p[0] & ~1u, space = (p[1] >> 16) & 0xFF;
+        const bool shadow = (p[1] & (1u << 24)) != 0;
+        if (space != 0 && space != 1 && space != 4) return;
+        uint32_t total = 0;
+        std::vector<ShadowRange> ranges;
+        for (uint32_t k = 1; k + 1 < p.size(); k += 2) ranges.push_back({p[k] & 0x7FF, p[k + 1]});
+        for (const ShadowRange& r : ranges) {
+          total += r.count;
+          for (uint32_t i = 0; i < r.count; ++i) {
+            uint32_t v = 0;
+            if (read32(base + (r.first + i) * 4, &v)) model.poke(b(kSpaceBase[space] + r.first + i), v);
+          }
+        }
+        shadow_on[space] = shadow && total != 0;
+        shadow_base[space] = base & ~0x1FFFu;
+        if (space == 4) shadow_ranges = shadow_on[space] ? ranges : std::vector<ShadowRange>();
+        return;
+      }
+      case 0x3e: {   // CP_REG_TO_MEM
+        if (p.size() < 2) return;
+        const uint32_t r = p[0] & 0x3FFFF, count = ((p[0] >> 18) & 0xFFF) == 0 ? 1 : ((p[0] >> 18) & 0xFFF);
+        for (uint32_t i = 0; i < count; ++i) (void)write32(p[1] + i * 4, value_of(r + i));
+        return;
+      }
+      case 0x3d:   // CP_MEM_WRITE
+        for (uint32_t i = 1; i < p.size(); ++i) (void)write32(p[0] + (i - 1) * 4, p[i]);
+        return;
+      case 0x21:   // CP_REG_RMW
+        if (p.size() >= 3) model.poke(b(p[0] & 0x3FFFF), (value_of(p[0] & 0x3FFFF) & p[1]) | p[2]);
+        return;
+      case 0x27: {   // CP_IM_LOAD
+        if (p.size() < 2 || (p[0] & 3) > 2) return;
+        const uint32_t stage = p[0] & 3, size = p[1] & 0xFFFF;
+        istore[stage].assign(size, 0);
+        istore_start[stage] = p[1] >> 16;
+        for (uint32_t i = 0; i < size; ++i) (void)read32((p[0] & ~3u) + i * 4, &istore[stage][i]);
+        return;
+      }
+      case 0x2b: {   // CP_IM_LOAD_IMMEDIATE
+        if (p.size() < 2 || p[0] > 2) return;
+        istore[p[0]].assign(p.begin() + 2, p.end());
+        istore[p[0]].resize(p[1] & 0xFFFF);
+        istore_start[p[0]] = p[1] >> 16;
+        return;
+      }
+      case 0x2c: {   // CP_IM_STORE
+        if (p.size() < 2 || (p[0] & 3) > 2) return;
+        const uint32_t stage = p[0] & 3;
+        for (uint32_t i = 0; i < istore[stage].size(); ++i) (void)write32((p[0] & ~3u) + i * 4, istore[stage][i]);
+        (void)write32(p[1], istore_start[stage] << 16 | static_cast<uint32_t>(istore[stage].size()));
+        return;
+      }
+      case 0x4a: shader_bases = p.empty() ? 0 : p[0]; return;   // CP_SET_SHADER_BASES
+      case 0x3b: invalidates.push_back(p.empty() ? 0 : p[0]); return;   // CP_INVALIDATE_STATE
+      case 0x22: gmem_draw(); return;   // CP_DRAW_INDX
+      default: return;
+    }
+  }
+
+  static float float_of(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  }
+
+  // The GMEM copies of the context switch (RB_MODECONTROL 6: GMEM to memory; 4 with texture constant 0: memory to GMEM), over the rectangle of the
+  // quad in fetch slot 11.2.
+  void gmem_draw() {
+    namespace reg = hardware::adreno_a2xx::reg;
+    const uint32_t mode = value_of(reg::kRbModecontrol) & 7;
+    if (gmem.empty() || (mode != 6 && mode != 4)) return;
+    const uint32_t quad = value_of(0x4800 + 70) & ~3u;
+    float maxx = 0, maxy = 0;
+    for (uint32_t v = 0; v < 3; ++v) {
+      uint32_t x = 0, y = 0;
+      if (!read32(quad + v * 16, &x) || !read32(quad + v * 16 + 4, &y)) return;
+      maxx = float_of(x) > maxx ? float_of(x) : maxx;
+      maxy = float_of(y) > maxy ? float_of(y) : maxy;
+    }
+    const uint32_t w = static_cast<uint32_t>(maxx), h = static_cast<uint32_t>(maxy);
+    const uint32_t gmem_base = reg::kRbColorInfo_Base.take(value_of(reg::kRbColorInfo)) << 12;
+    const uint32_t gmem_pitch = reg::kRbSurfaceInfo_SurfacePitch.take(value_of(reg::kRbSurfaceInfo));
+    for (uint32_t y = 0; y < h; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint64_t g = gmem_base + (uint64_t{y} * gmem_pitch + x) * 4;
+        if (g + 4 > gmem.size()) return;
+        uint32_t value = 0;
+        if (mode == 6) {
+          const uint32_t off = value_of(reg::kRbCopyDestOffset);
+          const uint32_t pitch = value_of(reg::kRbCopyDestPitch) * 32;
+          const uint32_t dst = value_of(reg::kRbCopyDestBase) +
+                               ((y + reg::kRbCopyDestOffset_Y.take(off)) * pitch + x + reg::kRbCopyDestOffset_X.take(off)) * 4;
+          std::memcpy(&value, gmem.data() + g, 4);
+          if (!write32(dst, value)) return;
+        } else if (mode == 4) {
+          const uint32_t t0 = value_of(0x4800), t1 = value_of(0x4801);
+          if ((t0 & 3) != 2) return;
+          const uint32_t src = (t1 & ~0xFFFu) + (y * ((t0 >> 22) * 32) + x) * 4;
+          if (!read32(src, &value)) return;
+          std::memcpy(gmem.data() + g, &value, 4);
+        } else {
+          return;
+        }
+      }
+    }
+    if (mode == 6) ++gmem_copies_out;
+    else ++gmem_copies_in;
   }
 
   bool run_ib(uint32_t address, uint32_t dwords) {

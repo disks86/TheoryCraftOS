@@ -24,6 +24,7 @@
 // found by the TLB flush, a device that falls off the bus, and polling without an interrupt line. Single-threaded (KernelStubs): the
 // deferred pass runs from poll().
 #include <string.h>
+#include <string>
 #include <vector>
 #include "FakeNv50Board.hpp"
 #include "FakeNv50Check.hpp"
@@ -258,7 +259,7 @@ void msi_service(uint16_t chipset, bool rearm_through_config) {
   CHECK(r.start());
   Messages m;
   CHECK(!r.device.interrupt());   // not armed yet: not this device's
-  r.device.enable_interrupts(&m);
+  CHECK(r.device.enable_interrupts(&m));
   RegisterModel& b = r.board.bar0;
   CHECK(b.writes_to(0x140).back() == 1 && !r.device.polling());
   CHECK(m.config_rearms == (rearm_through_config ? 1 : 0));
@@ -305,7 +306,7 @@ void thermal() {
     CHECK(r.device.temperature(&c) == Nv50ThermStatus::Ok && c == 61);
     CHECK(r.device.temperature(nullptr) == Nv50ThermStatus::BadArgument);
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     b.poke(0x020400, 92);
     b.poke(0x020100, 0x8);
     b.poke(0x001100, 0x10000);
@@ -340,7 +341,7 @@ void fifo_faults() {
   Rig r(0x84);
   CHECK(r.start());
   Messages m;
-  r.device.enable_interrupts(&m);
+  CHECK(r.device.enable_interrupts(&m));
   uint32_t id = 0;
   CHECK(r.device.open_channel(&id) == S::Ok && r.device.start_channel(id, 0x2000000, 256) == S::Ok);
   RegisterModel& b = r.board.bar0;
@@ -379,7 +380,7 @@ void graph_errors() {
   Rig r(0x94);
   CHECK(r.start());
   Messages m;
-  r.device.enable_interrupts(&m);
+  CHECK(r.device.enable_interrupts(&m));
   uint32_t id = 0;
   CHECK(r.device.open_channel(&id) == S::Ok && r.device.start_channel(id, 0x2000000, 256) == S::Ok);
   RegisterModel& b = r.board.bar0;
@@ -414,7 +415,7 @@ void media() {
     Rig r(0x84);
     CHECK(r.start());
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     RegisterModel& b = r.board.bar0;
     uint32_t id = 0;
     CHECK(r.device.open_channel(&id) == S::Ok);
@@ -572,7 +573,7 @@ void falcons() {
   CHECK(b.wrote_in_order({{0x86ff8, 0x00100000}, {0x86ff4, 0x44332211}, {0x86ff8, 0}, {0x86ff4, 0x88776655}, {0x86100, 2}}));
 
   Messages m;
-  r.device.enable_interrupts(&m);
+  CHECK(r.device.enable_interrupts(&m));
   uint32_t id = 0;
   CHECK(r.device.open_channel(&id) == S::Ok);
   CHECK(r.device.create_object(id, 0x10, 0x88b4) == S::Ok);   // SEC
@@ -671,13 +672,393 @@ void falcon_failures() {
   }
 }
 
+// The VP2 xtensa engines (8.3, 13.3) on G84: PVP with its image from the firmware source, PBSP without one. The load sequence word by
+// word, the image in a 0x1000-aligned 0x40000-byte VRAM buffer, the boot interrupt that opens the FIFO interface, faults and the
+// watchdog, the 0x10000-byte context, the stop.
+void xtensas() {
+  static uint8_t vp_image[300];
+  for (uint32_t i = 0; i < sizeof(vp_image); ++i) vp_image[i] = static_cast<uint8_t>(i * 5 + 3);
+  const hardware::driver::MemoryFirmwareSource::Image images[] = {
+      {StringView("nouveau/nv84_xuc00f"), ConstByteView(vp_image, sizeof(vp_image))},
+  };
+  hardware::driver::MemoryFirmwareSource source(ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(images, 1));
+  {
+    Rig r(0x84);
+    RegisterModel& b = r.board.bar0;
+    Nv50DeviceConfig c = r.config();
+    c.falcons.source = &source;
+    CHECK(r.device.start(c));
+    CHECK(nv50_has(r.device.active_engines(), Nv50Engine::Pvp) && !nv50_has(r.device.active_engines(), Nv50Engine::Pbsp));
+    CHECK(r.device.xtensa_state(Nv50Engine::Pvp) == Nv50XtensaState::Loaded);
+    CHECK(r.device.xtensa_state(Nv50Engine::Pbsp) == Nv50XtensaState::NoFirmware);
+    // PVP out of reset, PBSP held in reset and never written.
+    CHECK((b.peek(0x200) & 0x01020000u) == 0x01020000u && (b.peek(0x200) & 0x04008000u) == 0);
+    CHECK(b.writes_to(0x103d10).empty() && b.writes_to(0x103c20).empty());
+    // 8.3 steps 2-7.
+    const std::vector<uint64_t> region = b.writes_to(0xfcc0);
+    CHECK(region.size() == 1);
+    const uint64_t buffer = region.empty() ? 0 : region[0] << 8;
+    CHECK((buffer & 0xfff) == 0 && buffer != 0);
+    const uint32_t boot0 = static_cast<uint32_t>(b.peek(0x0));
+    CHECK(b.wrote_in_order({{0xfd10, 0x1fffffff}, {0xfd08, 0x0fffffff}, {0xfd28, 0x9c544}, {0xfc20, 0x3f}, {0xfd84, 0x3f},
+                            {0xfcc0, buffer >> 8}, {0xfcc4, 0x1c}, {0xfcc8, 0x400}, {0xfde0, boot0}, {0xfce8, 0xf}, {0xfc20, 0x3f},
+                            {0xfd84, 0x3f}}));
+    CHECK(b.writes_to(0xfd94).empty());   // the FIFO interface stays closed until the microcode has booted
+    uint8_t* vram = r.board.vram.data();
+    CHECK(buffer + 0x40000 <= r.board.vram.size());
+    if (buffer + 0x40000 <= r.board.vram.size()) {
+      CHECK(memcmp(vram + buffer, vp_image, sizeof(vp_image)) == 0);
+      bool zero = true;
+      for (uint64_t i = sizeof(vp_image); i < 0x40000; ++i) zero &= vram[buffer + i] == 0;
+      CHECK(zero);
+    }
+
+    Messages m;
+    CHECK(r.device.enable_interrupts(&m));
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok);
+    CHECK(r.device.create_object(id, 0x10, 0x7476) == S::Ok);
+    const Nv50Object ctx = r.device.fifo()->context_image(id, Nv50FifoEngine::Vp);
+    CHECK(ctx.valid() && ctx.bytes == 0x10000);
+    for (uint64_t at = 0; at < 0x10000; at += 0x400) CHECK(vram_word(ctx, at) == 0);
+    CHECK(r.device.create_object(id, 0x11, 0x74b0) == S::BadArgument);   // PBSP: not loaded
+    const Nv50Object block = r.device.fifo()->instance_block(id);
+
+    // An X2H interrupt before the microcode reports itself booted: acknowledged, the FIFO interface stays closed.
+    b.define(0xfc20).write_one_to_clear();
+    b.define(0xfc20).on_write([&r](uint64_t) { r.board.forced &= ~(1u << 17); });
+    b.poke(0xfc28, static_cast<uint32_t>(block.address >> 12));
+    b.poke(0xfc20, 0x4);
+    r.board.forced = 1u << 17;
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(r.device.stats().xtensa == 1 && r.device.stats().xtensa_booted == 0 && b.peek(0xfc20) == 0 && b.writes_to(0xfd94).empty());
+    CHECK(r.device.last_xtensa_interrupt().x2h && r.device.stats().unclaimed == 0);
+    // Booted (0xd04 = 0x10001, 0xd0c = 0x200, a channel current, nothing left): FIFO_CTRL = 0x111 (8.3 step 8).
+    b.poke(0xfd04, 0x10001);
+    b.poke(0xfd0c, 0x200);
+    b.poke(0xfc20, 0x4);
+    r.board.forced = 1u << 17;
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(b.peek(0xfd94) == 0x111 && r.device.stats().xtensa_booted == 1);
+    CHECK(r.device.xtensa_state(Nv50Engine::Pvp) == Nv50XtensaState::Running && r.device.last_xtensa_interrupt().fifo_opened);
+    // VM fault and limit fault: counted against the channel the engine ran.
+    b.poke(0xfc20, 0x8);
+    r.board.forced = 1u << 17;
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(r.device.stats().xtensa_faults == 1 && r.device.media_errors(id) == 1 && r.device.last_xtensa_interrupt().vm_fault);
+    b.poke(0xfd3c, 0x12345600);
+    b.poke(0xfc20, 0x20);
+    r.board.forced = 1u << 17;
+    CHECK(r.device.interrupt() && r.device.poll());
+    const Nv50XtensaInterrupt limit = r.device.last_xtensa_interrupt();
+    CHECK(limit.limit_fault && limit.limit_address == 0x12345600 && limit.instance == block.address && r.device.media_errors(id) == 2);
+    // The watchdog: the engine hung.
+    b.poke(0xfc20, 0x10);
+    r.board.forced = 1u << 17;
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(r.device.xtensa_state(Nv50Engine::Pvp) == Nv50XtensaState::Hung && r.device.stats().xtensa_watchdogs == 1);
+    r.board.forced = 0;
+
+    CHECK(r.device.close_channel(id) == S::Ok);
+    b.clear_log();
+    r.device.stop();
+    // 8.3 step 9.
+    CHECK(b.wrote_in_order({{0xfd84, 0}, {0xfd94, 0}}));
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // Both images, PBSP's one byte too large: PBSP fails and is held in reset, PVP runs with the BSP clock-gating value unused.
+    static uint8_t too_big[0x40001];
+    const hardware::driver::MemoryFirmwareSource::Image both[] = {
+        {StringView("nouveau/nv84_xuc00f"), ConstByteView(vp_image, sizeof(vp_image))},
+        {StringView("nouveau/nv84_xuc103"), ConstByteView(too_big, sizeof(too_big))},
+    };
+    hardware::driver::MemoryFirmwareSource two(ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(both, 2));
+    Rig r(0x94);
+    Nv50DeviceConfig c = r.config();
+    c.falcons.source = &two;
+    CHECK(r.device.start(c));
+    CHECK(r.device.xtensa_state(Nv50Engine::Pbsp) == Nv50XtensaState::Failed && r.device.xtensa_state(Nv50Engine::Pvp) == Nv50XtensaState::Loaded);
+    CHECK((r.board.bar0.peek(0x200) & 0x04008000u) == 0 && r.board.bar0.writes_to(0x103d28).empty());
+    r.device.stop();
+  }
+  {
+    // A PBSP image that fits exactly (0x40000 bytes): loaded with the BSP clock gating; the boot opens FIFO_CTRL with 0x1111.
+    static uint8_t exact[0x40000];
+    const hardware::driver::MemoryFirmwareSource::Image bsp[] = {{StringView("nouveau/nv84_xuc103"), ConstByteView(exact, sizeof(exact))}};
+    hardware::driver::MemoryFirmwareSource one(ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(bsp, 1));
+    Rig r(0x84);
+    RegisterModel& b = r.board.bar0;
+    b.define(0x103c20).write_one_to_clear();
+    Nv50DeviceConfig c = r.config();
+    c.falcons.source = &one;
+    CHECK(r.device.start(c));
+    CHECK(r.device.xtensa_state(Nv50Engine::Pbsp) == Nv50XtensaState::Loaded && b.peek(0x103d28) == 0x90044);
+    Messages m;
+    CHECK(r.device.enable_interrupts(&m));
+    // Booted with INTR already clear: the handler still opens the FIFO interface (nvkm checks on every pass).
+    b.poke(0x103d04, 0x10001);
+    b.poke(0x103d0c, 0x200);
+    b.poke(0x103c28, 0x1234);
+    r.board.forced = 1u << 15;
+    b.define(0x103d94).on_write([&r](uint64_t) { r.board.forced &= ~(1u << 15); });
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(b.peek(0x103d94) == 0x1111 && r.device.xtensa_state(Nv50Engine::Pbsp) == Nv50XtensaState::Running);
+    r.device.stop();
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // An allocation failure at every index with PVP's image: the device either does not start (everything undone) or starts with PVP
+    // loaded or left out (its image could not be read: NoFirmware; its VRAM buffer could not be had: Failed), and nothing is left behind.
+    bool loaded = false;
+    for (uint32_t n = 0; n < 400 && !loaded; ++n) {
+      Rig r(0x84);
+      Nv50DeviceConfig c = r.config();
+      c.falcons.source = &source;
+      r.board.arena.fail_after(n);
+      const bool started = r.device.start(c);
+      r.board.arena.clear_failures();
+      if (started) {
+        const Nv50XtensaState state = r.device.xtensa_state(Nv50Engine::Pvp);
+        CHECK(state != Nv50XtensaState::Running && state != Nv50XtensaState::Hung);   // (Absent: no memory for the engines' record)
+        if (state != Nv50XtensaState::Loaded) CHECK((r.board.bar0.peek(0x200) & 0x01020000u) == 0 && r.board.bar0.writes_to(0xfd10).empty());
+        loaded = state == Nv50XtensaState::Loaded;
+        r.device.stop();
+      }
+      CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+    }
+    CHECK(loaded);
+  }
+}
+
+// 9.2 (D3b): the compression tag pool. 0x100320 = count - 1; a compressed mapping takes its cells from one allocation of the pool and
+// lands in the PTE's tag and mode fields; the IGPs have no pool.
+void comptags() {
+  {
+    Rig r(0x94);
+    r.board.bar0.poke(0x100320, 0x3f);   // 64 cells
+    CHECK(r.start());
+    CHECK(r.device.comptag_cells() == 64);
+    // SINGLE: one cell per 64 KiB; DOUBLE: two.
+    const Optional<uint32_t> a = r.device.allocate_comptags(0x40000, 1);
+    const Optional<uint32_t> b = r.device.allocate_comptags(0x20000, 2);
+    CHECK(a.has_value() && b.has_value());
+    CHECK(!r.device.allocate_comptags(0x10000, 0).has_value() && !r.device.allocate_comptags(0x10000, 3).has_value());
+    CHECK(!r.device.allocate_comptags(0, 1).has_value());
+    CHECK(!r.device.allocate_comptags(65 * 0x10000ull, 1).has_value());   // more than the pool
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok);
+    mf::NvMemFifoMapRequest map;
+    map.va = 0x20000000;
+    map.bytes = 0x40000;
+    map.physical = 0x400000;
+    map.page_shift = 16;
+    map.kind = 0x70;
+    map.nv50_comp = 1;
+    map.tags = true;
+    map.comptag_first = a.value_or(0);
+    CHECK(r.device.map(id, map) == S::Ok);
+    const Optional<mf::NvMemFifoTranslation> t = r.device.fifo()->vm(id)->translate(map.va + 0x30000);
+    CHECK(t.has_value() && t.value().pte.comp_mode == 1 && t.value().pte.kind == 0x70);
+    // The fourth 64 KiB page's cell (MemoryAndFifo writes each page's own tag into a run: status file R2).
+    CHECK(t.has_value() && t.value().pte.comptag == a.value_or(0) + 3);
+    CHECK(r.device.unmap(id, map.va, map.bytes) == S::Ok);
+    // Cells outside any allocation, a range running past its allocation, system memory, compression without tags: refused.
+    mf::NvMemFifoMapRequest bad = map;
+    bad.comptag_first = 60;
+    CHECK(r.device.map(id, bad) == S::BadArgument);
+    bad = map;
+    bad.comptag_first = a.value_or(0) + 1;
+    CHECK(r.device.map(id, bad) == S::BadArgument);
+    bad = map;
+    bad.aperture = mf::NvMemFifoAperture::SystemCoherent;
+    CHECK(r.device.map(id, bad) == S::BadArgument);
+    bad = map;
+    bad.tags = false;
+    CHECK(r.device.map(id, bad) != S::Ok);
+    // DOUBLE mode over b's four cells.
+    mf::NvMemFifoMapRequest twice = map;
+    twice.bytes = 0x20000;
+    twice.nv50_comp = 2;
+    twice.comptag_first = b.value_or(0);
+    CHECK(r.device.map(id, twice) == S::Ok);
+    const Optional<mf::NvMemFifoTranslation> t2 = r.device.fifo()->vm(id)->translate(twice.va + 0x10000);
+    CHECK(t2.has_value() && t2.value().pte.comp_mode == 2 && t2.value().pte.comptag == b.value_or(0) + 2);
+    CHECK(r.device.unmap(id, twice.va, twice.bytes) == S::Ok);
+    // Release: once only, then the cells are free again.
+    CHECK(r.device.release_comptags(a.value_or(0)) && !r.device.release_comptags(a.value_or(0)));
+    CHECK(r.device.map(id, map) == S::BadArgument);   // its cells are no longer the owner's
+    CHECK(r.device.allocate_comptags(0x40000, 1).has_value());
+    CHECK(r.device.close_channel(id) == S::Ok);
+    r.device.stop();
+    CHECK(!r.device.allocate_comptags(0x10000, 1).has_value());   // not running
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // No tags (0x100320 = 0) and an IGP: no pool.
+    Rig r(0x84);
+    CHECK(r.start());
+    CHECK(r.device.comptag_cells() == 0 && !r.device.allocate_comptags(0x10000, 1).has_value());
+    r.device.stop();
+    Rig igp(0xaa);
+    igp.board.bar0.poke(0x100320, 0x3f);
+    CHECK(igp.start());
+    CHECK(igp.device.comptag_cells() == 0 && !igp.device.allocate_comptags(0x10000, 1).has_value());
+    igp.device.stop();
+  }
+}
+
+// 15.5 suspend and resume (I6): the channels stay open across the sleep. Suspend stops and kicks them, saves the whole instance heap and
+// disables the BARs; the test then scribbles over the heap (VRAM is not kept) and resume puts everything back, rebinds the channel and
+// reloads the context program and the media engines.
+void suspend_resume(uint16_t chipset) {
+  static uint8_t vp_image[64];
+  const hardware::driver::MemoryFirmwareSource::Image images[] = {{StringView("nouveau/nv84_xuc00f"), ConstByteView(vp_image, sizeof(vp_image))}};
+  hardware::driver::MemoryFirmwareSource source(ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(images, 1));
+  Rig r(chipset);
+  RegisterModel& b = r.board.bar0;
+  b.define(0x088068).width(1);   // the MSI re-arm byte in the BAR0 mirror of the configuration space (section 4)
+  Nv50DeviceConfig c = r.config();
+  c.falcons.source = &source;
+  CHECK(r.device.start(c));
+  Messages m;
+  CHECK(r.device.enable_interrupts(&m));
+  const Nv50Chip chip = nv50test::chip(chipset);
+  uint32_t id = 0;
+  CHECK(r.device.open_channel(&id) == S::Ok);
+  CHECK(r.device.create_object(id, 0x3d, chip.row->class_3d) == S::Ok);
+  mf::NvMemFifoMapRequest map;
+  map.va = 0x1000000;
+  map.bytes = 0x10000;
+  map.physical = 0x200000;
+  map.page_shift = 16;
+  CHECK(r.device.map(id, map) == S::Ok);
+  CHECK(r.device.start_channel(id, 0x1000000, 512) == S::Ok);
+  const uint32_t table = static_cast<uint32_t>(b.peek(0x2600 + 4 * id));
+  CHECK((table & 0x80000000u) != 0);
+  const Nv50Object block = r.device.fifo()->instance_block(id);
+  const Nv50Object graph = r.device.fifo()->context_image(id, Nv50FifoEngine::Graph);
+  const Nv50InstmemConfig im = r.device.instmem()->config();
+  const Optional<mf::NvMemFifoTranslation> mapped = r.device.fifo()->vm(id)->translate(map.va);
+  CHECK(mapped.has_value() && block.valid());
+
+  b.clear_log();
+  CHECK(r.device.suspend());
+  CHECK(r.device.suspended() && !r.device.running() && r.device.failed_step() == Nv50StartStep::Done);
+  CHECK(std::string(r.device.status()) == "suspended");
+  // Disarmed, the channel stopped then unbound, its PGRAPH context kicked (its six words kept), the BARs disabled.
+  CHECK(b.writes_to(0x140).back() == 0);
+  CHECK(b.wrote_in_order({{0x2600 + 4 * id, table & 0x7fffffffu}, {0x2600 + 4 * id, 0}}));
+  CHECK(b.peek(0x1708) == 0 && b.peek(0x170c) == 0);
+  // The context kick of 10.8 (0xb860 on G80, 0x2520 on G84+), the image still attached.
+  CHECK(!b.writes_to(chipset == 0x50 ? 0xb860 : 0x2520).empty());
+  CHECK(r.device.fifo()->has_context(id, Nv50FifoEngine::Graph));
+  // Every channel call is refused while suspended; the fast routine says "not mine".
+  uint32_t other = 0;
+  CHECK(r.device.open_channel(&other) == S::NotReady && r.device.kick(id, 1) == S::NotReady && r.device.map(id, map) == S::NotReady);
+  CHECK(!r.device.interrupt());
+  CHECK(!r.device.start(c));   // not over a suspended device
+  // The heap as the device left it, then VRAM loses it.
+  uint8_t* vram = r.board.vram.data();
+  std::vector<uint8_t> before(vram + im.heap_address, vram + im.heap_address + im.heap_bytes);
+  memset(vram + im.heap_address, 0x5a, im.heap_bytes);
+  b.poke(0x2600 + 4 * id, 0);
+
+  b.clear_log();
+  // (the board model is posted and has no VBIOS image: a resume that must POST is suspend_failures')
+  const bool resumed = r.device.resume(c);
+  CHECK(resumed);
+  if (!resumed) return;
+  CHECK(r.device.running() && !r.device.suspended() && r.device.stats().resumes == 1);
+  CHECK(memcmp(vram + im.heap_address, before.data(), im.heap_bytes) == 0);
+  // PRAMIN onto the heap before the BAR registers; the BARs back; PFIFO initialised; the channel bound then started again; PGRAPH's
+  // context program uploaded again; PVP loaded again.
+  CHECK(b.wrote_in_order({{0x1700, im.heap_address >> 16}}));
+  CHECK(first_write(b, 0x1700) < first_write(b, 0x1708) && b.peek(0x1708) != 0);
+  CHECK(b.wrote_in_order({{0x2600 + 4 * id, table & 0x7fffffffu}, {0x2600 + 4 * id, table}}));
+  CHECK(first_write(b, 0x2140) != SIZE_MAX && first_write(b, 0x400324) != SIZE_MAX);
+  CHECK(b.writes_to(0xfcc0).size() == (nv50_has(chip.engines, Nv50Engine::Pvp) ? 1u : 0u));
+  CHECK(r.device.fifo()->context_image(id, Nv50FifoEngine::Graph).address == graph.address);
+  // The channel's VM and objects survived: the mapping still translates, the object is still in RAMHT.
+  const Optional<mf::NvMemFifoTranslation> t = r.device.fifo()->vm(id)->translate(map.va);
+  CHECK(t.has_value() && mapped.has_value() && t.value().pte.address == mapped.value().pte.address);
+  CHECK(r.device.fifo()->lookup(id, 0x3d).has_value() && r.device.kick(id, 2) == S::Ok);
+  CHECK(r.device.enable_interrupts(&m));
+  CHECK(r.device.close_channel(id) == S::Ok);
+  r.device.stop();
+  CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  CHECK(b.violations().empty() && r.board.vram.violations == 0);
+}
+
+void suspend_failures() {
+  {
+    // No memory for the heap copy: the suspend fails and the device is stopped.
+    Rig r(0x94);
+    CHECK(r.start());
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok);
+    r.board.arena.fail_after(0);
+    CHECK(!r.device.suspend());
+    r.board.arena.clear_failures();
+    CHECK(!r.device.running() && !r.device.suspended() && r.device.failed_step() == Nv50StartStep::Instmem);
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+    CHECK(!r.device.suspend());   // not running
+    CHECK(r.start());             // starts again from scratch
+    r.device.stop();
+  }
+  {
+    // Another chip answers after the sleep: resume fails at identification, everything is freed.
+    Rig r(0x94);
+    CHECK(r.start());
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok);
+    CHECK(r.device.suspend());
+    r.board.bar0.poke(0x0, (0x96u << 20) | 0xa1);
+    CHECK(!r.device.resume(r.config()));
+    CHECK(r.device.failed_step() == Nv50StartStep::Identify && !r.device.running() && !r.device.suspended());
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // The VideoBios resume rule asks for a POST, and there is no VBIOS image to run: resume fails at devinit.
+    Rig r(0x84);
+    CHECK(r.start());
+    CHECK(r.device.suspend());
+    Nv50DeviceConfig c = r.config();
+    c.force_post = true;
+    CHECK(!r.device.resume(c) && r.device.failed_step() == Nv50StartStep::Post);
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // A device that does not answer after the sleep.
+    Rig r(0x84);
+    CHECK(r.start());
+    CHECK(r.device.suspend());
+    r.board.bar0.poke(0x0, 0xffffffffu);
+    CHECK(!r.device.resume(r.config()) && r.device.failed_step() == Nv50StartStep::Identify);
+    r.device.stop();
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+  {
+    // Stopped while suspended: everything is freed.
+    Rig r(0xa3);
+    CHECK(r.start());
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok);
+    CHECK(r.device.suspend());
+    r.device.stop();
+    CHECK(!r.device.suspended() && r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+    // A resume of a device that is not suspended only says whether it runs.
+    CHECK(!r.device.resume(r.config()));
+  }
+}
+
 void storms() {
   {
     // The display (bit 26) keeps interrupting and nothing here can hold it: after kStormPasses the device stops arming and polls.
     Rig r(0x94);
     CHECK(r.start());
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     r.board.forced = 1u << 26;
     for (uint32_t i = 0; i < Nv50Device::kStormPasses; ++i) {
       CHECK(r.device.interrupt());
@@ -697,7 +1078,7 @@ void storms() {
     Rig r(0x84);
     CHECK(r.start());
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     r.board.forced = 1u << 0;
     for (uint32_t i = 0; i < Nv50Device::kStormPasses; ++i) CHECK(r.device.interrupt() && r.device.poll());
     CHECK(!r.device.polling() && (r.device.stats().masked_bits & 1u) != 0);
@@ -716,7 +1097,7 @@ void storms() {
     CHECK(r.start());
     CHECK(nv50_has(r.device.active_engines(), Nv50Engine::Pmpeg));
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     r.board.forced = 1u << 0;
     for (uint32_t i = 0; i < Nv50Device::kStormPasses; ++i) CHECK(r.device.interrupt() && r.device.poll());
     CHECK(!nv50_has(r.device.active_engines(), Nv50Engine::Pmpeg) && (r.board.bar0.peek(0x200) & 0x00400002u) == 0);
@@ -727,7 +1108,7 @@ void storms() {
     Rig r(0x84);
     CHECK(r.start());
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     r.board.bar0.define(0x400100).write_one_to_clear(0);   // the status bit sticks
     r.board.bar0.poke(0x400100, 1u << 0);
     for (uint32_t i = 0; i < Nv50Device::kStormPasses; ++i) CHECK(r.device.interrupt() && r.device.poll());
@@ -785,7 +1166,7 @@ void lost_and_polling() {
     Rig r(0x84);
     CHECK(r.start());
     Messages m;
-    r.device.enable_interrupts(&m);
+    CHECK(r.device.enable_interrupts(&m));
     CHECK(r.device.interrupt());
     r.board.bar0.set_dead(true);
     CHECK(r.device.poll());
@@ -797,7 +1178,7 @@ void lost_and_polling() {
     // No interrupt line: the device polls (no thread here: poll() runs the pass), and never arms INTR_EN_0.
     Rig r(0x84);
     CHECK(r.start());
-    r.device.enable_interrupts(nullptr);
+    CHECK(r.device.enable_interrupts(nullptr));
     CHECK(r.device.polling() && !r.device.threaded());
     r.board.bar0.poke(0x9140, 1);
     r.board.bar0.poke(0x9100, 1);
@@ -824,6 +1205,10 @@ int main() {
   media();
   falcons();
   falcon_failures();
+  xtensas();
+  comptags();
+  for (uint16_t chipset : {0x50, 0x84, 0x94, 0xa3, 0xaa}) suspend_resume(chipset);
+  suspend_failures();
   storms();
   graph_recovery();
   hung_graph_tlb_flush();

@@ -20,6 +20,9 @@
 // window): every register is a RegisterModel register, except the PRAMIN window 0x700000-0x7fffff, which reads and writes a VRAM image
 // at (0x001700 << 16) + offset. The frame-buffer registers describe `partitions` partitions of `mib_per_partition` MiB each.
 //
+// With `prom` filled, the PROM window 0x300000-0x3fffff reads that image (VideoBios.md section 6; 32-bit reads, all-ones past its end)
+// and the ROM shadow enable (config mirror 0x088050 bit 0) is an ordinary register.
+//
 // Assumptions of this model:
 //  - 0x100c80 answers with room in the invalidate queue (bits 23:16) and "invalidate done" (bit 15) unless a test clears them.
 //  - The BAR flush 0x070000 and the L2 controls finish at once (bit 1 / bits 1:0 read 0) unless a test pins them.
@@ -37,6 +40,8 @@ class FakeFermiBar0 final : public hardware::driver::IRegisterSpace {
   static constexpr uint64_t kPramin = 0x700000;
   static constexpr uint64_t kPraminBytes = 0x100000;
   static constexpr uint64_t kWindow = 0x001700;
+  static constexpr uint64_t kProm = 0x300000;
+  static constexpr uint64_t kPromBytes = 0x100000;
 
   FakeFermiBar0(uint32_t partitions, uint32_t mib_per_partition)
       : regs("bar0", 0x1000000), vram(uint64_t{partitions} * mib_per_partition << 20, 0) {
@@ -49,6 +54,15 @@ class FakeFermiBar0 final : public hardware::driver::IRegisterSpace {
   }
 
   uint64_t read(uint64_t offset, uint8_t bytes) override {
+    if (!prom.empty() && offset >= kProm && offset < kProm + kPromBytes) {
+      ++prom_reads;
+      uint64_t value = 0;
+      for (uint32_t i = 0; i < bytes; ++i) {
+        const uint64_t at = offset - kProm + i;
+        value |= uint64_t{at < prom.size() ? prom[at] : uint8_t{0xff}} << (8 * i);
+      }
+      return value;
+    }
     if (offset >= kPramin && offset < kPramin + kPraminBytes) {
       ++pramin_reads;
       const uint64_t at = address(offset);
@@ -80,6 +94,8 @@ class FakeFermiBar0 final : public hardware::driver::IRegisterSpace {
 
   drivertest::RegisterModel regs;
   std::vector<uint8_t> vram;
+  std::vector<uint8_t> prom;
+  uint64_t prom_reads = 0;
   uint64_t pramin_reads = 0;
   uint64_t pramin_writes = 0;
   uint64_t pramin_violations = 0;

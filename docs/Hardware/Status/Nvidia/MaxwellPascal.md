@@ -20,7 +20,9 @@ and compression rules (G2) and the PFIFO bring-up with the PTOP engine list and 
 scheduler (K4), the PFIFO and PBDMA interrupts with the MMU fault decode and the channel recovery (K5), the firmware register lists (L6)
 and the PGRAPH interrupts (L13). Done in pass 6: the VPR scrub (H1), the PGRAPH init of 7.9 with the VBIOS P0260 table and the GM107 GR
 script (L5), the FECS/GPCCS start after the ACR and with nouveau's firmware format and csdata (L8), the global context buffers with the
-patch list and the attribute setup (L9), and the per-channel context image and instance pointer (L11). See the checklist.
+patch list and the attribute setup (L9), and the per-channel context image and instance pointer (L11). Wave 2 review passes (at most 6):
+pass 1 added the ACR secure boot with the SEC2 and Tegra PMU RTOS (I1-I6, J1-J3, the ACR restart of P1) and fixed the fault-buffer
+disable order and the hand-rolled interrupt masks of MC. See the checklist.
 
 ## Checklist
 
@@ -135,19 +137,26 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 
 ### I. ACR secure boot (8.1-8.7; 18.10)
 
-- [ ] I1 firmware files per chip (reuse NvFalconFirmwareNames), read through `IFirmwareSource`; GM107/GM108 optional `fuc409c/d`,
-      `fuc41ac/d`.
-- [ ] I2 LS images (split FECS/GPCCS images, desc.bin images for SEC2 and the Tegra PMU) with the derived sizes (8.2).
-- [ ] I3 HS images: headers, debug/production signature by the falcon's debug register, patching (8.3).
-- [ ] I4 WPR image (8.4) and its placement in VRAM (8.5: GM200 size and 0x40000 alignment, GP102+ shadow half; Tegra carve-out).
-- [ ] I5 ACR address space and instance block, HS load on the PMU (GM200, GP100, Tegra) or SEC2 (GP102..GP108), the WPR check.
-- [ ] I6 HS unload on shutdown and suspend (GM200/GP100 mailbox 0, GP102 family 0x1d with `unload_bl`).
+- [x] I1 firmware files per chip (`NvMaxwellSecureBoot::prepare` through `nv_falcon_read_firmware`), read through `IFirmwareSource`;
+      the missing name reported (`missing()`), the SEC2 `-1` / plain sets never mixed. GM107/GM108 `fuc409c/d`, `fuc41ac/d` are read by
+      `NvMaxwellGrStart` (L10 part).
+- [x] I2 LS images (split FECS/GPCCS images assembled from the boot loader, inst and data files; desc.bin images for SEC2 and the Tegra
+      PMU) with the derived sizes (8.2), through the Falcon unit's parsers.
+- [x] I3 HS images: headers, debug/production signature by the falcon's debug register, patching (8.3), a fresh copy before every run.
+- [x] I4 WPR image (8.4: headers, lazy flags per falcon, LSB headers, the boot-loader descriptors into the WPR) and its placement
+      (8.5: GM200 one 0x40000-aligned granule, GP102+ shadow half below the WPR; Tegra blob checked against the carve-out first).
+- [x] I5 ACR instance block (from the device's `INvMaxwellAcrMemory`), HS load on the PMU (GM200, GP100, Tegra) or SEC2
+      (GP102..GP108), the WPR check through 0x100cd4; a failed load leaves the state `Failed` and a new `load()` may follow.
+- [x] I6 HS unload (`unload()`, for shutdown and suspend): GM200/GP100 mailbox 0, GP102 family 0x1d with `unload_bl`; Tegra has no
+      unload image (the carve-out stays protected).
 
 ### J. RTOS (8.8; 18.11)
 
-- [ ] J1 SEC2 RTOS (GP102..GP108): interrupts, start, init message, BOOTSTRAP_FALCON for FECS and GPCCS (reuse `NvFalconRtos`).
-- [ ] J2 Tegra PMU RTOS: `nv_pmu_args`, INIT_WPR_REGION, BOOTSTRAP_FALCON / BOOTSTRAP_MULTIPLE_FALCONS (GP10B).
-- [ ] J3 SEC2 UNLOAD on shutdown and suspend.
+- [x] J1 SEC2 RTOS (GP102..GP108): start after the HS load, init message, BOOTSTRAP_FALCON for FECS then GPCCS (`boot_gr()`), the
+      interrupt service (`service()`: SWGEN0 messages, a halt turns the state `Failed`), through `NvFalconRtos`.
+- [x] J2 Tegra PMU RTOS: `nv_pmu_args`, INIT_WPR_REGION, BOOTSTRAP_FALCON (GM20B: FECS) / BOOTSTRAP_MULTIPLE_FALCONS (GP10B: FECS and
+      GPCCS, no VA mask, WPR address 0).
+- [x] J3 SEC2 UNLOAD before the HS unload (`unload()`).
 
 ### K. PFIFO (7.7, 10, 14.3, 14.4; 18.12)
 
@@ -273,7 +282,8 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 | 11.5 ZBC GR side and table manager | `NvMaxwellZbc.hpp/.cpp` | NvMaxwellZbcTest | complete |
 | 7.6 VPR scrub | `NvMaxwellVpr.hpp/.cpp` | NvMaxwellVprTest | complete (needs Falcon) |
 | 7.9 PGRAPH init, VBIOS P0260 and GR script | `NvMaxwellGrInit.hpp/.cpp` | NvMaxwellGrInitTest | complete except GP10B (gap) |
-| 7.10 FECS/GPCCS start, csdata | `NvMaxwellGrStart.hpp/.cpp` | NvMaxwellGrStartTest | complete; the ACR boot before it is I5/J1/J2 |
+| 7.10 FECS/GPCCS start, csdata | `NvMaxwellGrStart.hpp/.cpp` | NvMaxwellGrStartTest | complete except the golden context (L10) |
+| 8.1-8.8 ACR secure boot, SEC2 and Tegra PMU RTOS | `NvMaxwellSecureBoot.hpp/.cpp` | NvMaxwellSecureBootTest | complete; the device (Q1) supplies the memory |
 | 11.2 global context buffers, patch list, context image, instance pointer | `NvMaxwellGrContext.hpp/.cpp` | NvMaxwellGrContextTest | complete |
 | - | `NvMaxwellFalconStatus.hpp` | NvMaxwellVprTest | the Falcon unit's status in the unit's terms |
 | 13.1 copy engines | `NvMaxwellCe.hpp/.cpp` | NvMaxwellCeTest | complete |
@@ -342,7 +352,7 @@ nothing in a kernel image calls it.
 | BAR binds are written by the unit (`nvmaxwell_bar_bind`), not `nvmf_gf100_bar_bind` | MemoryAndFifo refuses Tegra, but 9.4 binds BAR1 on GM20B/GP10B the same way. |
 | BAR bind waits poll only the pending bits of that BAR (1:0 or 3:2) | 9.4 steps 1 and 2. |
 | The replayable fault buffer is the unit's own, not MemoryAndFifo's GP100 buffer | MemoryAndFifo writes the entry count register (5.7: read only, read to size the buffer) and decodes entries with the Volta layout; 5.7 gives the Pascal layout. |
-| Fault buffer enable: GET = PUT (0 when PUT is past the buffer), then 0x002a74, then 0x002a70 with bit 0, then PMC bit 9; disable: PMC bit 9 off first, then bit 0 cleared | 5.7 gives the registers but no order; the interrupt is allowed only once the buffer is live and blocked before it stops. |
+| Fault buffer enable: GET = PUT (0 when PUT is past the buffer), then 0x002a74, then 0x002a70 with bit 0, then PMC bit 9; disable: PMC bit 9 off first, then bit 0 cleared; the buffer counts as off only once the clear was written (a PRI error on the read leaves it on) | 5.7 gives the registers but no order; the interrupt is allowed only once the buffer is live and blocked before it stops. |
 | The consumer stops at an entry between GET and PUT whose valid bit is still clear, and continues there next time; GET is written once per run | 5.7: hardware sets the valid bit when it writes the entry. |
 | At most 2^20 fault buffer entries (32 MiB) | A sanity bound on the RO count register; the hardware sizes are far smaller. |
 | A TLB invalidate root must be 4 KiB aligned and inside the system-memory DMA range (40 bits, Pascal 47) | 9.1 address bits. |
@@ -375,6 +385,12 @@ nothing in a kernel image calls it.
 | csdata for GM107: hub, gpc_0 + gpc_1, tpc, ppc; the zcull context list is not uploaded | 7.10 names exactly these lists and their slots. |
 | VPR: the unit queries 0x100cd0 itself before the Falcon unit's own two queries | So that `scrubber.bin` is read only when VPR is locked (7.6 step 1 "nothing to do"). |
 | LTC limits: at most 16 LTCs of at most 16 slices; GR limits: 8 GPCs, 8 TPCs per GPC, 3 PPCs, 31 TPCs in all | The register windows of 5.6 and 5.9 (slice stride 0x200 in an LTC stride of 0x2000; TPC stride 0x800 in a GPC stride of 0x8000), the 64-bit alpha/beta masks of 7.8 step 4 (8 bits per GPC), and the ROP mapping shift of step 3, which never ends from 32 TPCs on. Larger counts are refused as BadTopology. |
+| ACR: the WPR header's lazy_bootstrap is set by the unit after the Falcon unit's builder: 1 for FECS/GPCCS when an RTOS boots them (GP102..GP108 SEC2, Tegra PMU), 0 for the RTOS itself and on GM200/GP100 | 8.4 step 3; the Falcon builder takes one value per chip (`lazy_bootstrap` is false for both secure-boot generations). |
+| ACR: LS images in the order RTOS, FECS, GPCCS; the WPR image is kept in memory and written into place on every load | 8.4 lists no order; the ACR firmware rewrites the WPR on a load, and a restart (section 16) or a resume needs the original image. |
+| ACR: the memory comes from the device through `INvMaxwellAcrMemory` (WPR area, CPU-visible HS copies mapped in the ACR VM, the ACR instance block 4 KiB aligned) | The ACR address space is built with the unit's address-space code (G1-G3) by the device (Q1); the secure-boot code only needs the addresses. |
+| ACR on GM200/GP100: the first `boot_gr()` after a load uses the FECS/GPCCS the HS load started; every later one unloads and loads again | Section 16, "ACR restart": the HS load is the only way to restart them without an RTOS. |
+| GP10B BOOTSTRAP_MULTIPLE_FALCONS with use_va_mask 0 and WPR address 0 | 8.8 gives the fields; 0 keeps the physical WPR the ACR set up. |
+| Interrupt masks of `NvMaxwellMc` kept in a two-word lock-free mask (`AtomicMask`), not `Synchronized<T>` | `end_service` runs in the fast interrupt routine, which must not take a `SpinLock`. |
 
 ## Integration requests
 
@@ -418,25 +434,24 @@ were also built by hand with `-fsanitize=thread` (in `build/hosttmp/`) and ran c
 headers byte for byte unchanged; about 120 register offsets, fields, constants (5.1-5.9, 7.3, 7.5, 9.3, 11.2, 13.1, 14.3) and the
 11.2 patch and attribute sequences were compared with the document and agree. The items under "Remaining" are still open.
 
-Last check (pass 6, full): 24 sources, 23 host tests.
+Last check (review pass 1, full): 25 sources, 24 host tests. NvMaxwellSecureBootTest (review pass 1) runs on the Falcon unit's
+`tests/FakeNvFalcon.hpp` and `tests/FakeNvFalconRtos.hpp` (read only), with `tests/HostThreads.cpp`; its rig shows the GP102..GP108 PMU
+bind status at 0x0dc (8.7 step 2), which the Falcon model keeps behind ICD only.
 
 ```
-compile x86_64: ok (24 sources, 0 warnings)
-compile aarch64: ok (24 sources, 0 warnings)
-compile riscv64: ok (24 sources, 0 warnings)
-compile loongarch64: ok (24 sources, 48 warnings)      <- the build's flags, R1
-test NvMaxwellChipTest .. NvMaxwellGrIntrTest: passed (19 tests)
-test NvMaxwellGrInitTest: passed
-test NvMaxwellGrContextTest: passed
-test NvMaxwellVprTest: passed
-test NvMaxwellGrStartTest: passed
+compile x86_64: ok (25 sources, 0 warnings)
+compile aarch64: ok (25 sources, 0 warnings)
+compile riscv64: ok (25 sources, 0 warnings)
+compile loongarch64: ok (25 sources, 50 warnings)      <- the build's flags, R1
+test NvMaxwellChipTest .. NvMaxwellGrStartTest: passed (23 tests)
+test NvMaxwellSecureBootTest: passed
 driver-unit-check: NvMaxwell passed
 ```
 
 ## Remaining
 
-A3' (class method constants and descriptor tables), I1-I6 (ACR), J1-J3 (SEC2 / Tegra PMU RTOS), L10 (golden context: needs a channel VM
-and the ACR-started FECS of L8), N1-N3 (display), P1 (the ACR restart row is still open; the other rows are applied), Q1-Q7 (device
-class and upper interfaces), S1 (whole-chip board model). Not reached in six passes; none of them is blocked by a gap.
+A3' (class method constants and descriptor tables), L10 (golden context generation), N1-N3 (display), P1 (to be ticked with the device:
+every row now has its code, the ACR restart in `NvMaxwellSecureBoot::boot_gr`), Q1-Q7 (device class and upper interfaces), S1
+(whole-chip board model). To be done in the next review passes; none of them is blocked by a gap.
 
 `generate_tables.py` rewrites the generated headers in place; running it must leave them unchanged.

@@ -27,24 +27,26 @@ source: NvTegraMipi.cpp
 source: NvTegraDpaux.cpp
 source: NvTegraDsi.cpp
 source: NvTegraSorMath.cpp
+source: NvTegraSor.cpp
 source: NvTegraRegistration.cpp
 
-test: NvTegraSyncpointTest tests/NvTegraSyncpointTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraSubmitTest tests/NvTegraSubmitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraSyncpointTest tests/NvTegraSyncpointTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraSubmitTest tests/NvTegraSubmitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
 test: NvTegraFirewallTest tests/NvTegraFirewallTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFirewall.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraSoc.cpp
-test: NvTegraHost1xTest tests/NvTegraHost1xTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
-test: NvTegraHost1xPumpTest tests/NvTegraHost1xPumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDebugTest tests/NvTegraDebugTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDrmTest tests/NvTegraDrmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraHost1xTest tests/NvTegraHost1xTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraHost1xPumpTest tests/NvTegraHost1xPumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDebugTest tests/NvTegraDebugTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDrmTest tests/NvTegraDrmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
 test: NvTegraFalconImageTest tests/NvTegraFalconImageTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFalconImage.cpp
-test: NvTegraEngineTest tests/NvTegraEngineTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraEngineRegistrationTest tests/NvTegraEngineRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraEngineThreadsTest tests/NvTegraEngineThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
-test: NvTegraDcTest tests/NvTegraDcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDisplayHubTest tests/NvTegraDisplayHubTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDcThreadsTest tests/NvTegraDcThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
-test: NvTegraHdmiTest tests/NvTegraHdmiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraMipiTest tests/NvTegraMipiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDpauxTest tests/NvTegraDpauxTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraDsiTest tests/NvTegraDsiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
-test: NvTegraSorMathTest tests/NvTegraSorMathTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraEngineTest tests/NvTegraEngineTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraEngineRegistrationTest tests/NvTegraEngineRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraEngineThreadsTest tests/NvTegraEngineThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDcTest tests/NvTegraDcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDisplayHubTest tests/NvTegraDisplayHubTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDcThreadsTest tests/NvTegraDcThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraHdmiTest tests/NvTegraHdmiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraMipiTest tests/NvTegraMipiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDpauxTest tests/NvTegraDpauxTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraDsiTest tests/NvTegraDsiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraSorMathTest tests/NvTegraSorMathTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp
+test: NvTegraSorTest tests/NvTegraSorTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp

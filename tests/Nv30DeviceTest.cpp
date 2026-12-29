@@ -30,6 +30,7 @@
 #include "FakeNv30Vbios.hpp"
 #include "FakeNv30Vram.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Device.hpp"
 
@@ -273,12 +274,23 @@ void registration() {
       if (probe) {
         CHECK(probe->vram_bytes() == kVram && probe->temperature_millicelsius() == -1);
       }
+      // The shader compiler of section 11, in the encoding of the chip (NV35: Rankine).
+      hardware::gpu::IShaderBackend* shaders = instance->shader_backend();
+      CHECK(shaders != nullptr);
+      if (shaders) {
+        CHECK(strstr(shaders->name(), "Rankine") != nullptr && shaders->supports(hardware::gpu::ShaderBackendStage::Fragment));
+        hardware::gpu::ShaderBinary binary(p.board.arena);
+        hardware::gpu::ShaderSource source;
+        source.text = StringView("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n0: MOV OUT[0], IN[0]\n1: END\n");
+        CHECK(shaders->compile(source, {}, binary) == hardware::gpu::ShaderError::None && binary.code.size() == 16);
+      }
       // Memory decoding and bus mastering are on while it runs.
       const nv30test::FakePci::Function* gpu = p.pci.find(p.info.address);
       CHECK(gpu && (gpu->config.at(0x04) & 0x6) == 0x6);
       CHECK(host.suspend_all() == 1 && strcmp(instance->status(), "suspended") == 0 && instance->probe() == nullptr);
+      CHECK(instance->shader_backend() == nullptr);
       CHECK((gpu->config.at(0x04) & 0x6) == 0);
-      CHECK(host.resume_all() == 1 && instance->probe() != nullptr);
+      CHECK(host.resume_all() == 1 && instance->probe() != nullptr && instance->shader_backend() != nullptr);
       CHECK(p.board.bar0.registers.peek(0x001580) == 0x11);   // re-POSTed at resume
       // The device is lost while asleep: resume fails and the host drops it.
       CHECK(host.suspend_all() == 1);

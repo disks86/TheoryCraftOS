@@ -32,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMessages.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisRegisters.hpp"
@@ -516,8 +517,34 @@ void test_bring_up_failures() {
 
 }  // namespace
 
+// A gating step that fails is not fatal, but it is counted with the step and the status (the bring-up and the stop both report).
+void test_gating_failures_recorded() {
+  Board b;
+  b.gpu.unsupported.insert(amd_fw::ppsmc::smu7_ppsmc::PPSMC_MSG_EnableClockGatingFeature);
+  b.gpu.unsupported.insert(amd_fw::ppsmc::smu7_ppsmc::PPSMC_MSG_DisableClockGatingFeature);
+  CHECK(b.engines.load_firmware(Variants{}) == FirmwareSetStatus::Done);
+  CHECK(b.engines.start(b.config));
+  CHECK(b.engines.running());
+  EngineCounters counters = b.engines.counters();
+  CHECK(counters.gating_failures >= 1);
+  CHECK(counters.last_gating_status == GatingStatus::SmcFailed);
+  CHECK(counters.last_gating_step != nullptr);
+  const uint64_t after_start = counters.gating_failures;
+  b.engines.stop();
+  counters = b.engines.counters();
+  CHECK(counters.gating_failures > after_start);
+  CHECK(counters.last_gating_step != nullptr && strstr(counters.last_gating_step, "off") != nullptr);
+  // With every message answered the count stays 0.
+  Board clean;
+  CHECK(clean.engines.load_firmware(Variants{}) == FirmwareSetStatus::Done);
+  CHECK(clean.engines.start(clean.config));
+  CHECK_EQ(clean.engines.counters().gating_failures, 0u);
+  CHECK(clean.engines.counters().last_gating_step == nullptr);
+}
+
 int main() {
   test_firmware_set();
+  test_gating_failures_recorded();
   test_bios();
   test_engine_names();
   test_engine_refusals();

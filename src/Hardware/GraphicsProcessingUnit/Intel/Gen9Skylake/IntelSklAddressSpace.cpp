@@ -41,8 +41,8 @@ CachePolicy cache_policy(const IntelSklIdentity& identity, ObjectKind kind, bool
   return p;
 }
 
-IntelSklAddressSpace::IntelSklAddressSpace(const IntelSklIdentity& identity, allocators::IAllocator& allocator)
-    : identity_(identity), ppgtt_(identity.mem_device(), allocator) {}
+IntelSklAddressSpace::IntelSklAddressSpace(const IntelSklIdentity& identity, allocators::IAllocator& allocator, bool allow_64k)
+    : identity_(identity), ppgtt_(identity.mem_device(), allocator), allow_64k_(allow_64k) {}
 
 MemStatus IntelSklAddressSpace::initialize() {
   const intel_mem::IntelMemDevice device = identity_.mem_device();
@@ -61,8 +61,13 @@ PageSize IntelSklAddressSpace::best_page_size(uint64_t address, uint64_t physica
   return aligned && bytes != 0 ? PageSize::Size64K : PageSize::Size4K;
 }
 
+PageSize IntelSklAddressSpace::page_size_for(uint64_t address, uint64_t physical, uint64_t bytes) const {
+  return allow_64k_ ? best_page_size(address, physical, bytes) : PageSize::Size4K;
+}
+
 MemStatus IntelSklAddressSpace::map(uint64_t address, uint64_t physical, uint64_t bytes, ObjectKind kind, PageSize size, bool read_only) {
   if (size == PageSize::Size2M || size == PageSize::Size1G) [[unlikely]] return MemStatus::Unsupported;
+  if (size == PageSize::Size64K && !allow_64k_) [[unlikely]] return MemStatus::Unsupported;   // 15.8 rule 2: a vGPU without bit 4
   if (static_cast<uint8_t>(kind) > static_cast<uint8_t>(ObjectKind::Uncached)) [[unlikely]] return MemStatus::BadArgument;
   const CachePolicy policy = cache_policy(identity_, kind);
   intel_mem::PpgttMapping mapping;

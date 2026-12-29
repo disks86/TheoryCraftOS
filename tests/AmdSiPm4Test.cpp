@@ -458,6 +458,104 @@ void test_overflow_is_sticky() {
   CHECK(same(got(x), {0x00012140, 0, 0}));
 }
 
+void test_constant_engine() {
+  for (const Generation g : {Generation::Gfx6, Generation::Gfx7}) {
+    Buffer b(64);
+    AmdSiPm4Writer w(g, b.view());
+    w.increment_ce_counter();
+    w.wait_on_ce_counter(true, false);
+    w.wait_on_de_counter_diff(3);
+    w.increment_de_counter();
+    CHECK(w.ok());
+    CHECK(same(got(w), {hdr(0x84, 1), 1, hdr(0x86, 1), 1, hdr(0x88, 1), 3, hdr(0x85, 1), 0}));
+    w.reset();
+    w.wait_on_ce_counter(false, true);
+    CHECK(same(got(w), {hdr(0x86, 1), 2}));
+    // WRITE_CONST_RAM: byte offset, then the data.
+    w.reset();
+    const uint32_t data[3] = {7, 8, 9};
+    w.write_const_ram(0x100, ArrayView<const uint32_t>(data, 3));
+    CHECK(same(got(w), {hdr(0x81, 4), 0x100, 7, 8, 9}));
+    w.reset();
+    w.write_const_ram(0x8000 - 8, ArrayView<const uint32_t>(data, 3));   // runs past the RAM
+    CHECK(!w.ok());
+    w.reset();
+    w.write_const_ram(2, ArrayView<const uint32_t>(data, 1));
+    CHECK(!w.ok());
+    // LOAD_CONST_RAM: address low, high, dwords, offset.
+    w.reset();
+    w.load_const_ram(0x12345600, 16, 0x40);
+    CHECK(same(got(w), {hdr(0x80, 4), 0x12345600, 0, 16, 0x40}));
+    w.reset();
+    w.load_const_ram(0x12345610, 16, 0x40);   // address not 32-byte aligned
+    CHECK(!w.ok());
+    w.reset();
+    w.load_const_ram(0x12345600, 12, 0x40);   // not a multiple of 8 dwords
+    CHECK(!w.ok());
+    w.reset();
+    w.load_const_ram(0x12345600, 8, 0x44);   // offset not 32-byte aligned
+    CHECK(!w.ok());
+    w.reset();
+    w.load_const_ram(0x12345600, 8, 0x8000 - 16);   // beyond the RAM
+    CHECK(!w.ok());
+    // DUMP_CONST_RAM: offset, dwords, address low, high.
+    w.reset();
+    w.dump_const_ram(0x20, 5, 0x1'0000'1004ull);
+    CHECK(same(got(w), {hdr(0x83, 4), 0x20, 5, 0x00001004, 1}));
+    w.reset();
+    w.dump_const_ram(0x20, 0, 0x1000);
+    CHECK(!w.ok());
+    w.reset();
+    w.dump_const_ram(0x20, 1, 0x1002);
+    CHECK(!w.ok());
+    w.reset();
+    w.dump_const_ram(0x7FFC, 2, 0x1000);
+    CHECK(!w.ok());
+  }
+}
+
+void test_gds_switch() {
+  Buffer b(64);
+  AmdSiPm4Writer w(Generation::Gfx7, b.view());
+  w.gds_switch(3, 0x100, 0x200, 4, 2, 2, 3);
+  CHECK(w.ok());
+  // WRITE_DATA to a register: header, control (register, confirm, ME), dword index, 0, value.
+  const uint32_t control = 0u << 8 | 1u << 20;
+  CHECK(same(got(w), {hdr(0x37, 4), control, (0xCC00 + 24) >> 2, 0, 0x100,
+                      hdr(0x37, 4), control, (0xCC04 + 24) >> 2, 0, 0x200,
+                      hdr(0x37, 4), control, (0xCC80 + 12) >> 2, 0, (2u << 16) | 4,
+                      hdr(0x37, 4), control, (0xCCC0 + 12) >> 2, 0, 0x1C}));
+  w.reset();
+  w.gds_switch(15, 0, 0, 0, 0, 0, 16);
+  CHECK(w.ok());
+  CHECK_EQ(got(w).back(), 0xFFFF);
+  w.reset();
+  w.gds_switch(16, 0, 0, 0, 0, 0, 0);
+  CHECK(!w.ok());
+  w.reset();
+  w.gds_switch(1, 0, 0, 0x10000, 0, 0, 0);
+  CHECK(!w.ok());
+  w.reset();
+  w.gds_switch(1, 0, 0, 0, 0, 10, 7);
+  CHECK(!w.ok());
+  w.reset();
+  w.gds_compute_max_wave_id(0x7FF);
+  CHECK(same(got(w), {hdr(0x37, 4), control, 0xCD20 >> 2, 0, 0x7FF}));
+  // GFX6 has neither.
+  AmdSiPm4Writer x(Generation::Gfx6, b.view());
+  x.gds_switch(1, 0, 0, 0, 0, 0, 0);
+  CHECK(!x.ok());
+  x.reset();
+  x.gds_compute_max_wave_id(1);
+  CHECK(!x.ok());
+  // Not room for all four writes: nothing is written.
+  Buffer small(12);
+  AmdSiPm4Writer y(Generation::Gfx7, small.view());
+  y.gds_switch(1, 1, 1, 1, 1, 1, 1);
+  CHECK(!y.ok());
+  CHECK_EQ(y.position(), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +570,8 @@ int main() {
   test_cp_dma();
   test_vm_flush();
   test_overflow_is_sticky();
+  test_constant_engine();
+  test_gds_switch();
   if (g_failed != 0) {
     printf("AmdSiPm4Test: %d failed\n", g_failed);
     return 1;

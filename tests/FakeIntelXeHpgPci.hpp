@@ -21,7 +21,8 @@
 //
 // What it models: vendor/device ID, the command register (memory decoding, bus mastering), two 64-bit memory BARs (BAR 0 at 0x10, BAR 2 at
 // 0x18, prefetchable) that answer a write of all-ones with their size mask, a power-management capability at 0x40 whose state field moves
-// to D0 when written (or never, with `stuck_in_d3`), and a log of every configuration write.
+// to D0 when written (or never, with `stuck_in_d3`), an MSI capability at 0x50 when `has_msi` is set (plain storage), and a log of every
+// configuration write.
 //
 // Assumptions of this model: BAR sizes are powers of two; a write to the BAR while memory decoding is on is recorded as a violation (the
 // PCI specification requires decoding off while sizing).
@@ -43,6 +44,7 @@ class FakeXeHpgPci final : public hardware::IPciBus {
     config_[0x34] = 0x40;
     config_[0x40] = 0x00030001u;   // PM capability, no next, version 3
     config_[0x44] = 0x00000003u;   // PMCSR: D3hot
+    config_[0x50] = 0x00800005u;   // MSI capability (reported only with `has_msi`): 64-bit addresses, one vector
     bars_[0x10] = {bar0, bar0_bytes, false};
     bars_[0x18] = {bar2, bar2_bytes, true};
   }
@@ -51,6 +53,7 @@ class FakeXeHpgPci final : public hardware::IPciBus {
   bool stuck_in_d3 = false;
   bool bar2_32bit = false;
   bool bar2_not_prefetchable = false;
+  bool has_msi = false;             // an MSI capability at 0x50 (4.2: whether the parts have one is open, 19)
   uint32_t violations = 0;
   std::vector<std::pair<uint16_t, uint32_t>> writes;
 
@@ -110,7 +113,14 @@ class FakeXeHpgPci final : public hardware::IPciBus {
     auto it = bars_.find(static_cast<uint16_t>(0x10 + 4 * index));
     return it == bars_.end() ? 0 : it->second.base;
   }
-  uint16_t find_capability(hardware::PciAddress, uint8_t id) const override { return id == 1 && !dead ? 0x40 : 0; }
+  uint16_t find_capability(hardware::PciAddress, uint8_t id) const override {
+    if (dead) return 0;
+    if (id == 1) return 0x40;
+    return id == 5 && has_msi ? 0x50 : 0;
+  }
+  bool msi_enabled() const { return (config(0x50) >> 16) & 1u; }
+  uint32_t msi_address_low() const { return config(0x54); }
+  uint32_t msi_data() const { return config(0x5c); }
 
  private:
   struct Bar {

@@ -14,8 +14,10 @@ Gen3.Gen2Render.md (buffers, state, texture maps, the four blend stages with the
 fill) and the MPEG-2 motion compensation client of Gen3.MpegMC.md; upward it offers that compiler as
 `shader_backend()` (`IntelGen3ShaderBackend`, DriverArchitecture.md 4.4) and the kernel-to-user interface of section 17
 (`IntelGen3Gem`, reached as `IntelGen3Instance::gem()`: the GEM objects and the i915 services a Gen3 user-mode driver uses, for a DRM
-file layer to map the ioctls onto, R7), and no `graphics_device()` yet (item K2b). **It has never run on hardware**; everything is
-checked against the device models of `tests/FakeIntelGen3Board.hpp` and `tests/FakeIntelGen3Ring.hpp`, written from the document.
+file layer to map the ioctls onto, R7), and on Gen3 chips the 3D device `graphics_device()` (`IntelGen3GraphicsDevice`, K2b,
+DriverArchitecture.md 4.3) on those GEM objects. **It has never run on hardware**; everything is checked against the device models of
+`tests/FakeIntelGen3Board.hpp`, `tests/FakeIntelGen3Ring.hpp` and `tests/FakeIntelGen3Render.hpp` (which executes 3D batches), written
+from the document.
 
 State: implementation pass 6 of at most 6 done. Pass 1: tables, bus resources, memory, GTT, tiling, fences, swizzle, engine bring-up
 items. Pass 2: the full initialization sequence with its allocations and the GGTT address space (D4, D9), the device instance with BAR
@@ -24,8 +26,8 @@ suspend and resume (J2), and the chipset flush before every TAIL write. Pass 3: 
 F1 to F8 and F10 to F12 (packets, textures and their layouts, the fragment program assembler with every rule of 11.10, the software
 vertex pipeline, the state emitter). Pass 4: the TGSI fragment program compiler (F9) and its shader backend, offered by the instance.
 Pass 5: Gen2 3D (G1 to G6) and MPEG-2 motion compensation (H1 to H3). Pass 6: section 17 (K2a: `IntelGen3Gem`, with the bit-17 fix-up of
-9.5 applied when pages come back) and flat coordinate sets, the window position and the facing in the vertex pipeline. Not done: the
-graphics device (K2b), which the six passes did not reach.
+9.5 applied when pages come back) and flat coordinate sets, the window position and the facing in the vertex pipeline. Wave 2, pass 1:
+the graphics device (K2b) with the 3D batch model `tests/FakeIntelGen3Render.hpp` and `IntelGen3GraphicsDeviceTest`.
 
 ## Checklist
 
@@ -201,8 +203,25 @@ order of section 7 and of the implementation checklist of section 18, whose item
       the 64-byte halves swapped where bit 17 changed on the way back); fence stealing through `revoke_fence`; created by the instance
       at start, everything given back at stop. The flat coordinate sets of the compiler are made flat by the vertex pipeline
       (`VertexSetup::flat`, provoking first or last), which also fills the window position and facing sets (POSITION and FACE inputs).
-- [ ] K2b The graphics device (`graphics::IGraphicsDevice`, DriverArchitecture.md 4.3) on top of K2a, offered as `graphics_device()`.
-      Not started: the six implementation passes ran out. What it needs is listed under "Not done" in the open gaps.
+- [x] K2b The graphics device (`IntelGen3GraphicsDevice`, `graphics::IGraphicsDevice` of DriverArchitecture.md 4.3) on top of K2a,
+      offered as `graphics_device()` on Gen3 chips (created after GEM at start, destroyed before it at stop; null on Gen2, whose blend
+      stages cannot run the programs the interface hands over). Buffers and images are GEM objects pinned in the mappable GGTT for their
+      life, so batches carry final addresses and need no relocations; images are linear: B8G8R8A8 (ARGB8888) and R8G8B8A8 (ABGR8888)
+      colour in the 2D layouts of 11.13 with mip levels for sampled images (pixels written and read with pwrite/pread per row,
+      `generate_mipmaps` by the box filter), D32Float as 24-bit fixed depth with the 8-bit stencil plane (format 2 of 11.4). Fragment
+      modules are TGSI compiled by `compile_fragment` twice (B8G8R8A8 order and the RGBA output swizzle of 11.10); vertex modules are
+      native vertex functions run on the CPU, whose clip-space output goes through `SoftwareVertexPipeline` (clipping, viewport, packing)
+      into inline triangle, line and point lists. Pipelines map GENERIC[n] onto varying n (POSITION and FACE from the vertex pipeline; a
+      COLOR or FOG input, a varying past `varying_count`, dual-source blending, several targets, non-float attributes are refused), the
+      blend state onto S6 and the independent alpha packet (with the constant colour), depth and stencil onto S5/S6 and modes 4, culling
+      onto the S4 winding from the front face. submit() replays the recorded commands into 4 KiB batches (10.3): the state emitter's
+      packets with their flushes, the clear rectangle of 11.12 at the start of a pass, draws cut at whole primitives where a batch fills,
+      each batch ended with MI_BATCH_BUFFER_END and run through GEM's execbuffer with every object it uses (targets with the write flag)
+      and waited for. Push constants (512 bytes, CONST[0..31]) fill the program's uniform channels per draw. Present copies a B8G8R8A8
+      image into the surface given by `set_present_surface` with XY_SRC_COPY_BLT (R9). DeviceInfo: `kFeatureBlendState`,
+      `kFeatureLines`, `kFeatureAddressModes`, stencil, the constant blend colour, 16 texture units, 8 varyings, one target and vertex
+      buffer, `max_image_dimension` 2048; integer, instancing, multisampling and every features2-4 bit clear. Checked by
+      `IntelGen3GraphicsDeviceTest` on 945G, 915G and G33 through the batch model.
 - [x] K3 Registration (`IntelGen3Registration.cpp`, the 16 PCI matches of section 1, class 0x03) and the `register` line.
 
 ## Parts
@@ -224,7 +243,7 @@ order of section 7 and of the implementation checklist of section 18, whose item
 | 10.1, 12 flips and scan-line waits | `IntelGen3Flip.*` | `IntelGen3BlitTest` | complete (encoders) |
 | 15.3 clocks | `IntelGen3Clocks.*` | `IntelGen3BlitTest` | complete as far as the table goes |
 | 7, 9.6, 15.4 bring-up sequence, GGTT space, submission, recovery, suspend/resume | `IntelGen3Device.*` | `IntelGen3DeviceTest`, `IntelGen3DevicePumpTest` | complete against the board model |
-| Device instance (DriverArchitecture.md 3.14) | `IntelGen3Instance.*` | `IntelGen3DeviceTest`, `IntelGen3GemTest` | complete; offers `shader_backend()` and `gem()`; `graphics_device()` comes with K2b |
+| Device instance (DriverArchitecture.md 3.14) | `IntelGen3Instance.*` | `IntelGen3DeviceTest`, `IntelGen3GemTest`, `IntelGen3GraphicsDeviceTest` | complete; offers `shader_backend()`, `gem()` and, on Gen3, `graphics_device()` |
 | Registration | `IntelGen3Registration.cpp` | `IntelGen3DeviceTest` | complete; not in `Units.list` (R1) |
 | 9.6, 11.1 to 11.7, 11.11, 11.12 3D packets | `IntelGen3State3d.*` | `IntelGen3Render3dTest` | complete |
 | 11.8, 11.9, 11.13 textures | `IntelGen3Texture.*` | `IntelGen3TextureTest` | complete; formats and layouts the document leaves open are gaps |
@@ -233,10 +252,10 @@ order of section 7 and of the implementation checklist of section 18, whose item
 | 11.2, 11.4 state emission, flushes, target rules | `IntelGen3Render.*` | `IntelGen3Render3dTest`, `IntelGen3VertexTest` | complete |
 | 11.7, 11.11 vertex pipeline, indirect draws, flat sets, window position, facing | `IntelGen3Vertex.*` | `IntelGen3VertexTest` | complete |
 | 17 kernel-to-user interface, 9.5 bit-17 fix-up, 9.4 fence use | `IntelGen3Gem.*` | `IntelGen3GemTest` | complete (gaps: GTT and WC mappings, soft pinning, sync files, capture) |
-| 17 graphics device | - | - | not started (K2b) |
+| 17 graphics device (DriverArchitecture.md 4.3) | `IntelGen3GraphicsDevice.*` | `IntelGen3GraphicsDeviceTest` | complete against the batch model; gaps listed (no consumer yet: R9) |
 | Gen3.Gen2Render.md Gen2 3D | `IntelGen3Gen2Render.*`, `texture_layout_gen2` in `IntelGen3Texture.*` | `IntelGen3Gen2RenderTest` | complete against the blend stage model; gaps listed |
 | Gen3.MpegMC.md MPEG-2 motion compensation | `IntelGen3Mpeg.*` | `IntelGen3MpegTest` | complete as a command encoder; the engine's behaviour is a gap |
-| Device models | `tests/FakeIntelGen3Pci.hpp`, `tests/FakeIntelGen3Ring.hpp`, `tests/FakeIntelGen3Board.hpp`, `tests/FakeIntelGen3Fragment.hpp` (the fragment program decoder and executor), `tests/FakeIntelGen3Gen2Pipe.hpp` (Gen2 packet decoder, rectangle lists, nearest sampling, blend stages) | (used by the tests above) | written from the document; assumptions at the top of each file |
+| Device models | `tests/FakeIntelGen3Pci.hpp`, `tests/FakeIntelGen3Ring.hpp`, `tests/FakeIntelGen3Board.hpp`, `tests/FakeIntelGen3Fragment.hpp` (the fragment program decoder and executor), `tests/FakeIntelGen3Render.hpp` (the render engine executing 3D batches through the GTT: state packets, inline primitives, clears, depth, stencil, blending, texture reads, XY_SRC_COPY_BLT), `tests/FakeIntelGen3Gen2Pipe.hpp` (Gen2 packet decoder, rectangle lists, nearest sampling, blend stages) | (used by the tests above) | written from the document; assumptions at the top of each file |
 
 Structural decisions:
 
@@ -306,7 +325,12 @@ for an Intel display function at 0:2.0 that the pool's own table does not drive.
 | GEM: sync files, sync objects, capture | The FENCE_IN/OUT/ARRAY/SUBMIT and USE_EXTENSIONS execbuffer flags are EINVAL and their GETPARAMs 0: the kernel has no sync-file or DRM syncobj objects to pass fences through. EXEC_OBJECT_CAPTURE is EINVAL (HAS_EXEC_CAPTURE 0): the error capture of 15.2 records registers, not objects. |
 | GEM: unknown swizzle wording | 9.5 says tiled objects' pages "stay pinned" when the swizzle is unknown; IoctlSemantics 1.10 says SET_TILING turns such a request into linear. The unit follows 1.10 (no tiled object ever exists then), so no page needs to stay pinned. |
 | GEM: pages | Object pages are one physically contiguous `DmaBuffer` (the driver layer allocates no scatter lists), so a large object can fail with ENOMEM while memory is fragmented although enough pages are free; the shrinker runs once before that answer. |
-| Not done: the graphics device (K2b) | The six passes ended before it. Its design: images as GEM objects in the texture layouts of 11.13 (B8G8R8A8/R8G8B8A8 colour, D32Float as 24-bit depth with stencil), fragment shaders compiled from TGSI by `compile_fragment` for both output orders, vertex shaders as native vertex functions run on the CPU (TGSI vertex shaders need a CPU interpreter), the vertex pipeline feeding inline primitives, one batch object pinned per submit with MI_FLUSH and MI_BATCH_BUFFER_END, present by blitting into the display unit, `max_image_dimension` 2048 (the interface asks for 4096: Gen3 cannot address more). Gen2 gets none (its blend stages cannot run TGSI). Testing it needs a model that executes 3D batches (the current ring model records batches only). |
+| Graphics device: image size | `max_image_dimension()` is 2048 where the interface asks devices for 4096: drawing coordinates, the drawing rectangle and MS3 widths and heights stop at 2048 on Gen3 (11.4, 11.7, 11.8). Larger images are refused. |
+| Graphics device: vertex stage on the CPU | Gen3 has no vertex hardware (11.7). Vertex modules must be native vertex functions (`ShaderModuleDesc::vertex_function`); a TGSI vertex shader is refused because the kernel has no CPU interpreter for TGSI. |
+| Graphics device: features left clear | Integer formats and integer shader operations (the fragment ALU has floating-point opcodes only), instancing, several colour targets, multisampling, compute, geometry and tessellation, queries, copies and resolves, layered and mipmapped targets, depth textures, min/max sampler reductions, texel coordinates, anisotropy: their feature bits stay clear and the commands are refused (GdFailure::Unsupported, TextureRefused). |
+| Graphics device: linear images only | Images are never tiled, so no fence register is spent on them and the CPU reads pixels through pread; the reference tiles render targets (Y) for speed (11.13), and the early depth test of 11.4 needs a tiled depth buffer, so it stays off. |
+| Graphics device: synchronous submit | submit() waits for each batch before writing the next into the same batch object (one 4 KiB object): no overlap of CPU recording and GPU execution. |
+| Graphics device: batch model limits | `FakeIntelGen3Render.hpp` samples level 0 of a map only (it has no derivatives for the level of detail), takes linear 32-bit maps and targets only, and does not apply the alpha test, logic ops, fog, stipple or dithering (the device never enables them). Mip selection on hardware is unchecked. |
 
 ## Integration requests
 
@@ -378,13 +402,22 @@ for an Intel display function at 0:2.0 that the pool's own table does not drive.
 - Why: GEM_MMAP_GTT and MMAP with WC (1.4, 9.4: fence stealing must remove CPU mappings).
 - Without it: those return ENODEV (open gap).
 
+### R9: A consumer for the Gen3 graphics device and its scanout
+- File: `src/Graphics/Graphics3D/RenderNode*` / `src/Hardware/GraphicsProcessingUnit/GpuPool*` (DriverArchitecture.md 4.3, the
+  "Upper layers not wired from `GpuNode::unit`" row), and the display unit that owns the Gen3 planes.
+- Change: take `GpuNode::unit->graphics_device()` for a bound Gen3 adapter, and give the device the scanout surface through
+  `IntelGen3GraphicsDevice::set_present_surface` (GGTT address, pitch, size and tiling of the plane's framebuffer, 32 bpp) whenever the
+  display mode changes.
+- Why: nothing consumes `graphics_device()` yet, and the unit does not own the display planes of section 12.
+- Without it: the device draws (tested through the batch model), but present() returns false and no program reaches it.
+
 ## How to check
 
     scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen3 --clean
     scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen3 --test IntelGen3DeviceTest     # one test
     python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen3/generate_tables.py                              # regenerates the command headers
 
-Last run (review after pass 6): compile x86_64: ok (24 sources, 0 warnings); all seventeen tests passed. The review made a relocation that has to be patched wait until no outstanding request still reads the holding object (before, the dword could change under a running batch); `IntelGen3GemTest` checks it with a hung request, which the call waits out through the hang recovery.
+Last run (wave 2, review after pass 1): `--clean`: compile x86_64: ok (25 sources, 0 warnings); all eighteen tests passed. The review added the allocation-failure walk to `IntelGen3GraphicsDeviceTest` and ran `IntelGen3DeviceTest`, `IntelGen3GemTest` and `IntelGen3SetupTest` under `-fsanitize=thread`: clean (the only output is GCC's -Wtsan note that TSan does not model `atomic_thread_fence`, used by the engine's barrier before RING_TAIL writes). The review after pass 6 made a relocation that has to be patched wait until no outstanding request still reads the holding object (before, the dword could change under a running batch); `IntelGen3GemTest` checks it with a hung request, which the call waits out through the hang recovery.
 
 Tests: `IntelGen3ChipTest` (device table, features, configuration space, BAR sizing, generated tables), `IntelGen3MemoryTest` (every
 stolen-size row, every base row, local memory, TSEG, GTT exclusion, MCHBAR), `IntelGen3GttTest` (entry formats, enable sequences,
@@ -414,7 +447,15 @@ execbuffer refusal, a relocation into a batch still read by a hung request waiti
 hung request (ETIME, busy bits, time left written back) and its completion, purging, the shrinker with the in-memory bit-17 layout
 checked page by page before and after the pages come back at other addresses, pin and the aperture count, ENOMEM, and objects left
 open given back at stop); `IntelGen3VertexTest` also covers flat sets (first and last provoking vertex, through clipping and for lines),
-the window position and the facing sets.
+the window position and the facing sets. `IntelGen3GraphicsDeviceTest` (945G, 915G and G33 through the started instance, every batch
+executed by `tests/FakeIntelGen3Render.hpp`, which reports any word it does not take: the device information; buffers and images with
+their refusals, pixels of both channel orders checked in memory, write_rect, mip levels and generate_mipmaps; module and pipeline
+refusals; triangles in B8G8R8A8 and R8G8B8A8 targets; varyings interpolated with w 1 and 2; push constants with 16- and 32-bit indices
+and indices past their buffers; depth with three compare functions; stencil replace then equal, with colour writes masked off; source
+over destination blending, separate alpha with the constant colour and a write mask; culling by both front faces; scissors inside,
+partly outside and outside the target; textures in both orders with nearest and linear filters and the repeat, mirror, clamp to edge
+and clamp to border modes; KILL_IF; lines and points; a 32-triangle draw through 1 KiB batches giving the picture of one 4 KiB batch;
+each submit() failure; present() through the blitter; memory running out at every allocation index (heap and device memory) while a fresh device is made, given its resources, modules, pipeline and command buffer and runs a clear and a draw, with the arena's heap, device and GEM object counts back to their start after each attempt and the right picture once nothing fails; the device gone at stop; no device on i830).
 The tests with threads (`IntelGen3SetupTest`, `IntelGen3DeviceTest`, `IntelGen3CompilerTest`) run with `tests/HostThreads.cpp`; `IntelGen3DeviceTest`, `IntelGen3SetupTest` and
 `IntelGen3CompilerTest` were built with `-fsanitize=thread` again in the review after pass 6 and ran clean.
 

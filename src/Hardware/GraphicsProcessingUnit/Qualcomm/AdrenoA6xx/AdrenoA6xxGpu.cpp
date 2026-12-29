@@ -77,10 +77,24 @@ class AdrenoA6xxGpu::Recovery final : public IAdrenoA6xxRecoveryHost {
     blamed_found_ = found;
     blamed_ = cookie;
   }
-  // Step 1: halt the microcode while GX is on. The state capture of step 1 ("if wanted") is the crash dumper of section 6.5, not done yet
-  // (status file, B3).
+  // Step 1: capture the state (6.4-6.6, through the crash dumper when its buffer could be had), then halt the microcode while GX is on.
   void capture() override {
     AdrenoA6xxGpu& g = gpu_;
+    if (g.config_.capture_on_fault) {
+      // The dumper's buffer comes from GPU memory: allocated at the first fault, not at start (most devices never fault). Without it the
+      // capture reads directly (6.4).
+      if (!g.dumper_.allocated()) (void)g.dumper_.allocate(*g.config_.memory);
+      CaptureInput in;
+      in.map = g.config_.map;
+      in.chip = g.config_.chip;
+      in.power = host_power(g.config_.chip, g.config_.power);
+      in.time = g.config_.time;
+      in.dumper = g.dumper_.allocated() ? &g.dumper_ : nullptr;
+      in.cx_dbgc = g.config_.cx_dbgc;
+      in.gpu_initialized = __atomic_load_n(&g.powered_, __ATOMIC_ACQUIRE);
+      in.after_hang = true;
+      g.last_capture_ = capture_state(in, g.snapshot_);
+    }
     if (adreno_gmu::gx_is_on(*g.config_.map, *g.config_.chip.gmu, host_power(g.config_.chip, g.config_.power))) {
       (void)adreno_cs::halt_cp(g.config_.map->gpu(), Generation::A6xx);
     }
@@ -129,7 +143,8 @@ AdrenoA6xxGpu::AdrenoA6xxGpu(const AdrenoA6xxGpuConfig& config)
       cmds_{List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator),
             List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator),
             List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator),
-            List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator)} {
+            List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator)},
+      snapshot_(*config.allocator) {
   static_assert(kSlots == 8, "one command list per in-flight slot");
 }
 
@@ -214,6 +229,7 @@ void AdrenoA6xxGpu::stop() {
   }
   fail_inflight_locked();
   ring_memory_.release();
+  if (dumper_.allocated()) dumper_.release(*config_.memory);
   started_ = false;
   suspended_ = false;
 }

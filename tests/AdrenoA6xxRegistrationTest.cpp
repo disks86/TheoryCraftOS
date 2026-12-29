@@ -282,6 +282,44 @@ void test_life_cycle(bool refuse_attach) {
     CHECK(instance.get_param(args, {}, &ts) == adreno_cs::uapi::Err::Inval);   // no per-process table
     adreno_cs::uapi::FileState file;
     CHECK(instance.per_process_range(&file) && param(instance, Param::VaSize, file) == 0x100000000ull);   // A610: 4GB_VA
+    // E3 (9.1): a per-process space. The first puts the bank in split mode (EPD0 clear, TTBR0 = its table, ASID 0); a second leaves TTBR0 to the
+    // CP; closing the last takes the bank back to the kernel table alone.
+    {
+      const uint64_t bank = 0x10000;
+      adreno_cs::uapi::FileState f1, f2;
+      UniquePointer<adreno_cs::AdrenoCsAddressSpace> s1, s2, s3;
+      CHECK(instance.open_process_space(f1, &s1) == adreno_cs::VmStatus::Ok && s1 && instance.process_spaces() == 1);
+      CHECK(f1.vm_exists && f1.per_process_vm && param(instance, Param::VaStart, f1) == 0x100000000ull &&
+            param(instance, Param::VaSize, f1) == 0x100000000ull);
+      CHECK(s1->kind() == adreno_cs::SpaceKind::Process && s1->range().start == 0x100000000ull && s1->range().bytes == 0x100000000ull);
+      CHECK((b.smmu.peek(bank + adreno_cs::cb::kTcr) & adreno_cs::cb::kTcrEpd0) == 0);
+      CHECK((b.smmu.peek(bank + adreno_cs::cb::kTtbr0) | b.smmu.peek(bank + adreno_cs::cb::kTtbr0 + 4) << 32) == s1->ttbr(0));
+      CHECK(instance.open_process_space(f1, &s3) == adreno_cs::VmStatus::BadArgument && !s3);   // one VM per file
+      f2.vm_bind_mode = true;
+      CHECK(instance.open_process_space(f2, &s2) == adreno_cs::VmStatus::Ok && s2->user_managed() && instance.process_spaces() == 2);
+      CHECK((b.smmu.peek(bank + adreno_cs::cb::kTtbr0) | b.smmu.peek(bank + adreno_cs::cb::kTtbr0 + 4) << 32) == s1->ttbr(0));
+      // A buffer mapped in a process space, unmapped with a TLB flush through the bank.
+      uint64_t iova = 0;
+      CHECK(s1->map(0x8000'0000ull, 0x2000, 0, &iova) == adreno_cs::VmStatus::Ok && iova >= 0x100000000ull);
+      CHECK(s1->translate(iova + 0x1004).value_or(0) == 0x8000'1004ull);
+      const size_t flushes = b.smmu.writes_to(bank + adreno_cs::cb::kTlbiAll).size();
+      CHECK(s1->unmap(iova) == adreno_cs::VmStatus::Ok && b.smmu.writes_to(bank + adreno_cs::cb::kTlbiAll).size() == flushes + 1);
+      // A submit in the space carries its table.
+      adreno_cs::SubmitCmd pcmd{0x1'0000'1000ull, 16, adreno_cs::CmdType::Buffer};
+      AdrenoA6xxSubmission pjob;
+      pjob.cmds = ArrayView<const adreno_cs::SubmitCmd>(&pcmd, 1);
+      pjob.context_id = 5;
+      pjob.has_pagetable = true;
+      pjob.ttbr0 = s2->ttbr(0);
+      uint64_t pfence = 0;
+      CHECK(instance.gpu()->submit(pjob, &pfence) == GpuStatus::Ok);
+      if (!refuse_attach) CHECK(b.lines.raise(kLine));
+      CHECK(instance.gpu()->wait(pfence, 1'000'000) == driver::FenceStatus::Done);
+      instance.close_process_space(s1);
+      CHECK(!s1 && instance.process_spaces() == 1 && (b.smmu.peek(bank + adreno_cs::cb::kTcr) & adreno_cs::cb::kTcrEpd0) == 0);
+      instance.close_process_space(s2);
+      CHECK(instance.process_spaces() == 0 && (b.smmu.peek(bank + adreno_cs::cb::kTcr) & adreno_cs::cb::kTcrEpd0) != 0);
+    }
     CHECK(instance.speed_bin().reported == 0xffff);
 
     // A submit runs to its fence (the interrupt raised as the line would be, or polled).
@@ -290,7 +328,7 @@ void test_life_cycle(bool refuse_attach) {
     job.cmds = ArrayView<const adreno_cs::SubmitCmd>(&cmd, 1);
     job.context_id = 3;
     uint64_t fence = 0;
-    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 1);
+    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 2);   // (fence 1: the process-space submit above)
     if (!refuse_attach) CHECK(b.lines.raise(kLine));
     CHECK(instance.gpu()->wait(fence, 1'000'000) == driver::FenceStatus::Done);
     CHECK(param(instance, Param::Suspends) == 0);
@@ -301,7 +339,7 @@ void test_life_cycle(bool refuse_attach) {
     CHECK(param(instance, Param::Suspends) == 1);
     CHECK(instance.resume() && StringView(instance.status()).equals("running: resumed"));
     CHECK(b.cp->count(op::kCpMeInit) == 2 && b.resources.powered(b.gmu_node(), "cx"));
-    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 2);
+    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 3);
     if (!refuse_attach) CHECK(b.lines.raise(kLine));
     CHECK(instance.gpu()->wait(fence, 1'000'000) == driver::FenceStatus::Done);
 

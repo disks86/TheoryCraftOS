@@ -11,6 +11,7 @@ register: hardware::nv_turing::register_nv_turing
 arch: all
 needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo
 needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/GspRm
+needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon
 
 source: NvTuringChip.cpp
 source: NvTuringImage.cpp
@@ -28,6 +29,10 @@ source: NvTuringIrq.cpp
 source: NvTuringPci.cpp
 source: NvTuringInstance.cpp
 source: NvTuringRegistration.cpp
+source: NvTuringGr.cpp
+source: NvTuringMemory.cpp
+source: NvTuringVpr.cpp
+source: NvTuringFault.cpp
 
 test: NvTuringChipTest tests/NvTuringChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/GspRm/NvGspChip.cpp
 test: NvTuringImageTest tests/NvTuringImageTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringImage.cpp
@@ -46,3 +51,7 @@ test: NvTuringPciTest tests/NvTuringPciTest.cpp tests/KernelStubs.cpp src/Kernel
 test: NvTuringIrqTest tests/NvTuringIrqTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringInterrupt.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp -pthread
 test: NvTuringIrqPumpTest tests/NvTuringIrqTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringInterrupt.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp -DNVTURING_IRQ_PUMP
 test: NvTuringInstanceTest tests/NvTuringInstanceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: NvTuringGrTest tests/NvTuringGrTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFirmware.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp
+test: NvTuringMemoryTest tests/NvTuringMemoryTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringMemory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringImage.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp @needs
+test: NvTuringVprTest tests/NvTuringVprTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringVpr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringBringUp.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp @needs -pthread
+test: NvTuringFaultTest tests/NvTuringFaultTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFault.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.cpp @needs

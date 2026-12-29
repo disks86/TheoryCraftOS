@@ -287,7 +287,7 @@ bool IntelGen6Interrupts::fast_routine(InterruptSnapshot* snapshot) {
   // 3. Display bank.
   IIntelGen6DisplayInterrupt* display = __atomic_load_n(&display_, __ATOMIC_ACQUIRE);
   if (display) {
-    display->display_interrupt();
+    snapshot->display = display->display_interrupt();
   } else {
     const uint32_t de = uncore_.raw_read32(reg::kDeiir);
     if (de != 0 && de != kAllOnes) {

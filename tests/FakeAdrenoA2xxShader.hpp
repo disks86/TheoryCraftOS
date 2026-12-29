@@ -76,6 +76,16 @@ class ShaderCore {
     return !unknown;
   }
 
+  // The param input the hardware generates in R(n) when SQ_PROGRAM_CNTL.PARAM_GEN is set (11 "Shaders and program state"): |x|, |y| = the window
+  // pixel (no centre offset), sign of x = back-facing, sign of y = point, |z|, |w| = the point-sprite coordinate (sign of z = line). The sign is
+  // set even on a zero, as a sign bit is.
+  void preload_param(uint32_t n, float x, float y, bool back_facing, bool point = false, float s = 0, float t = 0, bool line = false) {
+    r[n][0] = copysignf(x, back_facing ? -1.0f : 1.0f);
+    r[n][1] = copysignf(y, point ? -1.0f : 1.0f);
+    r[n][2] = copysignf(s, line ? -1.0f : 1.0f);
+    r[n][3] = t;
+  }
+
  private:
   static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
   Vec4 read(const AluSource& s) const {

@@ -43,6 +43,13 @@
 //                  loaded, then RC6 and RPS; the GGTT is kept.
 //   stop()         everything off and given back; safe in every state.
 //
+// As a GVT-g guest (15.8; resources.vgpu): forcewake requests are answered by IntelSklVgpuWells instead of the host (rule 5), the GTT
+// window passes only the vGPU's two ranges (IntelSklVgpuGtt), no firmware framebuffer is kept, the ranges are checked against the
+// aperture and the GGTT (rule 3, step Vgpu) and everything outside them is reserved in the GGTT before the first allocation (the
+// ballooning), the kernel address space is announced to the host (code 4, and code 5 when it goes) and uses 4 KiB pages unless the
+// huge-page capability is set (rule 2), and RC6 is never enabled (rule 5). policy() says what the layers above must leave out
+// (semaphores, preemption, time slicing).
+//
 // A failing step undoes everything before it: failed_step() names it and failed_status() says why.
 //
 // Threading: start, stop, suspend, resume and reset_gt come from the device instance (one at a time). The interrupt listener runs in
@@ -62,6 +69,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklRps.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklTopology.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVgpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklWorkarounds.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.hpp"
@@ -82,6 +90,7 @@ enum class SklGtStep : uint8_t {
   Topology,        // step 3: fuses
   Clocks,          // step 3: timestamp clock
   Memory,          // step 4: memory layout and GGTT configuration
+  Vgpu,            // 15.8 rule 3: the vGPU's GGTT ranges do not fit the aperture and the GGTT, or the ballooning failed
   Buffers,         // scratch page, status pages, kernel contexts: out of memory or above the 39-bit DMA limit
   BringUp,         // IntelMemGt (mem_step() says which of its steps)
   Rc6,             // step 11
@@ -101,6 +110,8 @@ struct IntelSklGtResources {
   uint64_t aperture_bytes = 0;                // BAR 2 (0: no aperture)
   uint64_t framebuffer_start = 0;             // the firmware framebuffer's GGTT range, kept (bytes 0: none)
   uint64_t framebuffer_bytes = 0;
+  bool vgpu = false;                          // a GVT-g guest (15.8): vgpu_info is the PVINFO page, its capabilities checked (rule 2)
+  IntelSklVgpuInfo vgpu_info;
 };
 
 struct IntelSklGtOptions {
@@ -157,6 +168,14 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   IntelSklRps* rps() { return rps_.get(); }
   IntelSklRc6* rc6() { return rc6_.get(); }
   IntelSklAddressSpace* kernel_vm() { return vm_.get(); }
+  // 15.8: running as a GVT-g guest, the rules the layers above follow, and the guest's parts (null on real hardware).
+  bool vgpu() const { return resources_.vgpu; }
+  const IntelSklGuestPolicy& policy() const { return policy_; }
+  IntelSklVgpuChannel* vgpu_channel() { return channel_.get(); }
+  IntelSklVgpuGtt* vgpu_gtt() { return vgpu_gtt_.get(); }
+  IntelSklVgpuWells* vgpu_wells() { return wells_.get(); }
+  // The GGTT spans reserved by the ballooning (empty on real hardware).
+  ArrayView<const VgpuSpan> balloon() const { return ArrayView<const VgpuSpan>(balloon_).first(balloon_count_); }
   // An engine's kernel context: its image and ring (CPU views) and GGTT addresses.
   struct KernelContextView {
     ArrayView<uint32_t> image, ring;
@@ -211,6 +230,7 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   [[nodiscard]] intel_mem::MemStatus power_up_held(SklGtStep* step);
   [[nodiscard]] intel_mem::MemStatus early_steps(SklGtStep* step);
   [[nodiscard]] intel_mem::MemStatus reprogram_after_reset(SklGtStep* step);
+  [[nodiscard]] intel_mem::MemStatus balloon_vgpu();
   void power_down();
   void drain_engine(Engine engine);
   void teardown();
@@ -227,6 +247,14 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   driver::IInterruptLines* lines_ = nullptr;
   IIntelSklMessageTarget* target_ = nullptr;
 
+  IntelSklGuestPolicy policy_;
+  UniquePointer<IntelSklVgpuWells> wells_;       // guest: the wells answered here (rule 5)
+  UniquePointer<IntelSklVgpuGtt> vgpu_gtt_;      // guest: the GTT window restricted to the vGPU's ranges
+  UniquePointer<IntelSklVgpuChannel> channel_;   // guest: notifications to the host
+  VgpuSpan balloon_[kMaxBalloonSpans];
+  uint32_t balloon_count_ = 0;
+  bool ppgtt_announced_ = false;                 // guest: the kernel address space was announced (code 4)
+  bool balloon_failed_ = false;                  // guest: start_engines failed at the ballooning
   UniquePointer<intel_mem::IntelMemForcewake> forcewake_;
   UniquePointer<intel_mem::IntelMemUncore> uncore_;
   UniquePointer<IntelSklBar0> split_;

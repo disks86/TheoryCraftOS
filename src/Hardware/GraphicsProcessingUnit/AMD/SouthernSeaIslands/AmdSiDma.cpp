@@ -28,7 +28,6 @@ namespace g7 = reg::gfx7;
 constexpr uint32_t kTestInitial = 0xCAFEDEAD;
 constexpr uint32_t kTestValue = 0xDEADBEEF;
 constexpr uint64_t kSoftResetUs = 50;             // 7.10 step 1 / 2
-constexpr uint64_t kIbFenceTimeoutUs = 1000000;   // 7.11: 1 s
 constexpr uint32_t kPointerMask = 0x3FFFC;        // 7.10: pointers are byte offsets
 constexpr uint32_t kCmdVmidForce = 1u << 31;      // 7.10 GFX6 step 6
 
@@ -263,7 +262,7 @@ RingTestStatus dma_ring_test(AmdSiRegisterAccess& access, AmdSiDmaRing& ring, Am
 }
 
 RingTestStatus dma_ib_test(AmdSiRegisterAccess& access, AmdSiDmaRing& ring, allocators::IAllocator& allocator, AmdSiGart& gart,
-                           AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence) {
+                           AmdSiWriteback& writeback, uint32_t fence_slot, uint32_t sequence, const IbFenceWaiter* waiter) {
   if (fence_slot >= AmdSiWriteback::kFenceSlots || !writeback.ready() || !ring.ready()) [[unlikely]] return RingTestStatus::SubmitFailed;
   const Generation generation = access.generation();
   driver::DmaBuffer ib;
@@ -291,8 +290,9 @@ RingTestStatus dma_ib_test(AmdSiRegisterAccess& access, AmdSiDmaRing& ring, allo
   RingTestStatus status = RingTestStatus::Passed;
   if (!body.ok() || !packets.ok() || !ring.submit(packets.written())) [[unlikely]] {
     status = RingTestStatus::SubmitFailed;
-  } else if (!poll_word(access, writeback, fence_offset, sequence, kIbFenceTimeoutUs)) [[unlikely]] {
-    status = RingTestStatus::Timeout;   // the trap interrupt reaches the IH (E1b); here the word is polled
+  } else if (!(waiter && waiter->wait ? waiter->wait(waiter->context, kIbFenceTimeoutUs)
+                                      : poll_word(access, writeback, fence_offset, sequence, kIbFenceTimeoutUs))) [[unlikely]] {
+    status = RingTestStatus::Timeout;   // the trap interrupt through the device's fence driver, or the word polled
   } else if (writeback.read32(test_offset) != kTestValue) [[unlikely]] {
     status = RingTestStatus::WrongValue;
   }

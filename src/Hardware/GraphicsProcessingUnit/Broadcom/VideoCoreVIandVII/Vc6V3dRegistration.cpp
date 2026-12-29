@@ -28,11 +28,14 @@
 //     controller cannot be reset (a hang then loses the device).
 // Then Vc6V3dDevice::start (identification, MMU, invariant state, interrupts). Every failure leaves nothing on: the device undoes its own steps, and
 // the instance drops the power object, the mailbox and the windows it took. suspend()/resume() are the device's system sleep (section 15.3).
+// On a 4.2 or 7.1 core the instance also offers the 3D device (Vc6V3dGraphicsDevice) as graphics_device(). The 3D interface has float members the
+// AArch64 kernel cannot compile, so the AArch64 image offers no graphics_device() (status file, integration request R4).
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/Vc4Display/Vc4DisplayChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/Vc4Display/Vc4DisplayFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dFirmwareClock.hpp"
+#include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/VideoCoreVIandVII/Vc6V3dShaderCompiler.hpp"
 #include "Utility/FixedString.hpp"
@@ -131,6 +134,9 @@ class Vc6V3dInstance final : public driver::IDriverInstance {
   void stop() override {
     if (!started_) return;
     started_ = false;
+#if defined(VC6_V3D_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<Vc6V3dGraphicsDevice>();   // (its buffers go back while the device still runs)
+#endif
     device_.stop();
     release();
     (void)status_.assign("stopped");
@@ -155,6 +161,11 @@ class Vc6V3dInstance final : public driver::IDriverInstance {
 
   // The QPU compiler of the identified core (4.2 or 7.1); none for 3.3 and 4.1, whose encodings the document lacks (status file, item 42).
   gpu::IShaderBackend* shader_backend() override { return started_ ? backend_.get() : nullptr; }
+#if defined(VC6_V3D_GRAPHICS_DEVICE)
+  // The 3D device over the core (4.2 and 7.1, with the shader compiler); none when it could not be made (no memory).
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+  Vc6V3dGraphicsDevice* graphics() { return graphics_.get(); }
+#endif
 
   // For the tests and the integrator's upper layers (the in-kernel API of section 17 sits on it).
   Vc6V3dDevice& device() { return device_; }
@@ -165,6 +176,9 @@ class Vc6V3dInstance final : public driver::IDriverInstance {
     return false;
   }
   void release() {
+#if defined(VC6_V3D_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<Vc6V3dGraphicsDevice>();
+#endif
     backend_ = UniquePointer<Vc6V3dShaderBackend>();
     power_ = UniquePointer<Vc6V3dPmPower>();
     clock_.close();
@@ -280,6 +294,11 @@ class Vc6V3dInstance final : public driver::IDriverInstance {
         device_.stop();
         return fail("out of memory");
       }
+#if defined(VC6_V3D_GRAPHICS_DEVICE)
+      // The 3D device; a GPU where it cannot be made (no memory) still runs jobs for the other users.
+      graphics_ = UniquePointer<Vc6V3dGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_, *backend_);
+      if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<Vc6V3dGraphicsDevice>();
+#endif
     }
     status_.clear();
     (void)status_.append("running: V3D ");
@@ -307,6 +326,9 @@ class Vc6V3dInstance final : public driver::IDriverInstance {
   UniquePointer<Vc6V3dPmPower> power_;
   Vc6V3dDevice device_;
   UniquePointer<Vc6V3dShaderBackend> backend_;
+#if defined(VC6_V3D_GRAPHICS_DEVICE)
+  UniquePointer<Vc6V3dGraphicsDevice> graphics_;   // (declared after the device and the compiler it uses)
+#endif
   FixedString<160> status_;
   bool started_ = false;
 };
