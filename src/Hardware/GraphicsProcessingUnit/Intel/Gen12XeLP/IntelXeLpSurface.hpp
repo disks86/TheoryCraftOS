@@ -104,8 +104,8 @@ inline constexpr uint32_t kCcsMainPitchAlign = 512;      // 4 Y tiles
 inline constexpr uint32_t kCcsPitchDivisor = 8;          // CCS pitch = main pitch / 8
 inline constexpr uint64_t kCcsMainAlign = 64 * 1024;     // a CCS-capable surface is 64 KiB aligned
 inline constexpr uint32_t kCcsLineBytes = 64;            // one CCS line covers 4x1 Y tiles
-inline constexpr uint32_t kClearColorBytes = 32;
-inline constexpr uint32_t kClearColorPitch = 64;
+inline constexpr uint32_t kFbClearColorBytes = 32;
+inline constexpr uint32_t kClearColorPitch = 64;   // (kFbClearColorBytes: the framebuffer clear-colour plane; the aux table's kClearColorBytes is its block in a buffer)
 
 enum class XeLpFbFormat : uint8_t {
   Packed,   // one plane of `bits_per_pixel` (RGB, or packed YUV 4:2:2 with media compression)

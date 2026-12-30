@@ -31,6 +31,8 @@
 // interpreter's own context lock; the PLL each transmitter last had its pixel clock set on is kept under the object's mutex.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDpLink.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomEncoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayDceScanout.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisBios.hpp"
@@ -109,6 +111,31 @@ class AmdPolarisDisplayVbios final : public amd_display::IAmdDisplayVbios, publi
   bool set_crtc_using_dtd_timing(const amd_display::AmdVbiosDtdTiming& timing) override;
   // EnableCRTC (12.9).
   bool enable_crtc(uint32_t crtc, bool enable) override;
+
+  // --- The output path of a stream (AtomBios.md 12.8, 12.10, 12.11 and 15.3; used by AmdPolarisDisplayEngine::enable_output)
+
+  // The TransmitterControl parameters of `transmitter` for `action` as transmitter_control() builds them (the PHY clock source of the
+  // last set_pixel_clock() of that transmitter included). False for a transmitter above G.
+  [[nodiscard]] bool transmitter_args(const amd_display::AmdVbiosTransmitter& transmitter, amd_display::AmdVbiosTransmitterAction action,
+                                      amd_atom::AtomTransmitterArgs* out);
+  // SelectCRTC_Source (12.10) of `crtc` to the 0-based DIG with the encoder mode (ATOM_ENCODER_MODE_*) and the destination depth.
+  [[nodiscard]] amd_atom::AtomError select_crtc_source(uint32_t crtc, uint8_t dig, uint8_t encoder_mode, uint8_t bpc);
+  // The enable and disable sequences of a DIG output (12.10), and the DP link training of 12.8 steps 1 to 5 on the output's encoder
+  // and transmitter (DIGxEncoderControl training commands and SETUP_VSEMPH).
+  [[nodiscard]] amd_atom::AtomError enable_dig_output(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDigOutputHooks& hooks,
+                                                      amd_atom::IAtomHpdSense& hpd, driver::ITimeSource& time);
+  [[nodiscard]] amd_atom::AtomError disable_dig_output(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDigOutputHooks& hooks);
+  [[nodiscard]] amd_atom::AtomError train_dp_link(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDpcd& dpcd, driver::ITimeSource& time,
+                                                  const amd_atom::AtomDpLinkConfig& link, amd_atom::AtomDpTrainingResult* result);
+  // 12.10 eDP panel power: transmitter POWER_ON with the connector's HPD polled every 1 ms for up to 300 ms, or POWER_OFF.
+  [[nodiscard]] amd_atom::AtomError edp_panel_power(const amd_atom::AtomTransmitterArgs& transmitter, bool on, amd_atom::IAtomHpdSense& hpd,
+                                                    driver::ITimeSource& time);
+  // 12.11 step 4 / 15.3: spread spectrum off on PPLL1, PPLL2 or DCPLL (EnableSpreadSpectrumOnPPLL crev 3, the DCE 5+ form) before a
+  // non-DP SetPixelClock on DCE 10 and 11.0. Nothing is called when `pll_shared` (another enabled CRTC uses the PLL).
+  [[nodiscard]] amd_atom::AtomError spread_spectrum_off(uint8_t pll, bool pll_shared);
+  // 12.10 connection bits: BIOS_SCRATCH_0 connected, BIOS_SCRATCH_3 active, BIOS_SCRATCH_6 ACC_REQ cleared, for ATOM_DEVICE_*_INDEX
+  // `device_index`. False for an index above DFP5 or a BIOS that is not open.
+  [[nodiscard]] bool set_device_state(uint8_t device_index, bool connected, bool active);
 
   // The interpreter's result of the last table run here (for the status and the tests).
   amd_atom::AtomError last_error() const;

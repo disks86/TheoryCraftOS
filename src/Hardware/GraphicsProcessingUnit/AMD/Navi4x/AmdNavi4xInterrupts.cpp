@@ -174,6 +174,12 @@ bool AmdNavi4xIh::add_handlers(IAmdNavi4xIrqSink& sink) {
   ok &= table_.add(ih_client::kDf, ih_source::kEcc, &on_ras, this);
   ok &= table_.add(ih_client::kBif, ih_source::kAthubRas, &on_ras, this);
   ok &= table_.add(ih_client::kIh, ih_source::kSelf, &on_self, this);
+  const uint8_t video_clients[] = {ih_client::kVcn, ih_client::kVcn1};
+  const uint8_t video_sources[] = {ih_source::kVcnUvdTrap, ih_source::kVcnUnified,          ih_source::kVcnJpeg,
+                                   ih_source::kVcnPoison,  ih_source::kVcnPoisonJpegDecode, ih_source::kVcnPoisonJpegEncode};
+  for (const uint8_t client : video_clients) {
+    for (const uint8_t source : video_sources) ok &= table_.add(client, source, &on_video, this);
+  }
   if (!ok) [[unlikely]] return false;
   table_.seal();
   return true;
@@ -320,6 +326,8 @@ void AmdNavi4xIh::on_ras(void* context, const amd_core::IvEntry& iv) { static_ca
 
 // The self interrupt only says that ring 1 has entries; process_all() handles ring 1 in the same pass.
 void AmdNavi4xIh::on_self(void*, const amd_core::IvEntry&) {}
+
+void AmdNavi4xIh::on_video(void* context, const amd_core::IvEntry& iv) { static_cast<AmdNavi4xIh*>(context)->sink_->video(iv); }
 
 void set_ih_clock_gating(AmdNavi4xMmio& mmio, bool gate) { mmio.update_if_changed(reg::kIhClkCtrl, kClockOverrides, gate ? 0 : kClockOverrides); }
 

@@ -139,6 +139,11 @@ bool IntelXeLpInstance::fail(const char* status) {
 }
 
 void IntelXeLpInstance::release() {
+#if defined(INTEL_XELP_3D_DEVICE)
+  device_.reset();   // gives its memory back to the queue, then the queue unmaps the rest
+  queue_.reset();
+  runner_.reset();
+#endif
   if (gt_ && (gt_->running() || gt_->suspended())) (void)gt_->stop();
   gt_.reset();
   hardware_.reset();   // releases the wells and every GPU buffer
@@ -201,8 +206,45 @@ bool IntelXeLpInstance::start() {
   if (gt_->reset_at_start()) status_ = "running (reset a GT left running)";
   else status_ = identity_.stepping_beyond_table ? "running (revision above the stepping table)" : "running";
   started_ = true;
+#if defined(INTEL_XELP_3D_DEVICE)
+  start_3d();   // a GT without its 3D device still offers everything else
+#endif
   return true;
 }
+
+#if defined(INTEL_XELP_3D_DEVICE)
+void IntelXeLpInstance::start_3d() {
+  allocators::IAllocator* allocator = context_.services.allocator;
+  XeLpPpgtt* vm = hardware_ ? hardware_->kernel_address_space() : nullptr;
+  if (!allocator || !vm || !gt_) [[unlikely]] {
+    status_3d_ = "no kernel address space";
+    return;
+  }
+  runner_ = UniquePointer<XeLpGtBatchRunner>::make(*allocator, *gt_);
+  if (runner_) queue_ = UniquePointer<XeLpRenderQueue>::make(*allocator, *allocator, *vm, *runner_, identity_, features_, topology_);
+  if (queue_) device_ = UniquePointer<IntelXeLpGraphicsDevice>::make(*allocator, *allocator, *queue_);
+  if (!device_) [[unlikely]] {
+    queue_.reset();
+    runner_.reset();
+    status_3d_ = "out of memory";
+    return;
+  }
+  const MemStatus st = device_->initialize();
+  if (st != MemStatus::Ok) [[unlikely]] {
+    device_.reset();
+    queue_.reset();
+    runner_.reset();
+    status_3d_ = st == MemStatus::OutOfMemory ? "out of memory" : "initialisation failed";
+    return;
+  }
+  status_3d_ = "ready";
+}
+
+graphics::IGraphicsDevice* IntelXeLpInstance::graphics_device() {
+  if (!started_ || !gt_ || !gt_->running() || !device_ || !device_->ready()) return nullptr;
+  return device_.get();
+}
+#endif
 
 void IntelXeLpInstance::stop() {
   if (!started_ && !hardware_ && !command_changed_) return;

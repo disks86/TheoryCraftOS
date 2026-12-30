@@ -51,8 +51,38 @@ H.264 decode. The unit check passes (39 sources, 0 warnings, 30 host tests under
 session of I5 (`IntelGen8Vc1Decoder` over the CPU decoder's offload interface: the picture state from the headers, intensity
 compensation, bit planes in the engine's layout, direct-MV buffers per slot, the units with the emulation-prevention bytes of their
 headers counted, skipped pictures copied), tested end to end against the CPU decoder (IntelGen8Vc1Test); the device announces MPEG-2,
-H.264 and VC-1 decode. The unit check passes (40 sources, 0 warnings, 31 host tests under ASan/UBSan). Remaining, in dependency order:
-the JPEG and VP8 decode sessions and the AVC encode session of I5 (their builders are written); G7.
+H.264 and VC-1 decode. The unit check passes (40 sources, 0 warnings, 31 host tests under ASan/UBSan). Wave 2 series, pass 1: the
+JPEG (MJPEG) decode session of I5 (`IntelGen8JpegDecoder`: its own marker parser deciding per file whether the engine takes it, the
+three-plane surface, the Huffman tables, quantisers and scans; files the engine cannot take, and pictures that fail on it, decoded by
+JpegDecoder; IntelGen8JpegTest) and the VP8 decode session (`IntelGen8Vp8Decoder`: its own RFC 6386 frame-header parser with the
+state VP8 carries between frames, four reference surfaces, the coefficient probability buffer and the segmentation map, the BSD
+object's boolean-decoder hand-over; IntelGen8Vp8Test); the VP8 tables are generated (`IntelGen8Vp8Tables.hpp`, from the repository's
+VP8 decoder) and the device announces MPEG-2, H.264, VC-1, JPEG and VP8 decode. The unit check passes (42 sources, 0 warnings, 33
+host tests under ASan/UBSan). Wave 2 series, pass 2: the H.264 encode session of I5, which completes I5 (`IntelGen8AvcEncoder` over the I3
+builders, with the motion search and mode decision the VME kernels would make done on the CPU in `IntelGen8AvcEncodeDecide`;
+IntelGen8AvcEncodeTest); the device announces H.264 encode. The unit check passes (44 sources, 0 warnings, 34 host tests under
+ASan/UBSan). Wave 2 series, pass 3: the lower half of G7. The packet layouts of the Commands and Structures companions and the
+surface formats of the Formats companion are generated (`IntelGen8Packets.hpp`, 167 layouts with 1744 fields; `IntelGen8Formats.hpp`,
+207 formats) and packed through `Gen8Pack` (IntelGen8PackTest); the frame encoder (`IntelGen8FrameEncoder`, `gen8_link_stages`)
+turns render passes of draws with EuIsa kernels into a privileged GGTT batch with its surface and dynamic state heaps, tested end
+to end by running the batch on a 3D pipeline model that executes the kernels on the EU model (`tests/FakeIntelGen8Render.hpp`,
+IntelGen8FrameTest: interpolation, push constants in both stages, Y-tiled depth, culling, scissor and viewport, blending, write
+masks, textures, indexed and instanced draws, the fields 11.4 and 11.5 fix, every refusal). The GPU model passes render-engine batch
+commands to such a model (assumption 10). The unit check passes (46 sources, 0 warnings, 36 host tests under ASan/UBSan).
+Wave 2 series, pass 4: the device half of G7, which completes G7. `IntelGen8GraphicsDevice` (`graphics::IGraphicsDevice`, contract
+4.3) keeps buffers and images in GGTT memory, compiles TGSI through `IntelEuShaderBackend` into a 2 MB kernel heap (fragment kernels
+for several targets compiled again per pipeline), records with `graphics::CommandRecorder` and replays each render pass into one
+`IntelGen8FrameEncoder` frame with the clears as a first draw, runs it on its own render context through `IntelGen8Gt::submit` and
+waits, and presents through the display part. The instance makes it after the GT (`set_graphics_factory`, registered with
+`gen8_make_graphics`) and offers it through `graphics_device()`. IntelGen8GraphicsDeviceTest runs it end to end on the GPU model with
+the 3D pipeline model behind the `render` hook (clears, interpolation, culling, depth across passes, scissor, blending, two targets,
+instancing with step rates 1 and 0, indices, push constants, textures with three address modes, sRGB, every refusal, a hang, suspend,
+three threads, presenting, out of memory at every allocation); IntelGen8InstanceTest checks the offer. The unit check passes (47
+sources, 0 warnings, 37 host tests under ASan/UBSan). No checklist item is left; the open gaps say what is not offered. The
+independent review after pass 4 found that destroying a shader module released its kernel's heap range while pipelines made from it
+still ran that kernel (a later module could be placed over it, and the pipeline kept a pointer to the erased module); a module now
+counts the pipelines that use it, `destroy_shader_module` only marks a used module dead (refused for new pipelines), and the last
+pipeline frees it (IntelGen8GraphicsDeviceTest `test_module_lifetime`). IntelGen8GraphicsDeviceTest was also run under TSan.
 
 ## Checklist
 
@@ -166,7 +196,17 @@ F2 and F3 are `IntelGen8Contexts` (`gen8_enable_execlists`, `gen8_engine_imr`, `
 - [x] G5 Draw-time facts (11.5): scratch size encoding (11.6), the VF cache key tracker, depth/stencil/HiZ pitches, the HiZ
       operation sequence, PS invocation count / 4, the depth PMA fix condition and its change sequence (16.3), limits.
 - [x] G6 Compute dispatch (11.6): MEDIA_VFE_STATE, CURBE, interface descriptor, GPGPU_WALKER, MEDIA_STATE_FLUSH, indirect dispatch.
-- [ ] G7 `graphics::IGraphicsDevice` (section 4.3 of the contract) on the EuIsa shader backend.
+- [x] G7 `graphics::IGraphicsDevice` (section 4.3 of the contract) on the EuIsa shader backend.
+      Wave 2 pass 3: the generated packet and format tables with `Gen8Pack`; the frame encoder (every 3D state packet of a draw from
+      the kernels' metadata, the URB split per pass, depth, the end-of-pipe sync) and the stage link; the 3D pipeline model and
+      IntelGen8FrameTest. Wave 2 pass 4: `IntelGen8GraphicsDevice` (GGTT buffers and images, `create_shader_module` through
+      `IntelEuShaderBackend`, pipelines with their kernels in an instruction heap and their scratch space, `graphics::CommandRecorder`
+      command buffers replayed into one frame per render pass, clears as draws, submit through `IntelGen8Gt::submit` on the device's
+      render context and a wait, a hung frame dropping the context, present through the display part), the instance's
+      `graphics_device()`, IntelGen8GraphicsDeviceTest on the GPU model with the `render` hook. DeviceInfo announces
+      kFeatureBlendState, kFeatureInstancing, kFeatureMultipleTargets, kFeatureIndependentBlend, kFeatureSrgbFormats and
+      kFeatureAddressModes (each tested); the rest is refused with Unsupported (open gaps). Shader modules may be destroyed before
+      the pipelines made from them (counted per module, freed with the last pipeline).
 
 ### H. Display (12)
 
@@ -212,13 +252,14 @@ F2 and F3 are `IntelGen8Contexts` (`gen8_enable_execlists`, `gen8_engine_imr`, `
       the AVC encode status registers stored) and `gen8_mfc_avc_slices` (per slice: slice state with the encode dwords, headers,
       macroblocks in raster order with the last flagged, tail; MI_BATCH_BUFFER_END; slices must cover the picture exactly).
 - [x] I4 VEBOX (13.6): VEBOX_STATE, VEBOX_SURFACE_STATE, VEB_DI_IECP, the state tables and the statistics layout.
-- [ ] I5 Video status registers (13.5) read by MI_STORE_REGISTER_MEM; `IVideoCodecDevice`. Done so far:
+- [x] I5 Video status registers (13.5) read by MI_STORE_REGISTER_MEM; `IVideoCodecDevice`. Done so far:
       - the register half: `IntelGen8VideoStatus` (every offset of the table on VCS0 and VCS1, the decode / AVC encode / VP8 encode
         sets stored by MI_STORE_REGISTER_MEM to consecutive dwords, the stored block read back, CS_GPR n of VCS0, VCS1 and VECS),
         tested by IntelGen8VideoStatusTest (dword-exact streams, every offset, truncated blocks, refusals);
       - the device: `IntelGen8VideoDevice` (`IntelGen8Video.hpp/.cpp`, the instance's part through `IntelGen8VideoPart.hpp` and
-        `gen8_make_video`): announces only the codecs whose sessions exist (MPEG-2 decode, 255 x 256 macroblocks), refuses every other
-        codec, a codec configuration, a size beyond the engine and every encoder; one context per session on the video engine with
+        `gen8_make_video`): announces only the codecs whose sessions exist (now MPEG-2, H.264, VC-1, JPEG and VP8 decode and H.264
+        encode, 255 x 256 macroblocks), refuses every other codec, a codec configuration, a size beyond the engine and every
+        encoder but H.264; one context per session on the video engine with
         fewer sessions (VCS1 on GT3, 13); each picture one privileged GGTT batch (9.1) holding its engine's lock (13.1 rule 2), closed
         by the 13.5 decode set and waited for (1 s); suspend (a picture in progress ends, new ones refused) and resume around the GT's
         15.3, shutdown with live sessions (their contexts and buffers released while the GT is there; a session that outlives the
@@ -267,8 +308,71 @@ F2 and F3 are `IntelGen8Contexts` (`gen8_enable_execlists`, `gen8_engine_imr`, `
         planes nibble by nibble, intensity compensation, direct-MV buffers, the references' contents byte for byte, each unit's rows,
         end and first macroblock), interlaced and range-reduced streams left to the CPU, refusals, an error report, a hang, memory
         running out at every allocation (nothing leaked), suspend and resume.
-      Not written yet: the JPEG and VP8 decode sessions and the AVC encode session over the finished I2 and I3 builders
-      (`create_decoder` / `create_encoder` refuse them and `info()` does not announce them).
+      - JPEG decode, `IntelGen8JpegDecoder.hpp/.cpp`: `gen8_jpeg_parse` reads the markers itself (DHT, DQT, SOF0/SOF1, SOS, DRI,
+        APPn; the entropy-coded segment of each scan up to its terminating marker) and gives a verdict: Engine for baseline 8-bit
+        files of one or three components in a sampling layout of the input-format table (4:0:0, 4:2:0, 4:2:2 horizontal and vertical,
+        4:4:4, 4:1:1 and the 4-luma layouts), Huffman tables the engine's fields hold (DC up to 12 codes and values, AC up to 162),
+        one luma and one chroma table per frame, 8-bit quantisers; Cpu for the rest (progressive, lossless, arithmetic coding, 12-bit,
+        16-bit quantisers, two or four components, other sampling, Cb and Cr on different tables, a table changed between scans, DNL,
+        larger than 4096); Invalid for damaged files. The engine picture: the whole file uploaded, a Y-tiled surface with three planes
+        (monochrome for grey), MFX_JPEG_PIC_STATE with the format and the size in blocks, both Huffman tables (T.81 K.3 when the file
+        has none), a QM_STATE per component in raster order, a BSD object per scan (interleaved or one component, the MCU count, the
+        restart interval), the 13.5 decode set; the planes are read back and converted to I420 (chroma averaged over each 2x2 square
+        for 4:2:0 output). Files the engine cannot take and pictures that fail on it (memory, a hang, suspended) are decoded by
+        JpegDecoder; MFD_ERROR_STATUS is counted. Tested by IntelGen8JpegTest: the parser against the test's own reading of files
+        written by libjpeg (tests/data/IntelGen8, `make_jpeg_fixtures.py`) and by a synthetic writer (every layout, odd sizes, three
+        scans, restart markers, K.3 tables, selectors 2 and 3, SOF1), the CPU verdicts, every truncation and bit flip; the layout and
+        conversion against a reference; the session on Broadwell and Cherryview through a media model that checks every command and
+        each scan's data, then writes known planes the session must return exactly; CPU files; a hang; an error report; memory running
+        out at every allocation (nothing leaked); suspend; GT3's VCS1.
+      - VP8 decode, `IntelGen8Vp8Decoder.hpp/.cpp` (tables in the generated `IntelGen8Vp8Tables.hpp`): `gen8_vp8_parse` reads the
+        uncompressed chunk and the first partition's frame header (RFC 6386 9 and 19.2) with a boolean decoder of its own against the
+        state carried between frames (`Gen8Vp8Stream`: size and scaling, segment values and tree probabilities, loop-filter deltas,
+        token, mode and motion vector probabilities; a key frame resets them, a frame that does not refresh the probabilities leaves
+        those before it); `gen8_vp8_picture_from_header` gives MFX_VP8_PIC_STATE (per segment filter level and the dequantisation
+        factors of 14.1: Y2 DC x 2, Y2 AC x 155/100 at least 8, UV DC at most 132; stream-in when segmentation keeps the map, stream-out
+        when it codes one; version 1 to 3 bilinear, 3 full-pixel chroma) and `gen8_vp8_partitions_from_header` the BSD object
+        (partition 0 from the byte holding the decoder's next bit, the bits of that byte already taken, its window and range; the token
+        partitions where the frame's size table puts them). The session keeps four Y-tiled NV12 surfaces (last, golden, altref, and a
+        free one for the new frame), the coefficient probability buffer, the segmentation map (cleared by a key frame that codes no
+        map) and the row stores; it moves the references as Vp8Decoder does (copy to altref, then to golden, then the refreshes) and
+        reads shown frames back cropped. A frame that fails on the engine gives no picture and the frames predicting from it fail until
+        the next key frame; a frame larger than 256 x 256 macroblocks or one that cannot be read is refused and the stream waits for a
+        key frame; an empty packet repeats the last picture. Tested by IntelGen8Vp8Test: the parser on frames written by the test's
+        own boolean encoder (every field of key and inter frames, persistence, refresh and restore, one to eight partitions), with known
+        bits after the header that a decoder started from the reported hand-over state must read back; every frame of the 19 VP8 files
+        of tests/data (hidden frames, segmentation, partitions, all versions, a size change) against their own partition tables; every
+        truncation and bit flip; the session on Broadwell and Cherryview through a media model that checks every command (order,
+        output, surface, the picture state with dequantisation factors computed in the test, the coefficient probabilities in their
+        buffer, the segmentation map, the partitions) and that each reference holds the frame the test's own bookkeeping of 9.7 and 9.8
+        expects, then writes a pattern per frame that every shown frame must return; an empty packet, Full, reset, refusals, a hang,
+        an error report, memory running out at every allocation (nothing leaked), suspend and resume, GT3's VCS1.
+      - H.264 encode: `IntelGen8AvcEncoder` (`IntelGen8AvcEncoder.hpp/.cpp`) and its decisions (`IntelGen8AvcEncodeDecide.hpp/.cpp`).
+        A Constrained Baseline stream (CAVLC, one slice, one reference, POC type 2, frame_num modulo 256, SPS and PPS before every
+        IDR picture, cropping for sizes that are not whole macroblocks) from I420, NV12 or BGRA input (converted to limited-range
+        NV12, Y-tiled into the source surface, ID 4). The decisions the VME kernels would make are made on the CPU from the source
+        and the previous reconstruction read back: per macroblock the four Intra16x16 modes and the four chroma modes (8.3.3, 8.3.4,
+        with the neighbours' availability) and a 16x16 motion search (MotionEstimator), chosen by SAD plus lambda times the bits of
+        the vector or of the intra mode; the PAK gets one MFC_AVC_PAK_OBJECT per macroblock (Intra16x16 with the modes and
+        availability, or P_L0_16x16 with the vectors written in the VME layout and expanded for the PAK) and makes the residual,
+        the reconstruction and the stream itself. Each picture is `gen8_mfc_avc_picture` with the slice batch of
+        `gen8_mfc_avc_slices` (slice state with the rate-control dwords, the parameter sets inserted as they are, the slice header
+        with emulation prevention after its first 5 bytes, the macroblocks, the tail), closed by the 13.5 AVC encode set; the packet
+        is MFC_BITSTREAM_BYTECOUNT_FRAME bytes of the coded buffer. Rate control is constant QP from the quality (VideoRateControl,
+        CQP): a picture whose count exceeds the coded buffer is coded again at a higher QP with the non-first-pass bit (up to the
+        retry limit), and one that never fits is refused. Two reconstruction surfaces alternate as current and reference. A picture
+        that fails (hang, refusal, suspend, one that never fits) gives no packet and makes the next picture an IDR picture. Tested by
+        IntelGen8AvcEncodeTest: the decisions on pictures made for each mode (vertical, horizontal, flat and planar pictures, where
+        only one mode is exact), the neighbours, the lambda, vectors of pictures shifted by known amounts, intra against an unrelated
+        reference, the PAK records, every refusal (planes truncated by one byte, pitches, sizes, QP, positions); the session on
+        Broadwell and Cherryview through a media model that checks every command of every pass (13.4's order, the source surface
+        byte for byte, the reconstruction and reference surfaces, the IMG and slice encode fields, flat QM and FQM, the reference
+        list, every macroblock's position, QP, last flag, modes, availability and vectors) and writes the stream as the PAK does
+        (inserts, emulation prevention, a marker byte per macroblock, the tail) with its byte count; every packet parsed by
+        H264StreamParser (NAL types, parameter sets, every slice header field, the markers at the slice data's first bit), keyframe
+        spacing, frame_num, idr_pic_id, the P pictures' vectors equal to the shifts; BGRA and NV12 at an odd size, keyframe
+        intervals 0 and 1, the re-PAK and a picture that never fits, a hang, memory running out at every allocation (nothing
+        leaked), suspend and resume, shutdown with a live session, GT3's VCS1, Full, wrong input, the device's refusals.
 
 ### J. Interrupts (14)
 
@@ -366,15 +470,19 @@ K1 is `IntelGen8Rc6` (residency through `IntelMemRc6`'s counters), K2 and K3 `In
 | 7 bring-up, 10.6 default images, 15.3 suspend and resume; GGTT-backed objects and contexts | `IntelGen8Gt.hpp/.cpp`, `IntelGen8Objects.hpp/.cpp` (`Gen8GgttBuffer`, `IntelGen8Context`) | IntelGen8GtTest (bring-up order on Broadwell GT1, GT2, GT3 and Cherryview; the recorded images and the 16.1 read-back; submission on every engine; an ESR error at enable; a hung default context; a dead device; every allocation failing; suspend and resume with a forced restore; hang detection and recovery with the context rebuilt from the default image; refusals) | complete against the GPU model |
 | 17 i915 device facts | `IntelGen8I915.hpp/.cpp`, `IntelGen8Gt::i915_facts` | IntelGen8I915Test, IntelGen8GtTest | complete |
 | 13.5 video status registers | `IntelGen8VideoStatus.hpp/.cpp` | IntelGen8VideoStatusTest | complete (register half) |
-| 13, 13.1, 13.5 video device (`IVideoCodecDevice`), 13.3 MPEG-2 decode session, 13.2 H.264 decode session (`IntelGen8AvcDecoder.hpp/.cpp`, IntelGen8AvcTest) | `IntelGen8VideoPart.hpp`, `IntelGen8Video.hpp/.cpp`, `IntelGen8Mpeg2Decoder.hpp/.cpp`, the media hook of `tests/FakeIntelGen8Gpu.hpp` | IntelGen8VideoTest (media model against a CPU decoder: frame and field streams, both platforms, GT3's VCS1, error report, hang, every allocation failing, MPEG-1, suspend, shutdown with live sessions, threads), IntelGen8InstanceTest (order around the GT, the real device) | MPEG-2, H.264 and progressive VC-1 decode complete against the models (VC-1: `IntelGen8Vc1Decoder.hpp/.cpp`, IntelGen8Vc1Test); JPEG, VP8 decode and AVC encode sessions not written |
+| 13, 13.1, 13.5 video device (`IVideoCodecDevice`), 13.3 MPEG-2 decode session, 13.2 H.264 decode session (`IntelGen8AvcDecoder.hpp/.cpp`, IntelGen8AvcTest) | `IntelGen8VideoPart.hpp`, `IntelGen8Video.hpp/.cpp`, `IntelGen8Mpeg2Decoder.hpp/.cpp`, the media hook of `tests/FakeIntelGen8Gpu.hpp` | IntelGen8VideoTest (media model against a CPU decoder: frame and field streams, both platforms, GT3's VCS1, error report, hang, every allocation failing, MPEG-1, suspend, shutdown with live sessions, threads), IntelGen8InstanceTest (order around the GT, the real device) | MPEG-2, H.264, progressive VC-1, JPEG and VP8 decode complete against the models (VC-1: `IntelGen8Vc1Decoder.hpp/.cpp`, IntelGen8Vc1Test; JPEG: `IntelGen8JpegDecoder.hpp/.cpp`, IntelGen8JpegTest; VP8: `IntelGen8Vp8Decoder.hpp/.cpp`, IntelGen8Vp8Test); H.264 encode complete against the model (`IntelGen8AvcEncoder.hpp/.cpp`, `IntelGen8AvcEncodeDecide.hpp/.cpp`, IntelGen8AvcEncodeTest) |
 | 17.2 GVT-g guest | `IntelGen8Vgpu.hpp/.cpp`, `IntelGen8Gt` (policy) | IntelGen8VgpuTest (threads, TSan), IntelGen8GtTest | complete against the GPU model |
 | 13.1, 13.3 MFX common commands, scratch sizes, MPEG-2 decode | `IntelGen8Mfx.hpp/.cpp` | IntelGen8MfxTest (dword-exact commands, every slot of the buffer commands, a frame and a field picture, refusals that write nothing, a full writer) | complete |
 | 13.2 AVC decode, phantom slice | `IntelGen8MfxAvc.hpp/.cpp` | IntelGen8MfxAvcTest (every command dword by dword, frame / field / MBAFF positions, the phantom slice, the whole picture's order and slot filling, refusals, a full writer) | complete; used by the H.264 decode session (`IntelGen8AvcDecoder`) |
-| 13.3 VC-1, JPEG, VP8 decode | `IntelGen8MfxCodecs.hpp/.cpp` | IntelGen8MfxCodecsTest (every command, the VC-1 header parser with truncations and bit flips, bitplanes, whole pictures, refusals) | complete as builders; VC-1 used by `IntelGen8Vc1Decoder`, JPEG and VP8 have no session yet |
-| 13.4 AVC encode (PAK) | `IntelGen8MfxPak.hpp/.cpp` | IntelGen8MfxPakTest (FQM, PAK_INSERT, PAK object, vector expansion, picture and slice batches, refusals, a full writer) | complete as builders; no session |
+| 13.3 VC-1, JPEG, VP8 decode | `IntelGen8MfxCodecs.hpp/.cpp` | IntelGen8MfxCodecsTest (every command, the VC-1 header parser with truncations and bit flips, bitplanes, whole pictures, refusals) | complete as builders; used by `IntelGen8Vc1Decoder`, `IntelGen8JpegDecoder` and `IntelGen8Vp8Decoder` |
+| 13.4 AVC encode (PAK) | `IntelGen8MfxPak.hpp/.cpp` | IntelGen8MfxPakTest (FQM, PAK_INSERT, PAK object, vector expansion, picture and slice batches, refusals, a full writer) | complete; used by the H.264 encode session of I5 (JPEG and VP8 encode have no session: see the gaps) |
 | 17.1 OA, OaMetrics companion | `IntelGen8Oa.hpp/.cpp`, `IntelGen8OaMetrics.hpp` (generated), `IntelGen8Gt::open_oa/read_oa/close_oa` | IntelGen8OaTest, IntelGen8GtTest | complete against the register and GPU models |
 | 4, 14, 15.3 driver instance, 1 registration | `IntelGen8Instance.hpp/.cpp`, `IntelGen8Registration.cpp` | IntelGen8InstanceTest (every PCI match, factory refusals, start and stop on Broadwell and Cherryview with the command register given back, MSI and the three polling cases, an interrupt through the MSI line, the probe, suspend and resume including a power cut and a device gone at resume, eight start failures each leaving the function as found, the heartbeat thread resetting a hung engine) | complete against the GPU model |
 | 7 step 3 firmware framebuffer, 12 display, 14.4 master register hand-over | `IntelGen8DisplayPart.hpp`, `IntelGen8Display.hpp/.cpp`, `IntelGen8Interrupts::hand_over_master`, `IntelGen8Gt::set_standalone_interrupts` | IntelGen8DisplayTest (DisplayLegacy's machine model: firmware planes on both platforms, the scan-out rule and bind, bring-up, the 14.4 handler through the GT's half, suspend and resume, stop, every refusal), IntelGen8InterruptsTest, IntelGen8InstanceTest (a fake part: order, interrupts, every display failure) | complete against the models; R2 open |
+| Commands and Structures companions (packet layouts), Formats companion | `IntelGen8Packets.hpp`, `IntelGen8Formats.hpp` (generated by `generate_tables.py`), `IntelGen8Pack.hpp/.cpp` | IntelGen8PackTest (positions typed from the companions, every field kind, array elements, refusals that write nothing) | complete |
+| 11 a frame of 3D work (G7, lower half) | `IntelGen8Frame.hpp/.cpp` | IntelGen8FrameTest (EuIsa kernels for Broadwell and Cherryview run by `tests/FakeIntelGen8Render.hpp`: pixels and depth against values computed from the geometry; batch fields; refusals) | complete; used by the 3D device |
+| 11, contract 4.3 the 3D device (G7, upper half) | `IntelGen8GraphicsPart.hpp`, `IntelGen8GraphicsDevice.hpp/.cpp`, `IntelGen8Instance::graphics_device` | IntelGen8GraphicsDeviceTest (the device on the GPU model with the 3D pipeline model behind the `render` hook: pixels read back through the device for clears, colours, depth, blending, two targets, instancing, indices, push constants, textures, sRGB; every refusal; a hang; suspend; three threads; present; out of memory at every allocation leaving nothing), IntelGen8InstanceTest (the offer through start, suspend, resume and stop) | complete against the models; reaches the system only through the RenderNode branch of contract 4.3 (integrator's) |
+| 3D pipeline model for the frame and device tests | `tests/FakeIntelGen8Render.hpp` (its coverage and what fails the run listed at its top; InstanceID counted from 0 without the start instance, an assumption) | IntelGen8FrameTest | |
 | GPU model for the whole-GT tests | `tests/FakeIntelGen8Gpu.hpp` (GGTT window, a synchronous command streamer per engine run from ELSP, CSB and interrupt banks, reset, pcode, sideband; its assumptions listed at its top) | IntelGen8GtTest, IntelGen8InstanceTest | |
 | GT register model for the tests | `tests/FakeIntelGen8Gt.hpp` (forcewake wells that follow their request, GT FIFO, thread status) | used by every register-level test; IntelGen8AccessTest adds a pcode mailbox and an IOSF sideband model on top | |
 
@@ -389,13 +497,21 @@ whose assumptions (synchronous execution, where the hardware saves LRI'd registe
 
 | Gap | Cause |
 |---|---|
-| G7 `IGraphicsDevice` on the EuIsa backend | Not reached in the six passes: it needs the state builders of passes 1 to 4 (done) joined to the EuIsa shader backend and the contract's 4.3 interface over `IntelGen8Gt::submit`. |
+| 3D device: what is not offered | Refused with Unsupported and its DeviceInfo bit left clear: lines and points, mipmapped, layered, cube, volume and multisampled images, sampled depth images and stencil, render targets other than B8G8R8A8/R8G8B8A8 (UNORM and sRGB) and D32 depth, vertex formats other than 32-bit float/int and Unorm8x4, null vertex buffers (kFeature3NullVertexBuffers), dual-source blending and logic ops, depth bias, fill modes, clip distances, alpha to coverage, geometry and tessellation stages, compute, storage buffers and images, stream output, queries, copy and resolve commands, texture views, comparison samplers, anisotropy and sampler reductions. Only viewport and scissor 0 are used (without kFeature2Viewports no shader selects another). Each is more frame-encoder and device work (section 11) that wave 2 did not get to; none needs anything outside the unit. |
+| 3D device: one frame per pass, CPU waits | Each render pass is its own frame, submitted and waited for inside `submit` (the frame memory is reused; the encoder puts no cache flush between passes). Correct, but the CPU waits for the GPU at every pass; a ring of frames with fences would overlap them. |
+| 3D device: OpenGL derivative direction | `ShaderModuleDesc::tgsi_gl` sets only the provoking vertex (last vertex for OpenGL modules); the back end gives DDY in Direct3D's direction (y down) for every module. A GL program that uses DDY gets its sign flipped. Needs a back-end option (EuIsa unit): integration request R5. |
+| 3D device: back-end allocation failures | The TGSI parser of the EuIsa back end (`gcn::parse_tgsi`, AMD/Gcn/TgsiParse.cpp) reports a failed allocation as a parse error, so `create_shader_module` says ShaderRefused for it, not OutOfMemory. Integration request R6. |
+| 3D device on hardware and through the system | Tested only on the GPU model and the 3D pipeline model (`tests/FakeIntelGen8Render.hpp`, whose assumptions are listed at its top); the kernel's `RenderNode` does not yet look at `GpuNode::unit->graphics_device()` (contract 4.3, "Not wired"), so no program reaches this device until the integrator adds that branch. |
 | Display: one sideband for GT and display (Cherryview) | 6.5's doorbell is shared by the GT's Punit/CCK accesses and the display's DPIO/Punit accesses. `IntelDisplayLegacyDisplayDevice` builds its own `Sideband` (no way to pass one in), and `IntelGen8Gt` uses its own when `Gen8GtPlatform::sideband` is null, so on Cherryview two locks guard one doorbell: an exchange of one can be overwritten by the other's. Integration request R2. |
 | Display: scan-out size | One contiguous 3840x2160 XRGB buffer (33 MB) is bound at start (DisplayLegacy asks the host for one buffer for every mode); a 4096-wide HDMI mode or a desktop wider than that across several pipes is refused by the device (NoScanout). |
 | Display: firmware range kept after takeover | 7 step 3 keeps the firmware's framebuffer range; once the display shows its own buffer the range stays reserved in the GGTT (IntelMemGgtt has no way to turn a reservation back into free space), a few MB of GGTT address space. |
 | Display after a full GT reset | DisplayLegacy 14.1 says a GT reset leaves the G4x-and-later display as it was; the instance does not call the display after K4's recovery. |
 | Display on hardware | Tested on DisplayLegacy's machine model (a Broadwell ULT with a DisplayPort monitor on DDI B; a Cherryview without a monitor) and with a fake part in the instance; never on a Broadwell or Cherryview. |
-| `IVideoCodecDevice` (I5): the other sessions | Not reached yet: the device and the MPEG-2, H.264 and VC-1 decode sessions are written and tested; the JPEG and VP8 decode sessions and the AVC encode session (stream parsing, reference management, GGTT buffers, the I2 and I3 builders) remain. Implementable from the document; `info()` announces none of them meanwhile. |
+| H.264 encode: the CPU stands in for the VME | The document gives no VME kernels (they are GPU programs shipped with the media drivers), so the motion search and mode decision run on the CPU (Intra16x16 and P_L0_16x16 only: no Intra4x4/8x8, no sub-partitions, no B pictures, no CABAC; `b_frames` is ignored). The stream is valid Constrained Baseline; it is larger than one a VME kernel would give for detailed pictures. |
+| H.264 encode: PAK object fields | 13.4 names MFC_AVC_PAK_OBJECT's dwords without the meaning of the VME-type dword (3) and the mode dwords (7 to 9). The layout used (DW3: MbType in bits 12:8, intra bit 13, CbpDc 19:17, MV format 22:20; Intra16x16 MbType 1 + mode; luma modes as nibbles in DW7 and DW8; DW9 the chroma mode with availability flags left 0x60, top 0x10, top-right 0x08, top-left 0x04; inter MbType 1 for P_L0_16x16) was taken from the vaapi driver's encoder in the reference tree as facts, not copied. Whether the inter MbType numbering is the PAK's (B_L0_16x16 numbering or P numbering) is the least certain of these; the model only checks what the unit writes. |
+| H.264 encode: IMG, slice and tail values | The IMG encode dwords' conformance limits (InterMbMaxSz 0xBB8, IntraMbMaxSz 0xEE8), DW10 0x8C000000, DW11 0x00010000, the slice state's rate-control defaults (stable tolerance 4, QP modifiers 6, grow and shrink 6 and 4, correction {1,1,3,3,5,5}) and the 40-bit zero tail insert with skip 2 are vaapi's values; the document gives the fields but not what to write. |
+| H.264 encode: overflow detection | A picture too large for the coded buffer is recognised by MFC_BITSTREAM_BYTECOUNT_FRAME exceeding the buffer; the PAK's own overflow status bits (MFC_IMAGE_STATUS_CONTROL, PRM Volume 8) are stored but not read, as 13.5 does not give their layout. |
+| JPEG and VP8 encode | The PAK's JPEG and VP8 encode modes are not in 13.4 (it gives only the AVC sequence) and the VP8 encode status registers of 13.5 have no command sequence to go with them; the device does not announce either. Implementable only from a fuller PRM. |
 | VC-1 interlaced sequences on the engine | A sequence with INTERLACE set is decoded on the CPU: `vc1::Core` (src/Hardware/VideoCodec/Software/Vc1Syntax.cpp, not this unit's) reads an interlaced picture's header for an offload only as far as UVSAMP and hands over none of its bit planes, so MFD_VC1_LONG_PIC_STATE's field fields (FCM, second field, reference polarity and count, distances, 4MV switch, the 2MV/4MV block-pattern and macroblock-mode tables, FIELDTX and FORWARDMB planes, the second direct-MV buffer of 13.3 rule 3) cannot be filled, and a sequence cannot move between CPU and engine in the middle. Needs the CPU decoder to describe interlaced pictures fully to an offload (integration request R3). |
 | VC-1 skipped pictures | 13.3 rule 2 says vaapi decodes a skipped picture on the engine with every bit-plane nibble 2; the session copies the reference's surface instead (the result is the same: a skipped picture repeats its reference), so the engine is not given a unit with no macroblock data. The builder's `skipped` path stays tested by IntelGen8MfxCodecsTest. |
 | VC-1 multi-slice progressive pictures | The session handles any number of units per picture (each slice by its first row and first macroblock, the model checks them), but the test data has slices only in interlaced streams, which go to the CPU; a progressive Advanced profile stream with slices has not been run through the model. |
@@ -414,6 +530,13 @@ whose assumptions (synchronous execution, where the hardware saves LRI'd registe
 | AVC MBAFF positions | 13.2 gives positions in macroblocks; for MBAFF the unit takes row = (first / width) x 2 and column = first % width, and the last slice's next row as height / (1 + field), as the vaapi driver does (fact taken from the reference, not the document). |
 | VC-1 output, field rows and bitplanes | The document does not say which output a VC-1 picture uses, the height of a field-interlaced picture, or the nibble order of the bitplane buffer; the unit follows the vaapi driver: post-deblocking output when the loop filter is on and the picture is not skipped, the field's macroblock rows, and an even macroblock in the low nibble of each destination byte. |
 | VP8 output and reference slots | 13.3 does not say when VP8 uses the post-deblocking output; the unit uses it unless every used segment's filter level is 0. The last, golden and alternate references go to slots 0, 1 and 2. |
+| JPEG input formats and sizes in blocks | 13.3 gives MFX_JPEG_PIC_STATE's input chroma format and the size in blocks without their values. The unit takes vaapi's: 0 4:0:0, 1 4:2:0, 2 4:2:2 horizontal (2 luma blocks), 3 4:4:4, 4 4:1:1, 5 4:2:2 vertical (2 luma blocks), 6 4:2:2 horizontal (4 luma blocks), 7 4:2:2 vertical (4 luma blocks); the width and height in blocks as ceil(size / 8) for 4:0:0, 4:4:4 and the vertical 2-block layout, ceil(width / 32) x 4 for 4:1:1, ceil(size / 16) x 2 otherwise. Other samplings go to the CPU. |
+| JPEG surface and table IDs | The document does not give the three-plane surface's alignment or how scan components map to the two Huffman table IDs. The unit uses a 128-byte pitch and 32-row plane offsets (Y tiles), the chroma planes after the luma, table ID 0 for component 0 and 1 for components 1 and 2 (a file whose Cb and Cr use different tables goes to the CPU), and passes the entropy-coded data raw. |
+| JPEG output and failures | The engine's planes are converted to full-range I420 (JFIF); 4:2:2, 4:4:4 and 4:1:1 chroma is brought to 4:2:0 by averaging the samples over each 2 x 2 square of the picture (the unit's choice). A picture that fails on the engine is decoded by JpegDecoder instead (each JPEG stands alone), so the caller still gets it; that is counted in `pictures_failed()`, not as an error. |
+| VP8 dequantisation values | 13.3 says MFX_VP8_PIC_STATE carries "the quantiser indices per segment", but the fields are named QuantizerValue and 9 bits wide. The unit writes the dequantisation factors (RFC 6386 14.1, as vaapi and the CPU decoder compute them: Y2 DC x 2, Y2 AC x 155 / 100 with a minimum of 8, UV DC at most 132). |
+| VP8 boolean decoder hand-over | 13.3 names the BSD object's partition-0 count, range and value without saying how they relate to the offset. The unit takes vaapi's reading: the offset is the byte holding the decoder's next bit, the count (and the first-macroblock bit offset, DW1 bits 2:0) the bits of that byte already taken (0 to 7), the value the decoder's 8-bit window; every size is one more than the bytes (vaapi and the Intel Media Driver). The Intel Media Driver gives the count as 8 where this unit gives 0 with the next byte; which the engine expects is unchecked (no hardware). |
+| VP8 coefficient probabilities and segmentation map | The document names the coefficient probability buffer and the segmentation map without their layouts. The unit writes the probabilities as the 1056 bytes of RFC 6386 13.4's [type][band][context][token] order (vaapi's probability buffer), and sizes the map by 13.1's scratch table; it clears the map on a key frame that codes none, since every macroblock is then in segment 0 (as in the CPU decoder). |
+| VP8 failures | A frame that fails on the engine (memory, a hang, the device suspended) gives no picture; the frames that predict from it fail too until the next key frame (the stream cannot be handed to the CPU decoder in the middle). |
 | JPEG quantisation order and input | The QM tables are written in raster order from the stream's zig-zag order (vaapi); the scan data is passed raw (the indirect object is the entropy-coded segment). |
 | AVC encode FQM | 13.4 names MFX_FQM_STATE without the values; the unit writes 65536 / qm at the transposed position (vaapi), saturating 65536 to 0xffff, and refuses a zero entry. |
 | AVC encode slice batch start | The picture batch chains the slice batch with MI_BATCH_BUFFER_START bits 8 (PPGTT) and 22 (second level, from the Commands companion), so the picture batch continues with the flush and the status store after MI_BATCH_BUFFER_END; vaapi sets bit 8 only. |
@@ -507,14 +630,42 @@ whose assumptions (synchronous execution, where the hardware saves LRI'd registe
   interlaced fields need what the header says; the engine parses only the macroblock layer.
 - Without it: interlaced VC-1 sequences are decoded by the CPU decoder (correct pictures, no engine offload).
 
+### R4: the RenderNode branch for a unit's 3D device (contract 4.3)
+- File: src/Graphics/RenderNodeAccel.cpp / src/Graphics/RenderNode.hpp (`graphics::RenderNode::build_accelerated`)
+- Change: the branch docs/Hardware/DriverArchitecture.md 4.3 describes: when a `GpuNode`'s `unit` offers `graphics_device()`, use that
+  device (wrapped as the other accelerated devices are).
+- Why: `IntelGen8Instance::graphics_device()` returns the unit's `IntelGen8GraphicsDevice` while the GT runs; nothing else reaches it.
+- Without it: the unit's 3D device works in its host tests only; programs on a Broadwell or Cherryview machine render through the
+  software device.
+
+### R5: an OpenGL derivative direction for the EuIsa shader back end
+- File: src/Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp (`gpu::ShaderOptions`) and
+  src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.cpp (the DDY lowering)
+- Change: a field `bool gl_derivatives = false;` in `gpu::ShaderOptions`; when it is set, `IntelEuShaderBackend` negates the result of
+  TGSI DDY (and DDY_FINE / DDY_COARSE), so the y derivative is taken in OpenGL's window direction (y up).
+- Why: `ShaderModuleDesc::tgsi_gl` modules expect GL's direction; the unit can only pass the option to the back end
+  (`IntelGen8GraphicsDevice::compile`), it cannot change the generated code.
+- Without it: GL fragment programs that use DDY get the opposite sign; everything else is unaffected. IntelGen8GraphicsDeviceTest
+  does not use DDY.
+
+### R6: allocation failures of the TGSI parser reported as such
+- File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp / TgsiParse.hpp (`gcn::parse_tgsi`) and
+  src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.cpp (where it maps the parser's result to `gpu::ShaderError`)
+- Change: the parser reports a failed allocation with a distinct result (for example an `out_of_memory` flag in its error), and the
+  EuIsa back end returns `gpu::ShaderError::OutOfMemory` for it instead of a parse error.
+- Why: `IntelGen8GraphicsDevice::create_shader_module` maps `ShaderError::OutOfMemory` to `Gen8GdFailure::OutOfMemory`; today the
+  parser's allocation failure arrives as a parse error and the device says ShaderRefused.
+- Without it: an out-of-memory during shader parsing is reported as a refused shader; nothing is leaked (IntelGen8GraphicsDeviceTest
+  `test_out_of_memory` fails every allocation and checks that nothing is left).
+
 ## How to check
 
 ```bash
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell --clean
 ```
 
-compiles the unit with the x86-64 kernel flags and runs its host tests under ASan and UBSan (last run, the independent review after
-the second series' pass 6: `compile x86_64: ok (40 sources, 0 warnings)`, thirty-one tests passed). One test by name:
+compiles the unit with the x86-64 kernel flags and runs its host tests under ASan and UBSan (last run, wave 2 series pass 4:
+`compile x86_64: ok (47 sources, 0 warnings)`, thirty-seven tests passed). One test by name:
 
 ```bash
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell --test IntelGen8IdentityTest
@@ -527,9 +678,11 @@ IntelGen8DrawTest, IntelGen8BlitterTest, IntelGen8SchedulerTest (threads: submit
 IntelGen8ResetTest, IntelGen8PciTest, IntelGen8GtTest, IntelGen8InstanceTest, IntelGen8I915Test, IntelGen8VgpuTest (threads: three
 announcers on one PVINFO page), IntelGen8VideoStatusTest, IntelGen8OaTest, IntelGen8MfxTest, IntelGen8MfxAvcTest, IntelGen8MfxCodecsTest,
 IntelGen8MfxPakTest, IntelGen8DisplayTest, IntelGen8VideoTest (threads: two decoding sessions and a third making and dropping
-sessions), IntelGen8AvcTest, IntelGen8Vc1Test. The four
+sessions), IntelGen8AvcTest, IntelGen8Vc1Test, IntelGen8JpegTest, IntelGen8Vp8Test, IntelGen8AvcEncodeTest, IntelGen8PackTest, IntelGen8FrameTest
+(EuIsa kernels on the 3D pipeline model; it lists the EuIsa sources with `TgsiParse.cpp` and `SoftFloat.cpp`), IntelGen8GraphicsDeviceTest
+(the 3D device on the GPU model and the 3D pipeline model; threads: three submitters on one device; about four minutes under ASan). The four
 threaded tests were also built with `-fsanitize=thread` by hand (the test-command sources from `scripts/driver_units.py`) and pass
 without a report; IntelGen8VgpuTest was built the same way (test, `IntelGen8Vgpu.cpp`, `tests/HostThreads.cpp`) and passes without a
-report. The test lines name the memory-and-submission sources and `IntelDisplayLegacySideband.cpp` explicitly instead of
+report. IntelGen8GraphicsDeviceTest was built the same way with `-fsanitize=thread` (review after pass 4) and passes without a report. The test lines name the memory-and-submission sources and `IntelDisplayLegacySideband.cpp` explicitly instead of
 `@needs`, because the DisplayLegacy unit's display device needs shared sources (EDID, DPCD, FramebufferGpu) that no host test links. Every `@unit` test line also names `src/Hardware/Bus/Pci/PciMsi.cpp`, which `IntelGen8Pci.cpp` links against (the kernel image already has it).
 

@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9UmcRas.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Registers.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace hardware::amd_gfx9 {
@@ -113,6 +114,23 @@ uint64_t umc67_physical_address(uint64_t err, uint32_t channel_index, const UmcD
   return (pa & ~(uint64_t{1} << 12)) | (bit << 12);
 }
 
+UmcDfHash df_hash_from_global_ctrl(uint32_t df_global_ctrl) {
+  UmcDfHash hash;
+  hash.hash_64k = reg::df::kDfCsUmcAon0DfGlobalCtrl_GlbHashIntlvCtl64K.take(df_global_ctrl) != 0;
+  hash.hash_2m = reg::df::kDfCsUmcAon0DfGlobalCtrl_GlbHashIntlvCtl2M.take(df_global_ctrl) != 0;
+  hash.hash_1g = reg::df::kDfCsUmcAon0DfGlobalCtrl_GlbHashIntlvCtl1G.take(df_global_ctrl) != 0;
+  return hash;
+}
+
+Optional<UmcDfHash> read_df_hash(amd_core::AmdCoreMmio& mmio, Chip chip, const Bases& bases) {
+  const uint32_t df = chip_info(chip).ip.df;
+  if ((df >> 16) != 0x0306u) return Optional<UmcDfHash>();   // DF 3.6 only (Vega.KernelRegisters.md)
+  if (bases.df == 0) [[unlikely]] return Optional<UmcDfHash>();
+  const uint32_t value = mmio.read(bases.df + reg::df::kDfCsUmcAon0DfGlobalCtrl.offset);
+  if (value == 0xFFFFFFFFu) [[unlikely]] return Optional<UmcDfHash>();   // a lost device
+  return df_hash_from_global_ctrl(value);
+}
+
 void umc67_retired_addresses(uint64_t physical_address, uint64_t (&out)[kUmc67RetiredPages]) {
   constexpr uint32_t kColumnShift = 17;   // C2-C4 at bits 19:17
   constexpr uint64_t kRow14 = uint64_t{1} << 34;
@@ -167,9 +185,11 @@ AmdGfx9UmcRas::AmdGfx9UmcRas(amd_core::AmdCoreMmio& mmio, Chip chip, const Bases
 
 bool AmdGfx9UmcRas::supported(Chip chip) { return umc_geometry(chip).has_value(); }
 
-UmcStatus AmdGfx9UmcRas::usable() const {
+UmcStatus AmdGfx9UmcRas::usable(bool needs_platform) const {
   if (!geometry_ || (geometry_->umc67 && params_.cpu_attached_xgmi)) [[unlikely]] return UmcStatus::kAbsent;
-  if (chip_ == Chip::kArcturus && params_.platform == nullptr) [[unlikely]] return UmcStatus::kBadArgument;
+  // 9.8: only the query is bracketed by the Arcturus DF C-state message; the counter initialisation runs before the SMU is up (7.2
+  // step 5.7 comes before the PSP load of 7.4) and needs none.
+  if (needs_platform && chip_ == Chip::kArcturus && params_.platform == nullptr) [[unlikely]] return UmcStatus::kBadArgument;
   return UmcStatus::kOk;
 }
 
@@ -214,7 +234,7 @@ UmcStatus AmdGfx9UmcRas::init_locked() {
 
 UmcStatus AmdGfx9UmcRas::init() {
   kernel::ScopedMutex guard(mutex_);
-  const UmcStatus status = usable();
+  const UmcStatus status = usable(false);
   if (status != UmcStatus::kOk) [[unlikely]] return status;
   IndexMode mode;
   if (!rsmu_enter(&mode)) [[unlikely]] return UmcStatus::kSmnFailed;
@@ -290,7 +310,7 @@ UmcStatus AmdGfx9UmcRas::address_channel(uint32_t dword, uint32_t umc, uint32_t 
 UmcStatus AmdGfx9UmcRas::query(UmcQuery* out, ArrayView<UmcErrorRecord> records) {
   *out = UmcQuery();
   kernel::ScopedMutex guard(mutex_);
-  const UmcStatus status = usable();
+  const UmcStatus status = usable(true);
   if (status != UmcStatus::kOk) [[unlikely]] return status;
   const bool arcturus = chip_ == Chip::kArcturus;
   if (arcturus && !params_.platform->set_df_cstate_allowed(false)) out->df_cstate_failed = true;
@@ -318,7 +338,7 @@ UmcStatus AmdGfx9UmcRas::query(UmcQuery* out, ArrayView<UmcErrorRecord> records)
 UmcStatus AmdGfx9UmcRas::query_ecc_table(ConstByteView table, uint32_t version, UmcQuery* out,
                                          ArrayView<UmcErrorRecord> records) const {
   *out = UmcQuery();
-  const UmcStatus status = usable();
+  const UmcStatus status = usable(false);
   if (status != UmcStatus::kOk) [[unlikely]] return status;
   if (!geometry_->umc67 || (version != 1 && version != 2)) [[unlikely]] return UmcStatus::kBadArgument;
   const uint64_t entry_bytes = version == 2 ? kEccTableEntryBytesV2 : kEccTableEntryBytesV1;
@@ -353,7 +373,7 @@ UmcStatus AmdGfx9UmcRas::query_ecc_table(ConstByteView table, uint32_t version, 
 UmcStatus AmdGfx9UmcRas::poison_mode(bool* enabled) {
   *enabled = false;
   kernel::ScopedMutex guard(mutex_);
-  const UmcStatus status = usable();
+  const UmcStatus status = usable(false);
   if (status != UmcStatus::kOk) [[unlikely]] return status;
   if (!geometry_->umc67) return UmcStatus::kAbsent;
   uint32_t value = 0;

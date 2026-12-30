@@ -33,6 +33,8 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGraphicsDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGraphicsQueue.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGtHardware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpMemory.hpp"
@@ -102,6 +104,12 @@ class IntelXeLpInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+#if defined(INTEL_XELP_3D_DEVICE)
+  // The 3D device (checklist I6) on the render engine, while the GT runs; null when it could not be made (status_3d() says why). Not on
+  // AArch64, where the interface header cannot be built (integration request R12).
+  graphics::IGraphicsDevice* graphics_device() override;
+  const char* status_3d() const { return status_3d_; }
+#endif
 
   bool started() const { return started_; }
   const XeLpIdentity& identity() const { return identity_; }
@@ -137,6 +145,14 @@ class IntelXeLpInstance final : public driver::IDriverInstance {
   bool pcode_retried_ = false;
   UniquePointer<IntelXeLpGtHardware> hardware_;
   UniquePointer<IntelXeLpGt> gt_;
+#if defined(INTEL_XELP_3D_DEVICE)
+  // Made after the GT started, released before it (the device's memory is mapped in the GT's kernel address space).
+  void start_3d();
+  const char* status_3d_ = "not started";
+  UniquePointer<XeLpGtBatchRunner> runner_;
+  UniquePointer<XeLpRenderQueue> queue_;
+  UniquePointer<IntelXeLpGraphicsDevice> device_;
+#endif
 };
 
 void register_intel_xelp(driver::DriverRegistry& registry);

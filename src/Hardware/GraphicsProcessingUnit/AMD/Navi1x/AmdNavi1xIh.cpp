@@ -89,6 +89,9 @@ IhClassified classify_interrupt(const IvEntry& iv) {
     case ih_client::kDce: c.event = IhEvent::kDisplay; return c;
     case ih_client::kVcn: c.event = IhEvent::kVideo; return c;
     case ih_client::kMp1: c.event = IhEvent::kSmu; return c;
+    case ih_client::kRomSmuio:
+      if (iv.source == kRomSmuioSourceCtf) c.event = IhEvent::kThermal;   // 15.6: the critical-temperature fault
+      return c;
     case ih_client::kBif:
       if (iv.source == ih_source::kMailboxReceived) c.event = IhEvent::kMailboxReceived;
       if (iv.source == ih_source::kMailboxAcknowledged) c.event = IhEvent::kMailboxAcknowledged;
@@ -120,6 +123,12 @@ bool add_core_sources(amd_core::AmdCoreIrqTable& table, amd_core::AmdCoreIrqTabl
     }
   }
   return true;
+}
+
+bool add_power_sources(amd_core::AmdCoreIrqTable& table, amd_core::AmdCoreIrqTable::Handler handler, void* context) {
+  if (table.sealed() || handler == nullptr) [[unlikely]] return false;
+  return table.add(ih_client::kThm, 0, handler, context) && table.add(ih_client::kThm, 1, handler, context) &&
+         table.add(ih_client::kRomSmuio, kRomSmuioSourceCtf, handler, context) && table.add(ih_client::kMp1, kMp1SourceSoftware, handler, context);
 }
 
 // --- 14.2 ---------------------------------------------------------------------------------------------------------------------------
@@ -162,7 +171,7 @@ IhStatus AmdNavi1xIh::init(const IhSetup& setup, IAmdNavi1xBusMaster& bus) {
       (ring_.uses_doorbell() && ring_.doorbell_slot() != ih_slot)) [[unlikely]] {
     return IhStatus::kBadRing;
   }
-  enabled_ = false;
+  set_enabled(false);
   // Step 1: RB_ENABLE and ENABLE_INTR off, both pointers 0.
   {
     const uint32_t current = gc_.read(o::kIhRbCntl);
@@ -213,12 +222,12 @@ IhStatus AmdNavi1xIh::init(const IhSetup& setup, IAmdNavi1xBusMaster& bus) {
     return IhStatus::kProtectedWrite;
   }
   ring_.set_registers(o::kIhRbCntl / 4, o::kIhRbWptr / 4, o::kIhRbRptr / 4, o::kIhRbCntl_WptrOverflowClear, o::kIhRbWptr_RbOverflow);
-  enabled_ = true;
+  set_enabled(true);
   return IhStatus::kOk;
 }
 
 bool AmdNavi1xIh::disable() {
-  enabled_ = false;
+  set_enabled(false);
   return disable_ring();
 }
 

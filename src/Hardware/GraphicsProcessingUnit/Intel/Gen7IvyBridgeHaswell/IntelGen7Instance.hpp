@@ -32,7 +32,12 @@
 //           wanted (set_display()); null when it did not start (display_error(): the Quanta board, no PCH, Bay Trail's unshared
 //           sideband, no monitor, ...). The GT runs without it. Stopped and suspended before the GT, resumed after it; told after a
 //           full GT reset (the periodic thread sees the hang tracker's full-reset count change).
-// graphics_device(), video_codec()   null: the 3D device (G13) and the video engines (I2 to I4) are not part of the unit yet.
+// graphics_device()   the 3D device (IntelGen7GraphicsDevice, G13), made after the GT and the display when wanted (set_graphics(), default
+//           on); null when it could not be made (graphics_error()). Suspended before the GT and the display, resumed after them,
+//           destroyed before the GT stops. Its present() shows images on display().
+// video_codec()   the video engine's decode sessions (IntelGen7VideoDevice, I2), made after the 3D device when wanted (set_video(), default
+//           on); null when it could not be made (video_error()). Suspended and resumed with the 3D device, destroyed before the GT stops
+//           (a session still open is refused every picture from then on).
 //
 // The CPU's maximum frequency for the ring/IA table of section 15 comes from CPUID (leaf 0x16, else the brand string's frequency);
 // set_cpu_frequency_source() replaces it (tests, a platform that knows better). A hypervisor (CPUID leaf 1 ECX bit 31) marks the
@@ -44,7 +49,9 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Device.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Display.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Resources.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7VideoDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -81,6 +88,8 @@ class IntelGen7Instance final : public driver::IDriverInstance {
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return running() ? &probe_ : nullptr; }
   IGraphicsProcessingUnit* display() override;
+  graphics::IGraphicsDevice* graphics_device() override;
+  IVideoCodecDevice* video_codec() override;
 
   // For the layers on top and for tests; null before start() and after stop().
   IntelGen7Device* device() { return device_.get(); }
@@ -101,6 +110,14 @@ class IntelGen7Instance final : public driver::IDriverInstance {
   void set_display(bool on) { display_wanted_ = on; }
   Gen7DisplayConfig& display_options() { return display_options_; }
   Gen7DisplayError display_error() const { return display_error_; }
+  // Whether the next start() makes the 3D device (default on); why it was not made (None when it was or was not wanted).
+  void set_graphics(bool on) { graphics_wanted_ = on; }
+  Gen7GdFailure graphics_error() const { return graphics_error_; }
+  IntelGen7GraphicsDevice* graphics_part() { return running() ? graphics_.get() : nullptr; }
+  // Whether the next start() makes the video device (default on); why it was not made.
+  void set_video(bool on) { video_wanted_ = on; }
+  Gen7VideoFailure video_error() const { return video_error_; }
+  IntelGen7VideoDevice* video_part() { return running() ? video_.get() : nullptr; }
   IntelGen7Display* display_part() { return running() && display_ && display_->running() ? display_.get() : nullptr; }
   // What the periodic thread does once (for tests without the thread): poll the interrupt registers when no line is attached, then
   // IntelGen7Device::tick().
@@ -131,6 +148,11 @@ class IntelGen7Instance final : public driver::IDriverInstance {
   void start_display();
   void stop_display();
   void service_display();
+  void start_graphics();
+  void stop_graphics();
+  void start_video();
+  void stop_video();
+  static IGraphicsProcessingUnit* display_of(void* context);
   static bool on_interrupt(void* context);
   static void on_work(void* context);
   static void ticker_main(void* context);
@@ -155,6 +177,12 @@ class IntelGen7Instance final : public driver::IDriverInstance {
   Gen7DisplayError display_error_ = Gen7DisplayError::None;
   UniquePointer<IntelGen7DisplayGtLink> display_link_;
   UniquePointer<IntelGen7Display> display_;
+  bool graphics_wanted_ = true;
+  Gen7GdFailure graphics_error_ = Gen7GdFailure::None;
+  UniquePointer<IntelGen7GraphicsDevice> graphics_;
+  bool video_wanted_ = true;
+  Gen7VideoFailure video_error_ = Gen7VideoFailure::None;
+  UniquePointer<IntelGen7VideoDevice> video_;
   IntelGen7Display* live_display_ = nullptr;   // what the deferred work reads (atomic)
   uint32_t seen_full_resets_ = 0;              // the periodic thread's copy of the hang tracker's count
   IntelGen7Device* live_ = nullptr;   // what the interrupt routine and the threads read (atomic)

@@ -38,8 +38,13 @@ void AmdSiDevice::release() {
   // The fast routine stops seeing the engines first, then the line goes, then the engines stop (15.7) and the windows go back.
   __atomic_store_n(&engines_published_, static_cast<AmdSiEngines*>(nullptr), __ATOMIC_RELEASE);
   detach_interrupt();
+  stop_dpm();
+  kv_dpm_ = UniquePointer<AmdSiKvDpm>();
+  dividers_ = UniquePointer<AmdSiAtomClockDividers>();
   if (engines_) engines_->stop();
   engines_ = UniquePointer<AmdSiEngines>();
+  audio_ = UniquePointer<AmdSiAudio>();
+  display_ = UniquePointer<AmdSiDisplay>();
   firmware_ = UniquePointer<AmdSiFirmware>();
   vbios_ = UniquePointer<AmdSiVbios>();
   smc_ = UniquePointer<AmdSiSmc>();
@@ -90,10 +95,17 @@ bool AmdSiDevice::start() {
   if (!name_.append("AMD ") || !name_.append(info.name) || !name_.append(is_gfx7(info) ? " (Sea Islands)" : " (Southern Islands)")) [[unlikely]] {
     (void)name_.assign(info.name);
   }
-  // A probe: no firmware source (a platform without a file system), the engines switched off, or a display engine whose half of the MC
-  // stop (7.4 step 3) the unit does not have yet (checklist I1). Nothing is written.
-  if (!options_.engines || !services.firmware || (has_display(info) && !options_.display)) {
-    status_ = !options_.engines || !services.firmware ? "identified" : "identified (display stop needs DisplayCore)";
+  // The display engine (section 12): the device's own over the DisplayCore register map, unless the caller gave a stop. Building it reads
+  // and writes nothing.
+  if (has_display(info) && !options_.display) {
+    display_ = UniquePointer<AmdSiDisplay>::make(*services.allocator, *access_, info);
+    if (!display_) [[unlikely]] return fail("out of memory");
+  }
+  // A probe: no firmware source (a platform without a file system), the engines switched off, or a display engine whose registers the
+  // DisplayCore map does not give (7.4 step 3 cannot be done). Nothing is written.
+  const bool display_usable = !has_display(info) || options_.display || display_->ready();
+  if (!options_.engines || !services.firmware || !display_usable) {
+    status_ = !options_.engines || !services.firmware ? "identified" : "identified (display registers unknown)";
     started_ = true;
     return true;
   }
@@ -124,12 +136,12 @@ bool AmdSiDevice::read_facts() {
 }
 
 PostAction AmdSiDevice::post_decision() {
-  // 7.1 step 2. Whether a CRTC is enabled needs the display registers (DisplayCore, checklist I1): only CONFIG_MEMSIZE is looked at,
-  // which the video BIOS's ASIC_Init always sets (status file). Not part of read_facts(): the SMC check writes the SMC index register,
-  // and a probe writes nothing.
+  // 7.1 step 2: a CRTC enabled (CRTC_MASTER_EN through the device's display; a caller's own stop cannot be asked, and then only
+  // CONFIG_MEMSIZE counts, which ASIC_Init always sets) or CONFIG_MEMSIZE set. Not part of read_facts(): the SMC check writes the SMC
+  // index register, and a probe writes nothing.
   const ChipInfo& info = chip_info(facts_.identity.chip);
   PostFacts post;
-  post.any_crtc_enabled = false;
+  post.any_crtc_enabled = display_ && display_->ready() && display_->any_crtc_enabled();
   post.config_memsize = access_->read(g6::kConfigMemsize);
   post.smc_running = !info.apu && is_gfx7(info) && smc_->running();
   post.apple = options_.apple;
@@ -180,7 +192,7 @@ bool AmdSiDevice::boot_reset() {
     case FullResetMethod::PciConfig: {
       AmdSiRlc rlc(*access_, facts_.identity.chip);
       AmdSiCp cp(*access_, facts_.identity.chip);
-      const PciResetResult result = pci_config_reset(*access_, info, *services.pci, context_.pci_device.address, rlc, cp, options_.display, nullptr);
+      const PciResetResult result = pci_config_reset(*access_, info, *services.pci, context_.pci_device.address, rlc, cp, display_stop(), nullptr);
       if (result.status != PciResetStatus::Done) [[unlikely]] return fail_text("reset before init failed", pci_reset_status_name(result.status));
       return true;
     }
@@ -250,7 +262,8 @@ bool AmdSiDevice::start_engines() {
   context.pci = services.pci;
   context.address = pci.address;
   context.firmware = firmware_.get();
-  context.display = options_.display;
+  context.display = display_stop();
+  context.display_engine = display_ && display_->ready() ? display_.get() : nullptr;
   engines_ = UniquePointer<AmdSiEngines>::make(*services.allocator, *services.allocator, context);
   if (!engines_) [[unlikely]] return fail("out of memory");
   // The line before the IH: the engines publish to the fast routine once the ring is live.
@@ -259,11 +272,109 @@ bool AmdSiDevice::start_engines() {
   __atomic_store_n(&engines_published_, engines_.get(), __ATOMIC_RELEASE);
   const EngineStatus status = engines_->start(options_.engine, line_attached_);
   if (status != EngineStatus::Running) [[unlikely]] return fail(engine_status_name(status));
+  // 12.2: the audio endpoints of a usable display engine, every one off until a sink with audio is attached.
+  if (display_ && display_->ready()) {
+    audio_ = UniquePointer<AmdSiAudio>::make(*services.allocator, *access_, *display_, info);
+    if (!audio_) [[unlikely]] return fail("out of memory");
+    if (!audio_->ready()) {
+      audio_ = UniquePointer<AmdSiAudio>();
+    } else if (audio_->init() != AudioStatus::Ok) [[unlikely]] {
+      return fail("audio endpoints refused");
+    }
+  }
+  start_dpm();
   return true;
+}
+
+// 15.4 / Dpm.md 6: the APUs' DPM from the video BIOS tables, then the performance state.
+void AmdSiDevice::start_dpm() {
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  if (!options_.dpm) return;
+  if (!info.apu) {
+    // The discrete parts' DPM (J5d / J5e2) is not implemented: they stay at the firmware's clocks, and the status says so rather than "off".
+    dpm_status_ = "not implemented on discrete parts (firmware clocks)";
+    return;
+  }
+  if (!vbios_ || !vbios_->loaded()) [[unlikely]] {
+    dpm_status_ = "no video BIOS";
+    return;
+  }
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  if (!kv_dpm_) {
+    dividers_ = UniquePointer<AmdSiAtomClockDividers>::make(allocator, vbios_->interpreter(), vbios_->atom_image());
+    if (!dividers_) [[unlikely]] {
+      dpm_status_ = "out of memory";
+      return;
+    }
+    kv_dpm_ = UniquePointer<AmdSiKvDpm>::make(allocator, *access_, *smc_, facts_.identity.chip, *dividers_, nullptr);
+    if (!kv_dpm_) [[unlikely]] {
+      dpm_status_ = "out of memory";
+      return;
+    }
+  }
+  // The BIOS tables are large: off the stack.
+  UniquePointer<amd_atom::AtomLegacyIntegratedInfo> system = UniquePointer<amd_atom::AtomLegacyIntegratedInfo>::make(allocator);
+  UniquePointer<KvTables> tables = UniquePointer<KvTables>::make(allocator);
+  UniquePointer<amd_atom::AmdAtomPowerPlay> powerplay = UniquePointer<amd_atom::AmdAtomPowerPlay>::make(allocator);
+  if (!system || !tables || !powerplay) [[unlikely]] {
+    dpm_status_ = "out of memory";
+    return;
+  }
+  if (amd_atom::read_legacy_integrated_info(vbios_->atom_image(), system.get()) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no IntegratedSystemInfo";
+    return;
+  }
+  KvPlatform platform;
+  KvDpmStatus s = kv_platform_from_info(*system, &platform);
+  if (s != KvDpmStatus::Ok) [[unlikely]] {
+    dpm_status_ = kv_dpm_status_name(s);
+    return;
+  }
+  if (powerplay->open(vbios_->atom_image()) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no PowerPlay table";
+    return;
+  }
+  s = kv_tables_from_powerplay(*powerplay, allocator, tables.get());
+  KvStateRequest state;
+  if (s == KvDpmStatus::Ok) s = kv_state_from_powerplay(*powerplay, kKvUiPerformance, &state);
+  if (s != KvDpmStatus::Ok) [[unlikely]] {
+    dpm_status_ = kv_dpm_status_name(s);
+    return;
+  }
+  const PciDeviceInfo& pci = context_.pci_device;
+  const uint16_t subsystem_vendor = context_.services.pci ? static_cast<uint16_t>(context_.services.pci->read32(pci.address, 0x2C)) : 0;
+  KvDpmOptions options = kv_default_options(facts_.identity.chip, subsystem_vendor, options_.bapm);
+  // No handler takes the thermal interrupt sources of 14 yet: the SMU's own HTC limits protect the chip, the range is not programmed.
+  options.thermal_interrupt = false;
+  s = kv_dpm_->enable(platform, *tables, options);
+  if (s == KvDpmStatus::Ok) s = kv_dpm_->late_enable();
+  if (s == KvDpmStatus::Ok) s = kv_dpm_->set_power_state(state);
+  if (s != KvDpmStatus::Ok) [[unlikely]] {
+    (void)kv_dpm_->disable();
+    dpm_status_ = kv_dpm_status_name(s);
+    return;
+  }
+  dpm_status_ = "running";
+}
+
+BandwidthClockStatus AmdSiDevice::watermark_clocks(WatermarkClocks* out) {
+  if (AmdSiKvDpm* dpm = kv_dpm()) {
+    KvAdjustedState state;
+    KvPlatform platform;
+    if (dpm->snapshot(&state, &platform)) return watermark_clocks_kv(state, platform, out);
+  }
+  const VbiosFacts facts = vbios() ? vbios()->facts() : VbiosFacts();
+  return watermark_clocks_current(facts.default_sclk_10khz, facts.default_mclk_10khz, out);
+}
+
+void AmdSiDevice::stop_dpm() {
+  if (kv_dpm_ && kv_dpm_->enabled()) (void)kv_dpm_->disable();
+  if (kv_dpm_) dpm_status_ = "off";
 }
 
 void AmdSiDevice::stop() {
   if (!access_ && !started_) return;
+  if (audio_) audio_->shutdown();
   release();
   status_ = "stopped";
 }
@@ -271,6 +382,8 @@ void AmdSiDevice::stop() {
 bool AmdSiDevice::suspend() {
   if (!started_ || !engines_ || !engines_->running()) return true;   // a probe keeps nothing in the device
   // 15.7: interrupts off, engines halted, RLC stopped, VM off; every buffer goes back (video memory is assumed lost).
+  if (audio_) audio_->shutdown();
+  stop_dpm();
   __atomic_store_n(&engines_published_, static_cast<AmdSiEngines*>(nullptr), __ATOMIC_RELEASE);
   engines_->stop();
   status_ = "suspended";
@@ -311,6 +424,11 @@ bool AmdSiDevice::resume() {
     status_ = engine_status_name(status);
     return false;
   }
+  if (audio_ && audio_->init() != AudioStatus::Ok) [[unlikely]] {
+    status_ = "audio endpoints refused";
+    return false;
+  }
+  start_dpm();
   status_ = "running";
   return true;
 }

@@ -68,6 +68,42 @@ struct Xe2Job {
 // The job forms of 10.6 by the context's class (render and compute; video decode and enhancement; copy and other, the GSC engine).
 [[nodiscard]] bool emit_job(Xe2CommandWriter& w, const Xe2JobContext& context, const Xe2Job& job);
 
+// --- Parallel jobs (1.5, 13: video decode and enhancement only; GuCHuC.md 10.4)
+//
+// A parallel queue of width N is N contexts (a parent and N - 1 children) that start each job together. Their meeting points are the
+// semaphores of the parent's parallel scratch area (10.2: byte 2048 of the parent's status page): one "go" dword at +128, written by
+// the parent, and one cache line per child i (1 to N - 1) at +192 + 64 (i - 1), written by that child. The document gives the slots
+// and who writes them, not the commands around them; this unit's protocol (see the status file) is, for the job numbered s:
+//   child i:  timestamp, the TLB flush when asked for, join[i] = s (dword 0 of its line), wait until go == s, its batch, arbitration
+//             off, MI_FLUSH_DW whose post-sync write sets done[i] = s (byte 8 of its line, so the child's writes are flushed before
+//             it), arbitration on, MI_ARB_CHECK. Children write no sequence numbers and raise no interrupt.
+//   parent:   timestamp and started sequence number as the video form of 10.6, wait until every join == s, go = s, its batch,
+//             arbitration off, wait until every done == s, the user fence, the completed sequence number and the user interrupt as
+//             10.6.
+// The parent's completed number therefore means that every context of the job is done. Start and end use different dwords: a child
+// that finished job s may reach job s + 1 and write its join before the parent has seen its done, and neither value is lost (a
+// child cannot pass go of job s + 1 before the parent has seen every done of job s).
+inline constexpr uint32_t kParallelGoOffset = 128;
+inline constexpr uint32_t kParallelJoinOffset = 192;
+inline constexpr uint32_t kParallelJoinStride = 64;
+inline constexpr uint32_t kParallelDoneOffset = 8;     // inside a child's line (a post-sync write is qword aligned)
+inline constexpr uint32_t kParallelMaxWidth = 10;      // GuCHuC.md 10.4: a parent and up to 9 children
+constexpr uint32_t parallel_join_ggtt(uint32_t scratch_ggtt, uint32_t child) {
+  return scratch_ggtt + kParallelJoinOffset + (child - 1) * kParallelJoinStride;
+}
+constexpr uint32_t parallel_done_ggtt(uint32_t scratch_ggtt, uint32_t child) {
+  return parallel_join_ggtt(scratch_ggtt, child) + kParallelDoneOffset;
+}
+
+struct Xe2ParallelSlot {
+  uint32_t index = 0;          // 0: the parent; 1 to width - 1: a child
+  uint32_t width = 2;
+  uint32_t scratch_ggtt = 0;   // the parent's parallel scratch area (its status page + 2048), 64-byte aligned
+};
+// One context's part of a parallel job. `context` is that context's own (its status page; the child's sequence buffer is unused).
+// False for a class other than video decode and enhancement, a width outside 2 to 10, an index past it, or an unaligned scratch area.
+[[nodiscard]] bool emit_parallel_job(Xe2CommandWriter& w, const Xe2JobContext& context, const Xe2Job& job, const Xe2ParallelSlot& slot);
+
 // The fake watchdog of 10.6: PR_CTR_THRSH(0) = 2 and PR_CTR_CTRL(0) = start, a semaphore wait for 0xDEAD at the context's own address
 // that never matches, then the counter stopped.
 [[nodiscard]] bool emit_fake_watchdog(Xe2CommandWriter& w, uint32_t context_ggtt);

@@ -39,6 +39,8 @@ inline constexpr uint32_t kGoldenTscCountUpper = 0x30, kGoldenTscCountLower = 0x
 // The reference clock to report, in kHz: the firmware info value, except an APU's 100 MHz which runs at 99.81 MHz.
 uint32_t reference_clock_khz(uint32_t firmware_khz, bool apu);
 // True when `dword` (absolute register dword index) is one of the registers AMDGPU_INFO_READ_MMR_REG may read (15.6).
-bool user_readable_register(const AmdNavi3xGc& gc, uint32_t dword);
+[[nodiscard]] bool user_readable_register(const AmdNavi3xGc& gc, uint32_t dword);
+// The register of that dword index on this chip's header (absent when it is not on the list).
+[[nodiscard]] Optional<reg::Reg> user_readable_reg(const AmdNavi3xGc& gc, uint32_t dword);
 
 }  // namespace hardware::amd_navi3x

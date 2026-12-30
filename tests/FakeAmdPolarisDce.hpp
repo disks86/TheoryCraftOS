@@ -21,7 +21,10 @@
 // - a running CRTC (CRTC_CONTROL.CRTC_CURRENT_MASTER_EN_STATE, bit 16) reaches CRTC_CURRENT_BLANK_STATE (CRTC_BLANK_CONTROL bit 0) when
 //   CRTC_BLANK_DATA_EN (bit 8) is written 1, unless `blank_stuck` (DisplayCore.md 7.1 step 5);
 // - MASTER_COMM_CNTL_REG.MASTER_COMM_INTERRUPT (dword 0x1620 on DCE 11.2, bit 0) reads 0 again right after the driver sets it: the DMCU
-//   firmware took the command (DisplayCore.md 8.3), unless `dmcu_stuck`.
+//   firmware took the command (DisplayCore.md 8.3), unless `dmcu_stuck`;
+// - the eight Azalia endpoints' index / data pairs (AZF0ENDPOINT<k>_AZALIA_F0_CODEC_ENDPOINT_INDEX / _DATA, DisplayCore.RegistersDce.md):
+//   a write of the index register selects a pin register of that endpoint, the data register then reads and writes it (`pin(k, index)`).
+//   Every pin register starts 0 (PORT_CONNECTIVITY 0: connected); a test sets `pin()` to say otherwise.
 // Assumptions: the blank state follows at once (real hardware waits for the next frame); a stopped CRTC's blank state does not move.
 // Register places come from DisplayCore's map of the version under test (its generated tables), checked against literal offsets of
 // DisplayCore.RegistersDce.md in the test.
@@ -31,6 +34,7 @@
 #include "FakeAmdPolarisGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayRegisterMap.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayVersion.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisHdmiRegisters.hpp"
 
 namespace fakepolaris {
 
@@ -52,13 +56,34 @@ class FakeAmdPolarisDce final : public hardware::driver::IRegisterSpace {
   bool blank_stuck = false;
   bool dmcu_stuck = false;
 
-  uint64_t read(uint64_t offset, uint8_t bytes) override { return static_cast<hardware::driver::IRegisterSpace&>(gpu_).read(offset, bytes); }
+  static constexpr uint32_t kPins = 0x100;   // the pin registers modelled per endpoint (0x00..0xFF)
+  uint32_t& pin(uint32_t endpoint, uint32_t index) { return pins_[endpoint % kEndpoints][index % kPins]; }
+  uint32_t pin_writes() const { return pin_writes_; }
+
+  uint64_t read(uint64_t offset, uint8_t bytes) override {
+    if (bytes == 4 && (offset & 3) == 0) {
+      const uint32_t i = static_cast<uint32_t>(offset / 4);
+      std::lock_guard<std::mutex> g(m_);
+      for (uint32_t e = 0; e < kEndpoints; ++e) {
+        if (i == hardware::amd_polaris::hdmi_registers::kAzaliaEndpointData[e]) return selected_[e] < kPins ? pins_[e][selected_[e]] : 0;
+      }
+    }
+    return static_cast<hardware::driver::IRegisterSpace&>(gpu_).read(offset, bytes);
+  }
   void write(uint64_t offset, uint8_t bytes, uint64_t value) override {
     static_cast<hardware::driver::IRegisterSpace&>(gpu_).write(offset, bytes, value);
     if (bytes != 4 || (offset & 3) != 0) return;
     const uint32_t i = static_cast<uint32_t>(offset / 4);
     const uint32_t v = static_cast<uint32_t>(value);
     std::lock_guard<std::mutex> g(m_);
+    for (uint32_t e = 0; e < kEndpoints; ++e) {
+      namespace hr = hardware::amd_polaris::hdmi_registers;
+      if (i == hr::kAzaliaEndpointIndex[e]) selected_[e] = hr::kAzaliaEndpointRegIndex.take(v);
+      if (i == hr::kAzaliaEndpointData[e] && selected_[e] < kPins) {
+        pins_[e][selected_[e]] = v;
+        ++pin_writes_;
+      }
+    }
     if (i == index(Reg::MasterCommCntlReg) && (v & 1u) != 0 && !dmcu_stuck) gpu_.poke(i, v & ~1u);
     const uint32_t crtcs = instances(Reg::CrtcBlankControl);
     for (uint32_t c = 0; c < crtcs; ++c) {
@@ -73,6 +98,10 @@ class FakeAmdPolarisDce final : public hardware::driver::IRegisterSpace {
   FakeAmdPolarisGpu& gpu_;
   hardware::amd_display::AmdDisplayRegisterMap lookup_;   // only for offsets: never reads or writes
   std::mutex m_;
+  static constexpr uint32_t kEndpoints = hardware::amd_polaris::hdmi_registers::kAzaliaEndpoints;
+  uint32_t selected_[kEndpoints] = {};
+  uint32_t pins_[kEndpoints][kPins] = {};
+  uint32_t pin_writes_ = 0;
 };
 
 }  // namespace fakepolaris

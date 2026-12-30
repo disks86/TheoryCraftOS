@@ -95,6 +95,10 @@ struct IhClassified {
 // virtual function the two mailbox sources. False when the table is full or already sealed (nothing more is added then).
 [[nodiscard]] bool add_core_sources(amd_core::AmdCoreIrqTable& table, amd_core::AmdCoreIrqTable::Handler handler, void* context,
                                     uint32_t sdma_instances, bool virtual_function);
+// 15.6: the power sources of a discrete chip: THM sources 0 (above THERM_INTH) and 1 (below THERM_INTL), ROM_SMUIO source 83 (the hardware
+// critical-temperature fault) and the MP1 software interrupt (source 0xFE). False when the table is full or sealed.
+inline constexpr uint8_t kRomSmuioSourceCtf = 83, kMp1SourceSoftware = 0xFE;
+[[nodiscard]] bool add_power_sources(amd_core::AmdCoreIrqTable& table, amd_core::AmdCoreIrqTable::Handler handler, void* context);
 
 // --- 14.2 bring-up -------------------------------------------------------------------------------------------------------------------
 
@@ -162,14 +166,15 @@ class AmdNavi1xIh {
   [[nodiscard]] IhStatus init(const IhSetup& setup, IAmdNavi1xBusMaster& bus);
   // 14.2 "Disabling": RB_ENABLE = 0 and ENABLE_INTR = 0 with RB_GPU_TS_ENABLE kept 1, then IH_RB_RPTR = IH_RB_WPTR = 0.
   [[nodiscard]] bool disable();
-  bool enabled() const { return enabled_; }
+  // Read by the fast routine and the thread half while start/stop write it: an atomic flag (release on write, acquire on read).
+  bool enabled() const { return __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE); }
 
   // 14.2 "IH clock gating": clears the five soft overrides (`allow` true) or sets them (clocks forced on). Write only on change.
   void clock_gating(bool allow);
 
   // 14.3 through the ring; returns the entries handled.
-  uint32_t process(const amd_core::AmdCoreIrqTable& table) { return enabled_ ? ring_.process(table) : 0; }
-  bool pending() const { return enabled_ && ring_.pending(); }
+  uint32_t process(const amd_core::AmdCoreIrqTable& table) { return enabled() ? ring_.process(table) : 0; }
+  bool pending() const { return enabled() && ring_.pending(); }
   amd_core::AmdCoreIhRing& ring() const { return ring_; }
 
   // The IH_RB_CNTL value step 4 computes from `current` (the register as read), for the ring's size and addressing.
@@ -180,11 +185,12 @@ class AmdNavi1xIh {
  private:
   [[nodiscard]] bool write_cntl(uint32_t value);
   [[nodiscard]] bool disable_ring();
+  void set_enabled(bool value) { __atomic_store_n(&enabled_, value, __ATOMIC_RELEASE); }
 
   AmdNavi1xGc& gc_;
   amd_core::AmdCoreIhRing& ring_;
   IAmdNavi1xIhProtectedWrite* protected_;
-  bool enabled_ = false;
+  bool enabled_ = false;   // atomic: see enabled()
 };
 
 // --- 14.4 source enables ------------------------------------------------------------------------------------------------------------

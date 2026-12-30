@@ -48,6 +48,33 @@ bool dead(uint32_t value) { return value == kAllOnes; }
 
 uint32_t popcount8(uint32_t value) { return static_cast<uint32_t>(__builtin_popcount(value & 0xffu)); }
 
+// A topology handed in by a caller is checked against the arrays and the chip before anything is written, so that init_fs, ZCULL and
+// the GR sequence can index with its counts and never stop half-way: the counts fit the arrays and the chip's maxima, the PPC masks
+// name only TPCs their GPC has and agree with their counts, and the SM list is one entry per TPC, each a TPC that exists.
+bool topology_ok(const NvTuringChip& chip, const Topo& topo) {
+  if (topo.gpc_nr == 0 || topo.gpc_nr > chip.max_gpcs || topo.gpc_nr > Topo::kMaxGpcs || topo.ppc_nr > Topo::kMaxPpcs) [[unlikely]] {
+    return false;
+  }
+  if (topo.tpc_total == 0 || topo.tpc_total > Topo::kMaxSms || topo.sm_nr != topo.tpc_total || topo.rop_nr > Topo::kMaxRops) [[unlikely]] {
+    return false;
+  }
+  uint32_t total = 0;
+  for (uint32_t g = 0; g < topo.gpc_nr; ++g) {
+    const uint32_t tpcs = topo.tpc_nr[g];
+    if (tpcs > chip.max_tpcs_per_gpc || tpcs > Topo::kMaxTpcsPerGpc) [[unlikely]] return false;
+    total += tpcs;
+    for (uint32_t p = 0; p < topo.ppc_nr; ++p) {
+      const uint32_t mask = topo.ppc_tpc_mask[g][p];
+      if ((mask >> tpcs) != 0 || popcount8(mask) != topo.ppc_tpc_nr[g][p]) [[unlikely]] return false;
+    }
+  }
+  if (total != topo.tpc_total) [[unlikely]] return false;
+  for (uint32_t s = 0; s < topo.sm_nr; ++s) {
+    if (topo.sm_gpc[s] >= topo.gpc_nr || topo.sm_tpc[s] >= topo.tpc_nr[topo.sm_gpc[s]]) [[unlikely]] return false;
+  }
+  return true;
+}
+
 // The ZBC entry checks: index 1..15, format in 7 bits.
 bool zbc_index_ok(uint32_t index, uint8_t format) { return index - 1u < NvTuringZbcTable::kEntries - 1u && format <= 0x7f; }
 
@@ -323,9 +350,7 @@ NvTuringGrStatus nv_turing_gr_wait_idle(driver::IRegisterSpace& bar0, driver::IT
 
 NvTuringGrStatus nv_turing_gr_init_fs(const NvTuringChip& chip, driver::IRegisterSpace& bar0, const NvTuringGrTopology& topo) {
   if (chip.gsp_only() || !chip.graphics || chip.max_gpcs == 0) [[unlikely]] return S::Unsupported;
-  if (topo.gpc_nr == 0 || topo.gpc_nr > chip.max_gpcs || topo.sm_nr != topo.tpc_total || topo.tpc_total == 0) [[unlikely]] {
-    return S::BadTopology;
-  }
+  if (!topology_ok(chip, topo)) [[unlikely]] return S::BadTopology;
   // Step 1: SM ID config as Pascal.
   uint32_t dist[Topo::kMaxSms / 4] = {};
   uint32_t gpcs[16] = {};
@@ -385,7 +410,7 @@ NvTuringGrStatus nv_turing_gr_init_fs(const NvTuringChip& chip, driver::IRegiste
 
 NvTuringGrStatus nv_turing_gr_init_zcull(const NvTuringChip& chip, driver::IRegisterSpace& bar0, const NvTuringGrTopology& topo) {
   if (chip.gsp_only() || !chip.graphics || chip.max_gpcs == 0) [[unlikely]] return S::Unsupported;
-  if (topo.tpc_total == 0 || topo.gpc_nr == 0) [[unlikely]] return S::BadTopology;
+  if (!topology_ok(chip, topo)) [[unlikely]] return S::BadTopology;
   const uint32_t tile_nr = uint32_t{chip.max_gpcs} * chip.max_tpcs_per_gpc;
   if (tile_nr == 0 || tile_nr > Topo::kMaxTiles) [[unlikely]] return S::BadTopology;
   uint8_t bank[Topo::kMaxGpcs] = {};
@@ -415,7 +440,7 @@ NvTuringGrStatus nv_turing_gr_init(const NvTuringChip& chip, driver::IRegisterSp
     return S::BadArgument;
   }
   const NvTuringGrTopology& topo = *init.topology;
-  if (topo.tpc_total == 0 || topo.sm_nr != topo.tpc_total) [[unlikely]] return S::BadArgument;
+  if (!topology_ok(chip, topo)) [[unlikely]] return S::BadTopology;
   const bool ga = chip.ga102_or_later();
 
   // Step 2: stop FIFO access.

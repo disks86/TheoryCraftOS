@@ -19,6 +19,7 @@
 // The copy method streams of NVC0Fermi.md sections 13.1 and 13.2 (NvFermiCopy): the built-in copy-engine firmware's methods for a
 // linear copy with FORMAT remapping and a query, a tiled-to-linear copy, every valid-bits refusal, the output running short at every
 // length, nouveau's buffer move split at 8191 pages, and the M2MF inline upload with its byte packing.
+#include <utility>
 #include <vector>
 #include "FakeNvFermiCheck.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiCopy.hpp"
@@ -179,6 +180,81 @@ void m2mf() {
   CHECK(nvf_m2mf_upload_methods((uint64_t{1} << 40) - 6, data, false, m, &n) == NvFermiStatus::Ok);
 }
 
+// An M2MF copy of 64 x 16 bytes from a block-linear surface (256 bytes x 64 rows, 4-GOB blocks, origin 16, 8) to pitch memory, with
+// the one-word semaphore; worked out by hand from NVC0Fermi.MethodsOther.md 0x9039.
+NvFermiM2mfCopy tiled_copy() {
+  NvFermiM2mfCopy c;
+  c.src.address = 0x01'2000'0000;
+  c.src.pitch = false;
+  c.src.width_bytes = 256;
+  c.src.height = 64;
+  c.src.block_height = 2;
+  c.src.x_bytes = 16;
+  c.src.y = 8;
+  c.dst.address = 0x00'4000'0100;
+  c.dst.pitch_bytes = 0x100;
+  c.line_bytes = 64;
+  c.lines = 16;
+  c.semaphore = true;
+  c.semaphore_address = 0x02'0000'0010;
+  c.payload = 7;
+  return c;
+}
+
+void m2mf_copies() {
+  NvFermiMethodWrite m[kNvfM2mfCopyMaxMethods];
+  uint32_t n = 0;
+  CHECK(nvf_m2mf_copy_methods(tiled_copy(), m, &n) == NvFermiStatus::Ok);
+  CHECK(equal(m, n, {{0x030c, 0x01}, {0x0310, 0x20000000}, {0x0238, 0x00}, {0x023c, 0x40000100}, {0x0204, 0x20}, {0x0208, 256},
+                     {0x020c, 64}, {0x0210, 1}, {0x0214, 0}, {0x0344, 16}, {0x0348, 8}, {0x0318, 0x100}, {0x031c, 64}, {0x0320, 16},
+                     {0x032c, 0x02}, {0x0330, 0x10}, {0x0334, 7}, {0x0300, 0x00102100}}));
+  // Pitch to block linear, flush only: the destination's block methods, DST_MEMORY_LAYOUT block linear, SRC pitch.
+  NvFermiM2mfCopy back = tiled_copy();
+  std::swap(back.src, back.dst);
+  back.semaphore = false;
+  CHECK(nvf_m2mf_copy_methods(back, m, &n) == NvFermiStatus::Ok && n == 15);
+  CHECK(m[4].method == 0x0314 && m[4].value == 0x100 && m[5].method == 0x0220 && m[5].value == 0x20 && m[11].method == 0x0350 &&
+        m[11].value == 8 && m[14].method == 0x0300 && m[14].value == 0x1010);
+  // Both pitch without a flush: LAUNCH_DMA 0x110.
+  NvFermiM2mfCopy linear;
+  linear.src.address = 0x1000;
+  linear.src.pitch_bytes = 64;
+  linear.dst.address = 0x2000;
+  linear.dst.pitch_bytes = 64;
+  linear.line_bytes = 64;
+  linear.lines = 2;
+  linear.flush = false;
+  CHECK(nvf_m2mf_copy_methods(linear, m, &n) == NvFermiStatus::Ok && n == 9 && m[8].value == 0x110);
+  // Every short output.
+  NvFermiM2mfCopy full = tiled_copy();
+  for (uint32_t size = 0; size < 18; ++size) {
+    CHECK(nvf_m2mf_copy_methods(full, ArrayView<NvFermiMethodWrite>(m, size), &n) == NvFermiStatus::NoSpace);
+  }
+  // Refusals.
+  const auto refused = [&](void (*change)(NvFermiM2mfCopy&)) {
+    NvFermiM2mfCopy c = tiled_copy();
+    change(c);
+    return nvf_m2mf_copy_methods(c, m, &n) == NvFermiStatus::BadArgument;
+  };
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.line_bytes = 0; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.lines = 0; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.address = uint64_t{1} << 40; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.address += 0x100; }));            // not on a GOB
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.block_height = 6; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.block_depth = 6; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.width_bytes = 0; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.layer = 1; }));                   // depth 1
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.x_bytes = 256 - 63; }));          // the line leaves the surface
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.src.y = 49; }));                      // the lines leave it
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.dst.pitch_bytes = 63; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.dst.address = (uint64_t{1} << 40) - 0x100 * 15; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.semaphore_address = 0x11; }));
+  CHECK(refused([](NvFermiM2mfCopy& c) { c.semaphore_address = (uint64_t{1} << 40) - 4; }));
+  NvFermiM2mfCopy edge = tiled_copy();
+  edge.dst.address = (uint64_t{1} << 40) - 0x100 * 15 - 64;   // the last line ends exactly at the limit
+  CHECK(nvf_m2mf_copy_methods(edge, m, &n) == NvFermiStatus::Ok);
+}
+
 }  // namespace
 
 int main() {
@@ -186,5 +262,6 @@ int main() {
   refusals();
   moves();
   m2mf();
+  m2mf_copies();
   return nvfermitest::report("NvFermiCopyTest");
 }

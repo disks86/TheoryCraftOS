@@ -256,4 +256,11 @@ bool nv_turing_3d_init(NvMemFifoPushWriter& push, uint16_t threed_class, const N
   return group.finish(e.ok());
 }
 
+bool nv_turing_set_conservative_raster_priv(NvMemFifoPushWriter& push, uint16_t threed_class, const NvTuringMacroLibrary& library,
+                                            uint32_t field) {
+  if (!is_3d(threed_class) || !library.built() || library.threed_class() != threed_class || field > 3) [[unlikely]] return false;
+  const uint32_t reg = threed_class >= 0xcb97 ? kNvTuringConservativeRasterControlHopper : kNvTuringConservativeRasterControl;
+  return nv_turing_set_priv_reg(push, threed_class, reg, field << 23, kNvTuringConservativeRasterMask);
+}
+
 }  // namespace hardware::nv_turing

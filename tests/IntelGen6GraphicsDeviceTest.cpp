@@ -33,6 +33,7 @@
 #include "FakeIntelGen6Batch.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6GraphicsDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6StateTables.hpp"
 
 using namespace hardware::intel_gen6;
 using hardware::intel_mem::MemStatus;
@@ -294,14 +295,14 @@ void test_resources() {
     Rig r(bad);
     CHECK(r.device.initialize() == MemStatus::BadArgument);
   }
-  for (int n = 0; n < 5; ++n) {   // every allocation of initialize() failing in turn leaves nothing behind
+  for (int n = 0; n < 6; ++n) {   // every allocation of initialize() failing in turn leaves nothing behind
     Rig r;
     r.engine.fail_allocations_after = n;
     CHECK(r.device.initialize() == MemStatus::OutOfMemory && r.engine.live == 0);
   }
   Rig r;
   CHECK(r.device.initialize() == MemStatus::Ok && r.device.ready());
-  CHECK(r.device.clear_kernel() != 0 && r.device.command_address() != 0 && r.device.state_address() != 0);
+  CHECK(r.device.clear_kernel() != 0 && r.device.copy_kernel() != 0 && r.device.command_address() != 0 && r.device.state_address() != 0);
   const g::DeviceInfo info = r.device.info();
   CHECK(info.accelerated && info.limits.color_targets == 1 && (info.features & g::kFeatureBlendState) != 0);
 
@@ -800,9 +801,31 @@ void test_present() {
   // An image without kImagePresent, a depth image, an image of another device.
   g::IImage* plain = color_image(r.device, g::Format::B8G8R8A8Unorm, g::kImageColorAttachment);
   CHECK(!r.device.present(plain));
-  // Section 16: the pre-production blitter.
+  // Section 16: without the blitter the copy is a rectangle draw on the render ring with the copy kernel (its pixels:
+  // IntelGen6PixelTest): the image as texture 8 of the binding table, the surface as render target 0.
   r.engine.blitter = false;
-  CHECK(!r.device.present(c) && r.device.failure() == GdFailure::Unsupported);
+  r.engine.runs.clear();
+  CHECK(r.device.present(c));
+  CHECK(r.engine.runs.size() == 1 && r.engine.runs[0].engine == Engine::Render);
+  if (!r.engine.runs.empty()) {
+    const auto& b = r.engine.runs[0].dwords;
+    const Decoded d = decode(b);
+    const int prim = last_primitive(d);
+    CHECK(d.ok && prim >= 0 && topology_of(d.commands[prim].header) == state::x3d_prim_topo_type::kRectlist);
+    const int wm = find(d, kOpWm);
+    CHECK(wm >= 0 && (dword(b, d, wm, 1) & ~63u) == r.device.copy_kernel());
+    const int tables = find(d, kOpBindingTables);
+    if (tables >= 0) {
+      const uint64_t table = r.device.state_address() + (dword(b, d, tables, 3) & ~31u);
+      const uint64_t rt = r.device.state_address() + (r.engine.word(table) & ~31u);
+      const uint64_t tex = r.device.state_address() + (r.engine.word(table + 4 * 8) & ~31u);
+      CHECK(r.engine.word(rt + 4) == s.address && r.engine.word(tex + 4) == r.device.gpu_address(c));
+      CHECK((r.engine.word(rt + 12) & 2u) != 0);   // the X-tiled surface
+    }
+  }
+  // A surface the 3D pipeline cannot write is refused while the blitter is unusable: an X-tiled one off a page.
+  s.address = 0x40000040u;
+  CHECK(r.device.set_present_surface(s) == MemStatus::BadArgument);
 }
 
 }  // namespace

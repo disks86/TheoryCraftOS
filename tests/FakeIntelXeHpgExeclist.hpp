@@ -34,12 +34,17 @@
 // Assumptions: one element per submission (the unit submits one context at a time, 10.3); the model does not run MI_LOAD_REGISTER_REG,
 // MI_MATH or 3D state (they are skipped); `silent` engines never answer (the GPU hung); `preempt` engines report the context switched
 // out with a non-zero switch detail (not complete).
+//
+// With `gpu` set (FakeIntelXeHpgGpu.hpp) the ring is executed by that command-streamer model instead (PPGTT from PDP0, the ring size
+// from RING_CTL); a context that hangs there is promoted but never switched out (no completion entry), as a hung engine would be, and
+// its HEAD stays at the command that hung. Without `gpu` the LRI-only walk above runs.
 #pragma once
 #include <stdint.h>
 #include <map>
 #include <memory>
 #include <utility>
 #include <vector>
+#include "FakeIntelXeHpgGpu.hpp"
 #include "RegisterModel.hpp"
 
 namespace xehpgtest {
@@ -77,6 +82,8 @@ class FakeXeHpgExeclists {
   void set_preempt(uint32_t base, bool preempt) {
     if (auto found = engines_.find(base); found != engines_.end()) found->second->preempt = preempt;
   }
+  FakeXeHpgGpu* gpu = nullptr;
+
   uint32_t submissions() const {
     uint32_t n = 0;
     for (const auto& [base, e] : engines_) n += static_cast<uint32_t>(e->log.descriptors.size());
@@ -116,7 +123,12 @@ class FakeXeHpgExeclists {
       const uint32_t n = ((*h & 0xFF) + 1) / 2;
       for (uint32_t k = 0; k < n && i + 2 + 2 * k < 1024; ++k) {
         const uint32_t* offset = word(state + 4 * (i + 1 + 2 * k));
-        if (offset) table[*offset - e.gt_base] = i + 2 + 2 * k;
+        if (!offset) continue;
+        // MI_LRI_LRM_CS_MMIO (bit 19): the offsets are relative to the engine that runs the image, so an image made from another engine's
+        // default (the default context is kept per class, 10.4.4) names that engine's registers and the hardware remaps them.
+        uint32_t reg = *offset - e.gt_base;
+        if ((*h & (1u << 19)) != 0 && is_engine_base(*offset & ~0xFFFu)) reg = *offset & 0xFFFu;
+        table[reg] = i + 2 + 2 * k;
       }
       i += 1 + 2 * n;
     }
@@ -128,6 +140,25 @@ class FakeXeHpgExeclists {
     uint32_t* head = value(0x34);
     uint32_t* tail = value(0x30);
     if (!start || !head || !tail) return;
+    if (gpu) {
+      uint32_t* ctl = value(0x3c);
+      uint32_t* pdp_low = value(0x270);
+      uint32_t* pdp_high = value(0x274);
+      FakeXeHpgGpu::Context c;
+      c.engine = e.base;
+      c.pphwsp = image;
+      c.pml4 = (pdp_low && pdp_high) ? (uint64_t{*pdp_high} << 32) | *pdp_low : 0;
+      c.ring = *start & 0xFFFFF000u;
+      c.ring_bytes = ctl ? ((((*ctl >> 12) & 0x1FF) + 1) * 4096) : 4096;
+      uint32_t h = *head & 0x1FFFFC;
+      const bool done = gpu->run_ring(c, &h, *tail & 0x1FFFFC);
+      *head = (*head & ~0x1FFFFCu) | h;
+      const uint32_t id = static_cast<uint32_t>(descriptor >> 39) & 0xFFFF;
+      csb(e, 0, (0xFFFFu << 10) | 2u);
+      if (!done) return;   // hung: running for ever
+      csb(e, e.preempt ? 1u : 0u, id << 10);
+      return;
+    }
     std::vector<std::pair<uint32_t, uint32_t>> loaded;
     for (uint32_t at = *head & 0x1FFFFC; at < (*tail & 0x1FFFFC);) {
       const uint32_t* h = word(*start + at);
@@ -185,6 +216,12 @@ class FakeXeHpgExeclists {
       }
       i += length;
     }
+  }
+
+  bool is_engine_base(uint32_t base) const {
+    for (const auto& [key, e] : engines_)
+      if (e->gt_base == base) return true;
+    return false;
   }
 
   void csb(Engine& e, uint32_t low, uint32_t high) {

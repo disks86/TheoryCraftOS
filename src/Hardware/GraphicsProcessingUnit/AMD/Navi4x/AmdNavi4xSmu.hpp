@@ -149,11 +149,16 @@ struct SmuStartReport {
   amd_fw::SwsmuStartReport start;
 };
 
+inline constexpr uint32_t kDpmClocks = 7;   // GFXCLK, SOCCLK, UCLK, FCLK, VCLK, DCLK, DCEFCLK
+
 struct SmuConfig {
   bool psp_loaded = true;            // the PSP loaded the SMU image (7.2 step 4)
   bool scpm = false;                 // the PSP delivered the power-play table: the PPTable_t is not sent back (FirmwarePspSmu 7.3 step 6)
   bool display_driver = true;
   uint64_t allowed_features = ~uint64_t{0};
+  // The video BIOS boot frequencies in MHz by kDpmClocks order (GFXCLK, SOCCLK, UCLK, FCLK, VCLK, DCLK, DCEFCLK; 0: not known). A clock
+  // whose DPM feature is off runs at this value, and its table becomes that one level (FirmwarePspSmu 15.3).
+  uint32_t boot_mhz[kDpmClocks] = {};
 };
 
 // The DPM levels of one clock (FirmwarePspSmu 7.3 step 12), in MHz.
@@ -163,7 +168,6 @@ struct DpmClockTable {
   bool fine_grained = false;
   uint32_t mhz[smu14::kNumGfxclkDpmLevels] = {};
 };
-inline constexpr uint32_t kDpmClocks = 7;   // GFXCLK, SOCCLK, UCLK, FCLK, VCLK, DCLK, DCEFCLK
 
 // Readings of SmuMetrics_t beyond the temperatures and fan of amd_fw::MetricsSensor (section 17 INFO SENSOR).
 enum class SmuMetric : uint8_t {
@@ -188,6 +192,8 @@ class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
  public:
   static constexpr uint64_t kMetricsIntervalUs = 1000;   // 6.8 step 4
   static constexpr uint64_t kMode1WaitUs = 1'000'000;    // FirmwarePspSmu 15.9: 1000 ms on MP1 14.0.2
+  static constexpr uint64_t kBacoEnterWaitUs = 10'000;   // FirmwarePspSmu 15.8: after EnterBaco, and before ArmD3 ULPS on exit
+  static constexpr uint32_t kBacoSequence = 0, kBamacoSequence = 2, kUlpsSequence = 3;   // D3HOTSequence_e (Navi4x.SmuInterface.md)
 
   AmdNavi4xSmu(AmdNavi4xSmuDevice& device, allocators::IAllocator& allocator, driver::ITimeSource& time)
       : device_(device), allocator_(allocator), time_(time) {}
@@ -210,6 +216,20 @@ class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
   // 15.4 / 15.9: mode 1 through the debug mailbox (message 2, then 1000 ms during which MMIO is not touched). Needs prepare() or start().
   // `ras_fatal` is ignored on MP1 14 (the RAS bit is defined only for 13.0.0 and 13.0.10).
   [[nodiscard]] amd_fw::SmuStatus mode1_reset(bool ras_fatal);
+
+  // --- 15.4 / FirmwarePspSmu 15.8: BACO for runtime power management
+  // Decided by start(): the power-play table's platform cap BACO and, when the back end has FEATURE_BACO, that feature enabled.
+  bool baco_usable() const { return baco_usable_; }
+  // The sequence entry sends: BAMACO (2) when the table has MACO as well, else BACO (0).
+  uint32_t baco_sequence() const { return bamaco_ ? kBamacoSequence : kBacoSequence; }
+  // After suspend() (the PMFW keeps its features on MP1 14.0.2 / 14.0.3, 15.10): the mailbox again, then EnterBaco with the sequence and
+  // 10 ms, or, with `audio` (the HD-audio function is in use and must see the transition), ArmD3 with the sequence: the PMFW then enters
+  // BACO when the PCI device goes to D3. InvalidArgument: running, or already in BACO; NotSupported: BACO not usable.
+  [[nodiscard]] amd_fw::SmuStatus enter_baco(bool audio);
+  // ExitBaco, then BIOS_SCRATCH_6 and _7 cleared (`bios_scratch0` is the dword index of BIOS_SCRATCH_0); after ArmD3: 10 ms, then ArmD3
+  // with ULPS (3). resume() follows. InvalidArgument: not in BACO, or the scratch registers outside the register BAR.
+  [[nodiscard]] amd_fw::SmuStatus exit_baco(uint32_t bios_scratch0);
+  bool in_baco() const { return baco_ != BacoState::kNone; }
 
   bool running() const { return running_; }
   const PowerplayFacts& powerplay() const { return facts_; }
@@ -269,6 +289,9 @@ class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
   IpVersion mp1_, thm_;   // as the discovery table gives them (amd_core form)
   SmuConfig config_;
   bool prepared_ = false, running_ = false, thermal_on_ = false;
+  enum class BacoState : uint8_t { kNone, kEntered, kArmed };
+  BacoState baco_ = BacoState::kNone;
+  bool baco_usable_ = false, bamaco_ = false;   // kept across suspend() for enter_baco()
 };
 
 }  // namespace hardware::amd_navi4x

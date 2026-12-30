@@ -580,6 +580,127 @@ void test_unmap_waits_for_idle() {
   }
 }
 
+// unmap_release: memory is never freed while a GGTT entry still points at it. On Ironlake mobile with VT-d (quirk 23) a busy GPU keeps
+// the entries, so the core keeps the pages and gives both back once the rings are idle; a suspended core keeps them until resume; a
+// stopped one has no GTT left and frees at once; with no memory to remember the range, the entries go to scratch before the pages go.
+void test_unmap_release() {
+  {  // quirk 23 with a hung request: kept, then released by the next check_hang after the recovery.
+    IntelGen4Board board(kIlkM);
+    define_mchbar(board);
+    IntelGen4CoreConfig config = board.config();
+    config.vtd_active = true;
+    UniquePointer<IntelGen4Core> core = IntelGen4Core::create(config);
+    CHECK(core->start() == MemStatus::Ok);
+    Batch batch, other, third;
+    CHECK(batch.make(board, *core) && other.make(board, *core) && third.make(board, *core));
+    const uint32_t entry = board.gtt_entry(other.gpu);
+    const uint32_t scratch = board.gtt_entry(0);
+    CHECK(entry != scratch);
+    board.hang = true;
+    uint32_t sequence = 0;
+    CHECK(core->submit_batch(Engine::Render, static_cast<uint32_t>(batch.gpu), BatchMode::User, &sequence) == MemStatus::Ok);
+    const uint64_t live = board.arena.live_device_allocations();
+    CHECK(core->unmap_release(other.gpu, static_cast<hardware::driver::DmaBuffer&&>(other.memory)) == MemStatus::Timeout);
+    CHECK(!other.memory.valid());                                    // taken by the core
+    CHECK(core->deferred_releases() == 1 && board.gtt_entry(other.gpu) == entry);
+    CHECK(board.arena.live_device_allocations() == live);            // the pages are still there
+    // Still busy: a second release is deferred as well; the first is not retried while a request is outstanding.
+    CHECK(core->unmap_release(third.gpu, static_cast<hardware::driver::DmaBuffer&&>(third.memory)) == MemStatus::Timeout);
+    CHECK(core->deferred_releases() == 2 && board.arena.live_device_allocations() == live);
+    board.hang = false;
+    CHECK(core->recover() == MemStatus::Ok);
+    bool recovered = true;
+    CHECK(core->check_hang(&recovered) == MemStatus::Ok && !recovered);
+    CHECK(core->deferred_releases() == 0);
+    CHECK(board.gtt_entry(other.gpu) == scratch && board.gtt_entry(third.gpu) == scratch);
+    CHECK(board.arena.live_device_allocations() == live - 2);
+    // An address that is no allocation start: the pages are freed, nothing is kept.
+    Batch stray;
+    CHECK(stray.memory.allocate(board.arena, 4096, 4096, hardware::driver::DmaZone::Below4G));
+    CHECK(core->unmap_release(0x1234, static_cast<hardware::driver::DmaBuffer&&>(stray.memory)) == MemStatus::BadArgument);
+    CHECK(core->deferred_releases() == 0 && board.arena.live_device_allocations() == live - 2);
+    core->stop();
+  }
+  {  // Idle GPU: freed at once, on every group.
+    for (uint16_t id : {kG965, kG45, kIlkM}) {
+      IntelGen4Board board(id);
+      define_mchbar(board);
+      UniquePointer<IntelGen4Core> core = IntelGen4Core::create(board.config());
+      CHECK(core->start() == MemStatus::Ok);
+      Batch batch;
+      CHECK(batch.make(board, *core));
+      const uint64_t live = board.arena.live_device_allocations();
+      CHECK(core->unmap_release(batch.gpu, static_cast<hardware::driver::DmaBuffer&&>(batch.memory)) == MemStatus::Ok);
+      CHECK(board.gtt_entry(batch.gpu) == board.gtt_entry(0) && board.arena.live_device_allocations() == live - 1);
+      CHECK(core->deferred_releases() == 0);
+      core->stop();
+    }
+  }
+  {  // Suspended: kept (the shadow restores the entry on resume), released after resume.
+    IntelGen4Board board(kGm45);
+    UniquePointer<IntelGen4Core> core = IntelGen4Core::create(board.config());
+    CHECK(core->start() == MemStatus::Ok);
+    Batch batch;
+    CHECK(batch.make(board, *core));
+    const uint32_t entry = board.gtt_entry(batch.gpu);
+    const uint64_t live = board.arena.live_device_allocations();
+    CHECK(core->suspend() == MemStatus::Ok);
+    CHECK(core->unmap_release(batch.gpu, static_cast<hardware::driver::DmaBuffer&&>(batch.memory)) == MemStatus::NotReady);
+    CHECK(core->deferred_releases() == 1 && board.arena.live_device_allocations() == live);
+    CHECK(core->resume() == MemStatus::Ok);
+    CHECK(core->deferred_releases() == 0 && board.arena.live_device_allocations() == live - 1);
+    CHECK(board.gtt_entry(batch.gpu) != entry && board.gtt_entry(batch.gpu) == board.gtt_entry(0));
+    core->stop();
+  }
+  {  // Kept ranges at stop: the entries and pages go with the GTT.
+    IntelGen4Board board(kIlkM);
+    define_mchbar(board);
+    IntelGen4CoreConfig config = board.config();
+    config.vtd_active = true;
+    UniquePointer<IntelGen4Core> core = IntelGen4Core::create(config);
+    CHECK(core->start() == MemStatus::Ok);
+    Batch batch, other;
+    CHECK(batch.make(board, *core) && other.make(board, *core));
+    board.hang = true;
+    uint32_t sequence = 0;
+    CHECK(core->submit_batch(Engine::Render, static_cast<uint32_t>(batch.gpu), BatchMode::User, &sequence) == MemStatus::Ok);
+    const uint64_t live = board.arena.live_device_allocations();
+    CHECK(core->unmap_release(other.gpu, static_cast<hardware::driver::DmaBuffer&&>(other.memory)) == MemStatus::Timeout);
+    CHECK(core->deferred_releases() == 1);
+    core->stop();
+    CHECK(core->deferred_releases() == 0 && board.arena.live_device_allocations() < live);
+    // A stopped core frees at once.
+    Batch late;
+    CHECK(late.memory.allocate(board.arena, 4096, 4096, hardware::driver::DmaZone::Below4G));
+    const uint64_t before = board.arena.live_device_allocations();
+    CHECK(core->unmap_release(0x10000, static_cast<hardware::driver::DmaBuffer&&>(late.memory)) == MemStatus::Ok);
+    CHECK(board.arena.live_device_allocations() == before - 1);
+  }
+  {  // No memory to remember the range: the entries go to scratch, then the pages.
+    IntelGen4Board board(kIlkM);
+    define_mchbar(board);
+    IntelGen4CoreConfig config = board.config();
+    config.vtd_active = true;
+    UniquePointer<IntelGen4Core> core = IntelGen4Core::create(config);
+    CHECK(core->start() == MemStatus::Ok);
+    Batch batch, other;
+    CHECK(batch.make(board, *core) && other.make(board, *core));
+    board.hang = true;
+    uint32_t sequence = 0;
+    CHECK(core->submit_batch(Engine::Render, static_cast<uint32_t>(batch.gpu), BatchMode::User, &sequence) == MemStatus::Ok);
+    const uint64_t live = board.arena.live_device_allocations();
+    const uint64_t timeouts = core->user_unbind_timeouts();
+    board.arena.fail_after(0);
+    CHECK(core->unmap_release(other.gpu, static_cast<hardware::driver::DmaBuffer&&>(other.memory)) == MemStatus::Timeout);
+    board.arena.clear_failures();
+    CHECK(core->deferred_releases() == 0 && core->user_unbind_timeouts() == timeouts + 1);
+    CHECK(board.gtt_entry(other.gpu) == board.gtt_entry(0) && board.arena.live_device_allocations() == live - 1);
+    board.hang = false;
+    CHECK(core->recover() == MemStatus::Ok);
+    core->stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -599,6 +720,7 @@ int main() {
   test_threads();
   test_power();
   test_unmap_waits_for_idle();
+  test_unmap_release();
   if (g_failed != 0) {
     printf("IntelGen4CoreTest: %d failed\n", g_failed);
     return 1;

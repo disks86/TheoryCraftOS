@@ -100,6 +100,9 @@ inline constexpr uint32_t kHwspCompleted = 0x0, kHwspStarted = 0x8, kHwspScratch
 // 10.5: the DG2 compute-context handshake with the GuC.
 inline constexpr uint32_t kHwspGucSwitchOut = 0x540;
 
+// The most dwords a job's own commands may have in place of step 6 (XeHpgJob::payload).
+inline constexpr uint32_t kMaxJobPayloadDwords = 32;
+
 struct XeHpgJob {
   const XeHpgEngine* engine = nullptr;
   uint64_t batch = 0;              // the batch's address: PPGTT (`ppgtt`) or GGTT; dword aligned, below 2^48
@@ -111,6 +114,9 @@ struct XeHpgJob {
   uint64_t user_fence_address = 0;
   uint64_t user_fence_value = 0;
   bool guc_submission = false;     // the context is submitted through the GuC (the DG2 compute tail of 10.5)
+  // Not empty: these commands (at most kMaxJobPayloadDwords; the i915 execbuffer's MI_BATCH_BUFFER_START, IoctlSemantics 1.15 step 5)
+  // stand in for step 6, and `batch` / `ppgtt` are not used.
+  ArrayView<const uint32_t> payload;
 };
 
 // The commands of 10.4 for one job: steps 1 to 14 on render and compute engines (with the aux-table invalidation on Meteor Lake /

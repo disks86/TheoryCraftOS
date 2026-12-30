@@ -125,6 +125,7 @@ class NvMaxwellMemory {
 
   NvMaxwellSystemTables& system_tables() { return tables_; }
   NvMaxwellAddressSpace& bar1() { return bar1_; }
+  const NvMaxwellAddressSpace& bar1() const { return bar1_; }
   NvMaxwellAddressSpace& bar2() { return bar2_; }
 
   // Writes `words` to VRAM at `address` (4-byte aligned) through the PRAMIN window, then flushes host writes (0x070000). DeviceLost /

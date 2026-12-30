@@ -261,6 +261,10 @@ void test_wm() {
     x.alpha_test = true;      // alpha test kills pixels: dispatch
     CHECK(build_wm_state(Group::GM45, x, o.view()) == MemStatus::Ok && (o.d[5] & (1u << 19)) != 0 && (o.d[5] & (1u << 22)) != 0);
     x = d;
+    x.writes_color = false;
+    x.stencil_write = true;   // a stencil write alone: dispatched too (status file, "Stencil-only draws")
+    CHECK(build_wm_state(Group::GM45, x, o.view()) == MemStatus::Ok && (o.d[5] & (1u << 19)) != 0 && (o.d[5] & (1u << 22)) == 0);
+    x = d;
     x.ieee_float = false;
     x.statistics = true;
     x.uses_source_depth = true;

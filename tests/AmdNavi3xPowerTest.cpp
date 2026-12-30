@@ -207,7 +207,7 @@ void test_pipe_resets() {
 
 void test_soft_reset() {
   Rig r;
-  r.mmio.poke(at(gc::CpIntCntlRing0::kRegister), kGuiIdle | 1u << 26);
+  r.mmio.poke(at(gc::CpIntCntl::kRegister), kGuiIdle | 1u << 26);
   r.mmio.define(at(gc::CpVmidReset::kRegister)).self_clearing(~uint64_t{0}, 3);
   r.mmio.poke(at(gc::GrbmSoftReset::kRegister), 1u << 2);   // RLC reset bit: kept
   const ChipInfo chip = chip_info(Chip::kNavi31);
@@ -219,7 +219,7 @@ void test_soft_reset() {
   CHECK(r.mmio.writes_to(at(gc::CpGfxHqdDequeueRequest::kRegister)).size() == 4);
   CHECK(r.mmio.read_count(at(gc::CpVmidReset::kRegister)) >= 4);
   const uint64_t soft = at(gc::GrbmSoftReset::kRegister);
-  CHECK(r.mmio.wrote_in_order({{at(gc::CpIntCntlRing0::kRegister), 1u << 26},
+  CHECK(r.mmio.wrote_in_order({{at(gc::CpIntCntl::kRegister), 1u << 26},
                                {at(gc::CpGfxIndexMutex::kRegister), 0x9},
                                {at(gc::CpVmidReset::kRegister), 0xFFFFFFFE},
                                {at(gc::CpGfxIndexMutex::kRegister), 0x8},
@@ -228,7 +228,9 @@ void test_soft_reset() {
                                {at(gc::CpSoftResetCntl::kRegister), 4},
                                {at(gc::CpMeCntl::kRegister), 0},
                                {at(gc::CpMecRs64Cntl::kRegister), 0},
-                               {at(gc::CpIntCntlRing0::kRegister), kGuiIdle | 1u << 26}}));
+                               {at(gc::CpIntCntl::kRegister), kGuiIdle | 1u << 26}}));
+  // 15.4 step 1 names CP_INT_CNTL: the ring 0 copy (clock gating's) is left alone.
+  CHECK(r.mmio.writes_to(at(gc::CpIntCntlRing0::kRegister)).empty());
   // One gfx pipe in use: 2 gfx queues.
   Rig one;
   one.mmio.define(at(gc::CpVmidReset::kRegister)).self_clearing(~uint64_t{0}, 3);
@@ -236,9 +238,9 @@ void test_soft_reset() {
   CHECK(gfx_soft_reset(one.g, one.time, chip, 3) == PowerStatus::kBadConfig && gfx_soft_reset(one.g, one.time, chip, 0) == PowerStatus::kBadConfig);
   // The VMID reset never finishes: timeout, but the CP is still halted and the interrupts are back.
   Rig stuck;
-  stuck.mmio.poke(at(gc::CpIntCntlRing0::kRegister), kGuiIdle);
+  stuck.mmio.poke(at(gc::CpIntCntl::kRegister), kGuiIdle);
   CHECK(gfx_soft_reset(stuck.g, stuck.time, chip, 2) == PowerStatus::kTimeout && stuck.bracketed());
-  CHECK(stuck.mmio.writes_to(at(gc::CpMeCntl::kRegister)).size() == 1 && stuck.value(gc::CpIntCntlRing0::kRegister) == kGuiIdle);
+  CHECK(stuck.mmio.writes_to(at(gc::CpMeCntl::kRegister)).size() == 1 && stuck.value(gc::CpIntCntl::kRegister) == kGuiIdle);
   // The mutex cannot be taken: no VMID reset, kMutex, the rest of the sequence still done.
   Rig held;
   held.mmio.define(at(gc::CpGfxIndexMutex::kRegister)).read_only();

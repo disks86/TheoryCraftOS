@@ -29,6 +29,7 @@
 // and memory clocks go through ATOM or DPM (15.5, 15.7), not through this file.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600EngineClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600UvdBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvd.hpp"
@@ -37,12 +38,6 @@
 
 namespace hardware::amd_r600 {
 
-// 15.5: the fixed TCLK that CG_CLKPIN_CNTL.MUX_TCLK_TO_XCLK selects, in 10 kHz units (100 MHz).
-inline constexpr uint32_t kTclk10Khz = 10000;
-
-// 15.5: the engine reference clock in 10 kHz units. R7xx: TCLK when MUX_TCLK_TO_XCLK is set, else the crystal / 4 when XTALIN_DIVIDE is
-// set, else the crystal. R6xx: the crystal. `crystal` is the reference clock of the BIOS firmware-info table (10 kHz units).
-uint32_t engine_reference_clock(AmdR600Mmio& mmio, uint32_t crystal);
 
 // The UPLL routine of the chip (15.5, 16). False for chips without UVD (R600 itself, the RS780/RS880 boards 1.2 lists without it).
 [[nodiscard]] bool uvd_clock_routine(const AmdR600Chip& chip, amd_video::UvdClockRoutine* out);

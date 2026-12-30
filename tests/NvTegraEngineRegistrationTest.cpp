@@ -33,6 +33,8 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraRegistration.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraUapi.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVic.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVideo.hpp"
 
 using namespace hardware;
 using namespace hardware::nv_tegra;
@@ -117,8 +119,19 @@ void test_tegra210() {
     if (!instance) return;
     const std::string status = instance->status();
     CHECK(status.rfind("running: tegra210 host1x HW05, 14 channels, 192 syncpoints", 0) == 0);
-    CHECK(ends_with(status, ", engines: vic nvdec"));
-    if (!ends_with(status, ", engines: vic nvdec")) printf("  status: %s\n", status.c_str());
+    CHECK(ends_with(status, ", engines: vic nvdec; video: NVDEC on tegra210: MPEG-1/2 decode; VIC 4.0 composition"));
+    if (status.find(", engines: vic nvdec") == std::string::npos) printf("  status: %s\n", status.c_str());
+    // The NVDEC engine is the instance's video codec device; opening a session powers it like a channel does.
+    IVideoCodecDevice* video = instance->video_codec();
+    CHECK(video != nullptr && video == nv_tegra_video_device(*instance) && video->can_decode(VideoCodec::Mpeg2));
+    if (video) {
+      DecoderConfig dc;
+      dc.codec = VideoCodec::Mpeg2;
+      UniquePointer<IVideoDecoder> session = video->create_decoder(dc);
+      NvTegraEngine* dec = nv_tegra_engine(*instance, host1x_class::kNvDec);
+      CHECK(session.get() != nullptr && dec && dec->powered() && nvdec.falcon_started);
+    }
+    CHECK(!nv_tegra_engine(*instance, host1x_class::kNvDec)->powered());
     NvTegraDrmDevice* drm = nv_tegra_drm_device(*instance);
     NvTegraEngine* vic_engine = nv_tegra_engine(*instance, host1x_class::kVic);
     NvTegraEngine* nvdec_engine = nv_tegra_engine(*instance, host1x_class::kNvDec);
@@ -155,6 +168,14 @@ void test_tegra210() {
       file.close();
       CHECK(!nvdec_engine->powered());
     }
+    // The VIC engine is the instance's compositor; a session powers it too.
+    NvTegraVic* compositor = nv_tegra_vic(*instance);
+    CHECK(compositor != nullptr && compositor->running() && compositor->version() == NvTegraVicVersion::Vic40);
+    if (compositor) {
+      NvTegraVicSession session(*compositor);
+      CHECK(session.open() == NvTegraVicSession::Error::None && nv_tegra_engine(*instance, host1x_class::kVic)->powered());
+    }
+    CHECK(!nv_tegra_engine(*instance, host1x_class::kVic)->powered());
   }
   CHECK(board.resources.all_off());
   CHECK(board.violations().empty());
@@ -197,8 +218,8 @@ void test_tegra234() {
       return;
     }
     const std::string status = instance->status();
-    CHECK(ends_with(status, ", engines: nvjpg nvjpg1 nvdec"));
-    if (!ends_with(status, ", engines: nvjpg nvjpg1 nvdec")) printf("  status: %s\n", status.c_str());
+    CHECK(status.find(", engines: nvjpg nvjpg1 nvdec") != std::string::npos);
+    if (status.find(", engines: nvjpg nvjpg1 nvdec") == std::string::npos) printf("  status: %s\n", status.c_str());
     NvTegraDrmDevice* drm = nv_tegra_drm_device(*instance);
     CHECK(drm != nullptr);
     if (!drm) return;

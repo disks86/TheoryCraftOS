@@ -859,13 +859,15 @@ XeHpgStatus IntelXeHpgDevice::reset_gt(GtKind kind) {
   return st;
 }
 
-XeHpgStatus IntelXeHpgDevice::reset_engine(GtKind kind, intel_mem::EngineClass engine_class, uint32_t instance) {
+XeHpgStatus IntelXeHpgDevice::reset_engine(GtKind kind, intel_mem::EngineClass engine_class, uint32_t instance, uint32_t* affected_out) {
   kernel::ScopedMutex guard(mutex_);
+  if (affected_out) *affected_out = 0;
   if (state_ != State::Running) [[unlikely]] return XeHpgStatus::NotReady;
   XeHpgGtState* g = gt_mut(kind);
   if (!g) [[unlikely]] return XeHpgStatus::Unsupported;
   uint32_t affected = 0;
   XeHpgStatus st = g->reset->reset_engine(engine_class, instance, &affected);
+  if (affected_out) *affected_out = affected;
   if (st != XeHpgStatus::Ok) [[unlikely]] return st;
   // The engine registers of every engine the reset took (7.2: the engine list is lost on an engine reset).
   const XeHpgEngine* first = g->engines.first_render_compute();
@@ -909,13 +911,39 @@ void IntelXeHpgDevice::deferred_routine(void* context) { static_cast<IntelXeHpgD
 // 14.2 steps 3 to 7 for what the top half claimed. Bit 31 of the pending word only says "the top half claimed something" (GFX_MSTR_IRQ
 // bit 31 is the integrated path's master enable, never a source on this family's tile path).
 void IntelXeHpgDevice::service_pending() {
-  kernel::ScopedMutex guard(service_mutex_);
-  const uint32_t pending = __atomic_exchange_n(&pending_master_, 0u, __ATOMIC_ACQ_REL);
-  if (pending == 0 || !interrupts_) return;
   XeHpgInterruptReport report;
-  (void)interrupts_->service(pending & ~kClaimedMarker, &report);
-  last_report_ = report;
-  __atomic_fetch_add(&serviced_, uint64_t{1}, __ATOMIC_RELAXED);
+  {
+    kernel::ScopedMutex guard(service_mutex_);
+    const uint32_t pending = __atomic_exchange_n(&pending_master_, 0u, __ATOMIC_ACQ_REL);
+    if (pending == 0 || !interrupts_) return;
+    (void)interrupts_->service(pending & ~kClaimedMarker, &report);
+    last_report_ = report;
+    __atomic_fetch_add(&serviced_, uint64_t{1}, __ATOMIC_RELAXED);
+  }
+  EngineListener listener = __atomic_load_n(&listener_, __ATOMIC_ACQUIRE);
+  if (listener) listener(__atomic_load_n(&listener_context_, __ATOMIC_ACQUIRE), report);
+}
+
+bool IntelXeHpgDevice::engine_status_page(GtKind kind, uint32_t index, ArrayView<uint32_t>* view, uint64_t* ggtt) {
+  const XeHpgGtState* g = gt(kind);
+  if (!g || index >= g->engines.count || status_pages_ggtt_ == 0) [[unlikely]] return false;
+  ArrayView<uint32_t> pages;
+  if (!status_pages_.view().try_cast<uint32_t>(&pages)) [[unlikely]] return false;
+  const uint64_t at = g->status_page_ggtt[index];
+  if (at < status_pages_ggtt_) [[unlikely]] return false;
+  if (!pages.try_subview((at - status_pages_ggtt_) / 4, kStatusPageBytes / 4, view)) [[unlikely]] return false;
+  *ggtt = at;
+  return true;
+}
+
+intel_mem::IntelMemUncore* IntelXeHpgDevice::uncore(GtKind kind) const {
+  const XeHpgGtState* g = gt(kind);
+  return g ? g->uncore.get() : nullptr;
+}
+
+intel_mem::IntelMemMcr* IntelXeHpgDevice::mcr(GtKind kind) const {
+  const XeHpgGtState* g = gt(kind);
+  return g ? g->mcr.get() : nullptr;
 }
 
 bool IntelXeHpgDevice::poll() {

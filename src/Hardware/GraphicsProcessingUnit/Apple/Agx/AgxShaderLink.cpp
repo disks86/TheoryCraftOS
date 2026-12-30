@@ -19,6 +19,7 @@
 // The fragment epilog and the varying linkage of the AGX shader backend (Agx.md 11.3, 11.5, 11.9).
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxShaderEncoder.hpp"
+#include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxSpilledTarget.hpp"
 
 namespace hardware::agx {
 namespace {
@@ -38,6 +39,20 @@ AgxOperand r32(uint32_t reg) { return AgxOperand::reg(reg * 2, 32); }
 AgxOperand negated(AgxOperand o) {
   o.neg = !o.neg;
   return o;
+}
+
+uint32_t render_format_integer_bits(uint8_t rf) {
+  return rf == static_cast<uint8_t>(AgxRenderFormat::kI8) ? 8u : rf == static_cast<uint8_t>(AgxRenderFormat::kI16) ? 16u
+       : rf == static_cast<uint8_t>(AgxRenderFormat::kI32) ? 32u : 0u;
+}
+// An integer render format holds Integer numbers whose channels fit it; integer numbers need an integer render format.
+bool integer_target_valid(const AgxEpilogTarget& t) {
+  const uint32_t limit = render_format_integer_bits(t.render_format);
+  if ((limit != 0) != (t.numbers == AgxTargetNumbers::Integer)) return false;
+  if (limit == 0) return true;
+  for (uint32_t c = 0; c < t.components && c < 4; ++c)
+    if (t.channel_bits[c] == 0 || t.channel_bits[c] > limit) return false;
+  return true;
 }
 
 bool blends(const AgxEpilogTarget& t) { return t.blend.enabled && t.numbers != AgxTargetNumbers::Integer; }
@@ -144,6 +159,31 @@ class EpilogWriter {
     else emit(AgxOp::Fadd, {r32(kResult + c), r32(kDstTerm), negated(r32(kSrcTerm))});
   }
 
+  // Clamps the integer channels of r(base + c) in `mask` that are narrower than 32 bits to their range (in place: the colour belongs to
+  // this target only). Returns whether anything was emitted.
+  bool clamp_integer(uint32_t base, const AgxEpilogTarget& t, uint32_t mask) {
+    bool any = false;
+    for (uint32_t c = 0; c < t.components; ++c) {
+      const uint32_t bits = t.channel_bits[c];
+      if (!((mask >> c) & 1) || bits >= 32) continue;
+      any = true;
+      const AgxOperand v = r32(base + c);
+      if (t.integer_signed) {
+        ldimm(kSrcTerm, (1u << (bits - 1)) - 1);
+        ldimm(kDstTerm, 0u - (1u << (bits - 1)));
+        const AgxFieldValue sgt[] = {{AgxField::Condition, static_cast<uint32_t>(AgxIcond::Sgt)}};
+        const AgxFieldValue slt[] = {{AgxField::Condition, static_cast<uint32_t>(AgxIcond::Slt)}};
+        emit(AgxOp::Icsel, {v, v, r32(kSrcTerm), r32(kSrcTerm), v}, sgt);
+        emit(AgxOp::Icsel, {v, v, r32(kDstTerm), r32(kDstTerm), v}, slt);
+      } else {
+        ldimm(kSrcTerm, (1u << bits) - 1);
+        const AgxFieldValue ugt[] = {{AgxField::Condition, static_cast<uint32_t>(AgxIcond::Ugt)}};
+        emit(AgxOp::Icsel, {v, v, r32(kSrcTerm), r32(kSrcTerm), v}, ugt);
+      }
+    }
+    return any;
+  }
+
   // st_tile of the channels in `mask` from r(source + c); channels after a hole are packed into r36.. first.
   void store(uint32_t source, uint32_t mask, uint32_t offset, uint8_t format, uint32_t samples) {
     if ((mask & (mask + 1)) != 0) {
@@ -176,10 +216,11 @@ class EpilogWriter {
   AgxProgramWriter w_;
 };
 
-}  // namespace
-
-gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, uint32_t* general_halves, const char** message) {
-  *message = "";
+// The targets the epilog for `key` stores, reads back first, and writes to memory (spilled), after checking the key.
+struct EpilogTargets {
+  uint32_t stores = 0, reads = 0, memory = 0;
+};
+gpu::ShaderError epilog_targets(const AgxEpilogKey& key, EpilogTargets* out, const char** message) {
   if (!key.layout || !key.fragment || key.fragment->stage != gpu::ShaderBackendStage::Fragment) [[unlikely]] {
     *message = "the epilog needs the tilebuffer layout and a fragment program's metadata";
     return gpu::ShaderError::BadArgument;
@@ -187,15 +228,12 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
   const gpu::ShaderMetadata& m = *key.fragment;
   const AgxTilebufferLayout& tib = *key.layout;
   const uint32_t colors = m.target[kAgxTargetColorRegisters];
-  const bool sample_mask = m.target[kAgxTargetWritesSampleMask] != 0;
-  const bool depth = m.target[kAgxTargetWritesDepth] != 0;
   if (tib.samples != 1 && tib.samples != 2 && tib.samples != 4) [[unlikely]] {
     *message = "a tilebuffer sample count other than 1, 2 or 4";
     return gpu::ShaderError::BadArgument;
   }
 
-  // Check every target before emitting anything.
-  uint32_t stores = 0, reads = 0;
+  uint32_t stores = 0, reads = 0, memory = 0;
   for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
     const AgxEpilogTarget& t = key.targets[i];
     if (!t.bound || !((colors >> i) & 1)) continue;
@@ -205,15 +243,11 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
       *message = "a bound render target the tilebuffer layout does not have";
       return gpu::ShaderError::BadArgument;
     }
-    if (tib.spilled[i]) [[unlikely]] {
-      *message = "a spilled render target (stored through image writes, not the tilebuffer)";
-      return gpu::ShaderError::Unsupported;
+    if (!integer_target_valid(t)) [[unlikely]] {
+      *message = "an integer render format without integer numbers, or channel widths it cannot hold";
+      return gpu::ShaderError::BadArgument;
     }
-    if (t.render_format == static_cast<uint8_t>(AgxRenderFormat::kI8) || t.render_format == static_cast<uint8_t>(AgxRenderFormat::kI16)) [[unlikely]] {
-      *message = "an integer render format below 32 bits (needs the software clamp of the store)";
-      return gpu::ShaderError::Unsupported;
-    }
-    if (tib.offset[i] >= 0x200) [[unlikely]] {
+    if (!tib.spilled[i] && tib.offset[i] >= 0x200) [[unlikely]] {
       *message = "a tilebuffer offset past the instruction's field";
       return gpu::ShaderError::BadArgument;
     }
@@ -228,11 +262,65 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
       return gpu::ShaderError::BadArgument;
     }
     const uint32_t full = (1u << t.components) - 1;
-    const bool merge = mask != full && !agx_render_format_masks(t.render_format);
+    // imgw has no write mask: a partial mask on a spilled target is always a read-modify-write.
+    const bool merge = mask != full && (tib.spilled[i] || !agx_render_format_masks(t.render_format));
     if ((blends(t) && blend_reads_dst(b)) || merge) reads |= 1u << i;
     stores |= 1u << i;
+    if (tib.spilled[i]) {
+      memory |= 1u << i;
+      if (((reads >> i) & 1) && key.txf_sampler_state > 15) [[unlikely]] {
+        *message = "a spilled target read back without the texel-fetch sampler state";
+        return gpu::ShaderError::BadArgument;
+      }
+    }
   }
 
+  out->stores = stores;
+  out->reads = reads;
+  out->memory = memory;
+  return gpu::ShaderError::None;
+}
+
+}  // namespace
+
+cs::PassType AgxFragmentFacts::pass_type() const {
+  // A program that may be skipped neither reads the tilebuffer nor kills samples (Mesa's linker).
+  if (tag_write_disable()) return cs::PassType::kOpaque;
+  constexpr cs::PassType kTypes[] = {cs::PassType::kOpaque, cs::PassType::kTranslucent, cs::PassType::kPunchThrough,
+                                     cs::PassType::kTranslucentPunchThrough};
+  return kTypes[uint32_t{reads_tilebuffer} | uint32_t{writes_sample_mask} << 1];
+}
+
+Status agx_fragment_facts(const AgxEpilogKey& key, AgxFragmentFacts* out) {
+  EpilogTargets targets;
+  const char* message = "";
+  if (epilog_targets(key, &targets, &message) != gpu::ShaderError::None) [[unlikely]] return Status::Invalid;
+  const gpu::ShaderMetadata& m = *key.fragment;
+  AgxFragmentFacts f;
+  f.writes_tilebuffer = (targets.stores & ~targets.memory) != 0;
+  f.writes_memory = targets.memory != 0;
+  f.writes_depth = m.target[kAgxTargetWritesDepth] != 0;
+  // zs_emit and sample_mask are one mechanism (Mesa: a depth write counts as a sample mask write).
+  f.writes_sample_mask = m.target[kAgxTargetWritesSampleMask] != 0 || f.writes_depth;
+  f.reads_tilebuffer = (targets.reads & ~targets.memory) != 0;
+  *out = f;
+  return Status::Ok;
+}
+
+gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, uint32_t* general_halves, const char** message,
+                                     uint32_t* spilled) {
+  *message = "";
+  if (spilled) *spilled = 0;
+  // Check every target before emitting anything.
+  EpilogTargets targets;
+  if (const gpu::ShaderError error = epilog_targets(key, &targets, message); error != gpu::ShaderError::None) [[unlikely]] {
+    return error;
+  }
+  const gpu::ShaderMetadata& m = *key.fragment;
+  const AgxTilebufferLayout& tib = *key.layout;
+  const bool sample_mask = m.target[kAgxTargetWritesSampleMask] != 0;
+  const bool depth = m.target[kAgxTargetWritesDepth] != 0;
+  const uint32_t stores = targets.stores, reads = targets.reads, memory = targets.memory;
   EpilogWriter e(code);
   AgxProgramWriter& w = e.writer();
   uint32_t highest = 3;
@@ -259,6 +347,28 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
     const AgxFieldValue wait_tile[] = {{AgxField::I, 0xC}, {AgxField::J, 0}};
     (void)w.emit(AgxOp::Pixwait, ArrayView<const AgxOperand>(), wait_tile);
   }
+  AgxSpillEmitter spill(w, tib.samples);
+  if (memory) {
+    // The pixel and its coverage for the image writes: the input coverage, less the discarded samples (one sample: the program's mask).
+    spill.begin();
+    highest = kAgxSpillLastRegister > highest ? kAgxSpillLastRegister : highest;
+    const AgxOperand cover = AgxOperand::reg(kAgxSpillCoverage * 2, 16);
+    if (tib.samples > 1) {
+      const AgxFieldValue f[] = {{AgxField::Sr, static_cast<uint32_t>(AgxSr::InputSampleMask)}};
+      const AgxOperand ops[] = {cover};
+      (void)w.emit(AgxOp::Mfsr, ops, f);
+      if (sample_mask) {
+        const AgxOperand ops2[] = {cover, cover, AgxOperand::reg(kAgxSampleMaskHalf, 16)};
+        (void)w.emit(AgxOp::And, ops2);
+      }
+    } else if (sample_mask) {
+      const AgxOperand ops[] = {cover, AgxOperand::reg(kAgxSampleMaskHalf, 16)};
+      (void)w.emit(AgxOp::Mov, ops);
+    }
+  }
+  if (spilled) *spilled = memory;
+  // Which samples a spilled target's writes must check: with several samples always, with one only when the program discards.
+  const bool check_coverage = tib.samples > 1 || sample_mask;
   bool blend_registers = false;
   for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
     if (!((stores >> i) & 1)) continue;
@@ -270,11 +380,13 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
     if ((mask & (mask + 1)) != 0) highest = kCompactBase + 3 > highest ? kCompactBase + 3 : highest;
     const bool blend = blends(t);
     const bool read = ((reads >> i) & 1) != 0;
-    if (!blend && !read) {
+    const bool in_memory = ((memory >> i) & 1) != 0;
+    if (t.numbers == AgxTargetNumbers::Integer && e.clamp_integer(base, t, mask)) highest = kDstTerm > highest ? kDstTerm : highest;
+    if (!blend && !read && !in_memory) {
       e.store(base, mask, tib.offset[i], t.render_format, 0xFF);
       continue;
     }
-    if (!blend_registers) {
+    if (!blend_registers && (blend || read)) {
       e.ldimm(kZero, 0);
       e.ldimm(kOne, kFloatOne);
       e.ldimm(kMinusOne, kFloatMinusOne);
@@ -292,8 +404,32 @@ gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, 
       }
     }
     // A pixel-wide read-modify-write runs once per sample when the pixel has several: each sample has its own destination.
+    const bool merge = mask != full && (in_memory || !agx_render_format_masks(t.render_format));
+    if (in_memory) {
+      // Spilled: each covered sample of a pixel inside the image, read (when needed), computed and written through the heap.
+      spill.begin_target(i);
+      for (uint32_t s = 0; s < tib.samples; ++s) {
+        spill.begin_sample(s, check_coverage);
+        if (read) spill.load(i, s, kDst, full, key.txf_sampler_state);
+        uint32_t source = base;
+        if (read || blend) {
+          for (uint32_t c = 0; c < t.components; ++c) {
+            if (!((mask >> c) & 1)) {
+              e.emit(AgxOp::Mov, {r32(kResult + c), r32(kDst + c)});
+              continue;
+            }
+            if (blend) e.blend_component(t.blend, c, base, t.components);
+            else e.emit(AgxOp::Mov, {r32(kResult + c), r32(base + c)});
+          }
+          source = kResult;
+        }
+        spill.store(i, s, source);
+        spill.end_sample(check_coverage);
+      }
+      spill.end_target();
+      continue;
+    }
     const uint32_t passes = read && tib.samples > 1 ? tib.samples : 1u;
-    const bool merge = mask != full && !agx_render_format_masks(t.render_format);
     for (uint32_t s = 0; s < passes; ++s) {
       const uint32_t samples = passes > 1 ? 1u << s : 0xFFu;
       if (read) e.load(full, tib.offset[i], t.render_format, samples);

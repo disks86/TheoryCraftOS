@@ -444,6 +444,62 @@ void test_mode1() {
 
 }  // namespace
 
+// --- the board facts of the bring-up (AtomBios.md 9.2, 9.3, 15.1; FirmwarePspSmu.md 15.3) ----------------------------------------------------
+
+VbiosBoardFacts board_facts(const std::vector<uint8_t>& image, uint32_t scratch4 = 0, bool* opened = nullptr) {
+  atom::AmdAtomImage atom_image;
+  const bool ok = atom_image.open(ConstByteView(image.data(), image.size())) == atom::AtomError::None;
+  if (opened) *opened = ok;
+  return ok ? read_vbios_board_facts(atom_image, scratch4) : VbiosBoardFacts();
+}
+
+void test_board_facts() {
+  const std::vector<uint8_t> full =
+      drivertest::make_navi4x_board_vbios(drivertest::kNavi4xFwCapSramEcc | drivertest::kNavi4xFwCapDynamicBootCfg, true, true);
+  bool opened = false;
+  const VbiosBoardFacts whole = board_facts(full, 0, &opened);
+  VbiosBoardFacts f = whole;
+  CHECK(opened);
+  // GFXCLK and UCLK from firmware_info 3.1 (2500 / 1250 MHz), the rest from smu_info 4.0.
+  const uint32_t want[kVbiosBootClocks] = {2500, 1200, 1250, 1800, 1100, 1000, 900};
+  bool clocks = true;
+  for (uint32_t i = 0; i < kVbiosBootClocks; ++i) clocks &= f.boot_mhz[i] == want[i];
+  CHECK(clocks);
+  CHECK(f.memory_ecc_capable && f.memory_ecc_default_on && f.sram_ecc && f.dynamic_boot_config && f.gddr6);
+  // No ECC, no capability bits.
+  f = board_facts(drivertest::make_navi4x_board_vbios(0, false, false));
+  CHECK(!f.memory_ecc_capable && !f.memory_ecc_default_on && !f.sram_ecc && !f.dynamic_boot_config && f.gddr6);
+  // umc_info 4.0: default-on without the capable bit is not capable.
+  f = board_facts(drivertest::make_navi4x_board_vbios(0, false, true));
+  CHECK(!f.memory_ecc_capable && f.memory_ecc_default_on);
+  // No smu_info: only the firmware_info clocks; no umc_info: no ECC and the memory kind unknown.
+  f = board_facts(drivertest::make_navi4x_board_vbios(0, true, true, false, false));
+  CHECK(f.boot_mhz[0] == 2500 && f.boot_mhz[2] == 1250 && f.boot_mhz[1] == 0 && f.boot_mhz[3] == 0 && f.boot_mhz[6] == 0);
+  CHECK(!f.memory_ecc_capable && !f.gddr6);
+  // The plain image of the other tests: the firmware_info clocks only.
+  f = board_facts(drivertest::make_navi4x_vbios());
+  CHECK(f.boot_mhz[0] == 2500 && f.boot_mhz[4] == 0 && !f.memory_ecc_capable);
+  // Every truncation and every single-bit flip: an image that still opens gives some subset of the facts, read inside the image (the
+  // sanitizers check the bounds); none crashes.
+  uint32_t opened_truncated = 0;
+  for (size_t length = 0; length < full.size(); ++length) {
+    std::vector<uint8_t> cut(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(length));
+    (void)board_facts(cut, 0, &opened);
+    opened_truncated += opened;
+  }
+  uint32_t flipped_differs = 0;
+  for (size_t byte = 0; byte < full.size(); ++byte) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      std::vector<uint8_t> flipped = full;
+      flipped[byte] = static_cast<uint8_t>(flipped[byte] ^ (1u << bit));
+      const VbiosBoardFacts g = board_facts(flipped);
+      flipped_differs += g.memory_ecc_capable != whole.memory_ecc_capable || g.boot_mhz[1] != whole.boot_mhz[1];
+    }
+  }
+  CHECK(flipped_differs > 0);   // the flips reach the fields
+  (void)opened_truncated;
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_atom_host();
@@ -454,6 +510,7 @@ int main() {
   test_vbios_read();
   test_post_after_reset();
   test_mode1();
+  test_board_facts();
   if (g_failed) {
     printf("AmdNavi4xVbiosTest: %d failed\n", g_failed);
     return 1;

@@ -28,6 +28,9 @@ constexpr uint32_t m(driver::RegisterField f) { return f.mask(); }
 
 constexpr uint32_t kGuiIdleBits = m(gc::CpIntCntlRing0::kCntxBusyIntEnable) | m(gc::CpIntCntlRing0::kCntxEmptyIntEnable) |
                                   m(gc::CpIntCntlRing0::kCmpBusyIntEnable) | m(gc::CpIntCntlRing0::kGfxIdleIntEnable);
+// 15.4 GFX soft reset step 1: the same four busy / idle enables, in CP_INT_CNTL (not the ring 0 copy that clock gating uses).
+constexpr uint32_t kSoftResetIdleBits = m(gc::CpIntCntl::kCntxBusyIntEnable) | m(gc::CpIntCntl::kCntxEmptyIntEnable) |
+                                        m(gc::CpIntCntl::kCmpBusyIntEnable) | m(gc::CpIntCntl::kGfxIdleIntEnable);
 constexpr uint32_t kSoftResetBits = m(gc::GrbmSoftReset::kSoftResetCp) | m(gc::GrbmSoftReset::kSoftResetGfx) |
                                     m(gc::GrbmSoftReset::kSoftResetCpf) | m(gc::GrbmSoftReset::kSoftResetCpc) |
                                     m(gc::GrbmSoftReset::kSoftResetCpg);
@@ -217,10 +220,10 @@ PowerStatus reset_compute_pipe(AmdNavi3xGc& g, const ChipInfo& chip, uint32_t pi
 
 PowerStatus gfx_soft_reset(AmdNavi3xGc& g, driver::ITimeSource& time, const ChipInfo& chip, uint32_t gfx_pipes) {
   if (gfx_pipes < 1 || gfx_pipes > chip.gfx_pipes) [[unlikely]] return PowerStatus::kBadConfig;
-  // 1. Safe mode; the busy / idle interrupts off (their state is restored in step 9).
+  // 1. Safe mode; the busy / idle interrupts of CP_INT_CNTL off (their state is restored in step 9).
   RlcSafeMode safe(g, time);
   if (!safe.entered()) [[unlikely]] return PowerStatus::kSafeMode;
-  const uint32_t idle_irqs = g.update<gc::CpIntCntlRing0>(kGuiIdleBits, 0) & kGuiIdleBits;
+  const uint32_t idle_irqs = g.update<gc::CpIntCntl>(kSoftResetIdleBits, 0) & kSoftResetIdleBits;
   bool ok = true;
   // 2. Dequeue every queue.
   for (uint32_t p = 0; p < chip.compute_pipes; ++p) {
@@ -267,7 +270,7 @@ PowerStatus gfx_soft_reset(AmdNavi3xGc& g, driver::ITimeSource& time, const Chip
   g.write<gc::CpMecRs64Cntl>(0);
   // 9. The VMID reset finished; interrupts back; safe mode is left by the scope.
   ok &= poll_zero(g, time, g.at<gc::CpVmidReset>(), ~0u);
-  (void)g.update<gc::CpIntCntlRing0>(kGuiIdleBits, idle_irqs);
+  (void)g.update<gc::CpIntCntl>(kSoftResetIdleBits, idle_irqs);
   if (!locked) [[unlikely]] return PowerStatus::kMutex;
   return ok ? PowerStatus::kOk : PowerStatus::kTimeout;
 }

@@ -69,7 +69,7 @@ class IAmdEvergreenPciFunction {
 enum class PciResetResult : uint8_t { Ok, ConfigFailed, Timeout };
 // 15.3 step 2: the engine and memory clocks switched to bypass (nothing on an IGP). False if the SPLL change did not complete within
 // usec_timeout (the sequence goes on, as the driver's does).
-bool clock_bypass(AmdEvergreenHardware& hw);
+[[nodiscard]] bool clock_bypass(AmdEvergreenHardware& hw);
 // 15.3 steps 1 - 5.
 [[nodiscard]] PciResetResult pci_config_reset(AmdEvergreenHardware& hw, IAmdEvergreenPciFunction& pci);
 

@@ -207,15 +207,15 @@ class XeHpgOaStream {
   const OaUnitRegisters& registers() const { return regs_; }
 
  private:
-  XeHpgStatus close_locked();
-  XeHpgStatus write(uint32_t offset, uint32_t value);
-  XeHpgStatus read_reg(uint32_t offset, uint32_t* value);
-  XeHpgStatus rmw(uint32_t offset, uint32_t clear, uint32_t set);
-  XeHpgStatus mcr_rmw(uint32_t offset, uint32_t clear, uint32_t set);
-  XeHpgStatus mcr_masked(uint32_t offset, uint16_t bits, bool on);
-  XeHpgStatus run_context_batch(bool enable);
-  XeHpgStatus load_metric_set();
-  XeHpgStatus update_tail_locked();
+  [[nodiscard]] XeHpgStatus close_locked();
+  [[nodiscard]] XeHpgStatus write(uint32_t offset, uint32_t value);
+  [[nodiscard]] XeHpgStatus read_reg(uint32_t offset, uint32_t* value);
+  [[nodiscard]] XeHpgStatus rmw(uint32_t offset, uint32_t clear, uint32_t set);
+  [[nodiscard]] XeHpgStatus mcr_rmw(uint32_t offset, uint32_t clear, uint32_t set);
+  [[nodiscard]] XeHpgStatus mcr_masked(uint32_t offset, uint16_t bits, bool on);
+  [[nodiscard]] XeHpgStatus run_context_batch(bool enable);
+  [[nodiscard]] XeHpgStatus load_metric_set();
+  [[nodiscard]] XeHpgStatus update_tail_locked();
   uint64_t header_at(uint32_t offset) const;
   void clear_report(uint32_t offset);
   uint32_t control_bits() const;

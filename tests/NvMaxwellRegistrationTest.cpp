@@ -164,7 +164,7 @@ void bound_through_host(uint16_t chipset, uint16_t device, const char* name) {
   if (probe) printf("  %03x vram %llu temp %d\n", chipset, static_cast<unsigned long long>(probe->vram_bytes()), probe->temperature_millicelsius());
   CHECK(probe != nullptr && probe->start());
   CHECK(instance->shader_backend() != nullptr);
-  // Not offered until the device runs the engines (status file Q6, N1-N3).
+  // No 3D device without PGRAPH (these boards have no GR firmware) and no display without VBIOS display tables; no video codec (N1-N3).
   CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr && instance->video_codec() == nullptr);
   // MC init: every unit on (7.1 step 1); the interrupt tree armed for PRIVRING, LTC, THERM, PFIFO and the copy engines only.
   CHECK(b.bar0.peek(0x000200) == 0xffffffffu);
@@ -420,6 +420,58 @@ void suspend_and_resume() {
   CHECK(b.untouched(1));
 }
 
+// 7.2 on a GM107 the firmware did not post (0x02240c bit 1 clear, VGA CR00 / CR1A zero): the host devinit runs the VBIOS init scripts of
+// BIT 'I' (the board's script sets the posted bit with INIT_ZM_REG) before the memory controller is touched, and the device runs. A
+// resume runs them again (7.2 step 3). Without an init table the board cannot be posted and the start is refused with nothing kept.
+void unposted_board() {
+  {
+    FakeNvMaxwellBoard b(0x117, 0x1380);
+    b.unpost();
+    b.install_vbios(true);
+    b.model_gr();   // the GR topology: with a VBIOS image PGRAPH reads it (and is then skipped: no GR files)
+    UniquePointer<driver::IDriverInstance> instance = make(b.services(), b.pci.info());
+    CHECK(instance && instance->start());
+    if (!instance) return;
+    if (!starts(instance->status(), "running")) printf("  unposted: %s\n", instance->status());
+    CHECK(starts(instance->status(), "running"));
+    // The script's write, once, before the first FB register (the MMU set-up's flush page 0x100c10).
+    const auto w = b.bar0.writes();
+    size_t posted = SIZE_MAX, fb = SIZE_MAX;
+    for (size_t i = 0; i < w.size(); ++i) {
+      if (w[i].offset == 0x02240c && w[i].value == 2 && posted == SIZE_MAX) posted = i;
+      if (w[i].offset == 0x100c10 && fb == SIZE_MAX) fb = i;
+    }
+    CHECK(posted != SIZE_MAX && fb != SIZE_MAX && posted < fb);
+    CHECK_EQ(b.bar0.writes_to(0x02240c).size(), 1u);
+    CHECK(b.bar0.peek(0x02240c) == 2);
+    // Resume: the scripts run again although the bit says posted.
+    CHECK(instance->suspend());
+    CHECK(instance->resume() && starts(instance->status(), "running"));
+    CHECK_EQ(b.bar0.writes_to(0x02240c).size(), 2u);
+    instance->stop();
+    CHECK(b.untouched(1));
+  }
+  {
+    FakeNvMaxwellBoard b(0x117, 0x1380);
+    b.unpost();
+    b.install_vbios(false);   // a BIT image without 'I'
+    b.model_gr();
+    UniquePointer<driver::IDriverInstance> instance = make(b.services(), b.pci.info());
+    CHECK(instance && !instance->start());
+    if (instance) CHECK(starts(instance->status(), "not posted and no init table in the VBIOS: "));
+    CHECK(b.bar0.writes_to(0x02240c).empty() && b.bar0.writes_to(0x100c10).empty());
+    CHECK(b.untouched(1));
+  }
+  {
+    FakeNvMaxwellBoard b(0x117, 0x1380);
+    b.unpost();   // no VBIOS image at all
+    UniquePointer<driver::IDriverInstance> instance = make(b.services(), b.pci.info());
+    CHECK(instance && !instance->start());
+    if (instance) CHECK(starts(instance->status(), "not posted and no VBIOS image"));
+    CHECK(b.untouched(1));
+  }
+}
+
 // 14.3 at this stage: no channel exists, so a PFIFO interrupt reports. An MMU fault on BAR2 (fault unit 5) is read out, acknowledged and
 // recovered with the 0x001718 rewrite; a PFIFO bit nobody knows is masked off in 0x002140.
 void pfifo_interrupts() {
@@ -519,6 +571,7 @@ int main() {
   pci_failures();
   device_lost();
   suspend_and_resume();
+  unposted_board();
   pfifo_interrupts();
   fifo_and_vpr_failures();
   allocation_failures();

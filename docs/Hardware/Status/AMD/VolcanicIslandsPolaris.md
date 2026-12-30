@@ -59,8 +59,8 @@ register models written from the same document, so they show agreement with the 
 | 7.0 (ROM, reset decision), 7.1 (common block), 16.1 (board quirks) | `AmdPolarisEarly.hpp/.cpp` | AmdPolarisEarlyTest | complete; the posting is `AmdPolarisBios`, ASPM `AmdPolarisAspm` |
 | 7.0 step 2 video BIOS, AtomBios.md 7.4 to 7.6 posting, 1.4 GFX info, 16.1 regulator writes | `AmdPolarisBios.hpp/.cpp` (an `IAmdAtomHost` over the register BAR and the configuration space) | AmdPolarisEnginesTest (ROM read, counts, post when not posted / not when posted / always after a reset, the regulator parameter space, truncation and bit flips, no tables) | complete; APU images (ACPI) are a gap |
 | 8.1 the firmware set of a chip | `AmdPolarisFirmwareSet.hpp/.cpp` | AmdPolarisEnginesTest (every image, each one missing, truncation of each, bit flips, MEC without jump table, the SMC image, allocation failures) | complete |
-| 12 display interrupts, KernelRegisters 13, AtomBios.md 12.9 to 12.11 and 12.17 (K1 part) | `AmdPolarisDisplay.hpp/.cpp` (and the display sources in `AmdPolarisEngines`) | AmdPolarisDisplayTest (every listed source datum and its neighbours; the parameter bytes of every display table against a synthetic VBIOS; refusals; a failing table; four threads); AmdPolarisEnginesTest `test_display_interrupts` (routing through the IH ring, suspend / resume, stop and restart, no listener) | partial: K1's DCE init, connectors, encoders, mode set and scanout are not written yet |
-| 12 display engine through DisplayCore: identification (DisplayCore.md 1.1 against section 1), FirmwareInfo crystal and default DISPCLK (AtomBios.md 12.11), the object table's connectors (12.2) with UNIPHY transmitter, DIG, HPD pin (GPIO_Pin_LUT on `DC_GPIO_HPD_A`, 12.4) and DDC line; DisplayCore.md 7.1 steps 2 to 9; 12.10 panels, 8.3 DMCU, 12.10.3 ABM; 12.15 HPD enable, debounce, connect / RX interrupts, acknowledge and re-arm; 12.2.6 / 9.3 timing, surface, EnableCRTC, flips | `AmdPolarisDisplayEngine.hpp/.cpp`; started by `AmdPolarisDevice::start_display` (hot-plug and HPD RX of the IH routed to it first, then to the device's display listener) | AmdPolarisDisplayEngineTest (a DCE model `tests/FakeAmdPolarisDce.hpp` over the GPU model and a synthetic VBIOS whose tables record their parameters: every GFX8 chip with its DCE version and pipe count, the VBIOS call order and parameters of 7.1, a running CRTC blanked and a stuck one, HPD registers against literal DCE 11.2 offsets, hot-plug and RX handling, a panel without and with the DMCU, scan-out with flips and every refusal, a failing EnableCRTC, stop and restart, every start failure, out of memory, every single-bit flip of the object table and truncations, four threads); AmdPolarisDeviceTest `test_display` (headless board, a board with one DP connector, suspend / resume, stop) | complete for these steps; the IGraphicsProcessingUnit `display()` (EDID, encoder and link programming, mode set) is K1's rest |
+| 12 display interrupts, KernelRegisters 13, AtomBios.md 12.9 to 12.11 and 12.17 (K1 part) | `AmdPolarisDisplay.hpp/.cpp` (and the display sources in `AmdPolarisEngines`) | AmdPolarisDisplayTest (every listed source datum and its neighbours; the parameter bytes of every display table against a synthetic VBIOS; refusals; a failing table; four threads); AmdPolarisEnginesTest `test_display_interrupts` (routing through the IH ring, suspend / resume, stop and restart, no listener) | complete; the DCE init, connectors, encoders, mode set and scan-out are the rows below (`AmdPolarisDisplayEngine`) |
+| 12 display engine through DisplayCore: identification (DisplayCore.md 1.1 against section 1), FirmwareInfo crystal and default DISPCLK (AtomBios.md 12.11), the object table's connectors (12.2) with UNIPHY transmitter, DIG, HPD pin (GPIO_Pin_LUT on `DC_GPIO_HPD_A`, 12.4) and DDC line; DisplayCore.md 7.1 steps 2 to 9; 12.10 panels, 8.3 DMCU, 12.10.3 ABM; 12.15 HPD enable, debounce, connect / RX interrupts, acknowledge and re-arm; 12.2.6 / 9.3 timing, surface, EnableCRTC, flips | `AmdPolarisDisplayEngine.hpp/.cpp`; started by `AmdPolarisDevice::start_display` (hot-plug and HPD RX of the IH routed to it first, then to the device's display listener) | AmdPolarisDisplayEngineTest (a DCE model `tests/FakeAmdPolarisDce.hpp` over the GPU model and a synthetic VBIOS whose tables record their parameters: every GFX8 chip with its DCE version and pipe count, the VBIOS call order and parameters of 7.1, a running CRTC blanked and a stuck one, HPD registers against literal DCE 11.2 offsets, hot-plug and RX handling, a panel without and with the DMCU, scan-out with flips and every refusal, a failing EnableCRTC, stop and restart, every start failure, out of memory, every single-bit flip of the object table and truncations, four threads); AmdPolarisDeviceTest `test_display` (headless board, a board with one DP connector, suspend / resume, stop) | complete for these steps; the output path and `display()` are the rows below and K1's sub-items |
 | 18 bring-up order, 7.6, 15.6 step 8, 15.7, 13.5 guest path | `AmdPolarisEngines.hpp/.cpp` | AmdPolarisEnginesTest (the whole bring-up against the GPU, CP and SDMA models; recovery; suspend with VRAM cleared and resume; stop; each step's failure; out of memory at every allocation; restart; gating failures recorded with their step) | complete; the SR-IOV guest path end to end in AmdPolarisVirtEnginesTest (L2) |
 | 7.2 steps 1 and 2, 7.8 GMC 7.4 steps 1 and 2 | `AmdPolarisGmc.hpp/.cpp` | AmdPolarisEarlyTest | golden tables and address map; MC firmware in `AmdPolarisMcFirmware` |
 | 8.1 names, 8.2 containers, 8.3 table of contents, 8.5 save/restore lists, 7.4.5 jump-table size | `AmdPolarisFirmware.hpp/.cpp` | AmdPolarisFirmwareTest | complete (parsers with truncation and bit-flip cases) |
@@ -83,7 +83,12 @@ register models written from the same document, so they show agreement with the 
 | 15.5 PCIe ASPM (phases 1 and 2, L1 sub-states, the training rule) | `AmdPolarisAspm.hpp/.cpp` | AmdPolarisPowerTest (both phases, sub-states, write-if-changed, chips without ASPM) | complete; started by `AmdPolarisEngines` |
 | Baco companion (tables), 7.0 reset method, BACO enter/exit/reset, PCI configuration reset | `AmdPolarisBacoTables.hpp` (generated by `generate_baco.py`), `AmdPolarisBaco.hpp/.cpp` | AmdPolarisBacoTest (a BACO handshake model, every table, a full cycle on six chips, every failure, the configuration reset) | complete; re-posting after the reset in `AmdPolarisDevice` |
 | 16.2 Carrizo GPR initialisation, EDC counters | `AmdPolarisGprInit.hpp/.cpp` (GFX8 shader words from GcnShaderIsa.md) | AmdPolarisGprInitTest (instruction words, register table, IB layout, the three dispatches as the CP model records them, EDC writes, every refusal and failure) | complete; started by `AmdPolarisEngines` |
+| K1 `display()`: EDID modes (VESA E-EDID 1.4 detailed timings, CTA-861 extension timings, DMT established timings), the screen (FramebufferGpu over a linear scan-out surface in VRAM with a shadow copy, IMonitorSource over the connectors, hot plug, suspend / resume) | `AmdPolarisModes.hpp/.cpp`, `AmdPolarisScreen.hpp/.cpp`; created by `AmdPolarisDevice::start_screen` | AmdPolarisScreenTest (bit flips and truncations of the EDID; the screen on the DCE, sink and VRAM models; three threads) | complete (HDMI sinks in HDMI mode with audio since round 3 pass 6) |
 | registration, `IGpuProbe`, the device (4, 7.0, 7.1, 15.7, 18) | `AmdPolarisRegistration.cpp`, `AmdPolarisDevice.hpp/.cpp` | AmdPolarisRegistrationTest (probe-only), AmdPolarisDeviceTest (BARs, firmware first, ROM, reset on init and ASIC_Init, regulator board, bus master and MSI, polling, suspend / resume / dead device, stop restoring the command bits, every failure, out of memory) | complete for the engines of checklist A to I, M, N |
+| 11 GFX register fields (the context, SH, uconfig and packet fields J1 writes, with their enumerations) | `AmdPolarisGfxRegisters.hpp` (generated by `generate_gfx_registers.py` from the document's register lists and the Descriptors companion) | AmdPolarisRenderTest (the fields it writes, through the packets) | complete for the registers J1 uses |
+| Descriptors companion sections 1 to 6: image (T#), FMASK, sampler (S#), buffer (V#) descriptors, the format table, DCC control and clear codes, TC-compatible HTILE, Z-plane decompression, swizzle composition | `AmdPolarisDescriptors.hpp/.cpp` | AmdPolarisRenderTest (every word and field of each descriptor, the format table order, the Carrizo UINT rule, the MSAA and POW2 rules, every refusal) | complete except ETC2 (gaps) |
+| 11.2 to 11.5: the per-context preamble (every register of 11.2 on all nine chips, the off-chip parameters from the engine counts), draw packets (direct, indexed, indirect single and multi, instancing and base vertex through user data), compute state and dispatch (direct and indirect, the Tonga/Topaz compute-queue workaround), CP DMA fill and copy (split at the packet limit, the slow-unaligned head and tail) | `AmdPolarisRender.hpp/.cpp` | AmdPolarisRenderTest (word by word on every chip, every writer size, the refusals) | complete; TRAP_SPLIT not written (gaps) |
+| J1 `graphics_device()`: the base IGraphicsDevice (linear-aligned colour images B8G8R8A8 / R8G8B8A8 read and written in place, vertex and index buffers, TGSI shaders through the GcnIsa unit's `AmdIsaShaderBackend`, pipelines with cull mode, front face, source-over blending, every vertex format one fetch can read from up to 8 buffers, 16 textures with S# from the SamplerDesc, push constants), submit (one IB per command buffer in a GART arena that doubles while a submit does not fit: preamble, cache invalidation, per pass the clear by CP DMA fill, the colour target, window / screen / viewport scissors and viewport, per draw the descriptor table and constants and the user SGPRs, the end-of-pass CB flush and L2 write-back), and the queue over running engines (`AmdPolarisDeviceQueue`: GART buffers, `pm4_graphics_job` on the graphics ring with the 10.9 CE/DE metadata in a virtual function, the ring fence) | `AmdPolarisGraphicsDevice.hpp/.cpp`; created by `AmdPolarisDevice::start_graphics` (option `DeviceOptions::graphics`) | AmdPolarisGraphicsDeviceTest (a fake queue reading the IB, carrying out the DMA fills: init on all nine chips with the linear tile index, resources and pixel round trips, pipeline refusals, clears read back in both byte orders, the registers and descriptor tables of direct and indexed draws, viewport and scissor, textures, arena growth over 600 draws, every refusal, a failing job, out of memory) ; round 2 pass 2: copies by CP DMA, D32Float depth images (1D thin, CPU detiling, the DB registers), `kFeatureBlendState`; AmdPolarisDeviceTest and AmdPolarisVirtEnginesTest run the queue on the CP model, with the VF metadata) | partial: lines / points, multiple targets, independent blending and depth copies are offered (round 3 pass 3); multisampling is not written yet; instancing (R9) and compute (R8) are gaps |
 | Descriptors companion section 7 (barriers: cache actions, partial flushes, end-of-pipe waits, the GFX8 dummy EOP, compute RELEASE_MEM / ACQUIRE_MEM), end-of-pipe and end-of-shader writes | `AmdPolarisBarrier.hpp/.cpp` | AmdPolarisDebugTest (every flag word by word, the refusals, no room at every size, both rings on the CP model) | complete; J1 builds on it |
 | Debug companion (wave dumps through `SQ_IND_*`, SGPR window), PerfCounters companion (blocks, selects, instances, sessions begin / end with the sample and copy, `AmdPolarisPerfMonitor`), thread trace (layout, setup, start / stop, info records, `AmdPolarisThreadTrace`) | `AmdPolarisDebug.hpp/.cpp`, `AmdPolarisDebugTables.hpp` (generated by `generate_debug.py` from the two companions) | AmdPolarisDebugTest (the tables against the companions' counts, wave dumps against the SQ model from 4 threads, every refusal, a banked counter end to end, a lost fence, out of memory, thread trace on the graphics and compute rings) | complete except SPM (gaps) |
 | Kfd companion: support per chip (1), HIQ packets (2), user MQD (3), CWSR sizes (3.1), apertures, per-VMID registers, PASID binding, pipe interrupts (4), SDMA user queues (5), HQD load / dump / occupancy / removal (6), the hardware scheduler (HIQ committed directly, `SET_RESOURCES`, run lists of `MAP_PROCESS` / `MAP_QUEUES` sent with `RUN_LIST`, preemption, `QUERY_STATUS` fences) | `AmdPolarisKfd.hpp/.cpp` | AmdPolarisKfdTest (every packet word by word, the MQD fields of every option, refusals, the SDMA and HQD register sequences with their time-outs, the scheduler on a started CP model with processes, queues, a lost fence, out of memory, the process limit, 4 threads adding and removing queues) | complete except the CWSR trap handler image (section 7, gaps) |
@@ -224,10 +229,69 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 - [ ] J1 `graphics_device()` over the GcnShaderIsa unit's GFX8 backend: preamble (11.2), draws (11.3), compute dispatch (11.4), CP DMA
       (11.5), descriptors and barriers (Descriptors companion); in a virtual function its jobs carry the 10.9 metadata (I16's encoder).
+      Wave 2 pass 1 (second round):
+  - [x] Register fields (`AmdPolarisGfxRegisters.hpp`, generated), descriptors (`AmdPolarisDescriptors`), preamble, draw, compute and
+        CP DMA packets (`AmdPolarisRender`), all word by word on every chip.
+  - [x] The base `IGraphicsDevice` (`AmdPolarisGraphicsDevice`) and its queue over the engines, with the 10.9 metadata in a virtual
+        function; `AmdPolarisDevice::graphics_device()` offers it (not on AArch64: gaps, R7).
+  - [x] The queue run on the CP model (wave 2 pass 2 of round 2): `tests/FakeAmdPolarisCp.hpp` carries out DMA_DATA fills and memory
+        copies (GDS and register spaces refused and counted), records the draw packets with the register state in effect, stores the
+        10.9 metadata writes (destination 8) with their engine, and logs each IB's control word. AmdPolarisDeviceTest `test_graphics`:
+        `graphics_device()` of a started `AmdPolarisDevice`, a clear, two draws and a CP DMA copy run as graphics-ring jobs (VMID 0, no
+        PRE_ENB, no metadata), read back by the CPU; a lost fence fails the submit and the next works; suspend refuses jobs and resume
+        draws again with the same resources; stop returns every allocation. AmdPolarisVirtEnginesTest `test_graphics_jobs`: the device
+        over the engines of a Tonga and a Fiji virtual function, each job with the CE metadata (engine 2) and the DE metadata (engine 1,
+        GDS backup = CSA + 4096) at their payload offsets of one CSA, in the chained layouts (CE and PFP feature 48) and the plain ones
+        (a CE of feature 32), the IBs preemptible (PRE_ENB). Shared scene: `tests/FakeAmdPolarisScene.hpp`.
+  - [x] Depth images: D32Float (no stencil) 1D thin tiled with depth micro tiles (the chip table's entry 0 .. 7 of that kind, found on
+        every GFX8 table), the layout and detiling of SouthernSeaIslands.md 9.8 / 9.9 (`tiled_1d_thin_layout`, `micro_tile_thin_index`,
+        `tiled_1d_thin_offset` in AmdPolarisSurface, every thin micro-tile order), CPU access through `read_depth_subresource` /
+        `write_depth_subresource` (level 0, no stencil plane), passes with a depth image (DB_DEPTH_INFO, DB_Z_INFO, the bases, DB_DEPTH_SIZE
+        and _SLICE, no HTILE, HiZ / HiS forced off, the clear by CP DMA fill), DB_DEPTH_CONTROL per draw (off in passes without depth),
+        the DB flush at the end of the pass, the viewport depth range clamp (PA_SC_VPORT_ZMIN / ZMAX). AmdPolarisSurfaceTest
+        `test_tiled_1d`, AmdPolarisGraphicsDeviceTest `test_depth`.
+  - [x] Copies by CP DMA: `copies_from` (two colour images of one format) and `copy_image` (one run for whole rows of one pitch, else a
+        packet run per row; the cache invalidation and L2 write-back after), with every refusal (AmdPolarisGraphicsDeviceTest `test_copy`,
+        and through the CP model in AmdPolarisDeviceTest).
+  - [x] `kFeatureBlendState` (with `blend_constant`): CB_BLEND0_CONTROL from the blend state (every factor and combine function, Min / Max
+        with ONE factors), the write mask (CB_TARGET_MASK, emitted again after a pass begin), the constant colour (CB_BLEND_RED .. ALPHA),
+        `depth_compare` as ZFUNC; dual-source factors refused (kFeature2DualSourceBlend not offered). AmdPolarisGraphicsDeviceTest
+        `test_blend_state`.
+  - [x] `kFeatureLines` (wave 2 implementation pass 3 of round 3): LineList and PointList draw as DI_PT_LINELIST / DI_PT_POINTLIST
+        (indexed and not), patches and the adjacency lists refused (they need tessellation or a geometry shader); lines one pixel wide and
+        points one pixel square, set once per job: PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX half sizes and PA_SU_LINE_CNTL a half width of
+        8 (half a pixel in 12.4 fixed point, see open gaps), PA_CL_VS_OUT_CNTL without USE_VTX_POINT_SIZE, PA_SC_LINE_CNTL with Direct3D's
+        diamond-exit rule (DX10_DIAMOND_TEST_ENA, the golden value 0x1000) and no last pixel. Pipeline states of the features not offered
+        (line modes, fill modes, sized points, logic operations) are refused. AmdPolarisGraphicsDeviceTest `test_lines_points`,
+        `test_refusals`.
+  - [x] `kFeatureMultipleTargets` and `kFeatureIndependentBlend` (same pass): up to eight colour targets a pass (`color` and the
+        extra_colors after it, each a colour attachment of the first one's extent, once, no gap: kFeature4ColorTargetGaps is not offered),
+        each cleared by its own CP DMA fill in its byte order and bound as CB_COLORn at the 0x3C-byte stride, the targets an earlier pass
+        of the job had turned off (CB_COLORn_INFO 0); the pipeline's colour exports (SPI_SHADER_COL_FORMAT 4 bits a target, CB_SHADER_MASK
+        the exported targets only), CB_BLENDn_CONTROL per target from `blend` / alpha_blend or `target_blend[n - 1]`, the write masks in
+        CB_TARGET_MASK, one constant colour (two different ones refused), a pipeline of fewer targets than its pass writing only its own;
+        refusals (more colours than targets, 0 or 9 targets, dual source in any target's state, a pipeline of more targets than the pass,
+        sampling any target). COLOR[0] to every target (`FS_COLOR0_WRITES_ALL_CBUFS`): the module keeps its parsed program and the
+        pipeline compiles the fragment program again with `ShaderOptions::color_targets` = its count (the unit compiler of the non-x86
+        images broadcasts); the x86-64 GFX8 compiler ignores the option and exports COLOR[0] once, so such a pipeline of more than one
+        target is refused there (R10). AmdPolarisGraphicsDeviceTest `test_multiple_targets`.
+  - [x] `kFeature2DepthCopies` (same pass): `copy_subresource` of a depth image into another of its extent (the same 1D thin layout) as
+        a job of its own (CP DMA in packets of at most kDmaMaxBytes, then the L1 / constant-cache invalidation and L2 write-back), with
+        `read_depth_subresource` / `write_depth_subresource` for the CPU side; refusals (another extent, itself, colour images, the
+        stencil plane or none, levels and layers the images lack), a failed job and no memory. AmdPolarisGraphicsDeviceTest
+        `test_depth_copy`.
+  - [ ] Multisampling (`kFeatureMultisample`): 2D-tiled MSAA colour and depth surfaces (the macro-tile layout sizes of
+        SouthernSeaIslands.md 9.8), FMASK and CMASK (9.10), PA_SC_AA_CONFIG and the sample locations, resolves (a CB_RESOLVE draw).
+        Not reached.
+  - gap: instancing (`kFeatureInstancing`): the draws program NUM_INSTANCES, but `VertexAttribute::per_instance` needs the vertex fetch to
+        index by the instance ID (plus the start instance), and the GcnIsa back end fetches every attribute by the vertex ID (R9). Until
+        then the device draws one instance, as the interface specifies for a device without the bit.
+  - gap: compute (`kFeatureCompute`): the packets exist; no compute-stage compiler (R8).
 
 ### K. Display, video, audio co-processor (12, 13.3, 13.4)
 
-- [ ] K1 Display through the DisplayCore unit (DCE 10 / 11 / 11.2 / 11.22), `DMIF_ADDR_CALC`. Partly done (wave 2 pass 2):
+- [x] K1 Display through the DisplayCore unit (DCE 10 / 11 / 11.2 / 11.22), `DMIF_ADDR_CALC`; every sub-item done except DP audio
+      (a gap, its cause below). Built up from wave 2 pass 2:
   - [x] `DMIF_ADDR_CALC` = `GB_ADDR_CONFIG` (written with the graphics golden setup, AmdPolarisGfx).
   - [x] Display interrupts: the IH sources of KernelRegisters 13 (7 to 24, 42) are attached when the chip has a DCE and the device is not
         an SR-IOV guest, decoded (`decode_display_interrupt`) and passed to a display listener (`set_display_listener`); unlisted source
@@ -254,9 +318,81 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
         `tests/FakeAmdPolarisSink.hpp`: every retry rule with its waits, the wire pattern, every bit flip and truncation of the EDID,
         4 threads) and AmdPolarisDisplayEngineTest `test_edid` / `test_edid_threads` (the sink model per connector, and the board's own
         VBIOS tables with the parameter bytes each is called with).
-  - [ ] DIG encoder and stream programming (DisplayCore 12.8 / 12.9 through DIGxEncoderControl and the stream encoder), pixel clock per
-        mode, DP link training (AtomBios's `dp_link_train` over this unit's DPCD channel is the path), audio endpoints per sink, and the
-        IGraphicsProcessingUnit adapter that `IDriverInstance::display()` returns: not reached.
+  - [x] The output path of one stream (wave 2 implementation pass 4 of round 3; `AmdPolarisDisplayOutput.cpp`,
+        `AmdPolarisDisplayEngine::enable_output` / `disable_output` / `output_state`): the signal per connector and clock (DP, eDP, DVI
+        mode on HDMI and DVI connectors up to 165 MHz, dual-link DVI to 330 MHz on the dual-link DVI connectors of ObjectID.h), the PLL
+        (DisplayCore.md 12.7 and AtomBios.md 12.17: the DP DTO and the combo PHY PLL of the transmitter on DCE 11.2 / 11.22, the DCPLL and
+        PPLL1 / PPLL2 on DCE 10 / 11.0, a PLL held by a lit TMDS stream is not reused), the plan of DisplayCore's `select_source`, spread
+        spectrum off first on DCE 10 / 11.0 TMDS (EnableSpreadSpectrumOnPPLL crev 3), SetPixelClock crev 7, SelectCRTC_Source to the
+        connector's DIG, the CRTC timing / surface / EnableCRTC, and AtomBios's DIG output enable sequence (encoder STREAM_SETUP, SETUP_PANEL_MODE,
+        transmitter ENABLE at the link's symbol clock or TMDS clock with 4 or 8 lanes, DP link training then VIDEO_ON); DP: the
+        receiver capabilities (DPCD 0x000..0x00E), AtomBios.md 12.8's link choice then DisplayCore.md 12.12's fallback order (8b/10b to
+        HBR2) with at most 4 attempts and the 50 ms growing delays, the panel mode (internal DP2 also writes EDP_CONFIGURATION_SET),
+        sink D0 by the training and D3 on disable; eDP: the T12 wait, POWER_ON with HPD polled 1 ms x 300, the backlight through the
+        PWM or, with ABM running, the DMCU, its level kept over a disable, POWER_OFF last; the connection bits of BIOS_SCRATCH_0 / 3 / 6;
+        every failure undone (output disabled, scan-out off, panel off, device inactive); `stop()` / `start()` disable lit outputs first
+        (an output lock taken before the engine lock, since a mode set does AUX transfers). AmdPolarisDisplayEngineTest
+        `test_output_helpers`, `test_output_dp`, `test_output_dp_training` (fallback, a link that never trains, a silent sink, TPS3),
+        `test_output_tmds` (Tonga's PLLs and spread spectrum, Polaris dual link), `test_output_failures`, `test_output_edp`,
+        `test_output_caps_flips` (every bit flip of the capability bytes, a short DPCD) and `test_output_threads` (three threads), against
+        a DP receiver's training model added to `tests/FakeAmdPolarisSink.hpp`.
+  - [x] HDMI mode with audio (wave 2 implementation pass 6 of round 3; `AmdPolarisHdmi.hpp/.cpp`, the generated
+        `AmdPolarisHdmiRegisters.hpp` from `generate_hdmi_registers.py`, the HDMI step of `AmdPolarisDisplayOutput.cpp`): the sink's HDMI
+        facts from every CTA-861 extension of its EDID (`parse_hdmi_sink`: the HDMI vendor-specific data block with deep colour,
+        Max_TMDS_Clock and the progressive / interlaced latencies, the HDMI Forum block's SCDC_Present and LTE_340Mcsc_scramble, basic
+        audio, the short audio descriptors, the speaker allocation); `OutputSignal::Hdmi` on HDMI connectors whose sink has the HDMI
+        block (`output_signal` with the sink and the depth: the TMDS clock at 8 / 10 / 12 / 16 bpc within the sink's maximum, 165 MHz
+        without one, 340 MHz at most), a DVI sink on the same connector still in DVI mode; HDMI mode in SetPixelClock crev 7 (the plain
+        pixel clock with the table's deep-colour ratio), SelectCRTC_Source, the DIG encoder and the transmitter (symbol clock = the TMDS
+        clock); then DisplayCore.md 12.9.3 on the DIG front end (DIG_FE_CNTL encoding 0, HDMI_CONTROL packet generator 1 / keep-out /
+        no extra null / deep colour and its depth, scrambling and the clock-channel rate 0, HDMI_VBI_PACKET_CONTROL GC + null without
+        ACP, AV mute off), 12.7 step 4's deep-colour resync (PIXCLK1 / PIXCLK2_RESYNC_CNTL for PPLL1 / PPLL2 on DCE 10 / 11.0,
+        PHYPLLA..F_PIXCLK_RESYNC_CNTL on DCE 11.2 / 11.22), the AVI info frame in AFMT_AVI_INFO0..3 (EvergreenNorthernIslands.md 12.6's
+        layout: RGB, no VIC, the checksum) sent on line 2 every frame; for a sink with audio the first connected Azalia endpoint no lit
+        output holds (none: video only): AFMT_CNTL.AFMT_AUDIO_CLOCK_EN (DCE 11.x), AFMT_AUDIO_SRC_SELECT, the ELD in the endpoint's
+        pin registers (speaker allocation with HDMI_CONNECTION, lip sync, the 14 audio descriptors with the stereo LPCM rates; SouthernSeaIslands.md
+        12.2), AUDIO_ENABLED, the HDMI audio DTO (DTO0 on the stream's CRTC, phase 24000, module = the pixel clock in kHz), N / CTS from
+        DisplayCore's table with hardware CTS, the audio info frame on line 2, the 60958 channel numbers 1..8, all eight channels, the
+        HDMI audio packets (delay, 3 a line), the FIFO reset and channel-status update, the samples on; disable takes all of it down
+        before the DIG (samples off, HDMI_INFOFRAME_CONTROL0 = 0, deep colour and resync back to 8 bpc, AUDIO_ENABLED off) and frees the
+        endpoint; a failure undoes the lit output. The screen parses each sink's EDID and drives HDMI sinks in HDMI mode (8 bpc) with
+        their modes up to the sink's TMDS limit. AmdPolarisHdmiTest (the parse with every truncation and every single-bit flip of the
+        extension, the descriptor limit, the AVI registers for every VIC, the TMDS clocks, the pin values; the register sequence of a lit
+        HDMI stream with and without audio at 8 and 12 bpc on Tonga, Carrizo and Polaris 10 against literal offsets of
+        DisplayCore.RegistersDce.md, through the Azalia index / data model added to `tests/FakeAmdPolarisDce.hpp`; DVI and no-sink
+        fallbacks, the TMDS limits, endpoint choice with PORT_CONNECTIVITY, exhaustion and reuse across two HDMI outputs, every refusal
+        of `AmdPolarisHdmi`, five threads). Decisions: see open gaps, "HDMI decisions". DP audio (DTO1 and the DP secondary stream) is
+        not done: its own item below.
+  - [gap] DP audio: the stream side is documented for the nearest generation (EvergreenNorthernIslands.md 12.6 "Enable DP audio":
+        AFMT_AUDIO_SAMPLE_SEND, DP_SEC_TIMESTAMP.TIMESTAMP_MODE = 1, DP_SEC_CNTL = ASP | ATP | AIP | STREAM_ENABLE; disable DP_SEC_CNTL = 0;
+        the registers are in DisplayCore.RegistersDce.md for DCE 11.2), but the audio clock is not: DTO1 is phase 24000 with module = "the
+        DP reference clock" (SouthernSeaIslands.md 12.2, DCE 6 / 8), i.e. DPREFCLK on DCE 10 / 11 (DisplayCore.md 15.1), and no document
+        gives its value or a way to read it on these DCEs (DENTIST's DPREFCLK divider is documented, the DENTIST VCO is not; SetDCEClock
+        2.1's DPREFCLK source is the "DPREFCLK" gap below). A wrong module plays audio at the wrong rate, so DP sinks get no audio
+        (their ELD is not written and no endpoint is taken) rather than a guessed clock. See open gaps, "DP audio clock".
+  - [x] The IGraphicsProcessingUnit adapter that `IDriverInstance::display()` returns (wave 2 implementation pass 5 of round 3;
+        `AmdPolarisScreen`, `AmdPolarisModes`): a FramebufferGpu over a linear-aligned ARGB8888 scan-out surface at VRAM offset 0 (the
+        firmware frame buffer's place, below the unit's own block and the BIOS's reservations: `scanout_area_bytes`), the pitch rounded
+        to 64 pixels, drawn into a shadow copy in system memory that present() copies to VRAM through the VRAM window (only the rectangle
+        drawn on, qword writes); the modes of the primary connector from its EDID (the base block's detailed timings, every CTA-861
+        extension's, the DMT established timings 640x480 / 800x600 / 1024x768), one per size, the preferred mode first, each filtered by
+        output_signal (DVI mode's TMDS limits), the DP sink's lanes and rate (DPCD 0x001 / 0x002), the area and the CRTC timing checks;
+        the DMT modes for a sink without a usable EDID; set_mode through disable_output / enable_output with the previous mode lit
+        again on a failure; the primary connector a connected eDP panel first, then the first connected one, on CRTC 0; the IMonitorSource
+        connectors (type, "DP-1" / "HDMI-1" / "eDP-1" names, connected, preferred size, EDID, modes with refresh rates, mode_available,
+        set_display_mode moving the picture to another connector), hot plug through refresh_connectors (the debounced HPD sense, the EDID
+        and DPCD read again on a plug, the lit connector's list kept with its current mode), an eDP panel's EDID read under panel power
+        (`AmdPolarisDisplayEngine::read_sink_edid`: POWER_ON, the read, POWER_OFF), suspend / resume (the same mode lit again and the
+        shadow copy shown), the panic path (present without the lock), pci_location, framebuffer_range, video_memory. Wired:
+        `AmdPolarisDevice::display()` offers it once the display engine started and a monitor lit; it lives until stop() (the GPU pool
+        keeps the pointer), suspended and resumed with the device. AmdPolarisScreenTest (descriptors field by field, every refusal,
+        truncation at every length and every single-bit flip of a two-block EDID; the screen on the DCE model with the sink model and a
+        VRAM model: nothing connected, a DP monitor lit at 1080p with the surface registers, drawing and dirty-rectangle presents word by
+        word, mode changes, the facts of every connector, HDMI plugged / pulled and the picture moved there in DVI mode with its 4K
+        timing refused, a DVI monitor without EDID, a one-lane RBR sink, an area too small, a link that never trains, a mode change out
+        of memory restored, a mode change where neither the new nor the old mode trains (nothing left lit), out of memory at the start, suspend / resume with VRAM lost, a resume
+        without the monitor, an eDP panel lit before a DP monitor with its EDID power cycle, a panel whose HPD never rises, three
+        threads drawing, polling and plugging); AmdPolarisDeviceTest (`display()` null while headless).
 - [gap] K2 UVD/VCE through the VideoCodecs unit. The codec clocks of 13.3, both forms, are done (`AmdPolarisCodecClocks`,
       AmdPolarisCodecClocksTest). The wiring is blocked: the VideoCodecs unit gives the engines raw DMA bus addresses for its rings,
       fences and IBs, but on GFX8 the codec engines reach memory only through VMID 0 (GART and VRAM; 13.3, VideoCodecs.md 9.1), so the
@@ -326,7 +462,22 @@ RISC-V images get it too (`arch: all`) but bind no PCI devices there today.
 |---|---|
 | DCE pipe count (request R6) | `AmdDisplayDceInit::init()` walks every `CRTC_CONTROL` instance of the register table; DCE 10's table lists a seventh (0x479C), so it returns MissingRegister on Tonga and Fiji, and Carrizo / Stoney would be walked over more pipes than they have. The unit composes 7.1 from the public step calls with `amd_display_resources().pipes` instead. |
 | Display decisions | the DIG of a connector is the same-numbered PHY (DisplayCore.md 12.1 gives this for DCN; DCE 11 is taken to follow it); a connector's lane count is recorded as 4 (link training settles it); a second eDP / LVDS panel is refused (DCE has one power sequencer and one ABM instance); the ABM's current and user levels start at the PWM level the VBIOS left (full scale when unset); the DMCU is used only when `DC_DMCU_SCRATCH` reads 1 or 2 (its firmware comes with the VBIOS on DCE); no UNIPHY is taken as a USB-C one; 7.1 step 6 (audio) writes nothing at init because 12.11 programs endpoints per stream from the sink's ELD; two connectors on one HPD pin share the first one's debounce. Analog (DAC) and external-encoder (DP bridge) paths are skipped: the documents give no DAC or bridge sequence for these DCEs. |
-| J1, K1 (rest) | not reached yet (L2 done in wave 2 pass 4). Wave 2 pass 2 did the display interrupts and the DisplayCore video BIOS interfaces of K1 and found K2 blocked (R4). J1 builds on the GcnShaderIsa unit's GFX8 back end (`AMD/GcnIsa`) and the rest of K1 on DisplayCore's DCE 10/11 path (`AMD/DisplayCore`); both are in the tree, so these are the next work, not hardware-blocked gaps. Pass 3 did the DCE init, connectors, HPD and scan-out of K1 (Driver.unit now `needs:` DisplayCore); pass 6 the EDID and DPCD; encoder and link programming and the `display()` adapter remain. |
+| Screen decisions (K1 `display()`) | One picture on one monitor (CRTC 0): `supports_multiple_displays()` is false, a second connected monitor stays dark until set_display_mode moves the picture there. The scan-out surface is the area from VRAM offset 0 to the unit's block (the firmware frame buffer's place; nothing else of the unit uses it); the documents give no pitch rule for DCE scan-out besides "linear aligned", so the GFX8 linear-aligned rule of 64 elements is used. The CPU reaches VRAM only through `driver::IRegisterSpace` (no mapped pointer is offered to units), so drawing goes to a shadow copy and present() copies the changed rectangle; a GPU blit from a GART buffer (SDMA or CP DMA) would be faster and is not used. Interlaced, stereo and analog-sync descriptors and the standard timings (bytes 38 to 53: they need the CVT / GTF formulas, which no document gives) are not offered; borders of a descriptor are not added. A connector without an HPD pin counts as connected when its EDID answers (read once). A replugged lit connector keeps the timing it is lit with in its list until the caller changes the mode. Hardware test for all of it. |
+| HDMI decisions (K1) | The documents give no CTA-861 VIC table, so the AVI frame carries VIC 0 (the sink takes the timing from the DTD) with RGB and the default quantization range (the output's colour conversion is bypassed); the AVI register layout and the audio packet set-up (60958 channel numbers, AUDIO_CHANNEL_ENABLE, HDMI_AUDIO_PACKET_CONTROL, FIFO reset, AUDIO_INFO_UPDATE, the disable order) are EvergreenNorthernIslands.md 12.6's for DCE 4 / 5, and the endpoint pin layout, pin discovery and the HDMI DTO values are SouthernSeaIslands.md 12.2's for DCE 6 / 8: DCE 10 / 11 keep those registers and fields (checked by `generate_hdmi_registers.py` on DCE 10, 11.0 and 11.2), so the nearest documented generation is followed. N / CTS use hardware CTS (DisplayCore's `program_hdmi_acr` default). The deep-colour resync register of a TMDS stream is PIXCLK<n>_RESYNC_CNTL with PPLL1 / PPLL2 (ATOM ids 0 / 1) as instances 1 / 2 on DCE 10 / 11.0 (PPLL0 is the DCPLL, instance 0) and the PHYPLL of the transmitter's combo PHY PLL on DCE 11.2 / 11.22. SetPixelClock crev 7 gets the plain pixel clock: the table applies its deep-colour ratio itself (DisplayCore's plan asks the VBIOS for the scaled clock, which would scale twice). TMDS character rates above 340 MHz (HDMI 2.0, scrambling, the 1/40 clock) are not offered: the documents do not say which DCE 10 / 11 transmitters carry 6 Gbit/s, so a sink's LTE_340Mcsc_scramble (a capability, not a request) is not used and SCDC is not written. 4:2:2 / 4:4:4 YCbCr and 4:2:0 output are not offered (no output colour conversion is programmed). The screen lights HDMI sinks at 8 bpc (its scan-out surfaces are 8 bits a component); `enable_output` takes 10 / 12 / 16. On DCE 10 HDMI_CONTROL bit 1 is not written: DCE 10's table has no HDMI_DATA_SCRAMBLE_EN, though DisplayCore's DCE 10 map reports one (request R11). Hardware test for all of it. |
+| Output path decisions (K1) | SetPixelClock crev 7 computes the PLL dividers itself, so spread spectrum is never turned on (12.11 step 5's amount needs the feedback divider): only turned off before a TMDS clock on DCE 10 / 11.0. DCE 11.2's TMDS PLL is the combo PHY PLL of the transmitter (A..F = COMBOPHY_PLL0..5, the mapping DisplayCore.Sequences.md gives for the FRL path and AtomBios.md 12.17 lists as DC's PLL ids); UNIPHY G has none listed and a TMDS stream on it is refused. On DCE 10 / 11.0 DP uses the DCPLL ("the external (DCPLL) clock source", DisplayCore.md 12.7) also when the board has a DP external clock; whether SetPixelClock should then be skipped is not documented. Two TMDS streams at most on DCE 10 / 11.0 (PPLL1, PPLL2; PPLL0 is the DCPLL). DP, eDP and DVI streams are 8 bpc; HDMI streams 8 to 16 (HDMI decisions). An eDP panel is powered before its DPCD is read, so the enable sequence's own POWER_ON is not repeated. An LVDS connector is refused (neither document gives an LVDS DIG power-up), and a board with one fails start() on a UNIPHYTransmitterControl crev 6 image, whose INIT has no LVDS DIG mode. Hardware test for all of it. |
+| J1 (rest), K1 (rest) | J1's packets, descriptors and base device are done (wave 2 pass 1, second round); what remains of J1 is in the checklist. K1 not reached in this round (L2 done in wave 2 pass 4). Wave 2 pass 2 did the display interrupts and the DisplayCore video BIOS interfaces of K1 and found K2 blocked (R4). J1 builds on the GcnShaderIsa unit's GFX8 back end (`AMD/GcnIsa`) and the rest of K1 on DisplayCore's DCE 10/11 path (`AMD/DisplayCore`); both are in the tree, so these are the next work, not hardware-blocked gaps. Pass 3 did the DCE init, connectors, HPD and scan-out of K1 (Driver.unit now `needs:` DisplayCore); pass 6 the EDID and DPCD; round 3 pass 4 the encoder, clock and link programming of one stream (`enable_output`); round 3 pass 5 the `display()` adapter (`AmdPolarisScreen`); round 3 pass 6 HDMI mode with audio; DP audio is a gap ("DP audio clock"). J1's multisampling is still to be written. |
+| ETC2 image formats | the Descriptors companion lists ETC2 among the sampled formats but gives no `IMG_DATA_FORMAT` numbers for them; `PolarisFormat` has no ETC2 entries. |
+| DP audio clock (K1) | DTO1's module is DPREFCLK ("the DP reference clock", SouthernSeaIslands.md 12.2; DisplayCore.md 15.1), whose value on DCE 10 / 11 no document gives (FirmwareInfo 2.1 in AtomBios.md has no DENTIST VCO; SetDCEClock 2.1's DPREFCLK source is not documented, the "DPREFCLK" row). The DP secondary-stream sequence itself (EvergreenNorthernIslands.md 12.6) is known; DP audio is not offered until the clock is. |
+| Point size and line width units | 11.3 names `PA_SU_POINT_SIZE`, `PA_SU_POINT_MINMAX` and `PA_SU_LINE_CNTL` but the Registers companion gives only the field positions, not the units. Taken from the reference driver (resolving a fact, not copied): half the size or width in 12.4 fixed point, so 8 is a one-pixel point or line. Hardware test. |
+| COLOR[0] broadcast on x86-64 (request R10) | the GFX8 TGSI compiler linked into the x86-64 kernel (`AMD/Gcn/GcnCompiler.cpp`) parses `FS_COLOR0_WRITES_ALL_CBUFS` but exports COLOR[0] to MRT0 only and takes no `ShaderOptions::color_targets`; a pipeline of several targets with such a shader is refused on x86-64 rather than leaving targets 1 .. n - 1 unwritten. The variant compile path for the unit compiler (RISC-V, LoongArch) builds on every architecture but is not reached by the x86-64 host tests. |
+| `VGT_TESS_DISTRIBUTION.TRAP_SPLIT` | 11.2 names the field but gives no bit position; the preamble writes ACCUM_ISOLINE, ACCUM_TRI, ACCUM_QUAD and DONUT_SPLIT only. |
+| DCC clear codes when alpha is not on the MSB | the companion gives the 0001 / 1110 codes for "alpha on the MSB"; `dcc_clear_code` swaps them for the other swaps (an interpretation of the text, hardware test). |
+| CP DMA head / tail size on slow-unaligned chips | 11.5 says unaligned CP DMA is slow on these chips without a size; the head and tail go in packets of their own up to a 32-byte alignment (`kDmaUnalignedChunk`, chosen here). |
+| Depth images in the 3D device | D32Float only, without stencil (`ImageDesc::stencil` refused) and not sampleable: a sampled depth image needs the texture-compatible HTILE layouts of Descriptors 6.3, which the device does not make. No HTILE at all (TILE_SURFACE_ENABLE 0), so no fast depth clears: the clear is a CP DMA fill. `DB_DEPTH_INFO`'s bank fields (BANK_WIDTH, BANK_HEIGHT, MACRO_TILE_ASPECT, NUM_BANKS) are written 0 for the 1D surface, since the documents give them only for macro-tiled modes; ADDR5_SWIZZLE_MASK is 1 (Descriptors 6.3, no TC-compatible HTILE). Depth copies on the GPU (`kFeature2DepthCopies`) are offered since round 3 pass 3, between images of one extent only. |
+| Stoney RB+ | 11.3 lists `SX_MRT0_BLEND_OPT` "and friends" for RB+ on Stoney but gives no programming; the 3D device leaves the SX registers at their reset values on Stoney (hardware test). |
+| Compute in the 3D device (request R8) | `AmdIsaShaderBackend` compiles vertex and fragment stages only; `pm4_compute_state` / `pm4_dispatch` are ready, but without compiled compute code `kFeatureCompute` stays clear. |
+| The 3D device on AArch64 (request R7) | `Graphics/Graphics3D/IGraphicsDevice.hpp` has `float` members and the AArch64 kernel is built with `-mgeneral-regs-only`, so the device is compiled only off AArch64 (`AMD_POLARIS_GRAPHICS_DEVICE`); x86-64, RISC-V and LoongArch get it. |
+| Pipeline state the documents leave open | SPI_PS_INPUT_ENA gets PERSP_CENTER when a fragment shader enables no barycentric input (the hardware needs one enabled: GcnShaderIsa); the guard-band registers are written 1.0 (no guard band); SPI_PS_INPUT_CNTL of a fragment input the vertex shader does not write reads the default 0 (OFFSET 0x20). |
 | EDID over the hardware I2C table (12.7) | the table ends every chunk with a STOP, which resets an E-DDC segment pointer, so EDID blocks 2 and 3 (segment 1) cannot be read on an HDMI or DVI connector: `AmdPolarisDdcBus` refuses a non-zero segment write and the reader keeps blocks 0 and 1 (its extension count made true). Reading them needs the DCE's register-level DDC engine (`DC_I2C_*`), which neither DisplayCore.md nor this unit's document describes. DP connectors read all blocks over AUX. |
 | AUX decisions | the wait after an AUX DEFER is 400 us (12.14 gives the count and the 50 ms budget, not the wait); at most 256 DEFERs whatever the clock says; write payloads are cut to 11 bytes because the request's transmit-size nibble holds header + payload (AtomBios.md 12.6 step 2); a partly taken I2C write is polled at most 7 times; the AUX engine is the table's (by DDC line id), not DisplayCore's register-level `AmdDisplayAux`, because no document maps a DCE connector to an AUX engine instance; reply code 3 (native) and 0xC (I2C) count as invalid replies. `I2cEdid.cpp` (shared, AMD/) is linked by every test of the unit and is in the kernel's common source list. |
 | A7 Resizable BAR | `IPciBus` offers neither BAR sizes nor a resize (request R2). |
@@ -344,7 +495,7 @@ RISC-V images get it too (`arch: all`) but bind no PCI devices there today.
 | DPREFCLK | DisplayCore's `set_dce_clock(Dprefclk)` needs the DPREFCLK source and reference, which the documents do not give for SetDCEClock 2.1: refused (false, BadArgument). DISPCLK uses source ATOM_GCK_DFS. |
 | Transmitter choices | the documents give no rule for TMDS coherent mode (the unit always sets it), the crev 6 DIG encoder select under DC (0, AtomBios.md 12.17 "DC convention"), and the crev 5 PHY clock source (the PLL that the last SetPixelClock named for that transmitter, PPLL1 before any; EXTCLK for DP when FirmwareInfo has a DP external clock). The connector object id passed is the low byte of DisplayCore's 16-bit object id. |
 | DTD borders | SetCRTC_UsingDTDTiming carries one border per direction, so a timing with different left / right or top / bottom borders is refused. |
-| Display interrupt acknowledge | the decoded display interrupts are passed to the listener; acknowledging them in the DCE (the `*_INTERRUPT_STATUS` / `*_ACK` registers) belongs to the DisplayCore side of K1, which is not wired yet, so until then a listener must acknowledge them itself. |
+| Display interrupt acknowledge | the hot-plug and HPD RX interrupts are acknowledged and re-armed by `AmdPolarisDisplayEngine` (12.15) before the device's listener sees them; the CRTC interrupts (VUPDATE, page flip, vertical, timing sync) are decoded and passed on but never enabled by the unit (flips are polled through their pending state), so they need no acknowledge; a listener that enables them acknowledges them itself. |
 | Codec clock dividers (13.3) | "Dividers come from the BIOS clock-divider query": `AmdPolarisCodecClocks` takes the post divider as an argument; which `ComputeMemoryEnginePLL` result field carries it for these BIOS revisions is not stated, so the query is left to the codec wiring (K2), where the VideoCodecs unit's clock request is known. |
 | MSAA DCC padding bound | `dcc_padded_pitch` gives up (empty) after 2^20 pixels of pitch growth, which no real surface needs; addrlib's own bound is not documented. |
 | VRAM CPU window | BAR 0 has no size in `IPciBus` (R2): the unit maps min(VRAM, 256 MiB) from BAR 0's base, the smallest BAR 0 any GFX8 board has. The GART table and the MC scratch page sit at the top of that window (64 KiB aligned), below any VRAM block the video BIOS reserves (AtomBios.md 7.5). |
@@ -465,6 +616,46 @@ clock (148351.6 kHz is sent as 148352 kHz today).
   to the audio driver.
 - Without it: the ACP is powered, reset and set up (or powered off on HD-audio boards), but no sound device uses it.
 
+### R7: the 3D interface on AArch64
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` (and the kernel's AArch64 compile flags).
+- Change: either build the 3D interface's users with floating-point registers on AArch64 (with the kernel saving them), or give the
+  interface's float members an integer-only form for kernel drivers.
+- Why: the AArch64 kernel is built with `-mgeneral-regs-only`; the header does not compile there, so no GPU unit can offer
+  `graphics_device()` on AArch64.
+- Without it: the Polaris 3D device exists on x86-64, RISC-V and LoongArch only.
+
+### R9: per-instance vertex attributes in the GcnIsa shader backend
+- File: `src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaShaderBackend.cpp` / `AmdIsaTgsiCompiler.cpp` (and `Common/ShaderBackend.hpp`'s
+  `ShaderOptions` for the per-attribute step).
+- Change: an option naming the attributes that step with the instance, fetched `idxen` with the instance ID (v1 on GFX8) plus a
+  start-instance user SGPR the device writes per draw; the metadata reporting that SGPR.
+- Why: `kFeatureInstancing` includes `VertexAttribute::per_instance`; NUM_INSTANCES alone repeats the draw, but per-instance data needs
+  the fetch index.
+- Without it: the Polaris 3D device draws one instance per draw (the interface's rule without the bit).
+
+### R8: a compute stage in the GcnIsa shader backend
+- File: `src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaShaderBackend.cpp` (and `Gcn/TgsiParse` for TGSI `COMP`).
+- Change: compile compute shaders for GFX8 with the thread-ID and group-ID VGPR / SGPR layout of GcnShaderIsa.md, reporting the
+  `COMPUTE_PGM_RSRC*` values and the LDS size in the metadata.
+- Why: J1's compute dispatch (`pm4_compute_state`, `pm4_dispatch`) has no code to run.
+- Without it: the Polaris 3D device does not offer `kFeatureCompute`.
+
+### R11: HDMI_DATA_SCRAMBLE_EN in DisplayCore's DCE 10 register map
+- File: `src/Hardware/GraphicsProcessingUnit/AMD/DisplayCore/generate_registers.py` (and the generated DCE 10 field table).
+- Change: DCE 10's `DIG{n}_HDMI_CONTROL` row in DisplayCore.RegistersDce.md ("DCE 10.0 ... Field changes") lists no
+  `HDMI_DATA_SCRAMBLE_EN[1]`, yet `AmdDisplayRegisterMap::has_field(HdmiControl_HdmiDataScrambleEn)` is true on DCE 10 (the DCE 11.2
+  field seems to be kept): the field changes of a version should replace the base version's fields of that register.
+- Why: code that writes a field only where the map has it writes a reserved bit on DCE 10.
+- Without it: this unit checks the version itself (`AmdPolarisHdmi::has_scramble_field`).
+
+### R10: COLOR[0] to every colour target in the GFX8 compiler of the x86-64 kernel
+- File: `src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp` (`Compiler::epilogue`) and `AMD/GcnIsa/AmdIsaShaderBackend.cpp`
+  (`compile_gcn`, which passes no options to it and reports `color0_broadcast` false).
+- Change: take `ShaderOptions::color_targets` and, for a fragment program with `FS_COLOR0_WRITES_ALL_CBUFS`, export COLOR[0] to MRT0 ..
+  MRT(n - 1) (as the unit compiler `AmdIsaTgsiCompiler.cpp` does), reporting `kTargetFlagColor0Broadcast`.
+- Why: OpenGL's gl_FragColor and Direct3D 9's oC0 write every bound target; the Polaris device recompiles such a shader per pipeline.
+- Without it: on x86-64 a pipeline of more than one target with such a shader is refused (one target works).
+
 ## How to check
 
 ```
@@ -473,6 +664,7 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/VolcanicIsl
 python3 -I src/Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/generate_tables.py   # after a document change
 python3 -I src/Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/generate_packets.py  # after a Commands companion change
 python3 -I src/Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/generate_baco.py     # after a Baco companion change
+python3 -I src/Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/generate_hdmi_registers.py   # after a DisplayCore.RegistersDce.md change
 ```
 
 Tests (pass 6 adds AmdPolarisEnginesTest and AmdPolarisDeviceTest, the whole bring-up against the board model): AmdPolarisChipTest (single-threaded), AmdPolarisSurfaceTest (single-threaded, review pass), AmdPolarisCodecClocksTest (review pass), AmdPolarisAccessTest (threads on the pair locks and the GRBM selection),
@@ -485,7 +677,9 @@ firmware, gating, resets, ASPM; two threads), AmdPolarisBacoTest (a BACO handsha
 wave 2 pass 1: AmdPolarisDebugTest (barriers, wave dumps from 4 threads, perf sessions and thread trace on the CP model),
 AmdPolarisKfdTest (the scheduler on the CP model, 4 threads), AmdPolarisVirtTest (the host mailbox model, 2 threads), and the gating
 record in AmdPolarisEnginesTest; wave 2 pass 2 adds AmdPolarisDisplayTest (4 threads) and the display interrupt routing in AmdPolarisEnginesTest; wave 2 pass 3 adds
-AmdPolarisDisplayEngineTest (4 threads, bit flips) and `test_display` in AmdPolarisDeviceTest.
+AmdPolarisDisplayEngineTest (4 threads, bit flips) and `test_display` in AmdPolarisDeviceTest; round 3 pass 5 adds AmdPolarisScreenTest (3 threads, EDID bit flips). Wave 2 pass 2 of round 2 adds `test_graphics` in AmdPolarisDeviceTest,
+`test_graphics_jobs` in AmdPolarisVirtEnginesTest (both through the CP model and the new `tests/FakeAmdPolarisScene.hpp`),
+`test_tiled_1d` in AmdPolarisSurfaceTest, and `test_copy`, `test_depth` and `test_blend_state` in AmdPolarisGraphicsDeviceTest.
 
 ThreadSanitizer (pass 3): every test except AmdPolarisChipTest (single-threaded) was built with `-fsanitize=thread` into
 `build/hosttmp/AmdPolaris/tsan` and passed with no report: AmdPolarisSdmaTest, AmdPolarisVmTest, AmdPolarisIhTest, AmdPolarisPm4Test,
@@ -511,6 +705,46 @@ compiled for x86_64, aarch64 and riscv64 with 0 warnings, loongarch64 with 74 (t
 under ASan and UBSan (pass 6 adds AmdPolarisDdcTest, and `test_edid` / `test_edid_threads` in AmdPolarisDisplayEngineTest).
 ThreadSanitizer (wave 2 review after pass 6): AmdPolarisDdcTest and AmdPolarisDisplayEngineTest built with `-fsanitize=thread` into
 `build/hosttmp/AmdPolaris/tsan` (`run-p4.sh`) and passed with no report.
+
+Last check (wave 2 pass 1, second round: J1): `driver-unit-check: AmdPolaris passed`; 40 sources (adds `AmdPolarisDescriptors.cpp`,
+`AmdPolarisRender.cpp`, `AmdPolarisGraphicsDevice.cpp`; Driver.unit now `needs:` GcnIsa, so the `@needs` tests also link the Gcn
+and Rdna3 compilers, SoftFloat and FloatMath) compiled for x86_64, aarch64 and riscv64 with 0 warnings, loongarch64 with 80 (the
+toolchain's "lp64s" ABI note only); 31 tests passed under ASan and UBSan (adds AmdPolarisRenderTest and AmdPolarisGraphicsDeviceTest,
+both single-threaded: the device is not thread-safe by contract, ScheduledDevice serialises it).
+
+Last check (wave 2 pass 2, second round: J1 queue on the CP model, depth, copies, blend state): `driver-unit-check: AmdPolaris passed`;
+40 sources compiled for x86_64, aarch64, riscv64 and loongarch64 with 0 warnings except loongarch64's 80 "lp64s" ABI notes of the toolchain; 31 tests passed under ASan and UBSan.
+
+Last check (wave 2 implementation pass 3 of round 3: kFeatureLines, kFeatureMultipleTargets, kFeatureIndependentBlend,
+kFeature2DepthCopies): `driver-unit-check: AmdPolaris passed`; 40 sources compiled for x86_64, aarch64, riscv64 and loongarch64 with 0
+warnings except loongarch64's 80 "lp64s" ABI notes of the toolchain; 31 tests passed under ASan and UBSan (AmdPolarisGraphicsDeviceTest
+adds `test_lines_points`, `test_multiple_targets`, `test_depth_copy`).
+
+Last check (wave 2 implementation pass 4 of round 3: the K1 output path): `driver-unit-check: AmdPolaris passed`; 41 sources (adds
+`AmdPolarisDisplayOutput.cpp`) compiled for x86_64, aarch64, riscv64 and loongarch64 with 0 warnings except loongarch64's "lp64s" ABI
+notes of the toolchain; 31 tests passed under ASan and UBSan (AmdPolarisDisplayEngineTest adds the eight `test_output_*` cases).
+ThreadSanitizer (same pass): AmdPolarisDisplayEngineTest built with `-fsanitize=thread` (`build/hosttmp/AmdPolaris/tsan/run-p4.sh`) and
+passed with no report.
+
+Last check (wave 2 implementation pass 5 of round 3: the K1 `display()` adapter): `driver-unit-check: AmdPolaris passed`; 43 sources
+(adds `AmdPolarisModes.cpp`, `AmdPolarisScreen.cpp`; every test now also links the shared `FramebufferGpu.cpp` and `Font8x16.cpp`, which
+the kernel images of every architecture already contain) compiled for x86_64, aarch64, riscv64 and loongarch64 with 0 warnings except
+loongarch64's 86 "lp64s" ABI notes of the toolchain; 32 tests passed under ASan and UBSan (adds AmdPolarisScreenTest; the display test
+board moved to `tests/FakeAmdPolarisDisplayBoard.hpp`, shared by AmdPolarisDisplayEngineTest and AmdPolarisScreenTest). ThreadSanitizer
+(same pass): AmdPolarisScreenTest built with `-fsanitize=thread` (`build/hosttmp/AmdPolaris/tsan/run-p4.sh`) and passed with no report.
+
+Last check (wave 2 implementation pass 6 of round 3: K1 HDMI mode with audio): `driver-unit-check: AmdPolaris passed`; 44 sources
+(adds `AmdPolarisHdmi.cpp`; `AmdPolarisHdmiRegisters.hpp` is generated by `generate_hdmi_registers.py`) compiled for x86_64, aarch64,
+riscv64 and loongarch64 with 0 warnings except loongarch64's 88 "lp64s" ABI notes of the toolchain; 33 tests passed under ASan and UBSan
+(adds AmdPolarisHdmiTest; `tests/FakeAmdPolarisDce.hpp` gains the Azalia endpoint index / data model). ThreadSanitizer was not run on
+AmdPolarisHdmiTest in this pass.
+
+Last check (wave 2 review after implementation pass 6 of round 3): `driver-unit-check --clean` passed; 44 sources compiled for x86_64,
+aarch64, riscv64 and loongarch64 with 0 warnings except loongarch64's 88 "lp64s" ABI notes of the toolchain; 33 tests passed under ASan
+and UBSan. ThreadSanitizer: AmdPolarisHdmiTest built with `-fsanitize=thread` (`build/hosttmp/AmdPolaris/tsan/run-p4.sh`) and passed with
+no report. The review checked the HDMI register distances, fields and Azalia pairs against DisplayCore.RegistersDce.md (DCE 10, 11.0,
+11.2), the ACP, codec-clock, ASPM and safe-mode constants against sections 13.4, 13.3, 15.5 and 6.3, and all 2061 generated register
+offsets against the KernelRegisters companion.
 
 On real hardware, look first at the boot-log line of the instance: its name ("AMD Polaris 10 ...") and status ("identified", or the
 step that failed).

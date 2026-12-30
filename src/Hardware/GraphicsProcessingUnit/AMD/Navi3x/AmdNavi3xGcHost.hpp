@@ -24,7 +24,9 @@
 //     The KIQ ring is initialised first, so its write-back slots become the MQD's read-pointer report and write-pointer poll addresses.
 //   - map_kernel_queues() (14.6, 10.3 / 10.4): each kernel ring initialised, its gfx or compute MQD built from the ring (base, size,
 //     write-back slots, doorbell of 4.1, priority of 10.3), then SET_RESOURCES and MAP_QUEUES on the KIQ ring. At this point the MES
-//     scheduler does not run yet (it starts in the MES step, 7.1 step 10), so the GC step always maps through the KIQ.
+//     scheduler does not run yet (it starts in the MES step, 7.1 step 10), so the GC step always maps through the KIQ. Once mapped, the gfx
+//     rings start with the clear state of 11.2 (CP_MAX_CONTEXT / CP_DEVICE_ID and the whole buffer on gfx ring 0, CLEAR_STATE 0 on ring
+//     1), as the kernel does when its gfx queues start; the rings must be large enough for clear_state_words() plus padding.
 //   - test_rings() (14.7, 10.6): the register ring test on the KIQ ring and on every kernel ring; a ring that fails is marked not ready
 //     and the step fails.
 //   - load_smu_firmware() (step 8): the SMU block's work (FirmwarePspSmu), through ISmuFirmwareStart.
@@ -55,6 +57,7 @@ enum class GcHostStatus : uint8_t {
   kLoad,         // a register step failed: the MES enable or direct load, the HQD programming (see load_error)
   kMap,          // SET_RESOURCES / MAP_QUEUES failed on the KIQ (see queue_status)
   kRingTest,     // a ring test failed (see failed_ring, submit_status)
+  kClearState,   // the 11.2 clear state did not fit a gfx ring (see submit_status); the queues are unmapped again
   kNoSmu,        // step 8 was planned but no SMU firmware loader was given
   kSmu,          // the SMU firmware load failed
 };
@@ -140,6 +143,7 @@ class AmdNavi3xGcHost final : public IGcInitHost {
   [[nodiscard]] bool check_config() const;
   [[nodiscard]] bool build_kiq_mqd();
   [[nodiscard]] bool build_ring_mqd(const GcHostRing& r);
+  [[nodiscard]] bool start_gfx_rings();
 
   AmdNavi3xGc& gc_;
   driver::ITimeSource& time_;

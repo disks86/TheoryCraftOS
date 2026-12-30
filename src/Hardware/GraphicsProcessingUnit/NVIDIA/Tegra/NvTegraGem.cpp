@@ -20,10 +20,17 @@
 
 namespace hardware::nv_tegra {
 
-bool NvTegraBuffer::create(allocators::IAllocator& allocator, uint64_t bytes, driver::DmaZone zone, uint64_t mmap_offset) {
+bool NvTegraBuffer::create(allocators::IAllocator& allocator, uint64_t bytes, driver::DmaZone zone, uint64_t mmap_offset, NvTegraIovaSpace* shared) {
   if (bytes == 0 || bytes > ~uint64_t{0} - (kGemPageBytes - 1)) [[unlikely]] return false;
   const uint64_t rounded = (bytes + kGemPageBytes - 1) & ~(kGemPageBytes - 1);
-  if (!memory_.allocate(allocator, rounded, kGemPageBytes, zone)) [[unlikely]] return false;
+  // In the shared domain the block starts on an IOMMU page (which may be larger than the CPU's) so that it can be mapped as it is.
+  const uint64_t page = shared && shared->ready() ? shared->region(NvTegraIovaSpace::Region::Buffers).page_bytes() : kGemPageBytes;
+  const uint64_t alignment = page > kGemPageBytes ? page : kGemPageBytes;
+  if (!memory_.allocate(allocator, rounded, alignment, zone)) [[unlikely]] return false;
+  if (shared && shared->ready() && !shared->map(NvTegraIovaSpace::Region::Buffers, shared_, memory_.bus(), rounded, kIommuReadWrite)) [[unlikely]] {
+    memory_.release();
+    return false;
+  }
   mmap_offset_ = mmap_offset;
   return true;
 }

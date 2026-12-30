@@ -40,6 +40,7 @@ enum class XeHpgStatus : uint8_t {
   LocalMemoryNotReady,// GU_CNTL bit 7 (LMEM_INIT) is clear: the card's firmware did not train local memory (7.1 step 4, 9.1)
   PcodeError,         // the pcode mailbox returned an error code (15.5)
   FirmwareFailed,     // the card's CSC firmware reported a fatal error (14.3): the device cannot be used
+  Fault,              // user memory that is not mapped in the calling process (a userptr range, 17.2): EFAULT for the caller
 };
 
 const char* xehpg_status_name(XeHpgStatus status);

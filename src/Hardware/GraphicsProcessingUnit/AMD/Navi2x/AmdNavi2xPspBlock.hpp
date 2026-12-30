@@ -58,6 +58,9 @@ class AmdNavi2xPspBlock final : public IAmdNavi2xPspBlock {
   bool loaded() const override { return loaded_; }
   bool smu_image_loaded() const override { return report_.smu_loaded; }
   bool for_virtual_function() const override { return request_.virtual_function; }
+  uint64_t vcn_tmr_address(uint32_t instance) const override;
+  [[nodiscard]] bool vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const override;
+  [[nodiscard]] bool load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) override;
 
   // The last outcome: kOk before anything ran; the loader's report of the last load (or the suspend's status).
   PspFwStatus status() const { return status_; }

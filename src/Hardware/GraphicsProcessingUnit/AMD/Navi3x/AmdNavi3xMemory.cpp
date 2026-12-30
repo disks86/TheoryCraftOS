@@ -77,6 +77,20 @@ MemoryStatus AmdNavi3xMemory::init(const KernelMemoryConfig& config) {
     return MemoryStatus::kBadConfig;
   }
 
+  // The rest of the visible VRAM after the scratch page is for kernel VRAM buffers (empty when the scratch page ends it).
+  const uint64_t vram_free = scratch_at + kGpuPageBytes;
+  if (vram_free < visible) {
+    if (!vram_space_.reset(vram_free, visible - vram_free)) [[unlikely]] {
+      dummy_.release();
+      return MemoryStatus::kBadConfig;
+    }
+  } else {
+    (void)vram_space_.reset(0, 0);   // refused (0 bytes): the allocator is left with no free range
+  }
+  vram_cpu_ = config.vram_cpu;
+  vram_used_ = 0;
+  vram_bytes_ = 0;
+
   ByteView table = config.vram_cpu.subview(table_at, table_bytes);
   table.fill(0);
   config.vram_cpu.subview(scratch_at, kGpuPageBytes).fill(0);
@@ -99,6 +113,10 @@ void AmdNavi3xMemory::fini() {
   }
   gart_.reset();
   dummy_.release();
+  (void)vram_space_.reset(0, 0);
+  vram_cpu_ = ByteView();
+  vram_used_ = 0;
+  vram_bytes_ = 0;
   table_offset_ = table_mc_ = scratch_offset_ = scratch_physical_ = 0;
 }
 
@@ -154,8 +172,9 @@ void AmdNavi3xMemory::release_locked(Slot& slot) {
   slot.used = false;
 }
 
-MemoryStatus AmdNavi3xMemory::allocate(uint64_t bytes, GttBuffer* out) {
+MemoryStatus AmdNavi3xMemory::allocate(uint64_t bytes, GttBuffer* out, uint64_t alignment) {
   if (bytes == 0 || bytes > UINT64_MAX - (kGpuPageBytes - 1)) [[unlikely]] return MemoryStatus::kBadConfig;
+  if (alignment < kGpuPageBytes || (alignment & (alignment - 1)) != 0) [[unlikely]] return MemoryStatus::kBadConfig;
   kernel::ScopedMutex guard(lock_);
   if (!gart_.has_value()) [[unlikely]] return MemoryStatus::kNotReady;
   uint32_t index = kMaxBuffers;
@@ -168,7 +187,15 @@ MemoryStatus AmdNavi3xMemory::allocate(uint64_t bytes, GttBuffer* out) {
   if (index == kMaxBuffers) [[unlikely]] return MemoryStatus::kNoMemory;
   Slot& slot = slots_[index];
   const uint64_t pages = align_up(bytes, kGpuPageBytes) / kGpuPageBytes;
-  const Optional<uint64_t> first = space_.allocate(pages, 1);
+  // The GART window starts page aligned; page index alignment gives the GPU address alignment when the window start has it too.
+  const uint64_t align_pages = alignment / kGpuPageBytes;
+  const uint64_t window_misalign = (layout_.gart_start / kGpuPageBytes) & (align_pages - 1);
+  Optional<uint64_t> first = space_.allocate(pages, align_pages);
+  if (first.has_value() && window_misalign != 0) [[unlikely]] {
+    // A window start that is not aligned to `alignment` cannot give aligned addresses by index alone: refuse rather than misalign.
+    (void)space_.release(first.value());
+    return MemoryStatus::kBadConfig;
+  }
   if (!first.has_value()) [[unlikely]] return MemoryStatus::kNoRoom;
   if (!slot.memory.allocate(allocator_, pages * kGpuPageBytes, kGpuPageBytes, driver::DmaZone::Anywhere)) [[unlikely]] {
     (void)space_.release(first.value());
@@ -202,6 +229,42 @@ MemoryStatus AmdNavi3xMemory::release(const GttBuffer& buffer) {
   return flush();
 }
 
+MemoryStatus AmdNavi3xMemory::allocate_vram(uint64_t bytes, uint64_t alignment, VramBuffer* out) {
+  if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) [[unlikely]] return MemoryStatus::kBadConfig;
+  kernel::ScopedMutex guard(lock_);
+  if (!gart_.has_value()) [[unlikely]] return MemoryStatus::kNotReady;
+  const Optional<uint64_t> at = vram_space_.allocate(bytes, alignment);
+  if (!at.has_value()) [[unlikely]] return MemoryStatus::kNoRoom;
+  // The range lies inside [scratch end, visible): the allocator was reset to it.
+  VramBuffer b;
+  b.cpu = vram_cpu_.subview(at.value(), bytes);
+  b.cpu.fill(0);
+  b.offset = at.value();
+  b.mc = layout_.vram_start + at.value();
+  ++vram_used_;
+  vram_bytes_ += bytes;
+  *out = b;
+  return MemoryStatus::kOk;
+}
+
+MemoryStatus AmdNavi3xMemory::release_vram(const VramBuffer& buffer) {
+  kernel::ScopedMutex guard(lock_);
+  if (!gart_.has_value()) [[unlikely]] return MemoryStatus::kNotReady;
+  if (!buffer.valid() || buffer.offset >= vram_cpu_.size() || vram_cpu_.subview(buffer.offset, 1).data() != buffer.cpu.data()) [[unlikely]] {
+    return MemoryStatus::kUnknown;
+  }
+  uint64_t bytes = 0;
+  if (!vram_space_.release(buffer.offset, &bytes)) [[unlikely]] return MemoryStatus::kUnknown;
+  --vram_used_;
+  vram_bytes_ -= bytes;
+  return MemoryStatus::kOk;
+}
+
+uint32_t AmdNavi3xMemory::vram_buffers() const {
+  kernel::ScopedMutex guard(lock_);
+  return vram_used_;
+}
+
 MemoryStatus AmdNavi3xMemory::rebind() {
   kernel::ScopedMutex guard(lock_);
   if (!gart_.has_value()) [[unlikely]] return MemoryStatus::kNotReady;
@@ -209,6 +272,13 @@ MemoryStatus AmdNavi3xMemory::rebind() {
     if (slot.used && !bind_slot(slot)) [[unlikely]] return MemoryStatus::kGart;
   }
   return flush();
+}
+
+uint64_t AmdNavi3xMemory::vram_bytes_held() const {
+  kernel::ScopedMutex guard(lock_);
+  if (!gart_.has_value()) return 0;
+  // Everything below the end of the scratch page (the firmware's reservation, the GART table, the scratch page) and the VRAM buffers.
+  return scratch_offset_ + kGpuPageBytes + vram_bytes_;
 }
 
 uint32_t AmdNavi3xMemory::buffers() const {

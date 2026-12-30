@@ -340,7 +340,9 @@ void test_boot(Target target, NvGspVersion version, bool through_bar0) {
   NvTuringIrq irq(rig.gpu.bar0);
   CHECK(irq.start(nullptr, nullptr, "nvturing-gsp-test") == NvTuringDelivery::Polled);
   {
+    NvTuringGspVideoEngine video(*rig.setup.allocator);   // outlives the GSP object that holds a pointer to it
     NvTuringGsp gsp(rig.setup);
+    gsp.set_video(&video);
     const NvTuringGspResult r = gsp.start(irq);
     if (!r.ok()) printf("  start: %s (device %s)\n", nv_turing_gsp_status_name(r.status), hardware::nv_gsp::nv_gsp_device_status_name(r.device.status));
     CHECK(r.ok() && gsp.running() && gsp.attached());
@@ -357,6 +359,13 @@ void test_boot(Target target, NvGspVersion version, bool through_bar0) {
     // The GSP vector of the RM interrupt table on the interrupt path, enabled in its leaf.
     CHECK(gsp.vector() == gsp.device()->info().gsp_vector && irq.registered(gsp.vector()) && rig.tree.enabled(gsp.vector()));
     CHECK(gsp.start(irq).status == S::BadArgument);   // once only
+    // The kernel channels (E6) were started on the running device: this whole-GPU model answers the device information table with no
+    // engines, so the host stops at its first step and GSP-RM stays up (the channels themselves: NvTuringGspHostTest). Hopper is refused
+    // before any call (no host TLB invalidation, 9.5).
+    CHECK(gsp.host() == nullptr && !gsp.host_result().ok());
+    CHECK(gsp.host_result().step == (target.family >= 5 ? NvTuringGspHostStep::None : NvTuringGspHostStep::Engines));
+    // The video engine is started only on a running host (NVDEC0 on the host: NvTuringGspHostTest video_engine).
+    CHECK(!video.running() && video.video_class() == 0 && gsp.video_result() == NvTuringFifoStatus::Unsupported);
     // 15.1: unloaded, the vector taken off, every DMA buffer back.
     const NvTuringGspResult s = gsp.stop();
     CHECK(s.ok() && !gsp.running() && gsp.device() == nullptr && !gsp.attached() && !irq.registered(0x81));

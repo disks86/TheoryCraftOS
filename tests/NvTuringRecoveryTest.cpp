@@ -19,12 +19,16 @@
 // NvTuringRecovery (docs/Hardware/Nvidia/TuringAndLater.md 9.7, 10.9, 14.3) on the TU104 FIFO model of FakeNvTuringFifo.hpp: the channel
 // table and its refusals, an MMU fault found by its instance block and recovering the whole TSG, faults that are not channel faults or
 // match nothing, a fault that raced with the removal of its channel, the runlist receiver's CTXSW timeout, fatal PBDMA, BAD_TSG and
-// record-less batches, and threads raising faults while the table changes.
+// record-less batches, the Turing FIFO receiver (14.2) and its channel lookup, the FIFO interrupt end to end (CTXNOTVALID to the killed
+// TSG), and threads raising faults while the table changes.
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include "FakeNvTuringCheck.hpp"
 #include "FakeNvTuringFifo.hpp"
+#include "FakeNvTuringPfifo.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFifoIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringRecovery.hpp"
 
@@ -294,6 +298,121 @@ void runlist_events() {
   }
 }
 
+void channel_lookup() {
+  Setup s;
+  // Interrupt context: the TSG of a live channel, on any runlist (Turing) or on the one given (Ampere and later).
+  CHECK(s.rec.tsg_of(kNvTuringFifoNone, 1).has_value() && s.rec.tsg_of(kNvTuringFifoNone, 1).value() == 3);
+  CHECK(s.rec.tsg_of(0, 2).has_value() && s.rec.tsg_of(0, 2).value() == 4);
+  CHECK(!s.rec.tsg_of(1, 2).has_value());
+  CHECK(!s.rec.tsg_of(kNvTuringFifoNone, 9).has_value());
+  {
+    kernel::ScopedMutex hold(s.rec.channel_lock());
+    CHECK(s.rec.remove(s.b));
+  }
+  CHECK(!s.rec.tsg_of(kNvTuringFifoNone, 2).has_value());
+  CHECK(s.b.destroy(s.g.bar0, s.g.time) == S::Ok);
+}
+
+void fifo_events() {
+  // A CTXSW timeout of engine 0 (GR, runlist 0) naming TSG 4: channel 2 only.
+  {
+    Setup s;
+    s.g.gr_holds(4);
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoCtxswTimeout;
+    f.ctxsw_tsg[0] = 4;
+    s.rec.fifo_fault(f);
+    CHECK(!s.a.killed() && s.b.killed() && !s.c.killed());
+    CHECK(s.events.causes_of(2) == kNvTuringKillCtxswTimeout && s.events.engines_reset == 0x1);
+    CHECK(s.events.recovered.size() == 1 && s.events.recovered[0] == 0);
+  }
+  // Engine 1 (CE0 on runlist 0) naming TSG 3, and an engine no runlist of the table serves naming TSG 4: both TSGs.
+  {
+    Setup s;
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoCtxswTimeout;
+    f.ctxsw_tsg[1] = 3;
+    f.ctxsw_tsg[5] = 4;
+    s.rec.fifo_fault(f);
+    CHECK(s.a.killed() && s.b.killed() && s.c.killed());
+    CHECK(s.events.causes_of(1) == kNvTuringKillCtxswTimeout && s.events.causes_of(2) == kNvTuringKillCtxswTimeout);
+  }
+  // CTXNOTVALID on channel 3 (PBDMA 0): its TSG, channel 1 because of it.
+  {
+    Setup s;
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoCtxNotValid;
+    f.kill_channel[0] = 3;
+    f.ctxnotvalid = 1u;
+    s.rec.fifo_fault(f);
+    CHECK(s.a.killed() && !s.b.killed() && s.c.killed());
+    CHECK(s.events.causes_of(3) == kNvTuringKillCtxNotValid && s.events.causes_of(1) == kNvTuringKillTsg);
+  }
+  // A kill-mask error on channel 2 (PBDMA 1).
+  {
+    Setup s;
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoFatalPbdma;
+    f.kill_channel[1] = 2;
+    s.rec.fifo_fault(f);
+    CHECK(!s.a.killed() && s.b.killed() && !s.c.killed() && s.events.causes_of(2) == kNvTuringKillFatalPbdma);
+  }
+  // Lost records: PBDMA 0 serves runlist 0 (every channel), GR's record lost (every channel of its runlist).
+  for (int which = 0; which < 2; ++which) {
+    Setup s;
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoLost;
+    if (which == 0) f.kill_lost = 1u;
+    else f.ctxsw_lost = 1u;
+    s.rec.fifo_fault(f);
+    CHECK(s.a.killed() && s.b.killed() && s.c.killed() && s.g.runlist.size() == 0);
+    CHECK(s.events.causes_of(1) == kNvTuringKillRunlist && s.events.causes_of(2) == kNvTuringKillRunlist);
+  }
+  // Nothing to do: a lost record of a PBDMA that serves no runlist of the table (PBDMA 2: runlist 1), a reason whose record an earlier
+  // batch took, a channel the table does not have, reasons that need no recovery.
+  {
+    Setup s;
+    NvTuringFifoFault f;
+    f.reasons = kNvTuringFifoLost;
+    f.kill_lost = 1u << 2;
+    s.rec.fifo_fault(f);
+    f = NvTuringFifoFault();
+    f.reasons = kNvTuringFifoCtxswTimeout | kNvTuringFifoFatalPbdma;
+    s.rec.fifo_fault(f);
+    f.kill_channel[0] = 9;
+    s.rec.fifo_fault(f);
+    f = NvTuringFifoFault();
+    f.reasons = kNvTuringFifoPbdmaError | kNvTuringFifoBindError | kNvTuringFifoNonStall | kNvTuringFifoMasked;
+    f.kill_channel[0] = 1;   // (ignored: no recovery reason)
+    s.rec.fifo_fault(f);
+    CHECK(!s.a.killed() && !s.b.killed() && !s.c.killed() && s.events.recovered.empty());
+  }
+}
+
+// The whole Turing path: the PMC walk, NvTuringFifoIrq, the lookup and the recovery, with the deferred thread.
+void fifo_interrupt_end_to_end() {
+  Setup s;
+  FakeNvTuringPfifo pfifo(s.g.bar0);
+  pfifo.clear_status();   // the FIFO set-up ran before the model existed
+  NvTuringIrq irq(s.g.bar0);
+  CHECK(irq.start(nullptr, nullptr, "nv-fifo") == NvTuringDelivery::Polled);
+  NvTuringFifoIrq fifo_irq;
+  CHECK(fifo_irq.attach(s.g.fifo, irq, s.g.bar0, s.rec, &s.rec) == S::Ok);
+  s.g.bar0.clear_log();
+  pfifo.raise_pbdma(0, 0, kNvTuringPbdmaCtxNotValid, 1);
+  for (int i = 0; i < 2000 && s.events.killed.size() < 2; ++i) {
+    irq.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // Channel 1 disabled and TSG 3 preempted in the interrupt, before INTR_1 is cleared; then TSG 3 (channels 1 and 3) killed.
+  CHECK(s.g.bar0.wrote_in_order({{0x800004 + 8 * 1, 0x800}, {0x002634, 0x01000003u}, {FakeNvTuringPfifo::pbdma(0) + 0x148, 1u << 31}}));
+  CHECK(s.a.killed() && !s.b.killed() && s.c.killed());
+  CHECK(s.events.causes_of(1) == kNvTuringKillCtxNotValid && s.events.causes_of(3) == kNvTuringKillTsg);
+  CHECK(pfifo.quiet());
+  fifo_irq.detach();
+  irq.stop();
+}
+
 void recovery_timeout() {
   // The runlist update after the recovery never finishes: the failure is reported, and the TSG is killed all the same (off the
   // runlist and disabled).
@@ -349,6 +468,9 @@ int main() {
   mmu_fault_recovers_tsg();
   stale_fault();
   runlist_events();
+  channel_lookup();
+  fifo_events();
+  fifo_interrupt_end_to_end();
   recovery_timeout();
   threads();
   return nvturingtest::report("NvTuringRecoveryTest");

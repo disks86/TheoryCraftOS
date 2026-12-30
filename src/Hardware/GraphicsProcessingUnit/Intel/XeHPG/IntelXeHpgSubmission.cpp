@@ -245,7 +245,8 @@ bool aux_applies(const XeHpgIdentity& identity, const XeHpgEngine& e) {
 bool valid_job(const XeHpgIdentity& identity, const XeHpgJob& j) {
   if (!identity.valid() || j.engine == nullptr || j.engine->engine_class == EngineClass::Other) return false;
   if (j.status_page == 0 || (j.status_page % kPage) != 0 || j.status_page >= k4G) return false;
-  if ((j.batch & 3) != 0 || j.batch >= kAddressLimit) return false;
+  if (j.payload.size() > kMaxJobPayloadDwords) return false;
+  if (j.payload.size() == 0 && ((j.batch & 3) != 0 || j.batch >= kAddressLimit)) return false;
   if (j.user_fence && ((j.user_fence_address & 7) != 0 || j.user_fence_address >= kAddressLimit)) return false;
   return true;
 }
@@ -344,7 +345,8 @@ uint32_t job_dwords(const XeHpgIdentity& identity, const XeHpgJob& j) {
   uint32_t n = 1;                                            // 1.
   n += render ? 6 : 5;                                       // 2.
   n += aux_applies(identity, *j.engine) ? kAuxInvalidateDwords : 0;   // 3.
-  n += 1 + 4 + 3 + 1;                                        // 4. to 7.
+  n += 1 + 4 + 1;                                            // 4., 5., 7.
+  n += j.payload.size() != 0 ? static_cast<uint32_t>(j.payload.size()) : 3;   // 6.
   if (render) n += 6 + 6;                                    // 8., 9.
   n += j.user_fence ? 5 : 0;                                 // 10.
   n += render ? 6 : 5;                                       // 11.
@@ -377,7 +379,8 @@ XeHpgStatus emit_job(const XeHpgIdentity& identity, const XeHpgJob& j, IntelMemC
     ok = emit_aux_invalidate(identity, w, e.engine_class, e.instance, true) == XeHpgStatus::Ok;
   ok = ok && w.emit(kArbCheckPreParserEnable);                             // 4.
   ok = ok && store_dword_ggtt(w, j.status_page + kHwspStarted, j.sequence);   // 5.
-  ok = ok && batch_start(w, j.batch, j.ppgtt);                             // 6.
+  if (j.payload.size() != 0) ok = ok && w.emit(j.payload);                 // 6. (the caller's batch start)
+  else ok = ok && batch_start(w, j.batch, j.ppgtt);
   ok = ok && w.emit(kMiArbOff);                                            // 7.
   if (render) {
     ok = ok && pipe_control(w, 0, kPcDepthFlush, 0, 0);                   // 8. Wa_14016712196 (every part of this family)

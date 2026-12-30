@@ -77,6 +77,7 @@ inline constexpr uint64_t kIhRingBytes = 64u << 10;
 inline constexpr uint64_t kDefaultGttBytes = 512ull << 20;   // the radeon default GTT size for these chips
 inline constexpr uint64_t kVramScratchBytes = 4096;
 inline constexpr uint64_t kDefaultReservedVram = 16ull << 20;   // the firmware framebuffer (2560 x 1600 x 4 bytes fits)
+inline constexpr uint32_t kSpaceRecords = 512;   // objects each of the GTT and VRAM allocators can hold
 
 struct AmdR600AsicConfig {
   driver::IRegisterSpace* vram = nullptr;         // BAR 0: the CPU's window onto VRAM from its start (at least the visible part)
@@ -193,6 +194,14 @@ class AmdR600Asic {
   [[nodiscard]] uint64_t allocate_vram(uint64_t bytes, uint64_t alignment);
   void release_vram(uint64_t mc);
 
+  // Section 17 (VRAM_USAGE, GTT_USAGE, GPU_RESET_COUNTER). The VRAM in use: the firmware framebuffer below `reserved_vram` and every
+  // allocation above it (the GART table, the scratch page, UVD, client buffers); 0 before init() and after fini(). The GTT in use:
+  // every bound range (the rings, the write-back page, the IB pool, client buffers). The reset counter counts every recover() call
+  // that started a reset, whatever its outcome (the radeon counter is incremented before the reset runs).
+  uint64_t vram_usage() const;
+  uint64_t gtt_usage() const;
+  uint32_t reset_count() const { return __atomic_load_n(&reset_count_, __ATOMIC_RELAXED); }
+
  private:
   struct GttBlock {
     driver::DmaBuffer memory;
@@ -278,11 +287,15 @@ class AmdR600Asic {
   AmdR600UvdStatus uvd_status_ = AmdR600UvdStatus::Absent;
   AmdR600AudioStatus audio_status_ = AmdR600AudioStatus::NotStarted;
   driver::DmaBuffer dummy_page_;
-  RangeAllocator<64> gtt_space_;
-  RangeAllocator<64> vram_space_;
-  kernel::Mutex space_lock_;   // gtt_space_ and vram_space_
+  // Records for every object placed: the kernel's own (rings, pages, the VCPU buffer), ten UVD sessions of eight GTT and five VRAM
+  // buffers each (13.2), and client buffers.
+  RangeAllocator<kSpaceRecords> gtt_space_;
+  RangeAllocator<kSpaceRecords> vram_space_;
+  mutable kernel::Mutex space_lock_;   // gtt_space_ and vram_space_
   uint64_t scratch_mc_ = 0, table_mc_ = 0;
   uint64_t table_bytes_ = 0;
+  uint64_t vram_space_bytes_ = 0, gtt_space_bytes_ = 0;   // the sizes the two allocators were reset to (under space_lock_)
+  uint32_t reset_count_ = 0;                             // atomic
   Optional<driver::RegisterWindow> table_window_;   // the page table inside the BAR 0 window
 
   AmdR600ResetResult last_reset_;

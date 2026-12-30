@@ -50,6 +50,7 @@ struct Machine {
   uint16_t h[256] = {};
   uint16_t u[512] = {};
   uint16_t sr[256] = {};
+  uint32_t sr32[256] = {};
   struct Fetch {
     uint32_t ts, ss, dim, lod_type, mask;
     AgxOperand coord, lod;
@@ -63,6 +64,7 @@ struct Machine {
   struct Block {
     uint32_t offset_bytes, ts, dim, format, explicit_coords;
     AgxOperand coord, uvs, heap;
+    uint32_t coord_value;
   };
   std::vector<Fetch> fetches;
   std::vector<Tile> tiles;
@@ -123,7 +125,13 @@ bool run(Machine& m, ConstByteView code) {
       case AgxOp::Stop: m.stopped = true; break;
       case AgxOp::Ldimm32: case AgxOp::Ldimm16: m.wr(ops[0], fv(AgxField::Imm)); break;
       case AgxOp::Mov: m.wr(ops[0], m.rd(ops[1])); break;
-      case AgxOp::Mfsr: m.wr(ops[0], m.sr[fv(AgxField::Sr)]); break;
+      case AgxOp::Mfsr:
+        // 32-bit reads see the whole special register; the model keeps them below 2^16 except for the layer.
+        m.wr(ops[0], ops[0].size == 32 ? m.sr32[fv(AgxField::Sr)] : m.sr[fv(AgxField::Sr)]);
+        break;
+      case AgxOp::Or: m.wr(ops[0], m.rd(ops[1]) | m.rd(ops[2])); break;
+      case AgxOp::Shl: m.wr(ops[0], m.rd(ops[1]) << (m.rd(ops[2]) & 31)); break;
+      case AgxOp::Shr: m.wr(ops[0], m.rd(ops[1]) >> (m.rd(ops[2]) & 31)); break;
       case AgxOp::Smpi: {
         Machine::Fetch f{ops[2].value, ops[3].value, fv(AgxField::Dim), fv(AgxField::LodType), fv(AgxField::Mask), ops[4], ops[5], 0, 0, 0};
         if (ops[4].size == 16) {
@@ -155,7 +163,8 @@ bool run(Machine& m, ConstByteView code) {
         break;
       }
       case AgxOp::Imgwblk: {
-        Machine::Block b{m.rd(ops[0]), ops[2].value, fv(AgxField::Dim), fv(AgxField::Format), fv(AgxField::ExplicitCoords), ops[3], ops[4], ops[1]};
+        Machine::Block b{m.rd(ops[0]), ops[2].value, fv(AgxField::Dim), fv(AgxField::Format), fv(AgxField::ExplicitCoords), ops[3], ops[4], ops[1],
+                         m.rd(ops[3])};
         if (ops[0].kind != AgxValueKind::Reg || ops[2].kind != AgxValueKind::Ts) m.bad = true;
         m.blocks.push_back(b);
         break;
@@ -330,8 +339,8 @@ void test_spilled() {
   CHECK(agx_background_program(key, code, &info, &message) == ShaderError::None);
   Machine m;
   CHECK(run(m, code.view()) && m.fetches.size() == 4 && m.tiles.size() == 4 && info.texture_states == 4);
-  key.op[6] = AgxBackgroundOp::Clear;
-  CHECK(agx_background_program(key, code, &info, &message) == ShaderError::Unsupported);
+  key.op[6] = AgxBackgroundOp::Clear;   // a cleared spilled target: written through the heap (AgxSpilledTargetTest runs it)
+  CHECK(agx_background_program(key, code, &info, &message) == ShaderError::None && info.uses_spilled_heap);
   AgxEndOfTileKey eot;
   eot.layout = &tib;
   for (uint32_t i = 0; i < 8; ++i) {
@@ -400,6 +409,103 @@ void test_end_of_tile() {
   CHECK(code.size() > first.length + 10u && memcmp(code.view().subview(first.length).data(), expected1, 10) == 0);
 }
 
+// Layered passes: the layer from threadgroup_in_grid_z (a value above 16 bits, so only its low half may reach the coordinate).
+void test_layered() {
+  constexpr uint32_t kLayer = 0x50007;   // layer 7 with garbage above bit 15
+  ByteBuffer code(g_arena);
+  AgxTileProgramInfo info;
+  const char* message;
+  for (uint32_t samples : {1u, 4u}) {
+    const AgxTilebufferLayout tib = layout_of({"R8G8B8A8_UNORM", "R32_FLOAT"}, samples);
+    AgxBackgroundKey key;
+    key.layout = &tib;
+    key.layered = true;
+    key.op[0] = AgxBackgroundOp::Load;
+    key.op[1] = AgxBackgroundOp::Clear;
+    key.targets[0] = target_of("R8G8B8A8_UNORM");
+    key.targets[1] = target_of("R32_FLOAT");
+    CHECK(agx_background_program(key, code, &info, &message) == ShaderError::None);
+    Machine m;
+    m.h[2] = m.h[3] = m.h[4] = m.h[5] = m.h[6] = m.h[7] = 0xDEAD;
+    m.sr[static_cast<uint32_t>(AgxSr::ThreadInGridX)] = 21;
+    m.sr[static_cast<uint32_t>(AgxSr::ThreadInGridY)] = 40;
+    m.sr32[static_cast<uint32_t>(AgxSr::ThreadgroupInGridZ)] = kLayer;
+    CHECK(run(m, code.view()));
+    CHECK(m.fetches.size() == samples && m.tiles.size() == 1 + samples);
+    for (uint32_t k = 0; k < m.fetches.size(); ++k) {
+      const Machine::Fetch& f = m.fetches[k];
+      CHECK(f.coord.size == 32 && f.x == 21 && f.y == 40 && f.ts == 0);
+      if (samples == 1) CHECK(f.dim == static_cast<uint32_t>(AgxDim::V2dArray) && f.sample == 7);
+      else CHECK(f.dim == static_cast<uint32_t>(AgxDim::V2dMsArray) && f.sample == (7u << 16 | k));
+    }
+    CHECK(info.general_halves % 8 == 0 && info.general_halves >= (samples == 1 ? 2 * 8 : 2 * 37));
+
+    AgxEndOfTileKey eot;
+    eot.layout = &tib;
+    eot.layered = true;
+    eot.store[0] = eot.store[1] = true;
+    eot.targets[0] = key.targets[0];
+    eot.targets[1] = key.targets[1];
+    CHECK(agx_end_of_tile_program(eot, code, &info, &message) == ShaderError::None);
+    Machine e;
+    e.sr32[static_cast<uint32_t>(AgxSr::ThreadgroupInGridZ)] = kLayer;
+    CHECK(run(e, code.view()) && e.blocks.size() == 2);
+    for (const Machine::Block& b : e.blocks) {
+      CHECK(b.explicit_coords == 0 && b.coord.kind == AgxValueKind::Reg && b.coord.size == 32 && b.coord.value != 0);
+      if (samples == 1) CHECK(b.dim == static_cast<uint32_t>(AgxDim::V2dArray) && b.coord_value == 7);
+      else CHECK(b.dim == static_cast<uint32_t>(AgxDim::V2dMsArray) && b.coord_value == 7u << 16);
+    }
+    if (e.blocks.size() == 2) CHECK(e.blocks[0].offset_bytes == tib.offset[0] && e.blocks[1].offset_bytes == tib.offset[1]);
+  }
+  // A layered pass with nothing to store or load reads no layer.
+  const AgxTilebufferLayout tib = layout_of({"R8G8B8A8_UNORM"}, 1);
+  AgxEndOfTileKey eot;
+  eot.layout = &tib;
+  eot.layered = true;
+  CHECK(agx_end_of_tile_program(eot, code, &info, &message) == ShaderError::None && info.general_halves == 8);
+}
+
+// Partial programs: every present target loaded and stored, whatever the main programs do; spilled targets stay in memory.
+void test_partial() {
+  const char* f = "R32G32B32A32_FLOAT";
+  const AgxTilebufferLayout tib = layout_of({"R8G8B8A8_UNORM", nullptr, f, f, f, f}, 1);
+  // The four RGBA32F targets fill the 64 bytes of a sample, so the RGBA8 target 0 spills.
+  CHECK(tib.spilled[0] && !tib.spilled[2] && !tib.spilled[5] && !tib.present[1]);
+  AgxBackgroundKey key;
+  key.layout = &tib;
+  key.op[0] = AgxBackgroundOp::Clear;   // a cleared spilled target: the main program writes it to memory, the partial one leaves it
+  key.targets[0] = target_of("R8G8B8A8_UNORM");
+  for (uint32_t i = 2; i < 6; ++i) key.targets[i] = target_of(f);
+  ByteBuffer code(g_arena);
+  AgxTileProgramInfo info;
+  const char* message;
+  CHECK(agx_partial_background_program(key, code, &info, &message) == ShaderError::None);
+  CHECK(info.uses_sampler && info.uniform_halves == 0 && !info.end_of_tile && info.texture_states == 6);
+  Machine m;
+  CHECK(run(m, code.view()) && m.fetches.size() == 4 && m.tiles.size() == 4);
+  const uint32_t loaded[4] = {2, 3, 4, 5};
+  for (uint32_t k = 0; k < 4 && k < m.fetches.size(); ++k) CHECK(m.fetches[k].ts == loaded[k] && m.tiles[k].offset == tib.offset[loaded[k]]);
+  CHECK(agx_background_program(key, code, &info, &message) == ShaderError::None && info.uses_spilled_heap && info.uniform_halves == 12);
+
+  AgxEndOfTileKey eot;
+  eot.layout = &tib;
+  eot.targets[0] = key.targets[0];
+  for (uint32_t i = 2; i < 6; ++i) eot.targets[i] = target_of(f);
+  eot.store[3] = true;   // the main program stores one target only
+  CHECK(agx_partial_end_of_tile_program(eot, code, &info, &message) == ShaderError::None && info.end_of_tile && info.texture_states == 6);
+  Machine e;
+  CHECK(run(e, code.view()) && e.blocks.size() == 4);
+  for (uint32_t k = 0; k < 4 && k < e.blocks.size(); ++k) CHECK(e.blocks[k].ts == loaded[k]);
+  CHECK(agx_end_of_tile_program(eot, code, &info, &message) == ShaderError::None && info.texture_states == 4);
+  Machine one;
+  CHECK(run(one, code.view()) && one.blocks.size() == 1);
+  // The partial programs check the targets as the main ones do: a present target without a valid description is refused.
+  key.targets[3].components = 0;
+  CHECK(agx_partial_background_program(key, code, &info, &message) == ShaderError::BadArgument);
+  eot.targets[2].render_format = 200;
+  CHECK(agx_partial_end_of_tile_program(eot, code, &info, &message) == ShaderError::BadArgument);
+}
+
 void test_refusals() {
   ByteBuffer code(g_arena);
   AgxTileProgramInfo info;
@@ -415,10 +521,8 @@ void test_refusals() {
   bg.targets[0] = target_of("R8G8B8A8_UNORM");
   eot.store[0] = true;
   eot.targets[0] = target_of("R8G8B8A8_UNORM");
-  bg.layered = eot.layered = true;
-  CHECK(agx_background_program(bg, code, &info, &message) == ShaderError::Unsupported);
-  CHECK(agx_end_of_tile_program(eot, code, &info, &message) == ShaderError::Unsupported);
-  bg.layered = eot.layered = false;
+  CHECK(agx_partial_background_program(AgxBackgroundKey{}, code, &info, &message) == ShaderError::BadArgument);
+  CHECK(agx_partial_end_of_tile_program(AgxEndOfTileKey{}, code, &info, &message) == ShaderError::BadArgument);
   // A target the layout does not have.
   bg.op[1] = AgxBackgroundOp::Load;
   bg.targets[1] = target_of("R8G8B8A8_UNORM");
@@ -597,6 +701,8 @@ int main() {
   test_load_msaa();
   test_spilled();
   test_end_of_tile();
+  test_layered();
+  test_partial();
   test_refusals();
   test_usc();
   test_out_of_memory();

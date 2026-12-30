@@ -16,14 +16,16 @@ polled, the SRBM read-error self-test of 18.6, CP microcode and rings, GFX7 MEC 
 waiting for their fences through the IH), undoes everything in the order of 15.7 on failure, on stop and on suspend, and runs it all
 again on resume. `AmdSiDevice` loads the firmware before writing anything, reads the video BIOS and posts the card when needed (D4b), maps
 video memory and the GFX7 doorbells, attaches the MSI and hands its interrupts to the engines' deferred work. A chip with a display
-engine needs the display half of the MC stop (`IAmdSiDisplayStop`, I1) and stays a probe until the DisplayCore stop is written; Hainan
-(no display) and callers that give a stop bring the engines up. Wave 2 implementation pass 2 added clock and power gating (15.1, 15.2: `AmdSiGating`, run in the RLC's gating step of the
+engine gets the display half of the MC stop from `AmdSiDisplay` (I1a, over the DisplayCore unit's DCE 6 / DCE 8 register maps, which
+the manifest now `needs`), so every chip brings the engines up; a caller may still give its own `IAmdSiDisplayStop`. Wave 3 pass 1
+added that display engine (stop / resume, the posting CRTC test, the display interrupts of 14.2 / 14.3) and the line-buffer, DMIF and
+watermark programming of 12.1 (`AmdSiDisplayBandwidth`, I1b). Wave 2 implementation pass 2 added clock and power gating (15.1, 15.2: `AmdSiGating`, run in the RLC's gating step of the
 bring-up and torn down on stop). Wave 2 implementation pass 4 added the video BIOS (D4b, `AmdSiVbios` over the AtomBios unit, which
 the manifest now `needs`): the interpreter's host over the register access and PCI configuration space, every image source of amdgpu's
 order the unit can reach (VRAM copy, ROM BAR, ROM port on both generations, disabled ROM; ATRM, VFCT and the platform ROM through the
 caller's `IAmdSiPlatformVbios`), FirmwareInfo (reference and boot clocks), the PowerPlay BACO capability, the 7.5 scratch plan, the
 interpreter, the full-reset method of 15.6 and the reset before init, ASIC_Init at start and on a resume that lost the post, and VBIOS
-SIZE / IMAGE / INFO in `AmdSiInfo`; the GFX7 ROM read through the SMC space (B3b) came with it. Wave 2 implementation pass 5 added the draw side of section 11 (H4a: `AmdSiDraw`, `AmdSiQuery`, `AmdSiDescriptors` over the generated StateRegisters companion): stage programs and rings, raster configuration, every draw form, render targets, the per-context defaults, stream-out, queries, the compression passes and the resource descriptors. Wave 2 implementation pass 6 added the video-engine clocks of 13.2 and 13.3 (I2a: `AmdSiVideoClocks`, the GFX6 UPLL and VCEPLL, the GFX7 dividers from the video BIOS). **Nothing has run on hardware or in QEMU.** The
+SIZE / IMAGE / INFO in `AmdSiInfo`; the GFX7 ROM read through the SMC space (B3b) came with it. Wave 2 implementation pass 5 added the draw side of section 11 (H4a: `AmdSiDraw`, `AmdSiQuery`, `AmdSiDescriptors` over the generated StateRegisters companion): stage programs and rings, raster configuration, every draw form, render targets, the per-context defaults, stream-out, queries, the compression passes and the resource descriptors. Wave 2 implementation pass 6 added the video-engine clocks of 13.2 and 13.3 (I2a: `AmdSiVideoClocks`, the GFX6 UPLL and VCEPLL, the GFX7 dividers from the video BIOS). Wave 2 implementation pass 2 (second series) added the HDMI / DisplayPort audio endpoints of 12.2 (I1c: `AmdSiAudio`, built by the device with the display engine, every endpoint off after start and resume and at suspend and stop) the DPM clock limits and switching rules of section 16 (J5a: `AmdSiDpmLimits`), the GFX6 DPM timing registers of Dpm.md 1.2 (J5b: `AmdSiDpmTiming`) and the GFX6 per-level arithmetic of Dpm.md 1.4-1.7 (J5c: `AmdSiDpmLevels`). Wave 2 implementation pass 3 (second series) added the Kaveri / Kabini / Mullins DPM of Dpm.md section 6 (J5f: `AmdSiKvDpm`, started by the device on the APUs) and the generated SMC messages and table layouts of the Smc companion. A later pass added the watermark clocks of 12.1 from the DPM state (J5g: `AmdSiBandwidthClocks`, `AmdSiDevice::watermark_clocks()`) and the fan and thermal controller of both discrete generations (J5h: `AmdSiThermal`, Dpm.md 4.11 / 5.11). **Nothing has run on hardware or in QEMU.** The
 tests compare the code with register models written from the same document, so they show agreement with the document, not with
 silicon.
 
@@ -42,7 +44,18 @@ silicon.
 | 4 video memory through the BAR 0 window: allocator, 32/64-bit access, bounds | `AmdSiVram.hpp/.cpp` | AmdSiPageTablesTest | complete against `tests/FakeAmdSiVram.hpp` |
 | 7.5 VM enable and disable, 9.1 space sizes, 9.2 entry format and fragments, 9.4 TLB flush by MMIO, 9.5 faults, GART placement | `AmdSiVm.hpp/.cpp` | AmdSiVmTest | complete against the register model; PRT (9.6) open gap; ring forms of the flush with F6/G |
 | 9.1 / 9.2 context-0 GART table and per-process two-level tables, VMID allocation | `AmdSiPageTables.hpp/.cpp` | AmdSiPageTablesTest (threads) | complete; tables read back through the model's own walker |
-| 7.1 step 2 posting decisions, 7.4 MC address map | `AmdSiMcMap.hpp/.cpp` | AmdSiVmTest | complete against the register model; the display half is the `IAmdSiDisplayStop` interface (implemented with I1) |
+| 7.1 step 2 posting decisions, 7.4 MC address map | `AmdSiMcMap.hpp/.cpp` | AmdSiVmTest | complete against the register model; the display half is the `IAmdSiDisplayStop` interface, implemented by `AmdSiDisplay` |
+| 7.4 steps 3 / 10 / 11 display stop and resume, 7.1 step 2 CRTC test, 14.2 / 14.3 display interrupts (vertical blank / line, page flip, HPD with RX), the DCE version per chip | `AmdSiDisplay.hpp/.cpp` (over DisplayCore's `AmdDisplayRegisterMap`) | AmdSiDisplayTest, AmdSiDeviceTest | complete against a CRTC model (frame counters, vertical blank status): the write order of stop and resume, an already blanked CRTC, every time-out, a second stop, masks, enables, acknowledgements, refusals, threads |
+| 12.1 line buffer, DMIF buffers, latency watermarks A / B, DCE 6 priority marks | `AmdSiDisplayBandwidth.hpp/.cpp` | AmdSiDisplayTest | complete against hand values and a floating-point model of the formulas (grid and 4000 random modes), both DCE generations' register writes, the DMIF poll and its time-out, every refusal writing nothing; not called by the device until a mode set exists (I1d) |
+| 12.2 audio endpoints: endpoint index/data pairs, pin discovery and assignment, AUDIO_ENABLED, AFMT routing, speaker / lip-sync / descriptors from the EDID, the audio DTOs (DCE 8 DENTIST scaling) | `AmdSiAudio.hpp/.cpp` (routing and DTO source through DisplayCore's `AmdDisplayAudio`) | AmdSiAudioTest (threads; also under `-fsanitize=thread`), AmdSiDeviceTest | complete against an endpoint model (index-then-data per thread, DCE 6 write enable, DCE 8 none): every word by hand and from a parsed EDID with truncation and bit flips, init / attach / detach / shutdown, the mode set of both DCE generations over HDMI and DP, every refusal writing nothing, four threads; not called by a mode set until I1d |
+| Dpm.md section 6 Kaveri / Kabini / Mullins DPM through the SMU, Smc companion messages and SMU7_Fusion layouts | `AmdSiKvDpm.hpp/.cpp`, `AmdSiSmcLayouts.hpp` (generated), `AmdSiSmc.cpp` (`write_ram_bytes`, APU RAM), `AmdSiDevice.cpp` (`start_dpm`) | AmdSiKvDpmTest (threads), AmdSiDeviceTest | complete against an SMU model; the UVD / VCE engine hooks (stop, start, clock gating around the power-gating messages) are null until I2b |
+| 12.1 watermark A / B clocks from the DPM state or the current clocks | `AmdSiBandwidthClocks.hpp/.cpp` | AmdSiBandwidthClocksTest, AmdSiDeviceTest | complete against the document; `AmdSiDevice::watermark_clocks()` picks the source; used by the mode set (I1d) |
+| Dpm.md 4.11 / 5.11 fan and thermal controller (fan inputs, SMC fan table, start / stop, manual fan control) | `AmdSiThermal.hpp/.cpp` | AmdSiThermalTest (threads) | complete against the document and both SMC fan-table layouts; not yet started by a discrete DPM start order (J5d, J5e2) |
+| Dpm.md 4.10 / 5.6 MC register table of dynamic AC timing (shadows, driver table, special registers, Hawaii sequencer patch, valid mask, SMC_SIslands_MCRegisters and SMU7_Discrete_MCRegisters, uploads and per-level rewrites) | `AmdSiMcRegisters.hpp/.cpp` (BIOS table read by the AtomBios unit's `read_mc_register_table`) | AmdSiMcRegistersTest (threads) | complete against the document: hand values, every bound, 20000 random tables encoded on both layouts and decoded back, SMC RAM read back, every truncation and bit flip of a VRAM_Info 2.1 table; called by the DPM start orders of J5d / J5e2 |
+| Dpm.md 4.9 / 5.5 leakage voltages and the patching of the dependency tables (GFX6 and GFX7 discrete) | `AmdSiLeakage.hpp/.cpp` (video BIOS calls of the AtomBios unit) | AmdSiLeakageTest | complete against the document and a reference of the GFX6 patch; called by the DPM start orders of J5d / J5e2 |
+| Section 16 DPM clock caps, switching rules, stutter threshold and memory density (Dpm.md 1.1, 1.3 items 1-2) | `AmdSiDpmLimits.hpp/.cpp` | AmdSiDpmLimitsTest | complete against the section 16 table: hand values, every (chip, device 0x6600-0x66FF, revision) for both rule sets against the rows written out again, every display combination, every MC_ARB_RAMCFG value and both widths through the MC_SEQ_IO_DEBUG pair; used by the state adjustment of J5d |
+| Dpm.md 1.2 GFX6 DPM timing registers and the display gap | `AmdSiDpmTiming.hpp/.cpp` | AmdSiDpmTimingTest | complete against the document: calculate_u_and_p against its loop (200000 random inputs) and by hand, the exact write sequence with the untouched bits kept, every CRTC mask and slow-select value of a six-CRTC chip, the SMC message and its refusal, GFX7 and bad inputs writing nothing; called by the DPM start-up of J5d |
+| Dpm.md 1.4 steps 2-5, 1.5, 1.6 refresh rate, 1.7 entries (GFX6 per-level arithmetic) | `AmdSiDpmLevels.hpp/.cpp` | AmdSiDpmLevelsTest | complete against hand values and a floating-point model of r600_calculate_at (100000 random pairs), the ratio-index formulas at every 50th clock, every refusal; the AtomBIOS divider and memory-PLL calls and the table assembly are J5d's |
 | 14.1 IH ring, 14.2 entry and source decode, 14.3 enables and disable-all | `AmdSiIh.hpp/.cpp` | AmdSiIhTest (threads) | complete against an IH model that writes through the GART; attaching the MSI line is the device's (E1b) |
 | 10.1 PM4 encoder: headers, padding, register packets by range, start-up packets, IBs, cache flushes, fences, waits, semaphores, WRITE_DATA, HDP flush, CP DMA, 9.4 ring TLB flush, 10.6 CE / DE counters and constant RAM, GFX7 per-VMID GDS / GWS / OA | `AmdSiPm4.hpp/.cpp` | AmdSiPm4Test | complete; every packet checked word by word, overflow at every buffer size |
 | 7.7 RLC stop, reset, load and start (GFX6, GFX7, Bonaire DMA status, load balancing) | `AmdSiRlc.hpp/.cpp` | AmdSiCpTest | complete against the register model; the gating step is the `IAmdSiRlcGating` hook (the engines run `AmdSiGating` there) |
@@ -64,8 +77,8 @@ silicon.
 | 11.5 compute dispatch: program and resource registers, scratch, user data, thread masks per shader engine, border-colour base, DISPATCH_DIRECT / DISPATCH_INDIRECT (ring form and the GFX7 queue form), the workgroup limits and the section-16 register-allocation hang, submission with a fence on a GFX6 CP ring or a GFX7 compute queue | `AmdSiDispatch.hpp/.cpp`, `AmdSiEngines.hpp/.cpp` (`dispatch()`) | AmdSiDispatchTest (threads) | complete; word by word for both generations, every refusal, buffer-size sweeps, board runs on Hainan (CP 0-2) and Bonaire (CP 0, both compute queues), four threads on one ring, ring full then drained |
 | 7.9 compute queues: MEC un-halt, CP_CPF_DEBUG, EOP buffers per pipe, MQD (Structures companion, generated), HQD programming in amdgpu's order, dequeue, doorbells (6.5), submission through the shadow and the doorbell (10.2), compute ring test (7.11) | `AmdSiCompute.hpp/.cpp`, `AmdSiMqdLayout.hpp` (generated) | AmdSiComputeTest (threads) | complete against an MEC model with SRBM-banked queue registers that runs the queue on its doorbell; not called by the device yet (with E1b) |
 | BACO (Baco companion, 15.6 step 2) for Bonaire and Hawaii | `AmdSiBaco.hpp/.cpp`, `AmdSiBacoTables.hpp` (generated) | AmdSiBacoTest | complete against a BACO_CNTL handshake model; chosen by `full_reset_method()` (15.6 step 1) once PowerPlay runs (J5), with the capability the VBIOS gives |
-| 7.1 steps 3-11 and 14 (bring-up in the order of 18), 14 interrupts through the deferred work, 18.6 self-test, 15.7 stop / suspend / resume of the driven blocks | `AmdSiEngines.hpp/.cpp` | AmdSiDeviceTest, AmdSiDevicePumpTest | complete against the board model; steps 12 (display, UVD / VCE, audio) and 13 (power management) are I1, I2, J5; clock and power gating (J4) run in the RLC's gating step |
-| registration, instance start (identification, posting decision, firmware first, windows, MSI or polling), `IGpuProbe`, suspend / resume | `AmdSiRegistration.cpp`, `AmdSiDevice.hpp/.cpp` | AmdSiRegistrationTest, AmdSiDeviceTest (threads), AmdSiDevicePumpTest (no thread) | complete against the board model; chips with a display stay a probe without an `IAmdSiDisplayStop` (I1) |
+| 7.1 steps 3-11 and 14 (bring-up in the order of 18), 14 interrupts through the deferred work, 18.6 self-test, 15.7 stop / suspend / resume of the driven blocks | `AmdSiEngines.hpp/.cpp` | AmdSiDeviceTest, AmdSiDevicePumpTest | complete against the board model; step 12's display stop and display interrupts are `AmdSiDisplay`; UVD / VCE and step 13 (power management) are I2b and J5; the audio endpoints (I1c) are turned off by the device after the bring-up; clock and power gating (J4) run in the RLC's gating step |
+| registration, instance start (identification, posting decision, firmware first, windows, MSI or polling), `IGpuProbe`, suspend / resume | `AmdSiRegistration.cpp`, `AmdSiDevice.hpp/.cpp` | AmdSiRegistrationTest, AmdSiDeviceTest (threads), AmdSiDevicePumpTest (no thread) | complete against the board model; the device builds its own `AmdSiDisplay` unless the caller gives a stop |
 | 7.1 steps 1-2 and 4 (video BIOS, posting, reset before init), 15.5 reference clock, 15.6 full-reset method, AtomBios.md 6.1 host, 7.1.1-7.1.3 sources, 7.5 scratch, 7.6 legacy ASIC_Init | `AmdSiVbios.hpp/.cpp`, `AmdSiReset.hpp/.cpp` (`full_reset_method`), `AmdSiDevice.cpp` (`bring_up_vbios`, `boot_reset`, `post_card`) | AmdSiVbiosTest, AmdSiDeviceTest, AmdSiDevicePumpTest | complete against the register, configuration-space and board models and images built from the AtomBios layouts (truncation at every length, 3000 bit-flip images, every allocation failing) |
 | test model | `tests/FakeAmdSiBoard.hpp`: a whole card for the device tests: PCI configuration space with the command register and a 64-bit MSI capability, the BARs as register spaces, a posted card with a running MC, a CP that runs the rings and IBs through the GART and turns EOP interrupts into IH entries (181), the GFX7 MEC with banked HQD registers and doorbells, the copy engines (`FakeAmdSiDma`, whose TRAP becomes 224 / 244), the IH ring with its write-back mirror, the SRBM read error (96) for 0xEFC, the MSI raised on `FakeInterruptLines` after every model lock is released, amdgpu firmware files, a display stop | - | - |
 | test model | `tests/FakeAmdSiVbios.hpp`: a legacy video BIOS built with the AtomBios unit's image builder (`tests/FakeAmdAtomImage.hpp`): FirmwareInfo 2.2 with chosen clocks, an ASIC_Init that sets `CONFIG_MEMSIZE` and echoes its parameter space, an optional PPLib table with chosen platform caps; the board carries it behind the ROM port (both generations) and, on the APUs, at the start of the carve-out | - | - |
@@ -289,7 +302,40 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 ### I. Display, video, audio (12, 13)
 
-- [ ] I1 Display through the DisplayCore document (DCE 6 / DCE 8), line buffer, DMIF and watermarks (12.1), audio endpoints (12.2).
+- [x] I1a The display half of the MC stop (7.4 steps 3, 10, 11) in `AmdSiDisplay` over the DisplayCore unit's DCE 6 / DCE 8 register
+      maps (Dce60 for Tahiti / Pitcairn / Cape Verde, Dce64 Oland, Dce80 Bonaire / Hawaii, Dce81 Kaveri, Dce83 Kabini / Mullins, none
+      for Hainan; CRTC offsets from the map, the update locks at the section 12 block offsets): VGA_RENDER_CONTROL and VGA_HDP_CONTROL
+      saved, the VGA renderer off, each enabled CRTC blanked at a vertical blank under CRTC_UPDATE_LOCK (an already blanked one left
+      alone), a frame waited, the surface and master update locks; resume clears the master update mode, the locks, waits for no
+      pending surface update, unblanks under the update lock, waits a frame, restores VGA_HDP_CONTROL, 1 ms, VGA_RENDER_CONTROL. Time-outs
+      are counted, not fatal (as in the drivers). The posting test of 7.1 step 2 reads CRTC_MASTER_EN of every CRTC. 14.2 / 14.3:
+      vertical blank / line enables (INT_MASK / LB_INTERRUPT_MASK), page flip (GRPH_INTERRUPT_CONTROL), HPD with RX, the polarity set
+      from the sense and re-armed after each hot-plug, the acknowledgements of sources 1-6, 8-18 and 42, per-source counters; the engines'
+      IH dispatch hands them over. `AmdSiDevice` builds it for every chip with a display, so no chip stays a probe. AmdSiDisplayTest,
+      AmdSiDeviceTest (Bonaire without a caller's stop reaches `running`).
+- [x] I1b Line buffer, DMIF and watermarks (12.1) in `AmdSiDisplayBandwidth`: the DCE 6 split by the paired CRTC (half / whole,
+      DC_LB_MEMORY_SPLIT, one or two DMIF buffers) and the DCE 8 choice by width (LB_MEMORY_CTRL config and size 0x6B0, two or four DMIF
+      buffers, two on APUs), off CRTCs set to config 0 / 1 with no buffers; DMIF_BUFFERS_ALLOCATED and the completion poll; the latency
+      watermark of the Evergreen 12.5 formulas with the DCE 6 / DCE 8 DMIF request differences in integer bytes-per-ms and ns (A from
+      the highest clocks, B the lowest), the line time, both written through the select register (restored), the DCE 6 priority marks
+      with PRIORITY_ALWAYS_ON / PRIORITY_OFF; refusals (no display, a bad mode, zero clocks, an unknown channel count) write nothing.
+      AmdSiDisplayTest. Called by the mode set of I1d with the DPM clocks of J5 (the current clocks until then).
+- [x] I1c Audio endpoints (12.2) in `AmdSiAudio`: the endpoints and streams per chip (Tahiti / Pitcairn / Cape Verde 6, Oland 2,
+      Bonaire / Hawaii 7 with 6 streams, Kaveri 7 / 4, Kabini / Mullins 3 / 2, Hainan none), the index/data pair of endpoint i at
+      0x5E00 + 0x18 * i under the endpoint lock (DCE 6 writes with AZ_ENDPOINT_REG_WRITE_EN, DCE 8 without), pin discovery
+      (PORT_CONNECTIVITY 1 is "not connected"), each encoder given the first connected endpoint no other encoder holds (`attach`, which
+      enables it; `detach` disables and frees it; `NoEndpoint` when none is left), AUDIO_ENABLED by read-modify-write, the routing
+      (AFMT_AUDIO_SRC_SELECT of the encoder's DIG block, over DisplayCore's `AmdDisplayAudio::route_endpoint`), from the sink's parsed EDID
+      (`EdidAudio::Info`) the speaker allocation (5 without a speaker block) with HDMI_CONNECTION or DP_CONNECTION and the other bits kept,
+      lip-sync of the mode's scan, the 12 descriptors the drivers write (8 and 12 left alone; the SAD of the type with the most channels,
+      the first of equals; descriptor 0 with every LPCM rate as the stereo rates), and the audio clock: the DTO source with the CRTC and
+      DTO0 (HDMI) or DTO1 (DP) selected through `AmdDisplayAudio::select_dto`, phase 24000, module = the pixel clock (HDMI) or the DP
+      reference clock (DCE 6 at 0x05C0 / 0x05C4; DCE 8 at 0x05B8 / 0x05BC scaled by 100 / the decoded DENTIST_DPREFCLK_WDIVIDER). Every
+      argument is checked before a write. `AmdSiDevice` builds it with a usable display engine and turns every endpoint off after start
+      and resume and at suspend and stop. AmdSiAudioTest, AmdSiDeviceTest. The call from a hot-plug with an EDID and from the mode set
+      is I1d's.
+- [ ] I1d Display output: scanout and mode set through DisplayCore (DCE 6 / DCE 8 scanout, the AtomBIOS display tables), then the
+      12.1 programme after each mode set.
 - [x] I2a Video-engine clocks (13.2, 13.3) in `AmdSiVideoClocks`: the divider search of 13.2 (`search_upll_dividers`, VCO 125000 to
       250000 in steps of 100, factor 16384, mask 0x03FFFFFF, post dividers up to 128 and even above 5, the early stops, the lowest
       score kept, stop at score 0); the GFX6 UPLL sequence for VCLK / DCLK (direct registers) and the VCEPLL sequence for EVCLK /
@@ -326,7 +372,123 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
       (`EngineOptions::clock_gating` / `power_gating` / `gating_driver`), stop() tears them down after the RLC stop, and
       `AmdSiGating` is the `IAmdSiResetHooks` of 15.6. GFX7 RLC graphics power gating: open gap (below). The VCE gating is called
       by the video engine (I2).
-- [ ] J5 DPM through the SMC (15.4, Smc, Dpm and PowerTune companions); the clock caps of section 16.
+- [x] J5a The clock limits of section 16 (`AmdSiDpmLimits`): the Hainan and Oland board caps in the table's row order (a later row
+      replaces an earlier one), amdgpu's Oland 0x6611 revision 0x87 row (780 MHz, TDP 32 W / near-TDP 28 W) against radeon's 750 MHz
+      (`DpmRules`), the caps applied to every level above them; memory-clock switching off with more than one active display, a
+      display above 297 MHz or a short vertical blank, engine-clock switching off on Oland with more than one such display, both off
+      while UVD runs (Dpm.md 1.3 item 2); the 0x6819 GDDR5 stutter-threshold quirk (Dpm.md 1.1's 40000 otherwise, 0 without stutter
+      mode) with the memory density from MC_ARB_RAMCFG and MC I/O debug register 0xB. AmdSiDpmLimitsTest.
+- [x] J5b GFX6 DPM timing registers of Dpm.md 1.2 (`AmdSiDpmTiming`): calculate_u_and_p, CG_BSP (dsp; psp kept for the tables),
+      CG_GIT's CG_GICST, the 15 CG_FFCT entries (0x24, then 0x22) and FIR_FORCE_TREND_SEL cleared, CG_TPC, CG_SSP, the display-gap
+      defaults (VBI timer fields kept), CG_FTV = VRC, DYN_SPREAD_SPECTRUM_EN with engine spread; at a display change DISP1 / DISP2_GAP
+      by the active CRTC count, DCCG_DISP1_SLOW_SELECT kept on an active CRTC or moved to the lowest one, HasDisplay (0x5E) / NoDisplay
+      (0x5D) to the SMC; CG_FTV cleared at stop; GFX7 refused. AmdSiDpmTimingTest.
+- [x] J5c GFX6 per-level arithmetic (`AmdSiDpmLevels`): the engine-PLL words of 1.4 step 2 from given AtomBIOS dividers (fbdiv in
+      64 bits, SPLL_REF_DIV / PDIV_A / SCLK_MUX_SEL / FB_DIV / DITHEN, the spread's CLK_S / SSEN / CLK_V, every field checked), mcFlags,
+      the frequency-ratio indices and strobeMode, the DLL state (1.4 steps 3-5); 1.5's aT of neighbouring levels with the fallback,
+      bSP, displayWatermark with and without power containment, arbRefreshState, the level-0 deep-sleep flag, watermark_threshold; the
+      arbiter refresh rate of 1.6; the SPLL table entry of 1.7 with its fits. AmdSiDpmLevelsTest.
+- [ ] J5d The rest of GFX6 DPM (15.4, Dpm.md section 1 and 4, Smc companion, PowerTune companion sections 2-4): the state adjustment
+      of 1.3 items 3-7 over the PowerPlay dependency tables, the memory clock of 1.4 step 6 (AtomBIOS memory-PLL parameters, memory
+      spread), the voltages of 1.4 steps 7-8, power containment and SQ ramping (1.5, 4.6, 4.7), DynamicMemorySettings and the arbiter
+      table (1.6), the SPLL table built with the AtomBIOS dividers and spread lookups (1.7), ULV (1.8), the initial and ACPI states
+      (1.9), the MC register table (J5i, built: the start order calls `mc_prepare_register_table`, `si_mc_upload` and at a state change
+      `si_mc_update_levels`), PowerTune (CAC, DTE, TDP), the SMC table layouts and upload, the start order of 15.4; then the BACO
+      choice and `AmdSiInfo` dpm / SENSOR.
+- [x] J5e1 GFX7 discrete DPM tables and SMC operations (Dpm.md sections 2 and 5, `AmdSiCiDpm`): the PowerPlay facts (VDDC on SCLK,
+      VDDCI / VDDC / MVDD on MCLK, the DC limit (engine and memory clock, VDDC, VDDCI), phase shedding, CAC leakage in both formats, UVD / VCE / SAMU / ACP limits, PowerTune
+      revisions 0 and 1, PPM, the fan output sensitivity, the ULV voltage and the ULV class of the states), the default DPM tables and
+      the six PCIe levels of 2.2 (Bonaire's first lane count), the SVI2 / GPIO voltage tables with the SIDD values from the CAC table, the
+      graphics levels (SPLL feedback divider with DITHEN, the engine spread's CLK_S / SSEN / CLK_V, SclkDid, deep-sleep ids of 2.3 on levels
+      0 and 1, phases, watermarks), the memory levels (MPLL words, the memory spread's CLKS / CLKV in 64 bits, strobe, EDC, stutter with its
+      display / UVD conditions, the DLL of strobe and non-strobe GDDR5 and DDR3, the Hawaii 0x67B0 / 0x67B1 revision 0 copy), link levels
+      with the lane encoding, the ACPI levels, ULV (VID or mV offset), the VCE / ACP (unscaled, section 7) / SAMU / UVD levels with the
+      video BIOS post dividers, the arbiter table with the 2.4 Hawaii patch, the boot levels of 5.9, the header fields of 2.5, BAPM (5.3,
+      the generated PowerTune defaults `AmdSiCiPowerTune.hpp` of PowerTune.md section 5) and PmFuses (5.2), all big-endian into the
+      SMU7_Discrete layouts; the upload into SMC RAM at the SMU7 header's DpmTable (from SystemFlags on, the PID controllers left to the
+      firmware), McArbDramTimingTable and PmFuseTable (LPMLTemperatureMin / Max / Reserved kept from the firmware), CG_ULV_PARAMETER;
+      ULV, CAC, power containment (DTE / TDC / package limit with the 5.4 limit) on and off, the TDP adjustment, and the UVD / VCE
+      DPM sequences of 5.10 with the AC / DC voltage masks, DPM_TABLE_475 boot levels and the memory level 0 mask while UVD runs. The video
+      BIOS services are `AmdSiAtomCiPmBios` (ComputeMemoryEnginePLL crev 6, ComputeMemoryClockParam, the internal spread table,
+      DynamicMemorySettings with the MC_ARB timing registers read back). AmdSiCiDpmTest (threads; every field of the levels, every failure
+      of each BIOS call and multimedia divider, fields beyond their widths, unusable spreads, every truncation and bit flip of the
+      PowerPlay table, the SMC RAM read back word by word, every message and argument in order, the SMC refusing).
+- [x] J5h The fan and thermal controller of both discrete generations (Dpm.md 4.11 and 5.11, `AmdSiThermal`), the step that J5d's
+      and J5e2's start orders run after DPM has started: the fan inputs from the PPLib fan table (formats 1-3, t_max 10900 before format
+      2, cycle delay 100000, the format 3 control mode / maximum PWM / sensitivity with 4836 as the default, a fan table turns SMC fan
+      control on) and the thermal controller's no-fan bit and pulses; the SMC fan table (fdo_min, both slopes with 16-bit differences,
+      temperatures rounded, hysteresis, response limit 5, refresh period = cycle delay * xclk / 1600, fdo_max = duty100, TEMP_SEL) in
+      both 36-byte layouts big-endian at the firmware header's FanTable (GFX6 header 8.4, GFX7 SMU7 header), not built (SMC fan control
+      off) for a table address of 0, duty100 0, a zero temperature step or an upload the SMC RAM refuses; the start (EDGE_PER_REV =
+      pulses - 1, TACH_PWM_RESP_RATE 0x28, the 90..120 degree range clamped to 0..255 with GFX6's DIG_THERM_DPM, the alert masks
+      cleared and EnableThermalInterrupt 0x16 / Thermal_Cntl_Enable 0x10A, the fan table with the GFX6 SMC halted and resumed,
+      StartFanControl (GFX7 with FAN_CONTROL_TABLE, or FUZZY then SetFanPwmMax with the BIOS maximum when fuzzy control is asked for)
+      and the static mode 1 that saves FDO_PWM_MODE / TMIN once); stop (StopFanControl, the default mode back, the alert masked,
+      Thermal_Cntl_Disable on GFX7); manual control (percent from FDO_PWM_DUTY held at 100, FDO_STATIC_DUTY refused while the SMC
+      controls the fan or above 100 %, a manual mode stops SMC fan control, automatic restarts it or restores the default mode, the mode
+      read back, RPM from TACH_PERIOD and the target period for an RPM with the static RPM mode 5). Refusals: APUs, no fan, duty100 0, no
+      xclk, no tachometer period, bad mode / RPM / range, each SMC message. AmdSiThermalTest (threads; the fan inputs with every cut and
+      bit flip of the fan table, the table by hand and 20000 random inputs against a reference, both byte layouts, the start and stop of
+      both generations with every message and argument in order and every field written with the bits around it kept, the table read
+      back from SMC RAM, every message refused in turn, an SMC that never goes idle or does not run). Not yet started by a DPM start order
+      (J5d, J5e2: the caller passes FanParameters from `fan_parameters_from_powerplay()` and xclk = `timer_reference_khz() / 10`).
+- [x] J5i The MC register table of dynamic AC timing for both generations (Dpm.md 4.10 and 5.6, `AmdSiMcRegisters`), which J5d's and
+      J5e2's start orders run: step 1 (the 14 live registers into their `_LP` shadows, the six more pairs of 5.6 on GFX7), step 2 through
+      the AtomBios unit's `read_mc_register_table` (VRAM_Info 2.1, module from `BIOS_SCRATCH_4` bits 23:16), step 3 (at most 16 registers
+      and 16 ranges; a module without a range is refused), step 4 (s0 = the shadow or the register, s1 = the register, dword indices),
+      the Hawaii 0x67B0 / 0x67B1 revision 0 sequencer patch of 5.6 on the 125000 / 137500 ranges before the special registers, with the
+      `MC_SEQ_IO_DEBUG` write (index 3, data bits 18:16 = 1), step 5 (`MC_SEQ_MISC1`: EMRS and MRS from the live upper halves, bit 8 and
+      `MC_PMG_AUTO_CMD` without GDDR5; `MC_SEQ_RESERVE_M`: MRS1; a check for room before each added register), step 6 (the valid mask,
+      only valid registers given to the SMC), step 7 (`SMC_SIslands_MCRegisters`: slot 0 the boot level 0 clock's range, 1 range 0, 2 the
+      ULV range or 0, 3 + i the state's levels; `seq_index` soft register 0x5C = 1 and the whole table to the header's MC register table;
+      `SMU7_Discrete_MCRegisters`: set i for memory level i, the whole table to the SMU7 header's McRegisterTable), step 8 (GFX6 slots 3
+      and up only; GFX7 the memory levels' sets after overdrive). Refusals write nothing. AmdSiMcRegistersTest (hand values, every bound,
+      the patch on its boards only, 20000 random tables encoded on both layouts and decoded back, SMC RAM read back with the untouched
+      slots kept, every header refusal, the whole preparation from a video BIOS with every truncation and bit flip, a failing allocator,
+      threads). A failure turns dynamic AC timing off (every level's ACIndex 0): that choice is the start orders' (J5d, J5e2).
+- [x] J5j Leakage voltages of both discrete generations (Dpm.md 4.9 and 5.5, `AmdSiLeakage`): GFX6 `si_leakage_vddc` (ids 0xFF01..0xFF04;
+      SetVoltage revision 2's maximum VDDC for every id, revision 3's voltage of each id; 0 and the id itself dropped), the 4.9 id test,
+      the per-table patch that stops at an id the list lacks and otherwise makes the table non-decreasing from the top, the VCE minimum;
+      GFX7 `ci_leakage_voltages` (ids 0xFF01..0xFF08: with the EVV cap GetVoltageInfo's EVV voltage at the engine clock of the
+      VDDC-on-engine-clock entry carrying the id, else the die's leakage id and the ASIC_ProfilingInfo bins for VDDC and VDDCI) and
+      `ci_patch_leakage` over every table 5.5 names (VDDC on engine and memory clock, UVD, VCE, SAMU, ACP, phase shedding, the DC maximum,
+      the CAC leakage vddc; VDDCI on memory clock and the DC maximum VDDCI); the video BIOS calls through `AmdSiAtomLeakageBios` over the AtomBios unit's
+      `max_vddc`, `voltage_of_id`, `leakage_id`, `leakage_voltage` and `evv_voltage`. AmdSiLeakageTest (every 16-bit value through the id
+      test, 20000 random tables against a reference, both GFX7 paths with every call checked, every table patched, the adapter with no
+      interpreter and no tables). Called by the start orders of J5d (before the state adjustment) and J5e2 (before the tables are built).
+- [ ] J5e2 GFX7 discrete DPM start-up and integration (5.9 start-up order): voltage control from the BIOS (GPIO voltage tables with their
+      SMIO patterns, SVI2 detection), the MC register table (J5i, built: the start order calls `mc_prepare_register_table` and
+      `ci_mc_upload`), leakage patching (J5j, built: `ci_leakage_voltages` and `ci_patch_leakage`) of the voltages (5.5), DPM start (GLOBAL_PWRMGT_EN,
+      DYNAMIC_PM_EN, the voltage-change time-out soft register, Voltage_Cntl_Enable, SCLK / MCLK / PCIe DPM enable), the engine-clock
+      control and deep-sleep master switch, the thermal controller start (J5h, built), state changes and forced levels, and `AmdSiDevice`
+      starting it on Bonaire / Hawaii. The table builders and SMC operations above are what it uses.
+- [x] J5f Kaveri / Kabini / Mullins DPM through the SMU (Dpm.md section 6, `AmdSiKvDpm`): the platform facts of IntegratedSystemInfo
+      1.8 (VID mapping, engine-clock list, NB P-states, NB DPM and DFS bypass, HTC limits), the PowerPlay tables (VDDC on SCLK, UVD, VCE
+      with its states, SAMU, ACP; at most 8 entries each, as the SMU7_Fusion table holds), the 6.1 options (BAPM, the subsystem quirks),
+      the graphics levels of 6.3 (VID conversion, deep-sleep divider, DFS bypass codes, the engine-PLL post divider from the video BIOS)
+      written big-endian into the SMU7_Fusion_DpmTable in SMC RAM (APU SMU RAM to 0x40000, firmware header at 0x20000), the UVD / VCE /
+      SAMU / ACP level tables and boot levels, the start-up order of 6.2 (CG_FTV_0, the activity monitor of SCLK_PWRMGT_CNTL, the
+      threshold bytes, ULV, GLOBAL_PWRMGT_EN, DPM_Enable, CAC, the ACP boot level, BAPM), late enable (thermal range into
+      CG_THERMAL_INT_CTRL, ACP / SAMU / VCE / UVD gated), disable in its order, the state adjustment and valid range of 6.4, the
+      Kabini / Mullins and Kaveri state-change sequences, forcing high / low / auto through SCLKDPM_GetEnabledMask, the NB DPM of 6.5 and
+      the power-gating messages. The SMC message numbers and table layouts are generated from the Smc companion
+      (`AmdSiSmcLayouts.hpp`, `generate_tables.py`; they serve J5d / J5e too). `AmdSiDevice` starts it on the APUs after the engines
+      (IntegratedSystemInfo, the PowerPlay tables, the performance state or the boot state) and stops it before suspend and stop; a
+      failure leaves the firmware's clocks and is reported by `dpm_status()`. AmdSiKvDpmTest (threads: an SMU model answering the
+      mailbox and the enabled mask, every message and argument checked in order, the table bytes read back big-endian, every
+      truncation and bit flip of the PowerPlay table, 50000 random level tables and states against a valid-range reference written from 6.4) and
+      AmdSiDeviceTest (Kaveri with the tables, an SMU that refuses, a video BIOS without them, a discrete card, DPM switched off).
+- [x] J5g The watermark A / B clocks of 12.1 (`AmdSiBandwidthClocks`): watermark A from the highest DPM state's engine and memory clock,
+      B from the lowest, 10 kHz times 10 to kHz (refused when the kHz value leaves 32 bits), into I1b's `BandwidthInputs`
+      (`bandwidth_inputs()`); the sources: a state's levels (first and last), the APUs' adjusted state (`AmdSiKvDpm::snapshot()` under its
+      lock) with the boot UMA clock for both memory clocks (the APUs have no memory-clock levels: the only system-memory clock the platform
+      facts give), the GFX7 discrete DPM tables (the lowest and highest enabled engine and memory level), and without DPM the current
+      clocks (the video BIOS's default engine and memory clocks ASIC_Init set). `AmdSiDevice::watermark_clocks()` picks the source: the
+      APU DPM while it runs, else the video BIOS clocks (GFX6 and GFX7 discrete until J5d / J5e2 start their DPM, which then only adds a
+      branch here), ZeroClock for a probe. Refusals write nothing. AmdSiBandwidthClocksTest (the 32-bit boundary, every refusal, every KV
+      level count and the counts past it, enabled levels at both ends of the CI tables and a count past the array, 20000 random level sets
+      and CI tables against a reference, watermark B never below A through compute_watermark on both generations) and AmdSiDeviceTest
+      (Kaveri with DPM running, suspended, a discrete card, a probe). The caller with a mode is I1d.
 - [x] J6 Suspend and resume (15.7) of the driven blocks: suspend abandons every fence as failed, masks every source and turns the IH off,
       halts CP / MEC (queues dequeued) / DMA, stops the RLC, turns the VM off, gives every buffer back (video memory is assumed lost) and
       bus mastering as it was; resume re-reads the facts, runs ASIC_Init when the card lost its post (D4b), and runs 7.1 again from the golden
@@ -368,10 +530,26 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | `hawaii_io_mc_regs` has 22 pairs, not the 36 that 8.1 says the tables have | The companion's table; the unit writes the 22 the companion lists |
 | 15.5 `CTF_TEMP` clamp: "bit 9 of the field" can never be set in a 9-bit field, so the 255 clamp never triggers | Implemented as the document gives it (`decode_thermal_status`) |
 | Kabini external revision for internal revisions above 2 is 0 | 1.2 lists revisions 0 to 2 only |
-| loongarch64 compile shows 78 warnings (two per source, 39 sources), all "triple-implied ABI conflicts with provided target-abi 'lp64s'" | The toolchain flags of build-loongarch64 (two per source), not the unit's code; x86_64, aarch64 and riscv64 compile with 0 warnings |
+| loongarch64 compile shows 102 warnings (two per source, 51 sources), all "triple-implied ABI conflicts with provided target-abi 'lp64s'" | The toolchain flags of build-loongarch64 (two per source), not the unit's code; x86_64, aarch64 and riscv64 compile with 0 warnings |
 | VM context-0 fault default and `INTERRUPT_CNTL2` are given the bus address of a system dummy page | 7.5 and 14.1 name "the dummy page" without saying whether it is in video or system memory; both Linux drivers use a system page, so the unit does the same |
 | `MC_SHARED_BLACKOUT_CNTL` blackout mode is written to bits 2:0 | 7.4 names the field (mode 1) without its position, and the Registers companion does not list the register's fields |
-| The VGA renderer, the CRTC masks and the display stop of 7.4 / 14.3 are left to `IAmdSiDisplayStop` | `VGA_RENDER_CONTROL` and the CRTC registers belong to the DisplayCore document; implemented with I1 |
+| The display stop does not clear CRTC_MASTER_EN nor rewrite the surface addresses (EvergreenNorthernIslands.md 12.4 step 4 and the resume's address writes) | Section 7.4 asks only for blanking; the MC map keeps the firmware's framebuffer location (7.4 step 6), so the scanout addresses stay valid |
+| CRTC_UPDATE_LOCK (0x6ED4), CRTC_MASTER_UPDATE_LOCK (0x6EF4), CRTC_MASTER_UPDATE_MODE (0x6EF8) and VGA_RENDER_CONTROL bits 17:16 are taken from EvergreenNorthernIslands.md 12.4 and AtomBios.md, at the section 12 CRTC block offsets | The DisplayCore DCE 6 / DCE 8 tables give these registers no instances (R7) and the SouthernSeaIslands document names them only by function; the Evergreen offsets are the same register file |
+| Watermark arithmetic is integer (bytes per ms, ns, thousandths) with truncation at each step | The AArch64 kernel has no floating point; the test compares with a floating-point model of the formulas within a few ns. The last unit of a mark may differ from the drivers' 20.12 fixed point |
+| 12.2 is written in the unit (`AmdSiAudio`), not taken from RadeonKmsCore's `AmdRadeonAudio`, which covers DCE 6 / DCE 8 too | That unit's manifest leaves out loongarch64 while this one is built for every architecture, and it works over its own register access and chip enum; the info frames, ACR and channel status stay DisplayCore's (12.11), so nothing is duplicated beyond the endpoint registers of 12.2 |
+| Oland's audio stream count is taken as 2, its endpoint count | 12.2 gives Oland's endpoints (2) but no stream count; the count is reported only (`stream_count()`), no register depends on it |
+| SUPPORTED_FREQUENCIES_STEREO of descriptor 0 is the union of every LPCM descriptor's rates | 12.2 says only that descriptor 0 "also gets" the field; every LPCM descriptor with at least two channels allows stereo at its rates |
+| A descriptor whose coding type the sink lacks is written 0, also when the sink has no short audio descriptor at all; 8 (one-bit audio) and 12 (DST) are never written | 12.2 ("left 0", "unused by the drivers") does not say whether an empty sink skips the writes; writing 0 leaves no stale capability of an earlier sink |
+| Lip-sync is 0 ("invalid") when the EDID has no latency of the mode's scan | 12.2 gives the field's meanings (0 invalid, 255 not supported) without saying which one a missing EDID value becomes |
+| When more encoders have sinks with audio than there are connected endpoints the extra encoder gets `NoEndpoint`; no endpoint is shared | 12.2's rule ("the first connected endpoint not yet used by another encoder") names no fallback |
+| SINK_INFO0-8 and RESPONSE_HBR are not written | 12.2 lists the registers but its programme names no value for them |
+| The DP DTO1 module input (`AudioStream::dp_reference_clock_khz`) comes from the caller | 12.2 says "the DP reference clock" without naming its source; the mode set (I1d) supplies it |
+| Hainan device 0x666F revision 0 ends with the 800 MHz / 950 MHz caps although the first row (750 MHz) also matches it | Section 16 lists the rows without an order of application beyond "applied after the row above" for the second; the unit applies them in table order |
+| r600_calculate_at and the 1.6 / 1.7 arithmetic run in 64 bits | Dpm.md gives the formulas without widths; the drivers' 32-bit `a = 1000 * (100 * h + t1) / ...` wraps for clock ratios above about 9 at t = 5000 (pair 4), where the unit's result is the formula's and theirs is not |
+| The 1.6 refresh rate is refused (not wrapped) when the formula goes negative or past the 8-bit mc_arb_rfsh_rate | Dpm.md gives no bounds; the drivers store the value in a uint8 without a check. No real level reaches either bound (an engine clock under about 65 MHz with 16384 rows, or far above 10 GHz) |
+| Memory types other than GDDR5 (`MC_SEQ_MISC0` bits 31:28 = 5) follow the DDR3 rules of 1.4 (ratio index, DLL) | 1.4 names only GDDR5 and DDR3; the GFX6 boards carry one of the two |
+| `DPG_PIPE_STUTTER_CONTROL` of 1.4 step 3 is the caller's value (CRTC 0's register at 0x6CD4) | 1.4 gives the register at 0x6CD4 without a CRTC offset |
+| The 12.1 programme is not yet run by the device | It needs the modes of a mode set (I1d) and, for watermark A / B, the DPM levels (J5) |
 | D8b PRT apertures (9.6) not programmed | 9.6 names `VM_PRT_APERTURE*` and `VM_PRT_CNTL` without the field positions of `VM_PRT_CNTL` |
 | `SH_MEM_CONFIG` is written 0 for every VMID (GFX7) | 7.5 gives radeon's value 0 and amdgpu's alignment-mode setting; the unit follows radeon, the simpler of the two |
 | The fragment size of per-process mappings is capped at 4 (64 KiB) | 7.5 gives radeon's context 1 `PAGE_TABLE_BLOCK_SIZE` / fragment limit; larger fragments are not described for GFX6 / GFX7 |
@@ -403,8 +581,7 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | The upstream bridge is found by searching for the type-1 header whose secondary bus is the GPU's bus | `IPciBus` gives no parent link; a GPU on the root bus is skipped (7.3 says to skip it) |
 | PCIe link-control registers (16 bits) are written as dwords with the status half 0 | `IPciBus` has 32-bit accessors only; the status half's bits are write-one-to-clear |
 | Surface layout and the rectangle copies are libraries not yet called by the device; BACO is never chosen yet | They serve the user submission path (H4b) and buffer moves, not written yet; BACO is "supported" only with PowerPlay active (15.6 step 1), which is J5 |
-| Chips with a display engine (every one but Hainan) stay a probe ("identified (display stop needs DisplayCore)") unless the caller gives an `IAmdSiDisplayStop` | 7.4 step 3 must blank the CRTCs and lock out VGA before the MC is stopped; the CRTC and VGA registers are the DisplayCore document's, and the stop over its DCE 6 / DCE 8 register maps is I1 |
-| The posting decision reads `CONFIG_MEMSIZE` only (no CRTC enable test) | The CRTC registers are DisplayCore's (I1); a posted card with a CRTC on always has `CONFIG_MEMSIZE` set, so the test errs only towards posting a card again |
+| With a caller's own `IAmdSiDisplayStop` the posting decision reads `CONFIG_MEMSIZE` only | The interface has no CRTC query; the device's `AmdSiDisplay` (the default) does the CRTC test |
 | ATRM, VFCT and the platform ROM are read only when the caller gives an `IAmdSiPlatformVbios` | `DriverServices` has no ACPI method call, ACPI table or EFI PCI ROM service for units (integration request R6); without one the unit falls back to the VRAM copy, the ROM BAR, the ROM port and the disabled ROM, which every discrete card has. An APU whose VBIOS is only in VFCT is refused ("no video BIOS image") |
 | The ROM BAR copy is at most 1 MiB, and the ROM BAR, VRAM and ROM mappings made for the copy stay mapped | `IRegisterMapper` has no unmap; the unit's other windows stay mapped the same way. The VBIOS images of these boards are 64 KB |
 | The ROM-shadow / boot-VGA and hot-plug facts of 7.1.1 are taken as false | `IPciBus` does not say whether the ROM resource is a shadow copy, whether the device is the boot VGA device, or whether it sits behind a hot-plug bridge; the order then keeps ATRM and tries the platform ROM before the ROM BAR |
@@ -454,7 +631,28 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 | An occlusion result is "not ready" until every backend's begin and end carry the valid bit | 11.9 says a pair is used only when both have it; with the disabled backends pre-filled as valid, a missing bit means the backend has not written yet |
 | Image descriptors take a 40-bit base (word 1 bits 7:0 = address bits 47:40, always 0); colour and depth bases are addresses >> 8 in 32 bits | 11.6 / 11.7 give the fields; on GFX7 a target above 2^40 has no register bits and is refused |
 | The DB_DEPTH_CLEAR value is passed as IEEE single-precision bits | The kernel is built without floating point; the value is the float the API gives |
-| Everything not ticked in the checklist (H4b, I1, I2b, J5) | not implemented yet: the unit is incomplete, see the checklist |
+| J5f: the APU firmware header is read at SMC 0x20000 and SMU RAM is reachable to 0x40000 | Dpm.md 6.2 says "the firmware header" without its address on the APUs; the SMU7 header location of `smu7.h` is the one both Linux drivers use for KV (fact only). Needs a document fix |
+| J5f: a 7-bit VID that no 2-bit mapping entry matches takes the last entry; entries with a zero clock in the engine-clock list are dropped before the mapping | 6.3 gives the conversion one way only; this is the drivers' behaviour (fact only) |
+| J5f: a PowerPlay table with more than 8 entries per clock table keeps the first 8 | The SMU7_Fusion_DpmTable holds 8 levels per engine (Smc companion section 4) |
+| J5f: section 7 quirks follow the hardware intent: the stable P-state snaps to the matched entry, the VCE boot level is held at the last entry, an empty enabled mask is refused (BadState) instead of forcing level 0 | Section 7 lists them as driver mistakes; the THERM_INT mask bits follow the driver as 7 says |
+| J5f: the UVD power OFF / ON messages are sent only with the UVD power-gating capability | 6.2 sends them in the power-gating path only, which the capability chooses |
+| J5f: the device does not program the thermal interrupt range (`thermal_interrupt` false) and asks for the PowerPlay performance state (else the boot state) on AC power with no CRTC counted | No handler takes the thermal IH sources yet, and the power source and active displays come from the platform and the mode set (I1d); the SMU's own HTC limits still apply |
+| J5f: Kaveri's engine PLL post divider comes from ComputeMemoryEnginePLL through `AmdSiAtomClockDividers`; a BIOS without it fails DPM with NoDivider | 6.3 names COMPUTE_ENGINE_PLL_PARAM as the source |
+| J5e1: facts the document leaves open, taken from the radeon `ci_dpm.c` behaviour (fact only, not code): the SPLL FB_DIV is ulFbDiv of ComputeMemoryEnginePLL crev 6 (bits 25:0, integer << 16 \| fraction); SclkDid is the clock dword's ucPostDiv and the VCO for the spread lookup is sclk * ucPllPostDiv; the engine spread CLK_S = ref * 5 / ((1 + ref_div) * rate), CLK_V = 4 * percentage * fbdiv / (CLK_S * 10000); the memory spread nominal = mclk * (QDR ? 4 : 2) * 2^post_div, CLKS = ref * 5 / rate, CLKV = (131 * percentage * rate / 100) * (nominal / ref)^2 / nominal; the SIDD voltages of a voltage-table entry come from the CAC record of the VDDC-on-engine-clock entry with that voltage (exact, then the first above; the last record when the index is past the table); phases are the first phase-shedding entry above the clock (1 when none); the ACPI engine level runs the SPLL reference clock with SPLL_PWRON cleared, SPLL_RESET set and SCLK_MUX_SEL 4; the SVI2 VDDC / VDDCI / MVDD voltage tables are the VDDC / VDDCI / MVDD-on-memory-clock tables trimmed to their highest entries; the UVD / VCE masks run from the top level down within the AC / DC VDDC limit (UVD: one level without UVD DPM) and UVD masks memory level 0 off while it runs; the VCE boot level is the first evclk of at least 30000 | Dpm.md sections 2 and 5 give the fields and the order but not these formulas; needs a document fix |
+| J5e1: radeon leaves the fb_div of crev 6 at 0 for the graphics levels (it reads only the fields of older revisions); the unit takes the crev 6 value as amdgpu does | Writing 0 as the SPLL feedback divider would be wrong on hardware |
+| J5e1: SmioMask* hold the GPIO pin mask of each rail under GPIO control (radeon leaves them 0); the ACPI memory level's MinMvdd is the first MVDD-on-memory-clock entry (radeon's lookup for clock 0 always fails and writes 0); MinVddci of the ACPI level is MinVddc when VDDCI is not controlled (amdgpu) | Hardware intent over the driver mistakes; no GPIO-controlled board has been seen |
+| J5e1: `IAmdSiClockDividers::post_divider` of crev 6 (`AmdSiAtomClockDividers`, I2a) returns ucPllPostDiv while the CI multimedia dividers of radeon take the clock dword's ucPostDiv | The multimedia levels use whatever I2a returns; which field the SMC wants for VclkDivider / DclkDivider / Divider on GFX7 needs the document or a board to settle |
+| J5h: facts 4.11 leaves open, taken as the drivers behave (fact only): "halt the SMC" is PPSMC_MSG_Halt then the 8.4 idle wait, "resume" is PPSMC_FlushDataCache then PPSMC_MSG_Resume; xclk is the 15.5 timer reference in 10 kHz units; the static RPM mode 5 is used on GFX6 too | 4.11 gives the steps without the messages or the unit; 5.11 names mode 5 only among the GFX7 differences |
+| J5h: the slope differences wrap as 16-bit values and a zero temperature step refuses the fan table (SMC fan control off) | 4.11 gives the formula without saying what a falling PWM or an equal temperature does; the drivers' 16-bit arithmetic wraps and would divide by zero |
+| J5h: a StartFanControl the SMC refuses leaves the fan in its default mode and the start fails | 4.11 does not say; setting the static mode with TMIN 0 while nobody drives the fan would pin it at the static duty |
+| J5h: no message turns the GFX6 alert off (only the masks are set) | 4.11 names EnableThermalInterrupt and no disable message for GFX6 |
+| J5h: the RPM target is not checked against the thermal controller's fan minimum / maximum RPM | 4.11 gives no such check; the RPM functions are compiled out in radeon |
+| J5g: the APUs' watermark memory clocks are the boot UMA clock of IntegratedSystemInfo for both watermarks | 12.1 says "the highest / lowest DPM state's memory clock"; the APU states have no memory clock and the platform facts give only that one |
+| J5g: GFX7 discrete watermark clocks come from the lowest and highest enabled level of the DPM tables, not from a requested state | The GFX7 state machine (J5e2) does not exist yet; the enabled range is what the SMC moves between |
+| MC register table special registers (Dpm.md 4.10 step 5, 5.6): room is checked before each register added, so a BIOS list of 16 registers without `MC_SEQ_MISC1` or `MC_SEQ_RESERVE_M` is accepted | Dpm.md section 7: the drivers check before each source register (a 16-register list always fails) and CI's last checks use `>`; the intent of the bound is followed |
+| The Hawaii sequencer patch of 5.6 is applied to the registers it names on the 125000 / 137500 ranges | Dpm.md section 7: radeon compares the wrong index and patches none of them, amdgpu has no patch; no Hawaii 0x67B0 / 0x67B1 revision 0 board was available to see which the memory needs |
+| An MC register table whose module has no range is refused (`NoRanges`), so dynamic AC timing is off | The document does not say what slot values an empty table gives; with no range there is nothing to switch to |
+| Everything not ticked in the checklist (H4b, I1d, I2b, J5d, J5e2) | not implemented yet: the unit is incomplete, see the checklist |
 
 ## Integration requests
 
@@ -499,15 +697,59 @@ listed); on the other architectures through `DriverHost::bind_pci` when a PCI ho
 - Without it: `AmdSiVbiosSources` reads them only through a caller's `IAmdSiPlatformVbios`; the registration gives none, so an APU or a
   laptop without a ROM BAR image is refused with "no video BIOS image".
 
+### R7: give the DCE 6 / DCE 8 register tables the CRTC update locks
+- File: src/Hardware/GraphicsProcessingUnit/AMD/DisplayCore (the DCE 6 / DCE 8 register tables) and DisplayCore.RegistersDce.md
+- Change: resolve `CrtcMasterUpdateLock` and `CrtcMasterUpdateMode` (and add `CrtcUpdateLock`) for Dce60 / Dce64 / Dce80 / Dce81 / Dce83,
+  at 0x6EF4 / 0x6EF8 / 0x6ED4 plus the CRTC block offsets.
+- Why: the tables give them no instance; 7.4 step 3 and the resume need them.
+- Without it: `AmdSiDisplay` uses its own constants (open gaps), checked by AmdSiDisplayTest.
+
 ## Last check
 
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands` (wave 2 pass 6, 2026-12-29, full run; repeated with `--clean` by the review the same day, same result):
+Independent review, 2026-12-29: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands --clean` passed
+in full (51 sources; x86_64, aarch64 and riscv64 with 0 warnings; loongarch64 with the 102 toolchain ABI notes of the open gaps; all
+45 tests passed). The review compared all 620 register offsets and constants of `AmdSiRegisters.hpp` that the Registers companion
+names with the companion (no difference) and the hand-typed constants of the MC register table, the leakage patch, the IH set-up and
+the GFX6 / SMU7 firmware headers with the document. It added the MaxOnDc limit's VDDCI, engine and memory clock to `CiPowerPlay` and the
+DC maximum VDDCI patch of 5.5 to `ci_patch_leakage` (AmdSiCiDpmTest, AmdSiLeakageTest), and made `dpm_status()` of a discrete card
+with DPM asked for say that discrete DPM is not implemented instead of "off" (AmdSiDeviceTest); the targeted re-run after those edits:
 
 ```
-compile x86_64: ok (39 sources, 0 warnings)
-compile aarch64: ok (39 sources, 0 warnings)
-compile riscv64: ok (39 sources, 0 warnings)
-compile loongarch64: ok (39 sources, 78 warnings)   (toolchain ABI notes, see open gaps)
+compile x86_64: ok (51 sources, 0 warnings)
+compile aarch64: ok (51 sources, 0 warnings)
+compile riscv64: ok (51 sources, 0 warnings)
+compile loongarch64: ok (51 sources, 102 warnings)   (toolchain ABI notes, see open gaps)
+test AmdSiCiDpmTest: passed
+test AmdSiLeakageTest: passed
+test AmdSiThermalTest: passed
+test AmdSiDeviceTest: passed
+driver-unit-check: AmdSi passed
+```
+
+Earlier runs:
+
+Wave 2 implementation pass 6 of the second series, 2026-12-29. A full run before the pass's changes (49 sources, every test below but the
+two new ones, passed), then, after `AmdSiMcRegisters` and `AmdSiLeakage` were added, `scripts/driver-unit-check.sh
+src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands --test AmdSiMcRegistersTest --test AmdSiLeakageTest`, which compiles all 51 sources
+with the kernel flags of every architecture:
+
+```
+compile x86_64: ok (51 sources, 0 warnings)
+compile aarch64: ok (51 sources, 0 warnings)
+compile riscv64: ok (51 sources, 0 warnings)
+compile loongarch64: ok (51 sources, 102 warnings)   (toolchain ABI notes, see open gaps)
+test AmdSiMcRegistersTest: passed
+test AmdSiLeakageTest: passed
+driver-unit-check: AmdSi passed
+```
+
+The full run:
+
+```
+compile x86_64: ok (49 sources, 0 warnings)
+compile aarch64: ok (49 sources, 0 warnings)
+compile riscv64: ok (49 sources, 0 warnings)
+compile loongarch64: ok (49 sources, 98 warnings)   (toolchain ABI notes, see open gaps)
 test AmdSiChipTest: passed
 test AmdSiRegisterAccessTest: passed
 test AmdSiGoldenTest: passed
@@ -542,6 +784,15 @@ test AmdSiInfoTest: passed
 test AmdSiVbiosTest: passed
 test AmdSiDrawTest: passed
 test AmdSiVideoClocksTest: passed
+test AmdSiDisplayTest: passed
+test AmdSiThermalTest: passed
+test AmdSiBandwidthClocksTest: passed
+test AmdSiAudioTest: passed
+test AmdSiDpmLimitsTest: passed
+test AmdSiDpmTimingTest: passed
+test AmdSiDpmLevelsTest: passed
+test AmdSiKvDpmTest: passed
+test AmdSiCiDpmTest: passed
 driver-unit-check: AmdSi passed
 ```
 
@@ -552,7 +803,7 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSea
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands --test AmdSiIhTest
 ```
 
-Tests (34, all in `Driver.unit`; AmdSiCommandCheckTest, AmdSiGatingTest, AmdSiDispatchTest, AmdSiInfoTest, AmdSiVbiosTest, AmdSiDrawTest and AmdSiVideoClocksTest besides the ones named here): AmdSiChipTest, AmdSiRegisterAccessTest, AmdSiGoldenTest, AmdSiFirmwareTest, AmdSiSmcTest,
+Tests (45, all in `Driver.unit`; AmdSiMcRegistersTest (threads), AmdSiLeakageTest, AmdSiThermalTest (threads), AmdSiBandwidthClocksTest, AmdSiCiDpmTest (threads), AmdSiKvDpmTest (threads), AmdSiDpmTimingTest, AmdSiDpmLevelsTest, AmdSiAudioTest (threads; also built with `-fsanitize=thread` under `setarch -R` in build/hosttmp/amdsi-scratch, this pass: no report), AmdSiDpmLimitsTest, AmdSiCommandCheckTest, AmdSiGatingTest, AmdSiDispatchTest, AmdSiInfoTest, AmdSiVbiosTest, AmdSiDrawTest, AmdSiVideoClocksTest and AmdSiDisplayTest (threads; also built with `-fsanitize=thread` under `setarch -R` in build/hosttmp/amdsi-tsan, wave 3 pass 1: no report) besides the ones named here): AmdSiChipTest, AmdSiRegisterAccessTest, AmdSiGoldenTest, AmdSiFirmwareTest, AmdSiSmcTest,
 AmdSiMcTest, AmdSiRegistrationTest, AmdSiVmTest, AmdSiPageTablesTest, AmdSiIhTest, AmdSiPm4Test, AmdSiCpTest, AmdSiGfxTest,
 AmdSiClearStateTest, AmdSiRingTest, AmdSiDmaPacketsTest, AmdSiDmaTest, AmdSiResetTest, AmdSiSurfaceTest, AmdSiPcieTest,
 AmdSiBacoTest, AmdSiDmaSubwindowTest, AmdSiComputeTest, AmdSiFenceTest (threads), AmdSiRlcBuffersTest, AmdSiDeviceTest (threads:
@@ -566,8 +817,8 @@ mirror and the entries as racing. The review of 2026-12-29 ran AmdSiRegisterAcce
 four threads), AmdSiIhTest and AmdSiDeviceTest under `-fsanitize=thread` again (build/hosttmp/amdsi-tsan): no report. It also
 regenerated every table header from the companions into a scratch tree and compared them: all eight are byte-identical.
 
-On real hardware look first at the instance status: `running`; `identified` (a probe: no firmware source, or a display engine
-without its stop, I1); or the reason start failed: `no register BAR`, `not answering`, a firmware error with the file name (`not found:
+On real hardware look first at the instance status: `running`; `identified` (a probe: no firmware source or the engines switched
+off; `identified (display registers unknown)`: DisplayCore gave no CRTC registers for the chip's DCE); or the reason start failed: `no register BAR`, `not answering`, a firmware error with the file name (`not found:
 amdgpu/<chip>_pfp.bin`: the files are not installed yet), `not posted (ASIC_Init needs AtomBios)`, or the bring-up step
 (`memory controller busy`, `RLC start failed`, `CP ring test failed`, `CP IB test failed`: the fence interrupt did not come, ...). Then
 `AmdSiEngines::report()`: the 18.6 self-test result, every ring and IB test, the MC microcode state, the GART placement.

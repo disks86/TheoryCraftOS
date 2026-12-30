@@ -55,7 +55,7 @@ inline constexpr uint32_t kDeMetaDwordOffset = 64, kDeMetaDwords = 27, kDeMetaGd
 inline constexpr uint32_t kGfxMetaDataBytes = 4096;
 // The GDS backup address of the DE record: the page-aligned tail of the CSA (the last `gds_bytes` of a `csa_bytes` area, rounded up
 // to 4 KiB). Empty when `gds_bytes` exceeds the CSA or the result would not leave the GDS image inside it.
-Optional<uint64_t> csa_gds_backup_address(uint64_t csa_gpu, uint64_t csa_bytes, uint64_t gds_bytes);
+[[nodiscard]] Optional<uint64_t> csa_gds_backup_address(uint64_t csa_gpu, uint64_t csa_bytes, uint64_t gds_bytes);
 
 struct JobIb {
   uint64_t gpu = 0;          // 4-byte aligned
@@ -120,6 +120,10 @@ struct ShadowBinding {
 [[nodiscard]] SubmitStatus ring_test(AmdNavi3xGc& gc, amd_core::AmdCoreRing& ring, driver::ITimeSource& time, uint64_t timeout_us = 100'000);
 // 10.6 for a queue without register rights: the same through a write-back slot and WRITE_DATA.
 [[nodiscard]] SubmitStatus ring_test_memory(amd_core::AmdCoreRing& ring, driver::ITimeSource& time, uint64_t timeout_us = 100'000);
+// 11.2 "when the kernel gfx queues start": on gfx ring 0, CP_MAX_CONTEXT = 7 and CP_DEVICE_ID = 1 through MMIO, then the whole clear-state
+// buffer (build_clear_state's words) on the ring; on gfx ring 1 (pipe 1) only CLEAR_STATE 0. kBadJob for another ring index or a ring that
+// is not a gfx ring; kNotReady / kNoRoom when the ring cannot take it (nothing is committed then).
+[[nodiscard]] SubmitStatus submit_clear_state(AmdNavi3xGc& gc, amd_core::AmdCoreRing& ring, uint32_t gfx_ring, uint32_t tile_steering_override = 0);
 // 10.6 IB test: `ib` (CPU view of at least 5 words at `ib_gpu`) gets a WRITE_DATA of 0xDEADBEEF to a slot preset to 0xCAFEDEAD; the ring
 // runs it with a fence to the ring's fence slot (sequence = the slot's value + 1); wait for the fence, then check the slot.
 [[nodiscard]] SubmitStatus ib_test(amd_core::AmdCoreRing& ring, ArrayView<uint32_t> ib, uint64_t ib_gpu, driver::ITimeSource& time,

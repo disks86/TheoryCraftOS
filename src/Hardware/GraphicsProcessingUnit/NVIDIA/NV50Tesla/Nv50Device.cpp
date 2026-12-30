@@ -25,6 +25,7 @@
 namespace hardware::nv_nv50 {
 
 namespace mf = nv_memfifo;
+namespace vb = nv_vbios;
 using S = Nv50FifoStatus;
 using U = Nv50IntrUnit;
 using E = Nv50Engine;
@@ -96,12 +97,15 @@ bool Nv50Device::fail(Nv50StartStep step, const char* text) {
 
 void Nv50Device::undo() {
   if (touched_) bar0_.write32(kPmcIntrEn, 0);
+  // The display first: its objects live in the instance heap and its scanout in BAR1.
+  display_off(false);
   // PCOUNTER first: no domain may still be recording into a channel that is about to be freed.
   pcounter_.shutdown();
   pcounter_status_ = Nv50PcounterStatus::NotConfigured;
   if (touched_) media_stop();
   falcons_.reset();
   xtensas_.reset();
+  pmu_.reset();
   touched_ = false;
   if (fifo_) fifo_->stop();
   fifo_.reset();
@@ -178,6 +182,9 @@ bool Nv50Device::bring_up(const Nv50DeviceConfig& config) {
 
   // Steps 5-7 and PTHERM.
   if (!pmc_timer_therm(config)) [[unlikely]] return false;
+  // I1: the clocks the board booted with, the ceiling of set_performance_level() (the boot voltage carries them). Read once, at the first
+  // start.
+  if (!boot_clocks_read_) boot_clocks_read_ = nv50_clock_read(chip_, bar0_, identity_.crystal_khz, &boot_clocks_);
 
   // Step 8: the flush page (one page of system memory the GPU writes during a flush, 7.2 step 2) lives as long as the device runs.
   if (!flush_page_.allocate(allocator_, 0x1000, 0x1000, driver::DmaZone::Anywhere)) [[unlikely]] {
@@ -227,6 +234,8 @@ bool Nv50Device::bring_up(const Nv50DeviceConfig& config) {
   if (gr != Nv50GrStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Graph, nv50_gr_status_name(gr));
   // Step 12, the other engines (section 13).
   media_start(config);
+  // Section 12: the display last.
+  display_on(config);
   return true;
 }
 
@@ -285,6 +294,9 @@ bool Nv50Device::suspend() {
   }
   kernel::ScopedMutex guard(mutex_);
   __atomic_store_n(&messages_, static_cast<INv50MessageTarget*>(nullptr), __ATOMIC_RELEASE);
+  // Steps 1-2: the display suspended first (its channel stopped, the engine's fini, its objects and the scanout mapping given back), so
+  // that the heap copy below holds nothing of it; resume() starts it again and takes over what the re-POST lit.
+  display_off(true);
   // Steps 3-4: the channels stopped and their contexts saved into their images (a timed-out kick loses that context's last state).
   if (fifo_->suspend() != S::Ok) [[unlikely]] ++stats_.suspend_kick_timeouts;
   // The engines' fini: PMPEG, PCRYPT, the falcons and the xtensa engines stopped (their buffers freed; resume loads them again), and
@@ -292,6 +304,7 @@ bool Nv50Device::suspend() {
   media_stop();
   falcons_.reset();
   xtensas_.reset();
+  pmu_.reset();
   for (E engine : kUndriven) {
     if (nv50_has(active_, engine) && chip_.enable_bits(engine) != 0) (void)nv50_engine_enable(chip_, bar0_, engine, false);
   }
@@ -350,6 +363,8 @@ bool Nv50Device::resume(const Nv50DeviceConfig& config) {
   const Nv50GrStatus gr = nv50_gr_init(chip_, bar0_, identity_.tp_mask, ArrayView<const uint32_t>(ctxprog_.words, ctxprog_.count));
   if (gr != Nv50GrStatus::Ok) [[unlikely]] return fail(Nv50StartStep::Graph, nv50_gr_status_name(gr));
   media_start(config);
+  // 15.5 resume: the display last, as at start.
+  display_on(config);
   failed_step_ = Nv50StartStep::Done;
   ++stats_.resumes;
   running_ = true;
@@ -406,7 +421,46 @@ void Nv50Device::media_start(const Nv50DeviceConfig& config) {
       if (nv50_has(xtensas, engine) && !nv50_has(loaded, engine)) (void)nv50_engine_enable(chip_, bar0_, engine, false);
     }
   }
+  // The PMU (15.3) with the owner's microcode. Without it the PMU is not touched; a boot that fails leaves it masked and in reset.
+  if (nv50_pmu_present(chip_, identity_.engines)) {
+    pmu_ = UniquePointer<Nv50Pmu>::make(allocator_, chip_, bar0_, time_);
+    if (pmu_ && pmu_->start(config.falcons.pmu_code, config.falcons.pmu_data) == nv_falcon::NvFalconStatus::Ok) {
+      active_ |= nv50_engine_bit(E::Pmu);
+    }
+  }
   fifo_->set_engines(active_);
+}
+
+void Nv50Device::pmu_locked() {
+  if (!pmu_ || !nv50_has(active_, E::Pmu)) return;
+  if (pmu_->intr()) ++stats_.pmu;
+}
+
+Nv50PmuState Nv50Device::pmu_state() {
+  kernel::ScopedMutex guard(mutex_);
+  return pmu_ ? pmu_->state() : nv50_pmu_present(chip_, identity_.engines) && running_ ? Nv50PmuState::NoFirmware : Nv50PmuState::Absent;
+}
+
+nv_falcon::NvFalconStatus Nv50Device::pmu_status() {
+  kernel::ScopedMutex guard(mutex_);
+  return pmu_ ? pmu_->last_status() : nv_falcon::NvFalconStatus::NoFirmware;
+}
+
+Nv50PmuEvents Nv50Device::pmu_events() {
+  kernel::ScopedMutex guard(mutex_);
+  return pmu_ ? pmu_->events() : Nv50PmuEvents{};
+}
+
+nv_falcon::NvFalconStatus Nv50Device::pmu_i2c_read8(uint8_t port, uint16_t address, uint8_t reg, uint8_t* value) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_ || !pmu_) [[unlikely]] return nv_falcon::NvFalconStatus::BadArgument;
+  return pmu_->i2c_read8(port, address, reg, value);
+}
+
+nv_falcon::NvFalconStatus Nv50Device::pmu_i2c_write8(uint8_t port, uint16_t address, uint8_t reg, uint8_t value, bool sync) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_ || !pmu_) [[unlikely]] return nv_falcon::NvFalconStatus::BadArgument;
+  return pmu_->i2c_write8(port, address, reg, value, sync);
 }
 
 void Nv50Device::xtensa_locked(E engine) {
@@ -433,6 +487,8 @@ uint32_t Nv50Device::handled_bits() const {
   bits |= nv50_has(active_, E::Ce0) ? kIntrCe0 : 0;
   bits |= nv50_has(active_, E::Pbsp) ? kIntrBsp : 0;
   bits |= nv50_has(active_, E::Pvp) ? kIntrVp : 0;
+  bits |= display_ && display_->running() ? kNv50IntrDisplay : 0;
+  bits |= nv50_has(active_, E::Pmu) ? kNv50PmuInterrupt : 0;
   return bits;
 }
 
@@ -459,6 +515,209 @@ void Nv50Device::media_stop() {
   if (nv50_has(active_, E::Pcrypt)) nv50_crypt_fini(bar0_);
   if (falcons_) falcons_->stop();
   if (xtensas_) xtensas_->stop();
+  // 15.3 "Stop", and held in reset: nothing runs on for a driver that stopped or sleeps (resume boots it again).
+  if (pmu_) pmu_->stop(true);
+}
+
+// ---- The display (J1, section 12) ----
+
+void Nv50Device::display_on(const Nv50DeviceConfig& config) {
+  display_step_ = Nv50DisplayStep::None;
+  display_status_ = Nv50DisplayStatus::Unsupported;
+  // 7.1 step 4: 0x154c bit 2 clear means no display engine (nv50_present_engines dropped it).
+  if (!config.display || !instmem_ || !nv50_has(identity_.engines, E::Display)) return;
+  display_status_ = Nv50DisplayStatus::NotFound;
+  if (!vbios_.loaded()) return;   // the outputs, GPIOs and scripts are the VBIOS's (DisplayEvo.md 8)
+  if (!display_bios_) {
+    display_bios_ = UniquePointer<Nv50DisplayBios>::make(allocator_, chip_, bar0_, time_, vbios_);
+    if (!display_bios_) [[unlikely]] {
+      display_status_ = Nv50DisplayStatus::OutOfMemory;
+      return;
+    }
+  }
+  display_status_ = Nv50DisplayStatus::Unsupported;
+  if (display_bios_->dcb_output_count() == 0) return;   // no outputs: a board without a display (or a DCB that could not be read)
+  if (!display_memory_) display_memory_ = UniquePointer<Nv50InstmemDisplayMemory>::make(allocator_, *instmem_, windows_);
+  if (!display_) {
+    // The scanout area: from the start of the first VRAM heap up to the first quarter of VRAM, at most 64 MiB (the 3D device's images start
+    // above it), and never into the instance heap.
+    const mf::NvMemFifoVram& vram = fb_.vram;
+    uint64_t limit = config.display_scanout_limit;
+    if (limit == 0) limit = vram.size / 4 < (uint64_t{64} << 20) ? vram.size / 4 : uint64_t{64} << 20;
+    const uint64_t heap = instmem_->config().heap_address;
+    limit = (limit < heap ? limit : heap) & ~(kMiB - 1);
+    Nv50DisplayConfig dc;
+    dc.allocator = &allocator_;
+    dc.bar0 = &bar0_;
+    dc.time = &time_;
+    dc.memory = display_memory_.get();
+    dc.bios = display_bios_.get();
+    dc.chipset = chip_.chipset;
+    dc.vram_bytes = vram.size;
+    dc.scanout_vram = vram.heap_count != 0 ? vram.heaps[0].start : 0;
+    dc.scanout_limit = limit;
+    dc.name = chip_.row != nullptr ? chip_.row->code_name : "NVIDIA NV50 display";
+    dc.edid = config.display_edid;
+    dc.links = config.display_links;
+    if (display_memory_) display_ = UniquePointer<Nv50Display>::make(allocator_, dc);
+  }
+  if (!display_) [[unlikely]] {
+    display_status_ = Nv50DisplayStatus::OutOfMemory;
+    return;
+  }
+  // A display that does not start leaves the GPU running without it; display_status() and display_step() say why.
+  display_status_ = display_->start();
+  display_step_ = display_->step();
+}
+
+void Nv50Device::display_off(bool keep) {
+  if (display_ && display_->running()) display_->stop();
+  if (keep) return;
+  display_.reset();
+  display_memory_.reset();
+  display_bios_.reset();
+  display_status_ = Nv50DisplayStatus::Unsupported;
+  display_step_ = Nv50DisplayStep::None;
+}
+
+void Nv50Device::display_locked() {
+  if (!display_ || !display_->running()) return;
+  ++stats_.display;
+  (void)display_->interrupt();
+}
+
+nv_evo::NvEvoDisplayDevice* Nv50Device::display_device() {
+  kernel::ScopedMutex guard(mutex_);
+  return running_ && display_ && display_->running() ? display_->display() : nullptr;
+}
+
+Nv50Display* Nv50Device::display() {
+  kernel::ScopedMutex guard(mutex_);
+  return running_ && display_ && display_->running() ? display_.get() : nullptr;
+}
+
+// ---- Performance levels (I2, I3a, I4; 15.1, 15.3, 15.6) ----
+
+bool Nv50Device::perf_header_locked(vb::NvVbiosPerfHeader* out) const {
+  const vb::NvVbiosPerfPointers& pointers = vbios_.perf();
+  if (!vbios_.loaded() || pointers.perf == 0) return false;
+  return vb::parse_perf_header(vbios_.rom(), pointers.perf, pointers.perf_is_bmp, out) == vb::NvVbiosTableStatus::Ok;
+}
+
+bool Nv50Device::perf_level_locked(uint32_t index, Nv50PerfLevel* out) const {
+  vb::NvVbiosPerfHeader header;
+  if (!perf_header_locked(&header)) return false;
+  vb::NvVbiosPerfEntry e;
+  if (vb::read_perf_entry(vbios_.rom(), header, index, chip_.chipset, &e) != vb::NvVbiosTableStatus::Ok) return false;
+  Nv50PerfLevel l;
+  l.index = index;
+  l.pstate = e.pstate;
+  l.has_voltage = e.has_voltage;
+  l.voltage_id = e.voltage_id;
+  if (header.version == 0x40) {
+    // VideoBios.PerfTables.md: the GT215 family's domains 0 core, 1 shader, 2 memory, 3 video decoder, 6 core intermediate.
+    const auto domain = [&e](uint32_t d) { return d < e.domain_count && d < vb::NvVbiosPerfEntry::kMaxDomains ? e.domain_khz[d] : 0u; };
+    l.core_khz = domain(0);
+    l.shader_khz = domain(1);
+    l.memory_khz = domain(2);
+    l.vdec_khz = domain(3);
+    l.core_intermediate_khz = domain(6);
+  } else {
+    l.core_khz = e.core_khz;
+    l.shader_khz = e.shader_khz;
+    l.memory_khz = e.memory_khz;
+    l.vdec_khz = e.vdec_khz;
+  }
+  *out = l;
+  return true;
+}
+
+bool Nv50Device::ram_bios_locked(Nv50RamBios* out) const {
+  Nv50RamBios b;
+  if (!perf_header_locked(&b.perf)) return false;
+  const vb::NvVbiosRom& rom = vbios_.rom();
+  b.rom = &rom;
+  const vb::NvVbiosPerfPointers& pointers = vbios_.perf();
+  b.has_timing_table = pointers.timing != 0 && vb::parse_timing(rom, pointers.timing, &b.timing) == vb::NvVbiosTableStatus::Ok;
+  vb::NvVbiosRamcfg ramcfg;
+  if (vb::ramcfg_index(rom, vbios_.memory(), bar0_.read32(kStrap), &ramcfg) != vb::NvVbiosTableStatus::Ok) [[unlikely]] return false;
+  b.ramcfg = ramcfg.index;
+  b.gpio = vbios_.gpio_table();
+  if (!vbios_.pll_limits(kPllM, &b.mpll)) [[unlikely]] return false;
+  b.mpll_ref_khz = nv50_clock_pll_reference(chip_, bar0_, identity_.crystal_khz, kPllM);
+  *out = b;
+  return true;
+}
+
+uint32_t Nv50Device::performance_level_count() {
+  kernel::ScopedMutex guard(mutex_);
+  vb::NvVbiosPerfHeader header;
+  return running_ && perf_header_locked(&header) ? header.entry_count : 0;
+}
+
+bool Nv50Device::performance_level(uint32_t index, Nv50PerfLevel* out) {
+  if (out == nullptr) [[unlikely]] return false;
+  kernel::ScopedMutex guard(mutex_);
+  return running_ && perf_level_locked(index, out);
+}
+
+Nv50ReclockResult Nv50Device::set_performance_level(uint32_t index, bool memory) {
+  Nv50ReclockResult r;
+  kernel::ScopedMutex guard(mutex_);
+  Nv50PerfLevel level;
+  if (!running_ || !boot_clocks_read_ || !perf_level_locked(index, &level)) [[unlikely]] {
+    r.refused = true;
+    r.engine = Nv50ClockStatus::BadArgument;
+    return r;
+  }
+  // No voltage control: nothing above what the board booted with.
+  const Nv50Clocks& boot = boot_clocks_;
+  const bool above = level.core_khz > boot.core || level.shader_khz > boot.shader || (memory && level.memory_khz > boot.memory) ||
+                     (level.vdec_khz != 0 && level.vdec_khz > boot.vdec);
+  if (above) [[unlikely]] {
+    r.refused = true;
+    return r;
+  }
+  if (chip_.clocks == Nv50ClockFamily::Nv50) {
+    Nv50PllLimits nvpll, spll;
+    if (!vbios_.pll_limits(kPllNv, &nvpll) || !vbios_.pll_limits(kPllS, &spll)) [[unlikely]] {
+      r.engine = Nv50ClockStatus::NoSolution;
+    } else {
+      Nv50ClockTarget t;
+      t.core = level.core_khz;
+      t.shader = level.shader_khz;
+      t.vdec = chip_.chipset == 0x50 ? 0 : level.vdec_khz;
+      r.engine = nv50_clock_set(chip_, bar0_, time_, identity_.crystal_khz, nvpll, spll, t);
+      r.engine_changed = r.engine == Nv50ClockStatus::Ok && t.core != 0;
+    }
+  } else if (chip_.clocks == Nv50ClockFamily::Gt215) {
+    Nv50Gt215PllLimits core_pll, shader_pll;
+    if (!vbios_.gt215_pll_limits(kGt215PllCore, &core_pll) || !vbios_.gt215_pll_limits(kGt215PllShader, &shader_pll)) [[unlikely]] {
+      r.engine = Nv50ClockStatus::NoSolution;
+    } else {
+      Nv50Gt215ClockTarget t;
+      t.core = level.core_khz;
+      t.core_intermediate = level.core_intermediate_khz;
+      t.shader = level.shader_khz;
+      t.vdec = level.vdec_khz;
+      r.engine = nv50_gt215_clock_set(chip_, bar0_, time_, identity_.crystal_khz, core_pll, shader_pll, t);
+      r.engine_changed = r.engine == Nv50ClockStatus::Ok && t.core != 0;
+    }
+  } else {
+    r.engine = Nv50ClockStatus::Unsupported;   // MCP77/79: 15.1 gives the reading of their tree, not a reclock sequence
+  }
+  if (memory && level.memory_khz != 0) {
+    Nv50RamBios bios;
+    if (chip_.clocks != Nv50ClockFamily::Nv50 || chip_.integrated) {
+      r.memory = Nv50RamStatus::Unsupported;   // GT215 family: the MEMX script (I4b); MCP7x / MCP89: system memory
+    } else if (!ram_bios_locked(&bios)) [[unlikely]] {
+      r.memory = Nv50RamStatus::BadTable;
+    } else {
+      r.memory = nv50_ram_set(chip_, bar0_, time_, fb_.vram.type, bios, level.memory_khz);
+      r.memory_changed = r.memory == Nv50RamStatus::Ok;
+    }
+  }
+  return r;
 }
 
 void Nv50Device::mpeg_locked() {
@@ -651,7 +910,9 @@ void Nv50Device::service_locked(bool rearm) {
     polling_ = false;
     return;
   }
-  const Nv50IntrDecode decode = nv50_intr_decode(chip_, active_, intr0);
+  // The display is a decoded unit only while it runs (bit 26 is otherwise stray: the VBIOS's display, or none).
+  const Nv50EngineSet units = active_ | (display_ && display_->running() ? nv50_engine_bit(E::Display) : Nv50EngineSet{0});
+  const Nv50IntrDecode decode = nv50_intr_decode(chip_, units, intr0);
   // Step 3: the PFB fault check first, so that the faulting channel is stopped before its engines' handlers look at it.
   if (decode.units & nv50_intr_bit(U::FbFault)) fb_fault_locked();
   if (decode.units & nv50_intr_bit(U::Pfifo)) fifo_locked();
@@ -665,6 +926,8 @@ void Nv50Device::service_locked(bool rearm) {
   if (decode.units & nv50_intr_bit(U::Ce0)) falcon_locked(E::Ce0);
   if (decode.units & nv50_intr_bit(U::Pbsp)) xtensa_locked(E::Pbsp);
   if (decode.units & nv50_intr_bit(U::Pvp)) xtensa_locked(E::Pvp);
+  if (decode.units & nv50_intr_bit(U::Display)) display_locked();
+  if (decode.units & nv50_intr_bit(U::Pmu)) pmu_locked();
   if (decode.units & nv50_intr_bit(U::Bus)) {
     Nv50PbusReport bus;
     // PBUS bit 16 is PTHERM's on G84-GT200 and MCP7x (15.4); GT215 and later poll.
@@ -681,10 +944,12 @@ void Nv50Device::service_locked(bool rearm) {
       ++stats_.gpio;
       stats_.gpio_rising |= events.rising;
       stats_.gpio_falling |= events.falling;
+      // The hot-plug lines are the display's (DisplayEvo.md 12.13.2): the edges this pass acknowledged.
+      if (display_ && display_->running() && display_->gpio_edges(events) != 0) ++stats_.display_hotplug;
     }
   }
-  // Bits no handler here takes: the undecoded inputs, and units that are decoded but not driven by this unit yet (the display, PTHERM,
-  // the software bit). Counted, and masked by the storm check if they keep coming.
+  // Bits no handler here takes: the undecoded inputs, and units that are decoded but not driven by this unit (PTHERM's PMC bit, the PMU
+  // when it is not running, the software bit, the display when it is not running). Counted, and masked by the storm check if they keep coming.
   const uint32_t stray = intr0 & ~handled_bits();
   if (stray != 0) {
     ++stats_.unclaimed;
@@ -711,6 +976,22 @@ void Nv50Device::mask_bit_locked(uint32_t bit) {
   if (bit == 12) {
     // PGRAPH keeps interrupting after its handler: reset it and run 7.4 again.
     (void)recover_graph_locked();
+    return;
+  }
+  if (bit == 26 && display_ && display_->running()) {
+    // The display keeps interrupting after its handler: it is stopped (its engine's interrupts off, DisplayEvo.md 7.2 fini) and the GPU
+    // goes on without it; display_status() says why.
+    display_->stop();
+    display_status_ = Nv50DisplayStatus::BadState;
+    stats_.masked_bits |= 1u << bit;
+    return;
+  }
+  if (kNv50PmuInterrupt == 1u << bit && pmu_ && nv50_has(active_, E::Pmu)) {
+    // The PMU keeps interrupting after its handler: stopped (interrupts masked) and held in reset through 0x022210; the GPU goes on
+    // without it.
+    pmu_->stop(true);
+    active_ &= ~nv50_engine_bit(E::Pmu);
+    stats_.masked_bits |= 1u << bit;
     return;
   }
   const E engine = engine_of_bit(chip_, bit);

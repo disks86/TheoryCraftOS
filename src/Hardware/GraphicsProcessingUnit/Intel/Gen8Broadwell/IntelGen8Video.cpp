@@ -19,6 +19,9 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Video.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8CommandTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8AvcDecoder.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8AvcEncoder.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8JpegDecoder.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Vp8Decoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Mpeg2Decoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Vc1Decoder.hpp"
 
@@ -187,11 +190,15 @@ bool IntelGen8VideoDevice::initialize() {
   info_ = VideoCodecInfo{};
   info_.hardware_engine = true;
   info_.accelerated = true;
-  info_.decode_codecs = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1);
+  info_.decode_codecs = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Mjpeg) |
+                        codec_mask(VideoCodec::Vp8);
   info_.accelerated_decode_codecs = info_.decode_codecs;
+  info_.encode_codecs = codec_mask(VideoCodec::H264);
+  info_.accelerated_encode_codecs = info_.encode_codecs;
   info_.max_width = kMaxWidthMbs * 16;
   info_.max_height = kMaxHeightMbs * 16;
-  summary_ = vcs1 ? "Gen8 MFX on VCS0 and VCS1: MPEG-2, H.264 and VC-1 decode" : "Gen8 MFX on VCS0: MPEG-2, H.264 and VC-1 decode";
+  summary_ = vcs1 ? "Gen8 MFX on VCS0 and VCS1: MPEG-2, H.264, VC-1, JPEG and VP8 decode, H.264 encode"
+                  : "Gen8 MFX on VCS0: MPEG-2, H.264, VC-1, JPEG and VP8 decode, H.264 encode";
   return true;
 }
 
@@ -244,6 +251,16 @@ UniquePointer<IVideoDecoder> IntelGen8VideoDevice::create_decoder(const DecoderC
     if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
     return UniquePointer<IVideoDecoder>(util::move(session));
   }
+  if (config.codec == VideoCodec::Mjpeg) {
+    UniquePointer<IntelGen8JpegDecoder> session = UniquePointer<IntelGen8JpegDecoder>::make(allocator_, allocator_, shared_, config);
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
+  if (config.codec == VideoCodec::Vp8) {
+    UniquePointer<IntelGen8Vp8Decoder> session = UniquePointer<IntelGen8Vp8Decoder>::make(allocator_, allocator_, shared_, config);
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
   if (config.codec == VideoCodec::Vc1) {
     UniquePointer<IntelGen8Vc1Decoder> session = UniquePointer<IntelGen8Vc1Decoder>::make(allocator_, allocator_, shared_, config);
     if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
@@ -254,10 +271,13 @@ UniquePointer<IVideoDecoder> IntelGen8VideoDevice::create_decoder(const DecoderC
   return UniquePointer<IVideoDecoder>(util::move(session));
 }
 
-// No encoder session is written: info() announces no encode codec, so every configuration is one this device does not serve.
+// H.264 only (IntelGen8AvcEncoder, 13.4); the PAK's JPEG and Cherryview's VP8 encode have no session (status file).
 UniquePointer<IVideoEncoder> IntelGen8VideoDevice::create_encoder(const EncoderConfig& config) {
-  (void)config;
-  return UniquePointer<IVideoEncoder>();
+  if (!open() || config.codec != VideoCodec::H264) return UniquePointer<IVideoEncoder>();
+  if (config.width > info_.max_width || config.height > info_.max_height) return UniquePointer<IVideoEncoder>();
+  UniquePointer<IntelGen8AvcEncoder> session = UniquePointer<IntelGen8AvcEncoder>::make(allocator_, allocator_, shared_, config);
+  if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoEncoder>();
+  return UniquePointer<IVideoEncoder>(util::move(session));
 }
 
 UniquePointer<IIntelGen8VideoPart> gen8_make_video(allocators::IAllocator& allocator, IntelGen8Gt& gt) {

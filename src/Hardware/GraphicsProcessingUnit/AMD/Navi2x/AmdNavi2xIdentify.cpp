@@ -91,7 +91,9 @@ IdentifyStatus identify_from_discovery(const DiscoveryTable& table, const amd_co
   id.gc_bases.segment[1] = gc->base[1];
   id.gc_bases.segment[2] = gc->base_count >= 3 ? gc->base[2] : 0;
   if (smuio->base_count < 2) [[unlikely]] return IdentifyStatus::kBadBases;
+  id.smuio_segment0 = smuio->base[0];
   id.smuio_segment1 = smuio->base[1];
+  id.nbio_segment5 = nbio->base_count >= 6 ? nbio->base[5] : 0;
   clock_counter_words(*id.info, id.smuio_segment1, &id.clock_upper_word, &id.clock_lower_word);
   if (mmhub->base_count < 1 || hdp->base_count < 1) [[unlikely]] return IdentifyStatus::kBadBases;
   for (uint32_t i = 0; i < 3 && i < mmhub->base_count; ++i) id.mmhub_bases[i] = mmhub->base[i];
@@ -125,10 +127,21 @@ IdentifyStatus identify_from_discovery(const DiscoveryTable& table, const amd_co
     id.vcn1_quirk_applied = true;
   }
   for (uint8_t instance = 0; instance < 4; ++instance) {
-    const bool listed = table.find(Ip::kVcn, instance) != nullptr;
-    id.vcn_instances += listed && ((id.vcn_harvest_mask >> instance) & 1u) == 0;
+    const IpEntry* entry = table.find(Ip::kVcn, instance);
+    const bool present = entry != nullptr && ((id.vcn_harvest_mask >> instance) & 1u) == 0;
+    id.vcn_instances += present;
+    if (instance >= 2 || entry == nullptr) continue;   // VCN 3.x has at most two instances (1.3)
+    id.vcn_present_mask |= static_cast<uint32_t>(present) << instance;
+    for (uint32_t segment = 0; segment < 2 && segment < entry->base_count; ++segment) id.vcn_bases[instance][segment] = entry->base[segment];
   }
-  if (harvest.vcn_jpeg_disabled) id.vcn_instances = 0;
+  for (uint32_t i = 0; i < table.vcn.instances && i < 4; ++i) {
+    const uint32_t number = table.vcn.instance[i].number;
+    if (number < 2) id.vcn_codec_disable[number] = table.vcn.instance[i].fuse;
+  }
+  if (harvest.vcn_jpeg_disabled) {
+    id.vcn_instances = 0;
+    id.vcn_present_mask = 0;
+  }
 
   const IpEntry* dcn = table.find(Ip::kDce);
   if (dcn && (harvest.dmu & 1u) == 0) {

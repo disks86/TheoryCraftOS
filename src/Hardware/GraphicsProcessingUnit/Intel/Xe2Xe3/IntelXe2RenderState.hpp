@@ -112,7 +112,8 @@ uint32_t prefetch_padding(EngineClass engine_class);
 
 // --- Variable register allocation (11.6)
 
-enum class ShaderState : uint8_t { InterfaceDescriptor, Vs, Hs, Ds, Gs, Ps, Mesh, Task, Count };
+// PsKsp1: the second kernel of 3DSTATE_PS, which has its own register count from Xe3P (11.4: 3DSTATE_PS redefined).
+enum class ShaderState : uint8_t { InterfaceDescriptor, Vs, Hs, Ds, Gs, Ps, Mesh, Task, PsKsp1, Count };
 struct StateField {
   uint8_t dword;    // dword of the state (the command header is dword 0; INTERFACE_DESCRIPTOR_DATA starts at its own dword 0)
   uint8_t shift;
@@ -128,7 +129,7 @@ uint32_t register_count(uint8_t value);
 // Mesa's estimate (not a hardware rule): threads per EU = 32 / max(3, value + 1).
 uint32_t threads_per_eu_estimate(uint8_t value);
 // Writes `value` into `state` (the packet or descriptor dwords). False when `state` is too short, the value not allowed for the
-// generation, or the generation is before Xe3 (the field does not exist there).
+// generation, or the generation is before Xe3 (the field does not exist there; PsKsp1 exists from Xe3P only).
 [[nodiscard]] bool set_register_blocks(ArrayView<uint32_t> state, ShaderState which, RenderGeneration generation, uint8_t value);
 
 }  // namespace hardware::intel_xe2

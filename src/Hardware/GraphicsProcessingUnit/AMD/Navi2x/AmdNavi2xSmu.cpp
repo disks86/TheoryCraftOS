@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xSmu.hpp"
+#include "Utility/FixedString.hpp"
 
 namespace hardware::amd_navi2x {
 
@@ -243,6 +244,38 @@ const DpmClockTable& AmdNavi2xSmu::dpm_table(sw::Clock clock) const {
   return kEmpty;
 }
 
+// --- video power (13)
+
+SmuStatus AmdNavi2xSmu::send_video_power(sw::Message message, uint32_t argument, bool* sent) {
+  if (sent) *sent = false;
+  if (!started_) [[unlikely]] return SmuStatus::InvalidArgument;
+  if (!has_message(message)) [[unlikely]] return SmuStatus::NotSupported;
+  if (!setup_.apu) {
+    // The messages need MM_DPM_PG (Sienna Cichlid): without it the PMFW leaves the engines powered and nothing is sent.
+    bool enabled = false;
+    const SmuStatus status = control_.feature_enabled(sw::Feature::MmDpmPg, &enabled);
+    if (status == SmuStatus::NotSupported) return SmuStatus::Ok;
+    if (status != SmuStatus::Ok) [[unlikely]] return status;
+    if (!enabled) return SmuStatus::Ok;
+  }
+  const SmuStatus status = mailbox_.send(message, argument);
+  if (status != SmuStatus::Ok) [[unlikely]] return status;
+  if (sent) *sent = true;
+  return SmuStatus::Ok;
+}
+
+SmuStatus AmdNavi2xSmu::set_vcn_power(uint32_t instance, bool on, bool* sent) {
+  if (sent) *sent = false;
+  if (instance > 1) [[unlikely]] return SmuStatus::InvalidArgument;
+  // The discrete back end names the instance in bits 16 and up; the APU back ends power every instance with argument 0.
+  const uint32_t argument = setup_.apu ? 0 : 0x10000u * instance;
+  return send_video_power(on ? sw::Message::PowerUpVcn : sw::Message::PowerDownVcn, argument, sent);
+}
+
+SmuStatus AmdNavi2xSmu::set_jpeg_power(bool on, bool* sent) {
+  return send_video_power(on ? sw::Message::PowerUpJpeg : sw::Message::PowerDownJpeg, 0, sent);
+}
+
 // --- hooks
 
 SmuStatus AmdNavi2xSmu::Hooks::apu_power_up(amd_fw::AmdFwSmuControl& control) {
@@ -312,10 +345,68 @@ SmuStatus AmdNavi2xSmu::read_sensor(amd_fw::MetricsSensor sensor, uint32_t* valu
   return metrics_.read(metrics_copy_.view(), sensor, value);
 }
 
+SmuStatus AmdNavi2xSmu::copy_metrics(ByteView out, uint32_t* bytes, amd_fw::MetricsLayout* layout, bool force) {
+  kernel::ScopedMutex guard(metrics_lock_);
+  *bytes = 0;
+  if (!started_ || !driver_table_.valid()) [[unlikely]] return SmuStatus::InvalidArgument;
+  if (!metrics_.ready() || metrics_.bytes() == 0 || metrics_copy_.size() < metrics_.bytes()) [[unlikely]] return SmuStatus::NotSupported;
+  const uint32_t size = metrics_.bytes();
+  if (out.size() < size) [[unlikely]] return SmuStatus::InvalidArgument;
+  bool refreshed = false;
+  const SmuStatus status = metrics_cache_.read(mailbox_, device_, driver_table_.cpu, metrics_copy_.writable_view(), force, &refreshed);
+  if (status != SmuStatus::Ok) [[unlikely]] return status;
+  if (!out.first(size).copy_from(metrics_copy_.view().first(size))) [[unlikely]] return SmuStatus::InvalidArgument;
+  *bytes = size;
+  *layout = metrics_.layout();
+  return SmuStatus::Ok;
+}
+
 int32_t AmdNavi2xSmu::temperature_millicelsius() {
   uint32_t value = 0;
   if (read_sensor(amd_fw::MetricsSensor::EdgeTemperature, &value) != SmuStatus::Ok) return -1;
   return value > 0x7FFFFFFFu ? -1 : static_cast<int32_t>(value);
+}
+
+// --- 9.7 ECC table
+
+SmuStatus AmdNavi2xSmu::read_ecc_info(ArrayView<UmcSmuChannel> out, uint32_t* channels) {
+  *channels = 0;
+  amd_fw::SmuTableInfo info;
+  amd_fw::SmuField entries;
+  if (!amd_fw::swsmu_table(setup_.traits.backend, sw::Table::Eccinfo, &info) ||
+      !amd_fw::swsmu_table_field(setup_.traits.backend, sw::Table::Eccinfo, "EccInfo", &entries)) {
+    return SmuStatus::NotSupported;   // the back end has no ECC table: the register path applies
+  }
+  // The copy lives on the stack: EccInfoTable_t is 384 bytes on Sienna Cichlid, the only GC 10.3 back end that lists it.
+  uint8_t copy[kEccTableMaxBytes];
+  if (info.bytes == 0 || info.bytes > sizeof(copy) || entries.element_bytes == 0) [[unlikely]] return SmuStatus::InvalidArgument;
+  const ByteView table(copy, info.bytes);
+  {
+    kernel::ScopedMutex guard(metrics_lock_);   // the driver table is shared with the metrics transfers
+    if (!started_ || !driver_table_.valid()) [[unlikely]] return SmuStatus::InvalidArgument;
+    const SmuStatus status = mailbox_.table_from_smu(device_, driver_table_.cpu, sw::Table::Eccinfo, 0, table);
+    if (status != SmuStatus::Ok) return status;   // NotSupported: the firmware does not offer the table (an ordinary answer)
+  }
+  uint32_t stored = 0;
+  for (uint32_t i = 0; i < entries.elements && stored < out.size(); ++i) {
+    FixedString<48> status_path, address_path;
+    if (!status_path.append("EccInfo[") || !status_path.append_uint(i) || !status_path.append("].mca_umc_status") ||
+        !address_path.append("EccInfo[") || !address_path.append_uint(i) || !address_path.append("].mca_umc_addr")) [[unlikely]] {
+      return SmuStatus::InvalidArgument;
+    }
+    amd_fw::SmuField status_field, address_field;
+    int64_t status_value = 0, address_value = 0;
+    if (!amd_fw::swsmu_table_field(setup_.traits.backend, sw::Table::Eccinfo, status_path.view(), &status_field) ||
+        !amd_fw::swsmu_table_field(setup_.traits.backend, sw::Table::Eccinfo, address_path.view(), &address_field) ||
+        !amd_fw::read_field(table, status_field, &status_value) || !amd_fw::read_field(table, address_field, &address_value)) [[unlikely]] {
+      return SmuStatus::InvalidArgument;
+    }
+    out[stored].mca_status = static_cast<uint64_t>(status_value);
+    out[stored].mca_address = static_cast<uint64_t>(address_value);
+    ++stored;
+  }
+  *channels = stored;
+  return SmuStatus::Ok;
 }
 
 // --- GFXOFF

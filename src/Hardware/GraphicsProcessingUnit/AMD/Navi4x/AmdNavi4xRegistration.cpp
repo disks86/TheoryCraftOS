@@ -26,6 +26,7 @@
 // In both cases start() confirms GC 12.0.0 / 12.0.1 from the discovery table and fails cleanly otherwise, so the host offers the
 // function to the next unit.
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVideoCodec.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -62,7 +63,8 @@ UniquePointer<driver::IDriverInstance> create_amd_navi4x(const driver::DriverBin
     // A device of the AmdgpuCore table is a known chip of another generation; a refused id belongs to the radeon driver.
     if (amd_core::match_pci(identity).kind != amd_core::MatchKind::kClass) return UniquePointer<driver::IDriverInstance>();
   }
-  return UniquePointer<driver::IDriverInstance>::make_as<AmdNavi4xDevice>(*services.allocator, context);
+  // The upper video interface (H6b) comes with the registration: only this source links the VideoCodecs device and its codecs.
+  return UniquePointer<driver::IDriverInstance>::make_as<AmdNavi4xDevice>(*services.allocator, context, &create_amd_navi4x_video_codec);
 }
 
 void register_amd_navi4x(driver::DriverRegistry& registry) {

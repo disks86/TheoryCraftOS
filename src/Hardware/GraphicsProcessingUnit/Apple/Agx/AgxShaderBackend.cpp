@@ -67,6 +67,9 @@ struct Value {
 };
 
 constexpr uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
+constexpr bool is_array_target(uint8_t t) {
+  return t == TgsiShader::kTarget2DArray || t == TgsiShader::kTarget1DArray || t == TgsiShader::kTargetCubeArray;
+}
 
 uint32_t immediate_bits(const gcn::TgsiImmediate& imm, uint32_t component) {
   // The immediate's floats are read as the bytes the parser stored: the bit patterns go into the code unchanged.
@@ -209,6 +212,8 @@ class Compiler {
   uint32_t highest_reg_ = 0;
   uint32_t highest_const_ = 0;
   bool reads_const_ = false;
+  uint32_t array_samplers_ = 0;   // SAMP indices sampled as array textures (they need a layer count uniform)
+  uint32_t layer_base_ = 0;       // the uniform half of SAMP[0]'s layer count
   bool branches_ = false;
   bool discards_ = false;
   uint32_t attributes_ = 0;       // vertex: the highest attribute read + 1
@@ -387,9 +392,11 @@ ShaderError Compiler::scan() {
       case TgsiOp::Tex: case TgsiOp::Txb: case TgsiOp::Txl: {
         if (in.sampler >= TgsiShader::kMaxSamplers) [[unlikely]] return fail(ShaderError::Parse, "SAMP index out of range", in.line);
         const uint8_t target = p_.sampler_target[in.sampler];
-        if (target != TgsiShader::kTarget1D && target != TgsiShader::kTarget2D && target != TgsiShader::kTarget3D &&
-            target != TgsiShader::kTargetCube) [[unlikely]]
-          return fail(ShaderError::Unsupported, "array textures (the layer clamp needs the descriptor's layer count)", in.line);
+        if (target > TgsiShader::kTargetCubeArray) [[unlikely]] return fail(ShaderError::Parse, "an unknown texture target", in.line);
+        // A cube array's bias or level would be a fifth coordinate (TGSI's TXB2/TXL2, which the parser does not have).
+        if (target == TgsiShader::kTargetCubeArray && in.op != TgsiOp::Tex) [[unlikely]]
+          return fail(ShaderError::Unsupported, "a biased or explicit-level cube array lookup (TXB2/TXL2)", in.line);
+        if (is_array_target(target)) array_samplers_ |= 1u << in.sampler;
         sampler_mask_ |= 1u << in.sampler;
         samplers_ = in.sampler + 1u > samplers_ ? in.sampler + 1u : samplers_;
         break;
@@ -482,6 +489,11 @@ ShaderError Compiler::layout() {
   }
   if (reads_const_ && const_base_ + 8 * (highest_const_ + 1) > kUniformHalves) [[unlikely]]
     return fail(ShaderError::TooLarge, "more constants than uniform registers");
+  // The layer counts follow the constants, one 32-bit uniform per SAMP index up to the highest array sampler.
+  layer_base_ = reads_const_ ? const_base_ + 8 * (highest_const_ + 1) : fragment_ ? kAgxFragmentUniformHalves : 6 * attributes_ + 5;
+  layer_base_ = align_up(layer_base_, 2);
+  if (array_samplers_ != 0 && layer_base_ + 2 * (32 - __builtin_clz(array_samplers_)) > kUniformHalves) [[unlikely]]
+    return fail(ShaderError::TooLarge, "more constants and layer counts than uniform registers");
   highest_reg_ = next - 1;
   return ShaderError::None;
 }
@@ -866,6 +878,19 @@ void Compiler::lower_texture(const TgsiInst& in) {
     if (o.abs || o.neg) fmov(coords + k, o);
     else mov(coords + k, o);
   }
+  if (is_array_target(target)) {
+    // The layer (the last coordinate) becomes an integer: rounded to nearest even, negative and NaN to 0, clamped to the layer count
+    // - 1 (the uniform of this sampler; a cube array counts cubes), in the low 16 bits of its 32-bit register (Mesa's lowering).
+    const uint32_t layer = coords + kCoords[target] - 1;
+    const uint32_t t0 = scratch(kScratchTemp);
+    emit(AgxOp::Rint, {r32(layer), r32(layer)});
+    fcsel(layer, r32(layer), r32(scratch(kScratchZero)), r32(layer), r32(scratch(kScratchZero)), AgxFcond::Fgt);
+    convert(AgxOp::FToU32, layer, r32(layer), AgxRound::Rtz);
+    emit(AgxOp::Isub, {r32(t0), AgxOperand::uniform(layer_base_ + 2 * in.sampler, 32), AgxOperand::imm(1)});
+    icsel(layer, r32(layer), r32(t0), r32(t0), r32(layer), AgxIcond::Ugt);
+    ldimm(t0, 0xFFFF);
+    emit(AgxOp::And, {r32(layer), r32(layer), r32(t0)});
+  }
   AgxOperand lod = AgxOperand::imm(0);
   AgxLodType lod_type = AgxLodType::AutoLod;
   if (in.op != TgsiOp::Tex) {
@@ -1035,6 +1060,9 @@ ShaderError Compiler::finish() {
   m.target[kAgxTargetGeneralHalves] = align_up(2 * (highest_reg_ + 1), 8);
   m.target[kAgxTargetConstantBase] = const_base_;
   m.target[kAgxTargetUniformHalves] = reads_const_ ? const_base_ + 8 * (highest_const_ + 1) : fragment_ ? kAgxFragmentUniformHalves : 6 * attributes_ + 5;
+  m.target[kAgxTargetLayerCountBase] = array_samplers_ != 0 ? layer_base_ : kAgxNoSlot;
+  m.target[kAgxTargetArraySamplers] = array_samplers_;
+  if (array_samplers_ != 0) m.target[kAgxTargetUniformHalves] = layer_base_ + 2 * (32 - static_cast<uint32_t>(__builtin_clz(array_samplers_)));
   m.target[kAgxTargetTextureStates] = samplers_;
   m.target[kAgxTargetSamplerStates] = samplers_;
   m.target[kAgxTargetSystemValues] = system_values_;

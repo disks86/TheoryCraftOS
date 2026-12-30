@@ -45,6 +45,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRunlist.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringMemory.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
 
@@ -163,10 +164,11 @@ class NvTuringRunlist {
  public:
   // `first` and `second` are two VRAM buffers (4 KiB aligned) of the same size, `members` the storage for the channels it may hold and
   // `scratch` room for the entries (one per channel plus one per TSG: twice the members is always enough). BadArgument for a runlist that
-  // is not the FIFO's, buffers of different size or misaligned, or scratch smaller than twice the members.
+  // is not the FIFO's, buffers of different size or misaligned, or scratch smaller than twice the members. With `sync` the buffer views are
+  // shadows of VRAM (NvTuringInstmem): each new list is written out through it before it is submitted.
   [[nodiscard]] NvTuringFifoStatus init(const NvTuringFifo& fifo, const NvTuringRunlistInfo& runlist, nv_memfifo::NvMemFifoRunlist::Buffer first,
                                         nv_memfifo::NvMemFifoRunlist::Buffer second, ArrayView<NvTuringRunlistMember> members,
-                                        ArrayView<nv_memfifo::NvMemFifoRunlistItem> scratch);
+                                        ArrayView<nv_memfifo::NvMemFifoRunlistItem> scratch, INvTuringVramSync* sync = nullptr);
 
   // Membership only; commit() makes it visible to the scheduler. add: BadArgument for a channel already on it, a TSG ID above 0xfff or a
   // TSG that would hold more than 128 channels; NoRoom when the members are full.
@@ -177,8 +179,9 @@ class NvTuringRunlist {
   uint32_t size() const;
 
   // 10.6: lays out every TSG followed by its channels (in the order the TSGs were first added) into the idle buffer, reads it back
-  // through the BAR, submits it and waits for the update (2 s); the submitted buffer flips also on a timeout (the hardware may be
-  // reading it). The member list itself is kept whatever the result.
+  // through the BAR (or writes it out through the sync), submits it and waits for the update (2 s); the submitted buffer flips also on a
+  // timeout (the hardware may be reading it). Dead when the sync could not write the list (nothing submitted). The member list itself is
+  // kept whatever the result.
   [[nodiscard]] NvTuringFifoStatus commit(driver::IRegisterSpace& bar0, driver::ITimeSource& time);
 
   const NvTuringRunlistInfo& info() const { return info_; }
@@ -195,6 +198,7 @@ class NvTuringRunlist {
   nv_memfifo::NvMemFifoRunlist::Buffer buffers_[2];
   ArrayView<NvTuringRunlistMember> members_;
   ArrayView<nv_memfifo::NvMemFifoRunlistItem> scratch_;
+  INvTuringVramSync* sync_ = nullptr;
   uint32_t current_ = 1;
   uint32_t count_ = 0;
   bool ready_ = false;
@@ -221,6 +225,12 @@ struct NvTuringChannelConfig {
   driver::IRegisterSpace* fence = nullptr;   // CPU access to the fence slot buffer
   uint64_t fence_offset = 0;         // the channel's slot in it
   uint64_t fence_va = 0;             // the slot's address in the channel's space (4-byte aligned)
+  // The copy engine's method buffer (9.2 0x220, its BAR2 address, 4 KiB aligned; 0: none). With it RAMFC TARGET gets CE_CTX_VALID
+  // (10.2 0x0ac bit 17), without which a copy method raises CTXNOTVALID (14.2). Copy channels need one; on a graphics channel it serves
+  // the GRCOPY engine of subchannel 4.
+  uint64_t ce_method_buffer = 0;
+  // When `instance` is a shadow of VRAM (NvTuringInstmem): the block is written out after it is filled and before the channel is bound.
+  INvTuringVramSync* sync = nullptr;
 };
 
 class NvTuringChannel {

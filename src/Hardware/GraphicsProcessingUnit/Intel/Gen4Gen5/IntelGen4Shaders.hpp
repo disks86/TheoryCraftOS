@@ -39,9 +39,11 @@ namespace hardware::intel_gen4 {
 // The back end's configuration for this group: SIMD8 or SIMD16 pixel kernels (0: SIMD8) compiled for one depth/stencil/alpha state.
 intel_eu::ShaderBackendConfig gen4_shader_config(uint8_t fragment_simd, const intel_eu::Gen4FragmentState& state);
 
-// Compiles TGSI for `group` (vertex or fragment). The back end's error and message are passed through.
+// Compiles TGSI for `group` (vertex or fragment). A fragment program writes its COLOR[n] to render target n of the `color_targets`
+// bound (1 to 8; COLOR[0] to each with FS_COLOR0_WRITES_ALL_CBUFS). The back end's error and message are passed through.
 [[nodiscard]] gpu::ShaderError compile_gen4_shader(allocators::IAllocator& allocator, Group group, const gpu::ShaderSource& source,
-                                                   const intel_eu::ShaderBackendConfig& config, gpu::ShaderBinary& out);
+                                                   const intel_eu::ShaderBackendConfig& config, gpu::ShaderBinary& out,
+                                                   uint32_t color_targets = 1);
 
 // The per-thread scratch size the state needs for `bytes` of spills: 0, or the next power of two from 1 KiB (11.10). False past 2 MiB.
 [[nodiscard]] bool gen4_scratch_size(uint32_t bytes, uint32_t* out);

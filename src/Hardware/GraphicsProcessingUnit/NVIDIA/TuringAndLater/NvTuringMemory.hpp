@@ -113,11 +113,28 @@ enum class NvTuringTlbReason : uint8_t {
 };
 
 // 9.5 for the address space whose root is `pdb`: 0xb830a0/0xb830a4, 0xb830b0 = 0x80000000 | ALL_VA (| ACK_GLOBAL), poll bit 31 for 2 s.
-// Unsupported on GSP-only chips (Hopper, Blackwell: MEM_OP from a channel instead).
+// Used on both paths (the host owns the tables either way). Unsupported on Hopper and Blackwell, which 9.5 gives no register form for
+// (MemoryAndFifo refuses VER3 chips; MEM_OP from a channel instead).
 [[nodiscard]] NvTuringMemStatus nv_turing_tlb_invalidate(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                                                          nv_memfifo::NvMemFifoAperture aperture, uint64_t pdb, NvTuringTlbReason reason);
 // 16: the TLB flush for the BAR1 and BAR2 address spaces, ALL_PDB | HUB_ONLY (0x7 with ALL_VA).
 [[nodiscard]] NvTuringMemStatus nv_turing_bar_tlb_flush(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time);
+
+// ---- VRAM written through a shadow ----
+
+// For memory the CPU fills in a system-memory copy (a shadow) and that reaches VRAM only when it is written out, through the PRAMIN window
+// (NvTuringInstmem): the instance blocks of the BARs and channels are built in their shadow, then written out before the GPU is told
+// where they are. A caller whose views are the memory itself (a test, a BAR mapping) passes no sync.
+class INvTuringVramSync {
+ public:
+  // The CPU wrote `bytes` (the shadow of the VRAM at `vram_address`, 4-byte aligned, a multiple of 4 bytes): write it to VRAM and make sure
+  // the writes have arrived before returning. False when it could not be written (the GPU is gone, the address is outside VRAM).
+  [[nodiscard]] virtual bool vram_written(uint64_t vram_address, ConstByteView bytes) = 0;
+
+ protected:
+  constexpr INvTuringVramSync() = default;
+  ~INvTuringVramSync() = default;
+};
 
 // ---- 9.6: BAR1 and BAR2 ----
 
@@ -127,11 +144,13 @@ struct NvTuringBar {
   uint64_t block_address = 0;                           // its VRAM address, 4 KiB aligned
   const nv_memfifo::NvMemFifoAddressSpace* space = nullptr;   // the BAR's address space (initialised, starting at 0)
   uint64_t bar_bytes = 0;                               // the PCI size of the BAR (4.1)
+  INvTuringVramSync* sync = nullptr;                    // when `block` is a shadow: written out before the bind register
 };
 
 // 9.6 steps 1 to 3: the PDB into the instance block (VER2, 64 KiB big pages, limit = BAR size - 1, the unused subcontexts INVALID),
 // 0xb80f48 (BAR2) or 0xb80f40 (BAR1) = 0x80000000 | block >> 12 with DEBUG_CYA (bit 30) 0, the bind status poll, then the BAR TLB flush.
-// Unsupported on GSP-only chips (GSP-RM binds the BARs); BadArgument for a BAR number, block, space or size that does not fit.
+// Unsupported on GSP-only chips (GSP-RM binds the BARs); BadArgument for a BAR number, block, space or size that does not fit; Dead when
+// `sync` could not write the block out (nothing was bound).
 [[nodiscard]] NvTuringMemStatus nv_turing_bar_bind(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvTuringBar& bar);
 // 9.6 step 4: clear bit 31 and wait for the bind status.
 [[nodiscard]] NvTuringMemStatus nv_turing_bar_unbind(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, uint32_t bar);

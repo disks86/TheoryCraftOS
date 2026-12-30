@@ -23,7 +23,7 @@
 // The instance: the BAR walk of section 4 (BAR0, BAR1, BAR3 with their sizes), memory decoding and bus mastering, BAR0 through
 // driver_register_space(), the PRAMIN window and the BAR3 aperture mapped on first use through DriverServices::registers, the device
 // (Nv50Device: 7.1), then the interrupt: MSI where section 4 allows it and the platform hands out a message line, else polling. It
-// offers a probe (identification, VRAM size and the PTHERM temperature).
+// offers a probe (identification, VRAM size and the PTHERM temperature) and, once the display runs (J1), its display device.
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Device.hpp"
@@ -42,13 +42,18 @@ ByteView mapped_bytes(const MmioRegion& region) {
   return ByteView(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region.address())), region.length());
 }
 
-// The PRAMIN window (BAR0 + 0x700000) and the BAR3 aperture, mapped when the instance memory first asks for them.
+// The PRAMIN window (BAR0 + 0x700000), the BAR3 aperture and the BAR1 aperture, mapped when the instance memory or the display first asks
+// for them (BAR1 once: the display's scanout is drawn through it, 12).
 class Nv50MappedWindows final : public INv50VramWindows {
  public:
-  Nv50MappedWindows(IRegisterMapper* mapper, uint64_t bar0, uint64_t bar3, uint64_t bar3_bytes)
-      : mapper_(mapper), bar0_(bar0), bar3_(bar3), bar3_bytes_(bar3_bytes) {}
+  Nv50MappedWindows(IRegisterMapper* mapper, uint64_t bar0, uint64_t bar1, uint64_t bar1_bytes, uint64_t bar3, uint64_t bar3_bytes)
+      : mapper_(mapper), bar0_(bar0), bar1_(bar1), bar1_bytes_(bar1_bytes), bar3_(bar3), bar3_bytes_(bar3_bytes) {}
   ByteView pramin() override { return map(bar0_ + kPraminWindow, kPraminWindowBytes); }
   ByteView bar3() override { return map(bar3_, bar3_bytes_); }
+  ByteView bar1() override {
+    if (bar1_view_.empty()) bar1_view_ = map(bar1_, bar1_bytes_);
+    return bar1_view_;
+  }
 
  private:
   ByteView map(uint64_t physical, uint64_t bytes) {
@@ -59,7 +64,8 @@ class Nv50MappedWindows final : public INv50VramWindows {
     return mapped_bytes(region).first(bytes);
   }
   IRegisterMapper* mapper_;
-  uint64_t bar0_, bar3_, bar3_bytes_;
+  uint64_t bar0_, bar1_, bar1_bytes_, bar3_, bar3_bytes_;
+  ByteView bar1_view_;
 };
 
 constexpr bool kBigEndianHost = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
@@ -131,6 +137,8 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     return ok;
   }
   IGpuProbe* probe() override { return device_ && !device_->suspended() ? this : nullptr; }
+  // Section 12: the display device while the display runs (null without one, or while suspended).
+  IGraphicsProcessingUnit* display() override { return device_ && !device_->suspended() ? device_->display_device() : nullptr; }
 #if defined(NV50_GRAPHICS_DEVICE)
   graphics::IGraphicsDevice* graphics_device() override {
     return graphics_ && graphics_->ready() && device_ && !device_->suspended() ? graphics_.get() : nullptr;
@@ -164,7 +172,7 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     command_saved_ = true;
     driver::IRegisterSpace* bar0 = driver::driver_register_space(services, bars.bar0.base, kNv50Bar0Bytes, bar0_storage_);
     if (bar0 == nullptr) [[unlikely]] return refuse("pci: BAR0 not mapped");
-    windows_.emplace(services.registers, bars.bar0.base, bars.bar3.base, bars.bar3.bytes);
+    windows_.emplace(services.registers, bars.bar0.base, bars.bar1.base, bars.bar1.bytes, bars.bar3.base, bars.bar3.bytes);
     device_ = UniquePointer<Nv50Device>::make(*services.allocator, *services.allocator, *bar0, *services.time, windows_.value());
     if (!device_) [[unlikely]] return refuse("out of memory");
     Nv50DeviceConfig config;
@@ -179,6 +187,8 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     // The video falcons read their images from the system's firmware folder (8.2); SEC and CE need nvkm's microcode, which no
     // source here has (status file, gap list): they stay in reset.
     config.falcons.source = context_.services.firmware;
+    // Section 12: the display through the DisplayEvo unit, taking over what the VBIOS lit.
+    config.display = true;
     device_config_ = config;
     if (!device_->start(config)) [[unlikely]] {
       // Keep the device's own text (static) for status() after the device is gone.

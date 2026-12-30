@@ -230,6 +230,58 @@ bool emit_job(Xe2CommandWriter& w, const Xe2JobContext& c, const Xe2Job& job) {
   return w.refuse();
 }
 
+bool emit_parallel_job(Xe2CommandWriter& w, const Xe2JobContext& c, const Xe2Job& job, const Xe2ParallelSlot& slot) {
+  const bool video = c.engine_class == EngineClass::Video || c.engine_class == EngineClass::VideoEnhance;
+  const bool bad = !video || slot.width < 2 || slot.width > kParallelMaxWidth || slot.index >= slot.width ||
+                   (slot.scratch_ggtt & (kParallelJoinStride - 1)) != 0 || !context_ok(c) ||
+                   (job.user_fence && (job.fence_address & 7u) != 0) ||
+                   slot.scratch_ggtt > 0xFFFFFFFFu - (kParallelJoinOffset + kParallelMaxWidth * kParallelJoinStride);
+  if (bad) [[unlikely]] return w.refuse();
+  if (job.force_reset && !emit_fake_watchdog(w, c.context_ggtt)) [[unlikely]] return false;
+  const uint32_t number = job.seqno;
+  const uint32_t go = slot.scratch_ggtt + kParallelGoOffset;
+  if (!emit_copy_timestamp(w, c)) [[unlikely]] return false;
+  if (!mi_arb_check_pre_parser(w, true)) [[unlikely]] return false;
+
+  if (slot.index != 0) {
+    // A child: the TLB flush writes the status page's scratch qword (it has no sequence numbers of its own).
+    if (job.invalidate_tlb &&
+        !mi_flush_dw(w, kFlushDwInvalidateTlb | kFlushDwPostSyncImmediate, c.pphwsp_ggtt + kPphwspFlushScratch, true, 0)) [[unlikely]] {
+      return false;
+    }
+    if (!mi_arb_check_pre_parser(w, false)) [[unlikely]] return false;
+    if (!emit_store_ggtt(w, parallel_join_ggtt(slot.scratch_ggtt, slot.index), number)) [[unlikely]] return false;
+    if (!mi_semaphore_wait(w, go, number, SemaphoreCompare::Equal, true, true)) [[unlikely]] return false;
+    if (!mi_batch_buffer_start(w, job.batch_address, job.batch_ppgtt)) [[unlikely]] return false;
+    if (!mi_arb_on_off(w, false)) [[unlikely]] return false;
+    if (!mi_flush_dw(w, kFlushDwPostSyncImmediate, parallel_done_ggtt(slot.scratch_ggtt, slot.index), true, number)) [[unlikely]] return false;
+    return mi_arb_on_off(w, true) && mi_arb_check(w);
+  }
+
+  // The parent.
+  if (job.invalidate_tlb) {
+    if (!mi_flush_dw(w, kFlushDwInvalidateTlb | kFlushDwPostSyncImmediate, c.seqno_ggtt + kSeqnoStarted, true, job.seqno)) [[unlikely]] {
+      return false;
+    }
+  }
+  if (!mi_arb_check_pre_parser(w, false)) [[unlikely]] return false;
+  if (!job.invalidate_tlb && !emit_store_ggtt(w, c.seqno_ggtt + kSeqnoStarted, job.seqno)) [[unlikely]] return false;
+  for (uint32_t i = 1; i < slot.width; ++i) {
+    if (!mi_semaphore_wait(w, parallel_join_ggtt(slot.scratch_ggtt, i), number, SemaphoreCompare::Equal, true, true)) [[unlikely]] return false;
+  }
+  if (!emit_store_ggtt(w, go, number)) [[unlikely]] return false;
+  if (!mi_batch_buffer_start(w, job.batch_address, job.batch_ppgtt)) [[unlikely]] return false;
+  if (!mi_arb_on_off(w, false)) [[unlikely]] return false;
+  for (uint32_t i = 1; i < slot.width; ++i) {
+    if (!mi_semaphore_wait(w, parallel_done_ggtt(slot.scratch_ggtt, i), number, SemaphoreCompare::Equal, true, true)) [[unlikely]] return false;
+  }
+  if (job.user_fence) {
+    if (!mi_flush_dw(w, 0) || !emit_user_fence(w, job)) [[unlikely]] return false;
+  }
+  if (!mi_flush_dw(w, kFlushDwPostSyncImmediate, c.seqno_ggtt + kSeqnoCompleted, true, job.seqno)) [[unlikely]] return false;
+  return emit_user_interrupt(w);
+}
+
 bool emit_migration_job(Xe2CommandWriter& w, const Xe2JobContext& c, const Xe2MigrationJob& job) {
   if (!context_ok(c) || c.engine_class != EngineClass::Copy || (job.final_flush_flags & ~kFlushDwFlags) != 0) [[unlikely]] {
     return w.refuse();

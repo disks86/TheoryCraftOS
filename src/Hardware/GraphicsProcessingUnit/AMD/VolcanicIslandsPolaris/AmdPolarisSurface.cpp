@@ -218,4 +218,81 @@ Optional<uint64_t> metadata_nibble_address(const NibbleInput& input) {
   return (nibble & pipe_low_mask) | (pipe << pipe_position) | ((nibble >> pipe_position) << (pipe_position + pipe_log));
 }
 
+// ------------------------------------------------------------------------------------------------------------------- 1D thin (9.9)
+
+namespace {
+
+// Index bits 0..5 of a micro-tile element (SouthernSeaIslands.md 9.9): each entry names a coordinate bit, x bit n as n, y bit n as
+// 4 + n. Rows: Display 8, 16, 32, 64, 128; Thin / depth (any size); Rotated 8, 16, 32, 64.
+constexpr uint8_t X(uint8_t n) { return n; }
+constexpr uint8_t Y(uint8_t n) { return static_cast<uint8_t>(4 + n); }
+constexpr uint8_t kMicroIndexBits[10][6] = {
+    {X(0), X(1), X(2), Y(1), Y(0), Y(2)},   // display 8
+    {X(0), X(1), X(2), Y(0), Y(1), Y(2)},   // display 16
+    {X(0), X(1), Y(0), X(2), Y(1), Y(2)},   // display 32
+    {X(0), Y(0), X(1), X(2), Y(1), Y(2)},   // display 64
+    {Y(0), X(0), X(1), X(2), Y(1), Y(2)},   // display 128
+    {X(0), Y(0), X(1), Y(1), X(2), Y(2)},   // thin, depth
+    {Y(0), Y(1), Y(2), X(1), X(0), X(2)},   // rotated 8
+    {Y(0), Y(1), Y(2), X(0), X(1), X(2)},   // rotated 16
+    {Y(0), Y(1), X(0), Y(2), X(1), X(2)},   // rotated 32
+    {Y(0), X(0), Y(1), X(1), X(2), Y(2)},   // rotated 64
+};
+
+// log2(bits / 8) for 8 .. 128 bits, else empty.
+Optional<uint32_t> size_class(uint32_t bits_per_element) {
+  if (bits_per_element < 8 || bits_per_element > 128 || !power_of_two(bits_per_element)) [[unlikely]] return {};
+  return log2_floor(bits_per_element / 8);
+}
+
+}  // namespace
+
+Optional<Tiled1dLayout> tiled_1d_thin_layout(uint32_t width, uint32_t height, uint32_t bits_per_element) {
+  if (width == 0 || height == 0 || width > 16384 || height > 16384 || !size_class(bits_per_element).has_value()) [[unlikely]] return {};
+  Tiled1dLayout layout;
+  layout.bits_per_element = bits_per_element;
+  layout.pitch = (width + 7) & ~7u;
+  layout.height = (height + 7) & ~7u;
+  const uint64_t row_bytes = uint64_t{layout.height} * bits_per_element / 8;   // bytes of one column of the slice
+  // Each step of 8 adds 8 * height * bytes (a multiple of 64): at most four steps reach a multiple of 256.
+  for (uint32_t step = 0; (uint64_t{layout.pitch} * row_bytes) % kTiledBaseAlignment != 0; ++step) {
+    if (step >= 4) [[unlikely]] return {};
+    layout.pitch += 8;
+  }
+  layout.slice_bytes = uint64_t{layout.pitch} * row_bytes;
+  return layout;
+}
+
+Optional<uint32_t> micro_tile_thin_index(MicroTileMode mode, uint32_t bits_per_element, uint32_t x, uint32_t y) {
+  const Optional<uint32_t> size = size_class(bits_per_element);
+  if (!size.has_value()) [[unlikely]] return {};
+  uint32_t row = 0;
+  switch (mode) {
+    case MicroTileMode::Display: row = size.value(); break;
+    case MicroTileMode::Thin:
+    case MicroTileMode::Depth: row = 5; break;
+    case MicroTileMode::Rotated:
+      if (size.value() > 3) [[unlikely]] return {};
+      row = 6 + size.value();
+      break;
+    case MicroTileMode::Thick: return {};
+  }
+  uint32_t index = 0;
+  for (uint32_t k = 0; k < 6; ++k) {
+    const uint8_t source = kMicroIndexBits[row][k];
+    const uint32_t coordinate = source >= 4 ? y : x;
+    index |= ((coordinate >> (source & 3)) & 1u) << k;
+  }
+  return index;
+}
+
+Optional<uint64_t> tiled_1d_thin_offset(const Tiled1dLayout& layout, MicroTileMode mode, uint32_t x, uint32_t y) {
+  if (x >= layout.pitch || y >= layout.height) [[unlikely]] return {};
+  const Optional<uint32_t> index = micro_tile_thin_index(mode, layout.bits_per_element, x, y);
+  if (!index.has_value()) [[unlikely]] return {};
+  const uint64_t micro_tile_bytes = 64ull * layout.bits_per_element / 8;
+  const uint64_t tile = uint64_t{y / 8} * (layout.pitch / 8) + x / 8;
+  return tile * micro_tile_bytes + uint64_t{index.value()} * layout.bits_per_element / 8;
+}
+
 }  // namespace hardware::amd_polaris

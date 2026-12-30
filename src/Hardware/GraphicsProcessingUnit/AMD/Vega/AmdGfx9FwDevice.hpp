@@ -62,6 +62,9 @@ class AmdGfx9FwDevice final : public amd_fw::IAmdFwDevice {
     gtt_ = gtt;
   }
   void set_vram_bytes(uint64_t bytes) { vram_bytes_ = bytes; }
+  amd_core::AmdCoreMmio& mmio() { return mmio_; }
+  Chip chip() const { return chip_; }
+  const Bases& chip_bases() const { return bases_; }
 
   // --- IAmdFwDevice
   driver::IRegisterSpace& registers() override { return mmio_.space(); }

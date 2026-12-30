@@ -173,9 +173,14 @@ void test_bind_tiger_lake() {
       CHECK(probe->start() && probe->vram_bytes() == 64 * kMiB && probe->temperature_millicelsius() == -1);
       CHECK(StringView(probe->name()) == StringView("Intel Tiger Lake (Xe-LP)"));
     }
-    CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
+    CHECK(instance->display() == nullptr);
+    // The 3D device (I6) on the running GT; none while the GT is suspended.
+    graphics::IGraphicsDevice* gd = instance->graphics_device();
+    CHECK(gd != nullptr && StringView(xelp->status_3d()) == StringView("ready"));
+    if (gd) CHECK(gd->info().kind == graphics::DeviceKind::Gpu && gd->info().accelerated);
     CHECK(host.suspend_all() == 1);
     CHECK(StringView(instance->status()) == StringView("suspended") && xelp->gt()->suspended());
+    CHECK(instance->graphics_device() == nullptr);
     m.pci.config[kPciCommand] = 0;   // lost over the sleep
     CHECK(host.resume_all() == 1);
     CHECK(StringView(instance->status()) == StringView("running") && xelp->gt()->running());

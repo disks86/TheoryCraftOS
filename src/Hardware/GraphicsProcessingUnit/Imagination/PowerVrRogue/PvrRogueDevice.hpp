@@ -95,6 +95,8 @@ enum class DeviceError : uint8_t {
   Lost,               // the device was declared lost
   NotStarted,
   Suspended,          // the system has suspended the device
+  VolcanicCore,       // the BVNC is a Volcanic core's (PowerVrRogue.Volcanic.md section 1): PvrRogueVolcanicDevice drives it
+  Incompatible,       // Volcanic: the compatibility block the firmware filled does not match the driver or the core (section 8)
 };
 const char* device_error_name(DeviceError error);
 

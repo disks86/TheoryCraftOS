@@ -237,7 +237,7 @@ void test_start_failures() {
     }
   }
   // Every allocation after the instance failing in turn: start() fails cleanly, then succeeds when memory is back.
-  for (int64_t fail = 1; fail <= 3; ++fail) {
+  for (int64_t fail = 1; fail <= 4; ++fail) {
     Rig rig(Gen::Gfx6, 0x6798);
     UniquePointer<driver::IDriverInstance> instance = create_amd_si(rig.context);
     CHECK(instance);
@@ -245,13 +245,13 @@ void test_start_failures() {
     rig.allocator.count = 1;
     rig.allocator.fail_at = fail;
     const bool started = instance->start();
-    if (fail <= 2) {
+    if (fail <= 3) {
       CHECK(!started);
       CHECK(strcmp(instance->status(), "out of memory") == 0);
       rig.allocator.fail_at = -1;
       CHECK(instance->start());
     } else {
-      CHECK(started);   // start() makes two allocations
+      CHECK(started);   // start() makes three allocations (the third the display engine, 0x6798 being a Tahiti)
     }
     instance->stop();
   }

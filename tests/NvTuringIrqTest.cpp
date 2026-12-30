@@ -304,9 +304,82 @@ void threads() {
 }
 #endif
 
+// 14.1: the PMC stall tree of Turing without GSP-RM, walked after the vector tree. The model: 0x000100 reads the pending unit bits (the
+// units' own status), 0x000160 / 0x000180 set and clear a PMC enable word.
+void pmc_tree() {
+  FakeNvTuringBoard board(0x164);   // TU104
+  std::atomic<uint32_t> pmc_enable{0};
+  board.bar0.define(0x000100).reset_value(0);
+  board.bar0.define(0x000160).on_write([&](uint64_t v) { pmc_enable.fetch_or(uint32_t(v)); });
+  board.bar0.define(0x000180).on_write([&](uint64_t v) { pmc_enable.fetch_and(~uint32_t(v)); });
+  FakeTarget target;
+  NvTuringIrq irq(board.bar0);
+  Source fifo;
+  CHECK(!irq.use_pmc(*nv_turing_find_chip(0x164)));   // not started
+  CHECK(irq.start(&board.lines, &target, "t") == NvTuringDelivery::Message);
+  CHECK(!irq.add_pmc(8, &source_fast, &source_work, &fifo));   // the PMC walk is not switched on
+  CHECK(!irq.use_pmc(*nv_turing_find_chip(0x172)));   // GA102: no PMC tree (vector tree only)
+  CHECK(!irq.pmc_used());
+  CHECK(irq.use_pmc(*nv_turing_find_chip(0x164)));
+  CHECK(irq.use_pmc(*nv_turing_find_chip(0x164)));    // twice: still on
+  CHECK(!irq.add_pmc(32, &source_fast, nullptr, &fifo));
+  CHECK(!irq.add_pmc(8, nullptr, nullptr, &fifo));
+  CHECK(irq.add_pmc(8, &source_fast, &source_work, &fifo));
+  CHECK(!irq.add_pmc(8, &source_fast, nullptr, &fifo));        // taken
+  CHECK(irq.pmc_registered(8) && !irq.pmc_registered(9) && !irq.pmc_registered(40));
+  CHECK(wrote(board.bar0, 0x000160, 0x100) && pmc_enable.load() == 0x100);
+
+  // The FIFO raises: the routine runs with the bit number, the work follows.
+  board.bar0.poke(0x000100, 0x100);
+  CHECK(board.lines.raise(1000));
+  CHECK(fifo.fast.load() == 1 && fifo.last_vector.load() == 8);
+  board.bar0.poke(0x000100, 0);
+  CHECK(settle(irq, fifo.work, 1));
+  CHECK(irq.interrupts() == 1);
+  CHECK(!board.lines.raise(1000));                    // nothing pending in either tree
+
+  // A pending PMC bit nobody registered (PRI ring, bit 30) is disabled in the PMC tree.
+  board.bar0.poke(0x000100, 0x40000000u);
+  CHECK(board.lines.raise(1000));
+  CHECK(wrote(board.bar0, 0x000180, 0x40000000u) && irq.unknown_pmc_bits() == 1);
+  board.bar0.poke(0x000100, 0);
+  // A handler that does not know its bit: disabled the same way.
+  fifo.known = false;
+  board.bar0.poke(0x000100, 0x100);
+  CHECK(board.lines.raise(1000));
+  CHECK(wrote(board.bar0, 0x000180, 0x100) && irq.unknown_pmc_bits() == 2);
+  board.bar0.poke(0x000100, 0);
+  fifo.known = true;
+
+  // Both trees in one walk: a vector and the PMC bit.
+  Source vector;
+  CHECK(irq.add(37, &source_fast, &source_work, &vector));
+  board.raise_vector(37);
+  board.bar0.poke(0x000100, 0x100);
+  CHECK(board.lines.raise(1000));
+  CHECK(vector.fast.load() == 1 && fifo.fast.load() == 3);
+  board.bar0.poke(0x000100, 0);
+
+  // A PMC register that reads all-ones: the device is gone.
+  board.bar0.poke(0x000100, 0xffffffffu);
+  CHECK(!board.lines.raise(1000));
+  CHECK(irq.device_gone());
+  board.bar0.poke(0x000100, 0);
+
+  irq.remove_pmc(8);
+  CHECK(!irq.pmc_registered(8) && (pmc_enable.load() & 0x100) == 0);
+  irq.remove_pmc(8);    // twice: nothing
+  irq.remove_pmc(99);
+  CHECK(irq.add_pmc(8, &source_fast, nullptr, &fifo));
+  irq.stop();           // removes the PMC slot and switches the walk off
+  CHECK(!irq.pmc_registered(8) && !irq.pmc_used() && (pmc_enable.load() & 0x100) == 0);
+  CHECK(board.bar0.violations().empty());
+}
+
 }  // namespace
 
 int main() {
+  pmc_tree();
   message_delivery();
   add_rules();
   fallbacks();

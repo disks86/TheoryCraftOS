@@ -139,6 +139,21 @@ struct FirmwareSet {
     rebuild();
   }
   void add(const std::string& name, File f) { files.emplace_back(name, std::move(f)); }
+  // The four PGRAPH register lists of 8.1 (nvidia/<chip>/gr/sw_*.bin), one or two records each in the record formats of 8.1: sw_nonctx
+  // and sw_bundle_init {address, value}, sw_ctx {address, index, value}, sw_method_init {method << 16 | class, value} of `klass`.
+  void add_gr_lists(const char* chip, uint32_t klass) {
+    const std::string base = std::string("nvidia/") + chip + "/gr/";
+    File nonctx, ctx, bundles, methods;
+    nonctx.put32(0, 0x404000), nonctx.put32(4, 0xc0000000u);
+    ctx.put32(0, 0x405830), ctx.put32(4, 0), ctx.put32(8, 0x00000a51u);
+    bundles.put32(0, 0x1e100), bundles.put32(4, 1);
+    methods.put32(0, (0x44u << 16) | klass), methods.put32(4, 5), methods.put32(8, (0x45u << 16) | klass), methods.put32(12, 6);
+    add(base + "sw_nonctx.bin", nonctx);
+    add(base + "sw_ctx.bin", ctx);
+    add(base + "sw_bundle_init.bin", bundles);
+    add(base + "sw_method_init.bin", methods);
+    rebuild();
+  }
   void rebuild() {
     images.clear();
     for (auto& [name, f] : files) images.push_back({StringView(name.c_str(), name.size()), ConstByteView(f.bytes.data(), f.bytes.size())});

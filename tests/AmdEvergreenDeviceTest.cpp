@@ -29,9 +29,12 @@
 #include <vector>
 #include "FakeAmdAtomImage.hpp"
 #include "FakeAmdEvergreenBoard.hpp"
+#include "FakeAmdEvergreenCypressBoard.hpp"
 #include "FakeAmdEvergreenPowerPlay.hpp"
+#include "FakeAmdEvergreenSumoBios.hpp"
 #include "FakeAmdRadeonAtom.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenGraphicsBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenRegisters.hpp"
 
 using namespace hardware::amd_evergreen;
@@ -955,6 +958,330 @@ void pm_allocation_failures() {
   CHECK(pm_up);
 }
 
+// 15.7 with the Cypress DPM (K8): on Cedar .. Hemlock with DPM selected the DPM runs instead of the profile method; it is disabled at
+// suspend and stop, enabled again at resume, and the profile method takes over whenever it does not start or does not resume.
+namespace cyb = drivertest::evergreen_cypress;
+
+struct DpmBoard {
+  explicit DpmBoard(uint16_t device = kCypress, const cyb::BiosOptions& options = cyb::BiosOptions())
+      : b(chip(device)), model(b.gpu.mmio, b.gpu.chip.smc_sram_bytes()) {
+    cyb::smc_table_locations(b.files, b.gpu.chip);
+    b.reload_firmware();
+    atom.table(10, 1, 1);   // SetEngineClock and SetMemoryClock for the profile method's fall-back
+    atom.table(11, 1, 1);
+    cyb::answer_cypress_atom(atom, b.gpu.mmio);
+    b.platform.bios = cyb::cypress_bios(options);
+    b.platform.runner = &atom;
+  }
+  bool dpm_running() {
+    return (b.gpu.mmio.peek(0x63C) & 1) != 0 &&                                        // GENERAL_PWRMGT.GLOBAL_PWRMGT_EN
+           (b.gpu.mmio.peek(defs::kSmcIo) & (defs::kSmcIoRstN | defs::kSmcIoClkEn)) == (defs::kSmcIoRstN | defs::kSmcIoClkEn);
+  }
+  FakeAmdEvergreenBoard b;
+  cyb::CypressDpmModel model;
+  drivertest::FakeAmdRadeonAtom atom;
+};
+
+void dpm_bring_up(uint16_t device) {
+  DpmBoard d(device);
+  FakeAmdEvergreenBoard& b = d.b;
+  const uint64_t device_before = b.arena.live_device_allocations(), heap_before = b.arena.live_heap_allocations();
+  {
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start());
+    CHECK(dev.cypress_pm() != nullptr && dev.cypress_pm()->enabled() && dev.pm() == nullptr);
+    CHECK(dev.cypress_pm_status() == CyPmStatus::Ok && d.dpm_running());
+    // After the ring tests: the late enable and the first state choice (no CRTC lit, no display layer: the single-display balanced
+    // state, announced with NoDisplay).
+    CHECK(dev.dpm_last_change() == CyPmStatus::Ok && dev.cypress_pm()->current_state() == 1 && !dev.pm_deferred());
+    CHECK(d.model.count(cyb::kMsgSwitch) == 1 && d.model.count(cyb::kMsgNoDisplay) >= 2);
+    // INFO reports the level the SMC runs; the watermark clocks are the state's high and low levels.
+    d.model.set_level(2);
+    CHECK(dev.current_sclk_10khz() == 45000 && dev.current_mclk_10khz() == 90000);
+    d.model.set_level(0);
+    CHECK(dev.current_sclk_10khz() == 15700 && dev.current_mclk_10khz() == 30000);
+    WatermarkClocks high, low;
+    dev.display_clocks(&high, &low);
+    CHECK(high.sclk_khz == 450000 && low.sclk_khz == 157000);
+    // pm_apply routes to the DPM; nothing changed.
+    CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && dev.dpm_last_change() == CyPmStatus::Unchanged);
+    CHECK(dev.cypress_pm()->set_user_state(CyUserState::Performance) == CyPmStatus::Ok && dev.cypress_pm()->current_state() == 4);
+    // A CRTC the firmware lit: the state choice waits.
+    b.gpu.mmio.poke(0x6E70, 1);
+    CHECK(dev.dpm_apply() == CyPmStatus::Unchanged && dev.pm_deferred());
+    // Suspend: DPM disabled (15.8 step 1), the SMC in reset. Resume: enabled again before the start-up (mc_stop's workaround turned the
+    // firmware CRTC off), late-enabled and the state chosen after the ring tests.
+    d.model.clear_messages();
+    CHECK(dev.suspend());
+    CHECK(!d.dpm_running() && !dev.cypress_pm()->enabled());
+    CHECK(dev.dpm_apply() == CyPmStatus::NotEnabled);
+    CHECK(dev.resume());
+    CHECK(dev.cypress_pm() != nullptr && dev.cypress_pm()->enabled() && d.dpm_running() && !dev.pm_deferred());
+    CHECK(dev.cypress_pm()->current_state() == 4 && d.model.count(cyb::kMsgSwitch) == 1);
+    // A resume whose DPM enable fails: the profile method takes over and the device runs.
+    CHECK(dev.suspend());
+    d.model.set_refuse(cyb::kMsgNoDisplay, true);
+    CHECK(dev.resume() && dev.running());
+    CHECK(dev.cypress_pm() == nullptr && dev.pm() != nullptr && dev.cypress_pm_status() == CyPmStatus::EnableFailed);
+    CHECK(dev.current_sclk_10khz() == dev.pm()->current().engine);
+    d.model.set_refuse(cyb::kMsgNoDisplay, false);
+    // A new start takes DPM again; stop disables it.
+    dev.stop();
+    CHECK(!d.dpm_running());
+    CHECK(dev.start() && dev.cypress_pm() != nullptr && d.dpm_running());
+    dev.stop();
+    CHECK(!d.dpm_running() && (b.gpu.mmio.peek(defs::kSmcIo) & defs::kSmcIoRstN) == 0);
+    b.device = nullptr;
+  }
+  CHECK(b.arena.live_device_allocations() == device_before && b.arena.live_heap_allocations() == heap_before);
+  CHECK(d.model.sram.bad_accesses() == 0);
+}
+
+// 15.7.3 Sumo DPM on Palm and Sumo: set up and enabled at step 8, late-enabled after the ring tests (the PG service requests on Sumo),
+// the state choice through the device, disabled at suspend and stop, enabled again at resume; without an engine PLL, with the option
+// off or with a BIOS that has no IntegratedSystemInfo crev 6 the profile method runs and the device runs.
+void sumo_dpm_bring_up(uint16_t device) {
+  namespace sb = drivertest::evergreen_sumo;
+  constexpr uint32_t kDpmCtrl3 = 0x6E0, kGlobalDpm = 1u << 18;
+  auto prepare = [](FakeAmdEvergreenBoard& b, drivertest::FakeAmdRadeonAtom& atom, std::vector<uint32_t>* requests,
+                    const std::vector<uint8_t>& bios) {
+    sb::answer_smu(b.gpu.mmio, requests);
+    b.gpu.mmio.poke(0x604, 0x4);   // CG_SCLK_STATUS: forced state reached
+    atom.table(10, 1, 1);
+    atom.table(11, 1, 1);
+    b.platform.bios = bios;
+    b.platform.runner = &atom;
+  };
+  {
+    FakeAmdEvergreenBoard b(chip(device));
+    drivertest::FakeAmdRadeonAtom atom;
+    std::vector<uint32_t> requests;
+    prepare(b, atom, &requests, sb::sumo_bios());
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start());
+    CHECK(dev.sumo_pm() != nullptr && dev.sumo_pm()->enabled() && dev.pm() == nullptr && dev.cypress_pm() == nullptr);
+    CHECK(dev.sumo_pm_status() == SumoPmStatus::Ok && (b.gpu.mmio.peek(kDpmCtrl3) & kGlobalDpm) != 0);
+    CHECK(dev.sumo_last_change() == SumoPmStatus::Ok && dev.sumo_pm()->current_state() == 2);   // performance (no balanced state)
+    CHECK(requests.size() == (device == kSumo ? 3u : 0u));
+    CHECK(dev.current_sclk_10khz() == dev.sumo_pm()->current_levels().levels[0].sclk_10khz);
+    CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && dev.sumo_last_change() == SumoPmStatus::Unchanged);
+    CHECK(dev.suspend());
+    CHECK((b.gpu.mmio.peek(kDpmCtrl3) & kGlobalDpm) == 0 && !dev.sumo_pm()->enabled());
+    CHECK(dev.sumo_apply() == SumoPmStatus::NotEnabled);
+    CHECK(dev.resume());
+    CHECK(dev.sumo_pm() != nullptr && dev.sumo_pm()->enabled() && (b.gpu.mmio.peek(kDpmCtrl3) & kGlobalDpm) != 0);
+    CHECK(dev.sumo_pm()->current_state() == 2);
+    dev.stop();
+    CHECK((b.gpu.mmio.peek(kDpmCtrl3) & kGlobalDpm) == 0);
+    b.device = nullptr;
+  }
+  {
+    // Resume where DPM does not come back (the firmware left it on): the profile method takes over.
+    FakeAmdEvergreenBoard b(chip(device));
+    drivertest::FakeAmdRadeonAtom atom;
+    std::vector<uint32_t> requests;
+    prepare(b, atom, &requests, sb::sumo_bios());
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && dev.sumo_pm() != nullptr);
+    CHECK(dev.suspend());
+    b.gpu.mmio.poke(0x66C, 1u << 15);   // level 0 never reached
+    CHECK(dev.resume());
+    CHECK(dev.sumo_pm() == nullptr && dev.sumo_pm_status() == SumoPmStatus::EnableFailed && dev.pm() != nullptr);
+    dev.stop();
+    b.device = nullptr;
+  }
+  for (int variant = 0; variant < 3; ++variant) {
+    FakeAmdEvergreenBoard b(chip(device));
+    drivertest::FakeAmdRadeonAtom atom;
+    std::vector<uint32_t> requests;
+    prepare(b, atom, &requests, variant == 2 ? sb::sumo_bios(sb::InfoOptions(), false) : sb::sumo_bios());
+    if (variant == 0) b.platform.has_engine_pll = false;
+    auto setup = b.setup();
+    if (variant == 1) setup.dpm_option = DpmOption::Off;
+    AmdEvergreenDevice dev(b.gpu.chip, setup);
+    b.device = &dev;
+    CHECK(dev.start() && dev.sumo_pm() == nullptr && dev.pm() != nullptr);
+    CHECK((b.gpu.mmio.peek(kDpmCtrl3) & kGlobalDpm) == 0);
+    if (variant == 0) CHECK(dev.sumo_pm_status() == SumoPmStatus::SetupFailed);
+    if (variant == 1) CHECK(dev.sumo_pm_status() == SumoPmStatus::NotEnabled);
+    if (variant == 2) CHECK(dev.sumo_pm_status() == SumoPmStatus::NoSystemInfo);
+    dev.stop();
+    b.device = nullptr;
+  }
+}
+
+// The ways the DPM is not used on a Cypress-DPM chip: the option off, the SMC firmware missing, an enable the SMC refuses, a BIOS the
+// DPM cannot use (no FirmwareInfo 2.x): the profile method runs each time, and the device runs.
+void dpm_not_used() {
+  {
+    DpmBoard d;
+    AmdEvergreenDeviceSetup setup = d.b.setup();
+    setup.dpm_option = DpmOption::Off;
+    AmdEvergreenDevice dev(d.b.gpu.chip, setup);
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.cypress_pm_status() == CyPmStatus::NotEnabled && dev.pm() != nullptr);
+    CHECK(!d.dpm_running() && d.model.messages().empty());
+    dev.stop();
+    d.b.device = nullptr;
+  }
+  {
+    DpmBoard d;
+    d.b.files.drop(d.b.gpu.chip.firmware_name(FirmwareImage::Smc));
+    d.b.reload_firmware();
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.pm() != nullptr && d.model.messages().empty());
+    dev.stop();
+    d.b.device = nullptr;
+  }
+  {
+    DpmBoard d;
+    d.model.set_refuse(cyb::kMsgNoDisplay, true);
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.cypress_pm_status() == CyPmStatus::EnableFailed && dev.pm() != nullptr);
+    CHECK(!d.dpm_running() && dev.ring_ready(RingIndex::Gfx));
+    dev.stop();
+    d.b.device = nullptr;
+  }
+  {
+    cyb::BiosOptions o;
+    o.firmware_info = false;
+    DpmBoard d(kCypress, o);
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.cypress_pm_status() == CyPmStatus::NoFirmwareInfo && dev.pm() != nullptr);
+    dev.stop();
+    d.b.device = nullptr;
+  }
+  {
+    // BTC is not the Cypress DPM: the profile method, the DPM controller never made.
+    DpmBoard d(kBarts);
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.cypress_pm_status() == CyPmStatus::NotEnabled && dev.pm() != nullptr);
+    dev.stop();
+    d.b.device = nullptr;
+  }
+}
+
+// Every allocation failure with the DPM on the board: the device either does not start (quiet) or runs with the DPM or the profile
+// method; nothing leaks.
+void dpm_allocation_failures() {
+  bool dpm_up = false;
+  for (uint32_t n = 0; n < 500 && !dpm_up; ++n) {
+    DpmBoard d;
+    FakeAmdEvergreenBoard& b = d.b;
+    const uint64_t device_before = b.arena.live_device_allocations(), heap_before = b.arena.live_heap_allocations();
+    {
+      AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+      b.device = &dev;
+      b.arena.fail_after(n);
+      const bool started = dev.start();
+      b.arena.fail_after(~0u);
+      if (!started) {
+        expect_quiet(b, device_before);
+        CHECK(!d.dpm_running());
+      }
+      if (started) dpm_up = dev.cypress_pm() != nullptr;
+      dev.stop();
+      CHECK(!d.dpm_running());
+      b.device = nullptr;
+    }
+    CHECK(b.arena.live_device_allocations() == device_before && b.arena.live_heap_allocations() == heap_before);
+  }
+  CHECK(dpm_up);
+}
+
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+// G8 over the real bring-up: the backend binds client GTT pages through the GART (the board's MC reads through the table), the 3D
+// device's IBs run on the GFX ring of the CP model (fetched through the GART, fenced), and everything is unbound and freed again.
+void graphics_over_device(uint16_t device) {
+  namespace g = graphics;
+  FakeAmdEvergreenBoard b(chip(device));
+  const uint64_t device_before = b.arena.live_device_allocations();
+  AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+  b.device = &dev;
+  CHECK(dev.start());
+  const uint32_t ibs_before = b.cp.ibs();
+  {
+    AmdEvergreenGraphicsBackend backend(dev);
+    CHECK(backend.initialize());
+    // Binding and unbinding.
+    const uint64_t last_page = (dev.gtt_bytes() - 4096) / 4096;
+    const uint64_t unbound = dev.gart_table()->entry(static_cast<uint32_t>(last_page));
+    AmdEvergreenGdMemory* m = backend.allocate(10000);
+    CHECK(m != nullptr);
+    if (m) {
+      CHECK(m->bytes == 12288 && m->cpu.size() == 12288 && m->gpu_address >= dev.gtt_address(AmdEvergreenDevice::kGttDriverBytes));
+      const uint32_t first = static_cast<uint32_t>((m->gpu_address - dev.gtt_address(0)) / 4096);
+      for (uint32_t i = 0; i < 3; ++i) CHECK(dev.gart_table()->entry(first + i) != unbound);
+      // A small IB through the ring: a NOP packet (type 3, opcode 0x10, one body word), fenced.
+      m->cpu[0] = 0x00, m->cpu[1] = 0x10, m->cpu[2] = 0x00, m->cpu[3] = 0xC0;
+      m->cpu[4] = m->cpu[5] = m->cpu[6] = m->cpu[7] = 0;
+      CHECK(backend.execute(m->gpu_address, 2) && b.cp.ibs() == ibs_before + 1 && b.cp.bad_addresses() == 0);
+      backend.release(m);
+      CHECK(dev.gart_table()->entry(first) == unbound && backend.blocks() == 0);
+    }
+    CHECK(backend.allocate(0) == nullptr && backend.allocate(dev.gtt_bytes()) == nullptr && backend.blocks() == 0);
+    // The 3D device: a cleared pass and one draw.
+    AmdEvergreenGraphicsDevice gd(dev.allocator(), backend);
+    CHECK(gd.initialize());
+    g::ImageDesc desc;
+    desc.extent = {16, 8};
+    desc.format = g::Format::B8G8R8A8Unorm;
+    desc.usage = g::kImageColorAttachment;
+    g::IImage* target = gd.create_image(desc);
+    g::ShaderModuleDesc vs_desc, fs_desc;
+    vs_desc.stage = g::ShaderStage::Vertex;
+    vs_desc.tgsi = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n0: MOV OUT[0], IN[0]\n1: END\n";
+    fs_desc.stage = g::ShaderStage::Fragment;
+    fs_desc.tgsi = "FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 {1.0, 0.0, 0.0, 1.0}\n0: MOV OUT[0], IMM[0]\n1: END\n";
+    g::IShaderModule* vs = gd.create_shader_module(vs_desc);
+    g::IShaderModule* fs = gd.create_shader_module(fs_desc);
+    g::GraphicsPipelineDesc pd;
+    pd.vertex_shader = vs;
+    pd.fragment_shader = fs;
+    pd.vertex_stride = 16;
+    pd.attribute_count = 1;
+    pd.attributes[0] = g::VertexAttribute{0, g::VertexFormat::Float4, 0};
+    pd.cull_mode = g::CullMode::None;
+    g::IPipeline* pipeline = gd.create_graphics_pipeline(pd);
+    g::IBuffer* vertices = gd.create_buffer(48, g::kBufferVertex);
+    g::ICommandBuffer* commands = gd.create_command_buffer();
+    CHECK(target && vs && fs && pipeline && vertices && commands);
+    if (!vs || !fs) printf("  shader: %s\n", gd.last_shader_message());
+    if (target && pipeline && vertices && commands) {
+      g::RenderPassBegin pass;
+      pass.color = target;
+      commands->begin();
+      commands->begin_render_pass(pass);
+      commands->bind_pipeline(pipeline);
+      commands->bind_vertex_buffer(vertices, 0);
+      commands->draw(3, 0);
+      commands->end_render_pass();
+      CHECK(gd.submit(commands));
+      CHECK(b.cp.ibs() == ibs_before + 2 && b.cp.bad_addresses() == 0);
+      CHECK(b.cp.skipped(0x41) >= 1 && b.cp.skipped(0x2D) == 1);   // the CP_DMA clear and DRAW_INDEX_AUTO reached the CP
+      CHECK(b.gpu.mmio.peek(0x8958) == 4);                          // SET_CONFIG_REG VGT_PRIMITIVE_TYPE = TRILIST, poked by the CP
+      // Suspended: refused; resumed: the bindings came back from the GART shadow and the next submit runs.
+      CHECK(dev.suspend());
+      CHECK(!gd.submit(commands) && gd.failure() == AmdEvergreenGdFailure::NotRunning);
+      for (uint32_t& w : b.window) w = 0;   // VRAM (the GART table) lost
+      CHECK(dev.resume());
+      CHECK(gd.submit(commands) && b.cp.bad_addresses() == 0);
+    }
+  }
+  // Every client page went back to the dummy page; the device stops quiet with every buffer freed.
+  dev.stop();
+  b.device = nullptr;
+  CHECK(b.arena.live_device_allocations() == device_before);
+}
+#endif
+
 int main() {
   for (const uint16_t d : {kCypress, kBarts, kSumo, kCayman, kAruba}) start_and_stop(d);
   suspend_resume(kCypress);
@@ -976,6 +1303,15 @@ int main() {
   for (const uint16_t d : {kCypress, kBarts, kSumo, kCayman, kAruba}) pm_bring_up(d);
   pm_absent_or_bad();
   pm_allocation_failures();
+  dpm_bring_up(kCypress);
+  dpm_bring_up(0x68E0);   // Cedar
+  dpm_not_used();
+  sumo_dpm_bring_up(kSumo);
+  sumo_dpm_bring_up(0x9802);   // Palm
+  dpm_allocation_failures();
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  for (const uint16_t d : {kCypress, kSumo, kCayman}) graphics_over_device(d);
+#endif
   if (g_failed != 0) {
     printf("AmdEvergreenDeviceTest: %d failed\n", g_failed);
     return 1;

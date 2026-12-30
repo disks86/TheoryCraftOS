@@ -40,6 +40,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDrm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFalcon.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFalconImage.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraIommu.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraSoc.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/FixedString.hpp"
@@ -97,6 +98,9 @@ class NvTegraEngine final : public INvTegraEngine {
     INvTegraCarveouts* carveouts = nullptr;          // the Tegra234 NVDEC
     NvTegraBootRomOffsets boot_rom;                  // the Tegra234 NVDEC
     uint32_t stream_id = kStreamIdBypass;            // Tegra186+: the engine's stream ID (its `iommus`); the bypass ID when it has none
+    // The shared domain of the host1x clients (9.1; null: no IOMMU). initialize() attaches the node's `iommus` master to it; the engine then sees GEM
+    // objects at their shared IOVA and its firmware image is mapped into the carveout. Outlives the engine.
+    NvTegraIovaSpace* shared = nullptr;
   };
 
   NvTegraEngine() = default;
@@ -111,6 +115,7 @@ class NvTegraEngine final : public INvTegraEngine {
 
   [[nodiscard]] int get() override;
   void put() override;
+  bool memory_contexts() const override { return context_isolation(); }
   // System sleep: a powered engine is powered down (its users are kept). Never fails.
   void suspend();
   // Powers a used engine up again and boots it. False when that failed (the engine then stays off; the next get() tries again).
@@ -127,7 +132,10 @@ class NvTegraEngine final : public INvTegraEngine {
   bool context_isolation() const;
   bool firmware_loaded() const { return __atomic_load_n(&loaded_, __ATOMIC_ACQUIRE); }
   const NvTegraFalconImage& image() const { return image_; }
-  uint64_t image_iova() const { return firmware_.bus(); }
+  // Where the engine sees its image: in the carveout of the shared domain when it is attached there, else the bus address.
+  uint64_t image_iova() const { return firmware_mapping_.mapped() ? firmware_mapping_.iova() : firmware_.bus(); }
+  // Whether initialize() attached the engine to the shared domain.
+  bool in_shared_domain() const { return attached_; }
   // "off", "running", or the step that failed ("vic: no firmware nvidia/tegra210/vic04_ucode.bin").
   const char* status() const { return status_.c_str(); }
 
@@ -168,6 +176,8 @@ class NvTegraEngine final : public INvTegraEngine {
   bool left_to_firmware_ = false;
   uint32_t boots_ = 0;
   driver::DmaBuffer firmware_;
+  NvTegraIovaMapping firmware_mapping_;   // (after firmware_: unmapped before the memory goes)
+  bool attached_ = false;
   NvTegraFalconImage image_;
   Undo undo_[kMaxUndo];
   uint32_t undo_count_ = 0;

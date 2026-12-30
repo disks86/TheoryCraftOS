@@ -33,6 +33,13 @@ ArrayView<const uint32_t> bases_of(const amd_core::IpEntry& entry) {
   return ArrayView<const uint32_t>(entry.base, entry.base_count);
 }
 
+// The bytes of a mapped VRAM window. The region is the kernel's mapping of `length()` bytes at `address()` (IRegisterMapper), valid for as
+// long as the instance keeps its MmioRegisterSpace; bytes have no alignment requirement. (The mapping is uncached: correct on x86-64, and
+// an integration request for a write-combined mapping covers the other architectures, status file R9.)
+ByteView window_bytes(const MmioRegion& region) {
+  return ByteView(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region.address())), region.length());
+}
+
 }  // namespace
 
 const char* start_error_name(StartError error) {
@@ -52,6 +59,7 @@ const char* start_error_name(StartError error) {
     case StartError::kNoNbio: return "no NBIO block";
     case StartError::kVram: return "no VRAM window";
     case StartError::kMapAperture: return "VRAM window not mappable";
+    case StartError::kBringUp: return "bring-up";
   }
   return "unknown";
 }
@@ -76,6 +84,13 @@ bool AmdNavi3xInstance::fail(StartError error, const char* detail) {
 
 void AmdNavi3xInstance::release() {
   started_ = false;
+  // The INFO answers first (they read the bring-up), then the bring-up: it uses the register window, the VRAM view and the PCI function.
+  detach_info();
+  bring_up_ = UniquePointer<AmdNavi3xBringUp>();
+  post_ = UniquePointer<AmdNavi3xPost>();
+  reset_host_ = UniquePointer<AmdNavi3xResetHost>();
+  vbios_ = UniquePointer<AmdNavi3xVbios>();
+  vram_cpu_ = ByteView();
   aperture_ = nullptr;
   doorbells_ = nullptr;
   registers_ = nullptr;
@@ -213,6 +228,144 @@ bool AmdNavi3xInstance::map_vram() {
   aperture_ = driver::driver_register_space(context_.services, facts_.window.physical, bytes, aperture_storage_);
   if (!aperture_) [[unlikely]] return fail(StartError::kMapAperture);
   facts_.aperture_mapped = bytes;
+  vram_cpu_ = aperture_ == &aperture_storage_ ? window_bytes(aperture_storage_.region()) : ByteView();
+  return true;
+}
+
+void AmdNavi3xInstance::check_reset() {
+  // 7.2 step 6, discrete chips only, cold start (the S3 form belongs to the resume path of the bring-up).
+  if (facts_.chip->apu) return;
+  const amd_core::IpEntry* mp0 = table_->find(amd_core::Ip::kMp0);
+  if (!mp0 || mp0->base_count == 0) [[unlikely]] return;
+  const Optional<bool> needed = AmdNavi3xNbio::needs_reset_before_init(*core_, mp0->base[0], false, *context_.services.time);
+  if (!needed.has_value()) [[unlikely]] return;
+  facts_.reset_checked = true;
+  facts_.reset_needed = needed.value();
+}
+
+bool AmdNavi3xInstance::fetch_vbios() {
+  facts_.vbios = VbiosError::kNoImage;
+  if (!options_.vbios) return true;
+  if (!vbios_) {
+    vbios_ = UniquePointer<AmdNavi3xVbios>::make(*context_.services.allocator, *context_.services.allocator);
+    if (!vbios_) [[unlikely]] return fail(StartError::kOutOfMemory, "video BIOS");
+  }
+  VbiosSources sources;
+  sources.apu = facts_.chip->apu;
+  sources.vram_bytes = vram_cpu_;
+  sources.vram_space = aperture_;
+  sources.registers = registers_;
+  sources.mmio = core_.get();
+  sources.table = table_.get();
+  sources.pci = context_.services.pci;
+  sources.address = context_.pci_device.address;
+  sources.services = &context_.services;
+  facts_.vbios = vbios_->fetch(sources);
+  // Out of memory fails the start like every other allocation; a GPU without a readable image is still driven (header comment).
+  if (facts_.vbios == VbiosError::kNoMemory) [[unlikely]] return fail(StartError::kOutOfMemory, "video BIOS");
+  if (facts_.vbios != VbiosError::kNone) return true;
+  facts_.vbios_source = vbios_->source();
+  facts_.vbios_bytes = static_cast<uint32_t>(vbios_->image().size());
+  facts_.bios_scratch_base = vbios_->scratch_base();
+  facts_.vbios_needs_post = vbios_->needs_post();
+  return true;
+}
+
+bool AmdNavi3xInstance::make_reset_host() {
+  reset_host_ = UniquePointer<AmdNavi3xResetHost>::make(*context_.services.allocator, *core_, *function_, *table_, *context_.services.time,
+                                                        facts_.bios_scratch_base);
+  if (!reset_host_) [[unlikely]] return fail(StartError::kOutOfMemory, "reset host");
+  post_ = UniquePointer<AmdNavi3xPost>::make(*context_.services.allocator, vbios(), *core_, context_.services.pci, context_.pci_device.address,
+                                             *reset_host_, *context_.services.time, *context_.services.allocator);
+  if (!post_) [[unlikely]] return fail(StartError::kOutOfMemory, "POST");
+  return true;
+}
+
+bool AmdNavi3xInstance::enable_bus_mastering() {
+  return function_ && function_->set_bus_master(true) == amd_core::PciStatus::kOk;
+}
+
+bool AmdNavi3xInstance::start_bring_up() {
+  if (!options_.bring_up) return true;
+  const driver::DriverServices& s = context_.services;
+  if (vram_cpu_.empty()) [[unlikely]] return fail(StartError::kBringUp, "no CPU view of VRAM");
+  if (!s.firmware) [[unlikely]] return fail(StartError::kBringUp, "no firmware source");
+  // AmdgpuCore.md 7.5 rule 5: a GPU the boot firmware did not post is POSTed first. A chip that needs the reset of 7.2 step 6 is POSTed
+  // after that reset, inside the bring-up (rule 4).
+  if (facts_.vbios_needs_post && !facts_.reset_needed) {
+    const bool posted = post_->post_if_needed();
+    facts_.post = post_->status();
+    if (!posted) [[unlikely]] return fail(StartError::kBringUp, post_status_name(facts_.post));
+  }
+  bring_up_ = UniquePointer<AmdNavi3xBringUp>::make(*s.allocator, *core_, *registers_, static_cast<IIhBusMaster&>(*this), *s.time,
+                                                    *s.allocator);
+  if (!bring_up_) [[unlikely]] return fail(StartError::kOutOfMemory, "bring-up");
+  BringUpConfig config;
+  config.chip = facts_.chip;
+  config.table = table_.get();
+  config.device_id = context_.pci_device.device_id;
+  config.pci_revision = facts_.pci_revision;
+  config.vram_mib = static_cast<uint32_t>(facts_.vram_bytes >> 20);
+  config.vram_cpu = vram_cpu_;
+  config.reserved_bytes = options_.reserved_vram_bytes;
+  config.doorbells = doorbells_;
+  config.doorbell_bus = facts_.bars.doorbells.base;
+  config.firmware = s.firmware;
+  config.reset_host = reset_host_.get();
+  config.post = post_.get();
+  config.bios_scratch0_dword = facts_.bios_scratch_base;
+  if (const AmdNavi3xVbios* v = vbios()) config.smc_dpm_info = v->smc_dpm_info();
+  if (!bring_up_->init(config)) [[unlikely]] {
+    const BringUpError e = bring_up_->error();
+    return fail(StartError::kBringUp, bring_up_error_name(e));
+  }
+  // 7.1 step 11: the late init of the blocks (fault interrupts, clock and power gating) and the reset magic of 15.4.
+  if (!bring_up_->late_init()) [[unlikely]] return fail(StartError::kBringUp, "late init");
+  return attach_info();
+}
+
+void AmdNavi3xInstance::detach_info() {
+  info_.detach();
+  info_host_ = UniquePointer<AmdNavi3xInfoHost>();
+}
+
+bool AmdNavi3xInstance::attach_info() {
+  detach_info();
+  if (!bring_up_ || !bring_up_->running()) [[unlikely]] return fail(StartError::kBringUp, "device information: not running");
+  AmdNavi3xGcBlock* gc_block = bring_up_->gc_block();
+  const AmdNavi3xMesBlock* mes = bring_up_->mes_block();
+  InfoFactsInputs in;
+  in.chip = facts_.chip;
+  in.table = table_.get();
+  in.discovery_binary = binary_ ? binary_->view() : ConstByteView();
+  in.device_id = context_.pci_device.device_id;
+  in.pci_revision = facts_.pci_revision;
+  in.silicon_revision = facts_.silicon_revision;
+  in.gc = gc_block ? gc_block->step_facts() : nullptr;
+  const AmdNavi3xFirmwareSet& files = bring_up_->firmware();
+  in.firmware.gc = files.loaded() ? &files.gc() : nullptr;
+  in.firmware.sos = files.psp_container();
+  in.firmware.ta = files.ta();
+  in.firmware.sos_version = bring_up_->psp() ? bring_up_->psp()->report().sos_version : 0;
+  in.firmware.mes_word = mes ? mes->version_word() : 0;
+  in.firmware.mes_kiq_word = mes ? mes->kiq_version_word() : 0;
+  in.mes_running = mes && mes->running();
+  in.smu = bring_up_->smu();
+  in.vbios = vbios();
+  // BIOS_SCRATCH_4 (AtomBios.md 5.1) picks the vram_info module.
+  in.bios_scratch4 = facts_.bios_scratch_base ? core_->read(facts_.bios_scratch_base + 4) : 0;
+  in.passthrough = options_.passthrough;
+  InfoDeviceFacts info_facts;
+  const InfoFactsError e = build_info_facts(in, &info_facts);
+  if (e != InfoFactsError::kNone) [[unlikely]] return fail(StartError::kBringUp, info_facts_error_name(e));
+  InfoHostConfig host;
+  if (const amd_core::IpEntry* smuio = table_->find(amd_core::Ip::kSmuio); smuio && smuio->base_count > 1) host.smuio_segment1 = smuio->base[1];
+  host.real_vram = facts_.vram_bytes;
+  host.visible_vram = facts_.window.visible_bytes;
+  host.vram_lost = &vram_lost_;
+  info_host_ = UniquePointer<AmdNavi3xInfoHost>::make(*context_.services.allocator, *bring_up_, *registers_, host);
+  if (!info_host_) [[unlikely]] return fail(StartError::kOutOfMemory, "device information");
+  if (!info_.attach(info_facts, *info_host_)) [[unlikely]] return fail(StartError::kBringUp, "device information: attach");
   return true;
 }
 
@@ -224,11 +377,19 @@ bool AmdNavi3xInstance::start() {
   if (!s.allocator || !s.time || !s.pci) [[unlikely]] return fail(StartError::kServices);
   if (!context_.is_pci()) [[unlikely]] return fail(StartError::kNotPci);
   if (!enable_function() || !map_windows() || !identify() || !read_facts() || !map_vram()) [[unlikely]] return false;
+  if (!fetch_vbios() || !make_reset_host()) [[unlikely]] return false;
+  check_reset();
+  if (!start_bring_up()) [[unlikely]] return false;
   started_ = true;
   status_.clear();
   (void)status_.append("identified ");
   (void)status_.append(facts_.chip->name);
-  (void)status_.append(" (probe only: GC bring-up not assembled, N1)");
+  if (bring_up_) {
+    (void)status_.append(" (memory, interrupts, firmware, GC, SDMA and MES scheduler up; no display, H1)");
+  } else {
+    (void)status_.append(" (probe only: GC bring-up not enabled, N1b-2)");
+  }
+  if (facts_.reset_needed) (void)status_.append(" [PSP bootloader already ran: reset needed before init]");
   return true;
 }
 
@@ -240,6 +401,9 @@ void AmdNavi3xInstance::stop() {
 
 bool AmdNavi3xInstance::suspend() {
   if (!started_) return true;
+  // The INFO answers stop first; the blocks (7.1 in reverse: PSP, IH, GMC, COMMON), then the configuration space.
+  detach_info();
+  if (bring_up_ && !bring_up_->suspend()) [[unlikely]] return false;
   return function_->save_config();
 }
 
@@ -253,6 +417,16 @@ bool AmdNavi3xInstance::resume() {
   if (!function_->present() || core_->read(amd_core::fixed_reg::kRccConfigMemsize) == 0xFFFFFFFFu) [[unlikely]] {
     (void)fail(StartError::kGone, "after resume");
     return false;
+  }
+  // 15.4: the GART table's magic (recorded at late init) gone before the blocks resume means VRAM was lost: VRAM_LOST_COUNTER.
+  const bool lost = bring_up_ && !bring_up_->reset_magic().empty() && !bring_up_->reset_magic_intact();
+  if (bring_up_ && !bring_up_->resume()) [[unlikely]] {
+    (void)fail(StartError::kBringUp, "resume");
+    return false;
+  }
+  if (bring_up_) {
+    vram_lost_ += lost;
+    if (!attach_info()) [[unlikely]] return false;
   }
   return true;
 }

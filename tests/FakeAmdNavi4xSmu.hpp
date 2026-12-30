@@ -78,6 +78,7 @@ class FakeNavi4xSmu {
 
   // --- what happened
   std::vector<Message> messages;
+  std::vector<uint32_t> arguments;   // the argument of each message, in the order of `messages`
   std::vector<std::pair<uint32_t, uint32_t>> debug_messages;   // (message, parameter)
   uint64_t driver_table = 0, tool_table = 0, allowed = 0, enabled = 0;
   std::vector<uint8_t> uploaded;
@@ -87,6 +88,14 @@ class FakeNavi4xSmu {
     int n = 0;
     for (Message x : messages) n += x == m;
     return n;
+  }
+  // The arguments `m` was sent with, in order.
+  std::vector<uint32_t> arguments_of(Message m) const {
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < messages.size() && i < arguments.size(); ++i) {
+      if (messages[i] == m) out.push_back(arguments[i]);
+    }
+    return out;
   }
 
  private:
@@ -122,6 +131,7 @@ class FakeNavi4xSmu {
     }
     const Message msg = found->second;
     messages.push_back(msg);
+    arguments.push_back(arg);
     if (silent.count(msg)) return;
     if (failing.count(msg)) {
       m.poke(mailbox_.response, 0xFF);

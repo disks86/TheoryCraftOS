@@ -155,6 +155,10 @@ struct WmStateDesc {
   // What the kernel does: thread dispatch only when something is written or discarded.
   bool writes_color = false, writes_depth_computed = false, depth_write = false, discards = false, alpha_test = false;
   bool uses_source_depth = false;
+  // The colour calculator writes stencil: the thread is dispatched for it too (11.10 lists render targets, depth write, discard and
+  // computed depth; a stencil write is dispatched as well, so that its result does not rest on whether the windower updates stencil for
+  // pixels no thread runs for - status file, "Stencil-only draws").
+  bool stencil_write = false;
   bool polygon_offset = false;
   float offset_units = 0, offset_factor = 0;
   bool line_stipple = false, polygon_stipple = false;

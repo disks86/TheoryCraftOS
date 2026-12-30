@@ -338,7 +338,7 @@ MemStatus build_wm_state(Group group, const WmStateDesc& d, ArrayView<uint32_t> 
     if (!kernel_of(width, &starts[0], &grfs[0])) [[unlikely]] return MemStatus::BadArgument;
   }
   const bool kills = d.discards || d.alpha_test;
-  const bool dispatch = d.writes_color || d.depth_write || d.writes_depth_computed || kills;
+  const bool dispatch = d.writes_color || d.depth_write || d.stencil_write || d.writes_depth_computed || kills;
   const uint32_t max_threads = features(group, false).max_wm_threads;
   p.set(f::kGrfRegisterCount0, grfs[0])
       .address(f::kKernelStartPointer0, starts[0])

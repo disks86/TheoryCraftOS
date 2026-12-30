@@ -44,6 +44,7 @@ struct Clock {
 struct NonClock {
   uint16_t classification;
   uint32_t caps;
+  uint32_t vclk = 0, dclk = 0;   // ulVCLK / ulDCLK (10 kHz)
 };
 struct State {
   uint8_t non_clock;
@@ -90,6 +91,8 @@ std::vector<uint8_t> pplib(const std::vector<State>& states, const std::vector<C
     const uint32_t at = non_clock_array + kNonClockBytes * i;
     b.u16(at, non_clocks[i].classification);
     b.u32(at + 4, non_clocks[i].caps);
+    b.u32(at + 0x0B, non_clocks[i].vclk);
+    b.u32(at + 0x0F, non_clocks[i].dclk);
   }
   b.u8(non_clock_array + kNonClockBytes * static_cast<uint32_t>(non_clocks.size()) - 1, 0);
   return b.bytes;

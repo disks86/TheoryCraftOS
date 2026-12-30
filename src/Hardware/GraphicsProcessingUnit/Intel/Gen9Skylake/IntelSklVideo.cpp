@@ -19,6 +19,10 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklMpeg2.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVc1.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklHevc.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVp9.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklJpeg.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklAvc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPacketBuilder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPackets.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemCommandTables.hpp"
@@ -31,9 +35,13 @@ using intel_mem::MemStatus;
 namespace {
 
 constexpr uint64_t kPage = IntelSklGt::kPage;
-// Media companion 5: the registers stored after every picture, in this order (one MI_STORE_REGISTER_MEM each).
-constexpr uint32_t kStatusRegisters[] = {kMfxErrorFlag, kMfxFrameCrc, kMfxMbCount};
-constexpr uint64_t kStatusCount = sizeof(kStatusRegisters) / sizeof(kStatusRegisters[0]);
+// Media companion 5: the registers stored after every picture, in this order (one MI_STORE_REGISTER_MEM each), into the dwords of
+// SklDecodeStatus they fill. An MFX job stores the error flags, the frame CRC and the macroblock count; an HCP job the CABAC status (the
+// error status the iHD driver reports for HEVC) and the decode status.
+constexpr uint32_t kMfxStatusRegisters[] = {kMfxErrorFlag, kMfxFrameCrc, kMfxMbCount};
+constexpr uint32_t kHcpStatusRegisters[] = {kHcpCabacStatus, kHcpDecStatus};
+constexpr uint64_t kStatusCount = sizeof(kMfxStatusRegisters) / sizeof(kMfxStatusRegisters[0]);   // the most of either set
+static_assert(sizeof(kHcpStatusRegisters) <= sizeof(kMfxStatusRegisters));
 // The closing flush, the stores and the batch end with its padding.
 constexpr uint64_t kTrailerDwords = packet::MiFlushDw::kDwords + kStatusCount * packet::MiStoreRegisterMem::kDwords + 2;
 
@@ -46,13 +54,15 @@ constexpr uint64_t round_page(uint64_t bytes) { return (bytes + kPage - 1) & ~(k
 SklVideoSession::SklVideoSession(allocators::IAllocator& allocator, const SharedPointer<SklVideoShared>& shared)
     : allocator_(allocator), shared_(shared) {}
 
-bool SklVideoSession::attach(ISklVideoSessionOwner& owner) {
+bool SklVideoSession::attach(ISklVideoSessionOwner& owner, SklEngineChoice choice) {
   if (owner_ != nullptr || !shared_) [[unlikely]] return false;
   SklVideoShared& s = *shared_;
   kernel::ScopedMutex lock(s.mutex_);
   if (s.state_ == SklVideoShared::State::Closed) [[unlikely]] return false;
-  // 13: MFX work may go to either VDBox of a GT3 or GT4; the one with fewer sessions takes the new one (VCS0 on a tie).
-  const uint32_t index = s.engines_[1].present && s.engines_[1].sessions < s.engines_[0].sessions ? 1u : 0u;
+  // 13: MFX work may go to either VDBox of a GT3 or GT4; the one with fewer sessions takes the new one (VCS0 on a tie). HCP work goes
+  // to VCS0, the only VDBox with the HCP pipeline.
+  const bool second = choice == SklEngineChoice::Any && s.engines_[1].present && s.engines_[1].sessions < s.engines_[0].sessions;
+  const uint32_t index = second ? 1u : 0u;
   if (!s.engines_[index].present) [[unlikely]] return false;
   if (!s.sessions_.push_back(this)) [[unlikely]] return false;
   ++s.engines_[index].sessions;
@@ -143,10 +153,14 @@ MemStatus SklVideoSession::begin_batch(IntelSklGt& gt, uint64_t dwords, ArrayVie
   return MemStatus::Ok;
 }
 
-MemStatus SklVideoSession::run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus* status) {
+MemStatus SklVideoSession::run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus* status, SklStatusSet set) {
   if (!batch_.valid() || !status_.valid() || dwords == 0 || dwords + kTrailerDwords > batch_.dwords().size()) [[unlikely]] {
     return MemStatus::BadArgument;
   }
+  const bool hcp = set == SklStatusSet::Hcp;
+  if (hcp && engine_ != Engine::Vcs0) [[unlikely]] return MemStatus::BadArgument;   // (Media 5: no HCP registers on VCS1)
+  const ArrayView<const uint32_t> registers = hcp ? ArrayView<const uint32_t>(kHcpStatusRegisters, sizeof(kHcpStatusRegisters) / 4)
+                                                  : ArrayView<const uint32_t>(kMfxStatusRegisters, kStatusCount);
   if (!context_) {
     context_ = UniquePointer<IntelSklClientContext>::make(allocator_, gt, engine_);
     if (!context_) [[unlikely]] return MemStatus::OutOfMemory;
@@ -167,9 +181,9 @@ MemStatus SklVideoSession::run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus*
   b.begin<packet::MiFlushDw>();
   b.set(packet::MiFlushDw::kVideoPipelineCacheInvalidate, 1);
   status_.view().fill(0);
-  for (uint64_t i = 0; i < kStatusCount; ++i) {
+  for (uint64_t i = 0; i < registers.size(); ++i) {
     b.begin<packet::MiStoreRegisterMem>();
-    b.set_address(packet::MiStoreRegisterMem::kRegisterAddress, vdbox_register(engine_, kStatusRegisters[i]));
+    b.set_address(packet::MiStoreRegisterMem::kRegisterAddress, hcp ? registers[i] : vdbox_register(engine_, registers[i]));
     b.set_address(packet::MiStoreRegisterMem::kMemoryAddress, status_.address() + i * 4);
   }
   if (!b.ok()) [[unlikely]] return b.status();
@@ -188,9 +202,14 @@ MemStatus SklVideoSession::run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus*
   if (st != MemStatus::Ok) [[unlikely]] return st;
   status_.invalidate();
   const ArrayView<const uint32_t> stored = status_.dwords();
+  *status = SklDecodeStatus{};
   status->error_flags = __atomic_load_n(&stored[0], __ATOMIC_ACQUIRE);
-  status->frame_crc = __atomic_load_n(&stored[1], __ATOMIC_ACQUIRE);
-  status->mb_count = __atomic_load_n(&stored[2], __ATOMIC_ACQUIRE);
+  if (hcp) {
+    status->dec_status = __atomic_load_n(&stored[1], __ATOMIC_ACQUIRE);
+  } else {
+    status->frame_crc = __atomic_load_n(&stored[1], __ATOMIC_ACQUIRE);
+    status->mb_count = __atomic_load_n(&stored[2], __ATOMIC_ACQUIRE);
+  }
   return MemStatus::Ok;
 }
 
@@ -222,11 +241,30 @@ bool IntelSklVideoDevice::initialize() {
   info_ = VideoCodecInfo{};
   info_.hardware_engine = true;
   info_.accelerated = true;
-  info_.decode_codecs = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1);
+  // 13: HEVC 8-bit decode on every part (HCP, VCS0); 10-bit on all but Skylake (IntelSklHevcDecoder takes it where the part has it).
+  // 13: VP9 profile 0 decode on all but Skylake, profile 2 on Kaby Lake, Coffee Lake, Comet Lake and Gemini Lake (IntelSklVp9Decoder).
+  const SklVp9Support vp9 = vp9_support(gt_.identity());
+  // Media 1: JPEG decode on every part, up to 8192 x 8192 (IntelSklJpegDecoder, MFX on either VDBox).
+  // Media 1: H.264 decode on every part (IntelSklAvcDecoder, MFX on either VDBox; what the engine path does not take runs on the CPU).
+  info_.decode_codecs = codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Hevc) |
+                        codec_mask(VideoCodec::Mjpeg);
+  if (vp9.profile0) info_.decode_codecs |= codec_mask(VideoCodec::Vp9);
   info_.accelerated_decode_codecs = info_.decode_codecs;
-  info_.max_width = kMaxWidthMbs * 16;
-  info_.max_height = kMaxHeightMbs * 16;
-  summary_ = vcs1 ? "Gen9 MFX on VCS0 and VCS1: MPEG-2 and VC-1 decode" : "Gen9 MFX on VCS0: MPEG-2 and VC-1 decode";
+  info_.max_width = kJpegMaxSide;   // the largest of the sessions' limits (each checks its own: create_decoder)
+  info_.max_height = kJpegMaxSide;
+  const bool main10 = hcp_layout(gt_.identity()).main10;
+  // The parts: Skylake (Main, no VP9), Broxton (Main 10, VP9 profile 0), the others (Main 10, VP9 profiles 0 and 2). Only big cores have
+  // a second VDBox.
+  if (!main10) {
+    summary_ = vcs1 ? "Gen9 MFX on VCS0 and VCS1, HCP on VCS0: H.264, MPEG-2, VC-1, JPEG and HEVC Main decode"
+                    : "Gen9 MFX and HCP on VCS0: H.264, MPEG-2, VC-1, JPEG and HEVC Main decode";
+  } else if (!vp9.profile2) {
+    summary_ = vcs1 ? "Gen9 MFX on VCS0 and VCS1, HCP on VCS0: H.264, MPEG-2, VC-1, JPEG, HEVC Main and Main 10 and VP9 profile 0 decode"
+                    : "Gen9 MFX and HCP on VCS0: H.264, MPEG-2, VC-1, JPEG, HEVC Main and Main 10 and VP9 profile 0 decode";
+  } else {
+    summary_ = vcs1 ? "Gen9 MFX on VCS0 and VCS1, HCP on VCS0: H.264, MPEG-2, VC-1, JPEG, HEVC Main and Main 10 and VP9 profiles 0 and 2 decode"
+                    : "Gen9 MFX and HCP on VCS0: H.264, MPEG-2, VC-1, JPEG, HEVC Main and Main 10 and VP9 profiles 0 and 2 decode";
+  }
   return true;
 }
 
@@ -279,7 +317,34 @@ uint32_t IntelSklVideoDevice::sessions_on(Engine engine) const {
 
 UniquePointer<IVideoDecoder> IntelSklVideoDevice::create_decoder(const DecoderConfig& config) {
   if (!open() || !can_decode(config.codec)) return UniquePointer<IVideoDecoder>();
-  if (config.width > info_.max_width || config.height > info_.max_height) return UniquePointer<IVideoDecoder>();
+  if (config.codec == VideoCodec::Mjpeg) {
+    if (config.width > kJpegMaxSide || config.height > kJpegMaxSide) return UniquePointer<IVideoDecoder>();
+    UniquePointer<IntelSklJpegDecoder> session = UniquePointer<IntelSklJpegDecoder>::make(allocator_, allocator_, shared_, config);
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
+  if (config.codec == VideoCodec::H264) {
+    if (config.width > kAvcMaxSide || config.height > kAvcMaxSide) return UniquePointer<IVideoDecoder>();
+    UniquePointer<IntelSklAvcDecoder> session = UniquePointer<IntelSklAvcDecoder>::make(allocator_, allocator_, shared_, config);
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
+  const bool hcp = config.codec == VideoCodec::Hevc || config.codec == VideoCodec::Vp9;
+  const uint32_t max_width = hcp ? kMaxHevcSide : kMaxWidthMbs * 16, max_height = hcp ? kMaxHevcSide : kMaxHeightMbs * 16;
+  if (config.width > max_width || config.height > max_height) return UniquePointer<IVideoDecoder>();
+  if (config.codec == VideoCodec::Vp9) {
+    UniquePointer<IntelSklVp9Decoder> session = UniquePointer<IntelSklVp9Decoder>::make(allocator_, allocator_, shared_, config, hcp_layout(gt_.identity()),
+                                                                                         vp9_support(gt_.identity()));
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
+  const bool hevc = config.codec == VideoCodec::Hevc;
+  if (hevc) {
+    UniquePointer<IntelSklHevcDecoder> session =
+        UniquePointer<IntelSklHevcDecoder>::make(allocator_, allocator_, shared_, config, hcp_layout(gt_.identity()));
+    if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();
+    return UniquePointer<IVideoDecoder>(util::move(session));
+  }
   if (config.codec == VideoCodec::Vc1) {
     UniquePointer<IntelSklVc1Decoder> session = UniquePointer<IntelSklVc1Decoder>::make(allocator_, allocator_, shared_, config);
     if (!session || !session->prepare()) [[unlikely]] return UniquePointer<IVideoDecoder>();

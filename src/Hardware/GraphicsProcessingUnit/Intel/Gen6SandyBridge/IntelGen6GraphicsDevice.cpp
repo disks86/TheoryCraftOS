@@ -111,6 +111,9 @@ T* owned(const Hive<T>& hive, const Base* object) {
 }
 
 const char* kClearFragment = "FRAG\nDCL OUT[0], COLOR[0]\nDCL CONST[0]\nMOV OUT[0], CONST[0]\nEND\n";
+// present() on the render ring: texture 0 sampled at the interpolated coordinate (the pixel centre's texel with a nearest sampler).
+const char* kCopyFragment =
+    "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[0]\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nTEX OUT[0], IN[0], SAMP[0], 2D\nEND\n";
 
 // A kernel's code copied into GPU memory with the instruction prefetch padding past its end (ExecutionUnitIsa.md section 16).
 MemStatus place_kernel(IIntelGen6RenderEngine& engine, const gpu::ShaderBinary& binary, Gen6GpuBuffer* out) {
@@ -365,6 +368,7 @@ IntelGen6GraphicsDevice::IntelGen6GraphicsDevice(allocators::IAllocator& allocat
       engine_(engine),
       limits_(limits),
       clear_binary_(allocator),
+      copy_binary_(allocator),
       staging_(allocator),
       buffers_(allocator),
       images_(allocator),
@@ -378,6 +382,7 @@ IntelGen6GraphicsDevice::~IntelGen6GraphicsDevice() {
   modules_.clear();
   images_.clear();
   buffers_.clear();
+  engine_.release(&copy_kernel_);
   engine_.release(&clear_kernel_);
   engine_.release(&blit_);
   engine_.release(&scratch_);
@@ -408,7 +413,20 @@ MemStatus IntelGen6GraphicsDevice::initialize() {
       status = MemStatus::Invalid;
   }
   if (status == MemStatus::Ok) status = place_kernel(engine_, clear_binary_, &clear_kernel_);
+  if (status == MemStatus::Ok) {
+    // The copy kernel of present() on the render ring: one interpolated input, texture 0 with sampler 0.
+    gpu::ShaderSource source;
+    source.stage = gpu::ShaderBackendStage::Fragment;
+    source.text = StringView(kCopyFragment);
+    Gen6PixelKernel facts;
+    if (compile_gen6_shader(allocator_, source, copy_binary_) != gpu::ShaderError::None ||
+        read_gen6_pixel_kernel(copy_binary_.metadata, &facts) != Gen6LinkError::None || facts.setup_inputs != 1 || facts.samplers != 1 ||
+        facts.texture_base + 1u > kMaxBindingTableEntries) [[unlikely]]
+      status = MemStatus::Invalid;
+  }
+  if (status == MemStatus::Ok) status = place_kernel(engine_, copy_binary_, &copy_kernel_);
   if (status != MemStatus::Ok) [[unlikely]] {
+    engine_.release(&copy_kernel_);
     engine_.release(&clear_kernel_);
     engine_.release(&blit_);
     engine_.release(&scratch_);
@@ -434,6 +452,9 @@ MemStatus IntelGen6GraphicsDevice::set_present_surface(const GdPresentSurface& s
   if (surface.pitch > static_cast<uint32_t>(surface.tiling == BltTiling::Linear ? bltreg::kLinearPitchMax : bltreg::kTiledPitchMax) ||
       blt_check(BltCommand::XySrcCopyBlt, o, 0) != BltRule::None) [[unlikely]]
     return MemStatus::BadArgument;
+  // Without the blitter (section 16) present() renders into the surface: it must be a render target the 3D pipeline can write.
+  SurfaceLayout layout;
+  if (!engine_.blitter_usable() && !present_layout(surface, &layout)) [[unlikely]] return MemStatus::BadArgument;
   present_ = surface;
   present_valid_ = true;
   return MemStatus::Ok;
@@ -1249,7 +1270,8 @@ bool IntelGen6GraphicsDevice::present(graphics::IImage* image) {
   last_status_ = MemStatus::Ok;
   if (!ready_ || !present_valid_ || !i || !(i->usage() & graphics::kImagePresent) || i->depth() || i->rgba()) [[unlikely]]
     return fail(GdFailure::BadPass);
-  if (!engine_.blitter_usable()) [[unlikely]] return fail(GdFailure::Unsupported, MemStatus::Unsupported);   // section 16
+  // Section 16: the pre-production parts must not use the blitter; the copy goes through the 3D pipeline there.
+  if (!engine_.blitter_usable()) return present_3d(*i);
   BltImage src;
   src.surface.address = i->address();
   src.surface.pitch = static_cast<int32_t>(i->layout().row_pitch);
@@ -1275,6 +1297,113 @@ bool IntelGen6GraphicsDevice::present(graphics::IImage* image) {
   if (st != MemStatus::Ok) [[unlikely]] return fail(GdFailure::BatchFailed, st);
   ++batches_;
   return true;
+}
+
+bool IntelGen6GraphicsDevice::present_layout(const GdPresentSurface& surface, SurfaceLayout* out) const {
+  // B8G8R8A8, linear or X-tiled (the scan-out tilings), at the surface's own pitch: the layout of the size, then the display's pitch.
+  const bool x_tiled = surface.tiling == BltTiling::X;
+  if ((!x_tiled && surface.tiling != BltTiling::Linear) || surface.width == 0 || surface.height == 0 || surface.width > kGdMaxDimension ||
+      surface.height > kGdMaxDimension) [[unlikely]]
+    return false;
+  const uint32_t pitch_unit = x_tiled ? 512u : 64u, address_unit = x_tiled ? 4096u : 64u;
+  if (surface.pitch % pitch_unit != 0 || surface.address % address_unit != 0 || uint64_t{surface.pitch} < uint64_t{surface.width} * kBpp ||
+      surface.pitch > (1u << 17)) [[unlikely]]
+    return false;
+  SurfaceDesc desc;
+  desc.dim = SurfaceDim::D2;
+  desc.usage = SurfaceUsage::Color;
+  desc.format = format::kB8g8r8a8Unorm;
+  desc.tiling = x_tiled ? TileMode::X : TileMode::Linear;
+  desc.width = surface.width;
+  desc.height = surface.height;
+  desc.scanout = true;
+  SurfaceLayout layout;
+  if (compute_layout(desc, &layout) != LayoutError::Ok || layout.levels != 1 || layout.layers != 1) [[unlikely]] return false;
+  // The rows the hardware may touch at the display's pitch, rounded to whole tile rows (8 for X) and pages (9.8).
+  const uint64_t rows = x_tiled ? (uint64_t{surface.height} + 7u) & ~uint64_t{7} : surface.height;
+  const uint64_t size = (uint64_t{surface.pitch} * rows + 4095u) & ~uint64_t{4095};
+  if (size > (uint64_t{1} << 32) - surface.address) [[unlikely]] return false;
+  layout.row_pitch = surface.pitch;
+  layout.size = size;
+  *out = layout;
+  return true;
+}
+
+bool IntelGen6GraphicsDevice::present_3d(IntelGen6GdImage& image) {
+  SurfaceLayout target;
+  Gen6PixelKernel k;
+  if (!present_layout(present_, &target) || read_gen6_pixel_kernel(copy_binary_.metadata, &k) != Gen6LinkError::None) [[unlikely]]
+    return fail(GdFailure::StateRefused, MemStatus::BadArgument);
+  const uint32_t sw = image.extent().width, sh = image.extent().height;
+  const uint32_t w = sw < present_.width ? sw : present_.width;
+  const uint32_t h = sh < present_.height ? sh : present_.height;
+  drop_batch();
+  bool ok = emit_unit([&](IntelMemCommandWriter& cw) {
+    // The binding table: the surface at entry 0, null entries up to the texture base, the image there.
+    uint32_t entries[kMaxBindingTableEntries] = {};
+    Packet surface = Packet::structure(kSurfaceStateDwords);
+    uint32_t null_offset = 0;
+    MemStatus st = null_surface(present_.width, present_.height, &surface);
+    if (st == MemStatus::Ok) st = write_surface(state_buffer_, surface, &null_offset);
+    if (st != MemStatus::Ok) return st;
+    const uint32_t count = k.texture_base + 1u;
+    for (uint32_t e = 0; e < count; ++e) entries[e] = null_offset;
+    RenderTargetView rt;
+    rt.layout = &target;
+    rt.address = present_.address;
+    st = render_target_surface(rt, &surface);
+    if (st == MemStatus::Ok) st = write_surface(state_buffer_, surface, &entries[0]);
+    TextureView tex;
+    tex.layout = &image.layout();
+    tex.address = image.address();
+    tex.levels = 1;
+    if (st == MemStatus::Ok) st = texture_surface(tex, &surface);
+    if (st == MemStatus::Ok) st = write_surface(state_buffer_, surface, &entries[k.texture_base]);
+    RectDraw r;
+    if (st == MemStatus::Ok) st = write_binding_table(state_buffer_, ArrayView<const uint32_t>(entries, count), &r.ps_binding_table);
+    // Nearest, clamped, level 0: texel (x, y) at the centre of pixel (x, y).
+    SamplerDesc sampler;
+    sampler.min = sampler.mag = TexelFilter::Nearest;
+    sampler.mip = MipFilter::None;
+    sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = state::texture_coordinate_mode::kClamp;
+    sampler.max_lod = 0;
+    if (st == MemStatus::Ok) st = write_samplers(state_buffer_, ArrayView<const SamplerDesc>(&sampler, 1), &r.ps_samplers);
+    BlendTarget blend_target;
+    BlendDesc blend;
+    blend.targets = ArrayView<const BlendTarget>(&blend_target, 1);
+    if (st == MemStatus::Ok) st = write_blend(state_buffer_, blend, &r.cc.blend);
+    if (st == MemStatus::Ok) st = write_color_calc(state_buffer_, ColorCalcDesc{}, &r.cc.color_calc);
+    if (st == MemStatus::Ok) st = write_depth_stencil(state_buffer_, DepthStencilDesc{}, &r.cc.depth_stencil);
+    if (st != MemStatus::Ok) return st;
+    // The rectangle (0, 0) to (w, h); the coordinate is the pixel position over the image size, per vertex in the order (x1, y1),
+    // (x0, y1), (x0, y0).
+    const float u1 = static_cast<float>(w) / static_cast<float>(sw), v1 = static_cast<float>(h) / static_cast<float>(sh);
+    const RectAttribute coordinate{{{u1, v1, 0.0f, 1.0f}, {0.0f, v1, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
+    r.attributes = ArrayView<const RectAttribute>(&coordinate, 1);
+    r.width = present_.width;
+    r.height = present_.height;
+    r.x1 = static_cast<float>(w);
+    r.y1 = static_cast<float>(h);
+    r.state_address = state_.gpu;
+    r.wm.simd8.present = true;
+    r.wm.simd8.offset = static_cast<uint32_t>(copy_kernel_.gpu);
+    r.wm.simd8.grf_start = k.grf_start;
+    r.wm.binding_table_entries = count;
+    r.wm.writable_render_target = true;
+    r.wm.barycentric_modes = k.barycentric_modes;
+    return emit_rect_draw(cw, state_buffer_, urb_, dirty_, engine_.limits(), r, scratch_.gpu);
+  });
+  // The copy written back before the display reads it (11.9: the flush after the preamble, with a CS stall).
+  ok = ok && emit_unit([&](IntelMemCommandWriter& cw) {
+    PipeControl flush;
+    flush.flags = pc::kRenderTargetCacheFlush | pc::kCsStall;
+    return emit_pipe_control_with_preamble(cw, flush, scratch_.gpu);
+  });
+  if (!ok) [[unlikely]] {
+    drop_batch();
+    return false;
+  }
+  return flush_batch();
 }
 
 }  // namespace hardware::intel_gen6

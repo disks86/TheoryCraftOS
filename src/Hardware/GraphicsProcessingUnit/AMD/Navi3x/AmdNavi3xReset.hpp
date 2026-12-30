@@ -66,6 +66,18 @@ class IResetHost {
   ~IResetHost() = default;
 };
 
+// AmdgpuCore.md 7.4 / 7.5 rule 4 and its GC 11 paragraph: after a reset that loses the chip's state the GPU is POSTed again, the ATOM
+// firmware's ASIC_Init (v2.1 form, memflag 0) after the PSP bootloader is ready. The device instance's AmdNavi3xPost over the video BIOS;
+// false when the GPU could not be posted (no image, or ASIC_Init failed).
+class IAsicPost {
+ public:
+  [[nodiscard]] virtual bool post_after_reset() = 0;
+
+ protected:
+  constexpr IAsicPost() = default;
+  ~IAsicPost() = default;
+};
+
 enum class ResetStatus : uint8_t {
   kOk,
   kNotSupported,   // the method is not one of this chip's, or neither the SMU nor the PSP can carry it out

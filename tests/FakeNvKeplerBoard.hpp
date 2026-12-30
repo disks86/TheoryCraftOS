@@ -24,14 +24,19 @@
 // The PCI function (section 4): vendor 0x10de, class 0x03, BAR0 32-bit 16 MiB, BAR1 64-bit prefetchable (registers 1-2), BAR2 64-bit
 // prefetchable (registers 3-4, "BAR3" in the PCI numbering), an I/O BAR at 5, the subsystem dword at 0x2c. A BAR register keeps only
 // the bits its size allows; the command register keeps what is written (status bits read as zero).
+//
+// On request the board also carries the three video falcons (MSVLD 0x084000, MSPDEC 0x085000, MSPPP 0x086000, FakeNvKeplerFalcon.hpp)
+// with NVIDIA's (stand-in) video firmware files of 8.1, and a VRAM size other than 128 MiB (64 MiB per FBPA by default, 0x11020c).
 #pragma once
 #include <stdint.h>
+#include <optional>
 #include <string>
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
 #include "FakeInterruptLines.hpp"
 #include "FakeNvKeplerCheck.hpp"
+#include "FakeNvKeplerFalcon.hpp"
 #include "FakeNvKeplerFecs.hpp"
 #include "FakeNvKeplerPtop.hpp"
 #include "FakeNvKeplerVram.hpp"
@@ -160,9 +165,10 @@ inline std::vector<uint8_t> board_image(uint32_t bytes, uint8_t seed) {
 
 class FakeNvKeplerBoard final : public hardware::driver::IRegisterSpaceSource, public hardware::IRegisterMapper {
  public:
-  FakeNvKeplerBoard(uint16_t chipset, uint16_t device_id)
-      : chip(nvktest::chip(chipset)), bar0("bar0", kBar0Bytes), vram(bar0, 128 * kBoardMiB, kBoardBar1Bytes),
-        fecs(bar0, vram, chip.mc_unk260), pci(device_id), code(board_image(0x800, 1)), data(board_image(0x200, 2)) {
+  FakeNvKeplerBoard(uint16_t chipset, uint16_t device_id, bool video_firmware = false, uint32_t vram_mib = 128)
+      : chip(nvktest::chip(chipset)), bar0("bar0", kBar0Bytes), vram(bar0, uint64_t{vram_mib} * kBoardMiB, kBoardBar1Bytes),
+        fecs(bar0, vram, chip.mc_unk260), pci(device_id), code(board_image(0x800, 1)), data(board_image(0x200, 2)),
+        video_code(board_image(0x400, 3)), video_data(board_image(0x100, 4)), image_count(video_firmware ? 10 : 4) {
     bar0.poke(0x000000, (uint32_t{chipset} << 20) | 0xa1);
     bar0.poke(0x101000, 0x00400000);   // 27 MHz crystal
     bar0.poke(0x02240c, 0x2);          // posted
@@ -175,8 +181,8 @@ class FakeNvKeplerBoard final : public hardware::driver::IRegisterSpaceSource, p
     bar0.poke(0x022438, 2);
     bar0.poke(0x02243c, 2);
     bar0.poke(0x022554, 0);
-    bar0.poke(0x11020c, 64);
-    bar0.poke(0x11120c, 64);
+    bar0.poke(0x11020c, vram_mib / 2);   // MiB per FBPA, two FBPAs
+    bar0.poke(0x11120c, vram_mib / 2);
     bar0.poke(0x17e8dc, 0x20000000);
     const bool two = chip.ppc_per_gpc == 2;
     bar0.poke(0x409604, (2u << 16) | 2u);
@@ -195,6 +201,18 @@ class FakeNvKeplerBoard final : public hardware::driver::IRegisterSpaceSource, p
     images[1] = {"nouveau/fuc409d", ConstByteView(data.data(), data.size())};
     images[2] = {"nouveau/fuc41ac", ConstByteView(code.data(), code.size())};
     images[3] = {"nouveau/fuc41ad", ConstByteView(data.data(), data.size())};
+    if (video_firmware) {
+      msvld.emplace(bar0, 0x084000, 0x4000, 0x1000, 4, 0, 0);
+      mspdec.emplace(bar0, 0x085000, 0x4000, 0x1000, 4, 0, 0);
+      msppp.emplace(bar0, 0x086000, 0x4000, 0x1000, 4, 0, 0);
+      const std::string nv = std::string("nouveau/") + chip.firmware_prefix;
+      const char* suffixes[6] = {"_fuc084c", "_fuc084d", "_fuc085c", "_fuc085d", "_fuc086c", "_fuc086d"};
+      for (uint32_t i = 0; i < 6; ++i) {
+        video_names[i] = nv + suffixes[i];
+        const std::vector<uint8_t>& v = (i & 1) ? video_data : video_code;
+        images[4 + i] = {::StringView(video_names[i].c_str()), ConstByteView(v.data(), v.size())};
+      }
+    }
   }
 
   // IRegisterSpaceSource: BAR0 lent as the register model.
@@ -240,10 +258,13 @@ class FakeNvKeplerBoard final : public hardware::driver::IRegisterSpaceSource, p
   drivertest::DmaArena arena{256ull << 20};
   drivertest::FakeDriverTime time;
   drivertest::FakeInterruptLines lines;
-  std::vector<uint8_t> code, data;
+  std::vector<uint8_t> code, data, video_code, video_data;
   std::string prefixed;
-  hardware::driver::MemoryFirmwareSource::Image images[4];
-  hardware::driver::MemoryFirmwareSource firmware{ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(images, 4)};
+  std::string video_names[6];
+  std::optional<FakeNvKeplerFalcon> msvld, mspdec, msppp;   // with video_firmware only
+  uint32_t image_count;
+  hardware::driver::MemoryFirmwareSource::Image images[10];
+  hardware::driver::MemoryFirmwareSource firmware{ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(images, image_count)};
   bool refuse_bar0 = false;
   uint32_t maps = 0;
 };

@@ -50,6 +50,46 @@ An independent review after pass 6 (2026-12-29) re-ran the clean check, compared
 constants of sections 5.3, 6.2, 6.3, 7.4 to 7.6, 8.2 to 8.4, 9.1, 14, 15.1 to 15.5 and the register companion with the code (no
 difference found), and added `[[nodiscard]]` to `XeHpgDrawState::before_primitive` / `after_primitive` and `decode_internal_child`.
 Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4, N2b.
+The fifth round, pass 1, split N2b and added its first two layers: the execlist scheduler of exec queues and jobs (N2b1,
+`IntelXeHpgScheduler.hpp/.cpp`) and the buffer storage with the 17.3 guarantees through a kernel migrate context on the copy engine
+(N2b2, `IntelXeHpgObjects.hpp/.cpp`), both run on a new command streamer model of the board (`tests/FakeIntelXeHpgGpu.hpp`, used by
+the execlist model when a test calls `FakeXeHpgBoard::execute_commands()`). The device gained `engine_status_page`, `uncore`, `mcr`,
+an engine-interrupt listener called outside its locks, and the engines a reset took (`reset_engine(..., affected)`).
+Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4, N2b3 to N2b5.
+The fifth round, pass 2, added the third layer: the user address spaces and binds of 17.2 (N2b3, `IntelXeHpgVm.hpp/.cpp`) with the
+TLB invalidation of 9.8 on every engine of every GT, userptr ranges through a pinning interface the DRM layer is to provide
+(`IXeHpgUserPages`, integration request 19), and the new status `Fault` (EFAULT). `XeHpgObjectInfo` gained `may_be_local` /
+`prefer_local`.
+Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4, N2b4, N2b5.
+The fifth round, pass 3, added the fourth layer: the xe backend (N2b4, `IntelXeHpgXeBackend.hpp/.cpp`) with the hang-replay
+state in the scheduler (`XeHpgContextDesc::replay`, `read_image`), `XeHpgVms::invalidate_range` and the count of `revalidate`.
+Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4, N2b5.
+The fifth round, pass 4, added the last layer: the i915 backends (N2b5, `IntelXeHpgI915Backend.hpp/.cpp`: the GEM, bind, VM and
+submission backends of the wave 1 i915 ioctls over N2b1 to N2b3). The scheduler gained jobs made of the caller's commands
+(`XeHpgJobDesc::payload`, emitted in place of the batch start), caller-made fences, a pre-merged wait, job slots reserved ahead
+(`reserve_job` / `release_job`), the three ban policies of i915 contexts (`XeHpgBanPolicy`, per-context guilty / innocent counts, a
+guilty context that is not banned resumes after the failed job) and `ring_state`. The execlist model now honours the CS MMIO remap
+bit of the context image's LRI headers, so that a context made from another engine's default image (one per class, 10.4.4) runs:
+before this, a batch on VCS2 or VECS1 of DG2 never ran in the model.
+Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4.
+Pass 5 split K3b and added its first half, the xe observation interface without a running stream (K3b1, `IntelXeHpgOaUapi.hpp/.cpp`):
+the OA units of the query, the report formats as the interface encodes them, metric sets (ADD_CONFIG / REMOVE_CONFIG with the register
+check) and the STREAM_OPEN and stream CONFIG properties with every rule of the open. G4b (and with it E2b, K2 and K4) was looked at
+first and is blocked: the GuCHuC unit loads the GuC with its scheduler on and has no option to turn it off, which this unit needs while
+it submits through execlists (integration request 26); GuC submission itself is a unit of its own size. Items left: E2b, G4b, I5b, J1,
+the codec and VEBOX part of K1, K2, K3b2, K4.
+Pass 6 split the codec part of K1 and added its first layer, the decode frame layer of `XeHPG.VideoProgramming.md` sections 1 to 7
+(K1a, `IntelXeHpgVideo.hpp/.cpp`): the 107 video commands of `XeHPG.CommandsVideo.md` generated into
+`IntelXeHpgVideoCommandTables.hpp` (generate_commands.py), the register, buffer and AVP tables of the programming companion generated
+into `IntelXeHpgVideoTables.hpp` (new generate_video.py), the VDBOX register addressing, the per-codec frame plans, the common frame
+wrapper with its status slot and decoding, the HuC stream-to-long run of short-format HEVC and the internal buffer sizes of AVC, HEVC,
+VP9 and AV1. Items left: E2b, G4b, I5b, J1, K1b (the per-codec picture and slice encoders, encode, VEBOX and the video interface), K2,
+K3b2, K4.
+An independent review after pass 6 (2026-12-29) re-ran the clean check, compared the video registers, VD_CONTROL_STATE /
+VD_PIPELINE_FLUSH / MFX_WAIT / MI_FORCE_WAKEUP bits and the 4.1, 5.1 and 6.1 tables and formulas with the code (no difference found),
+added `[[nodiscard]]` to the OA stream's private register helpers, the four `start_worker()` and `XeHpgGu::from_pcode`, and split K2:
+the parts of 13.2 that need no running GSC (K2a, `IntelXeHpgPxp.hpp/.cpp`, IntelXeHpgPxpTest) are done. Items left: E2b, G4b, I5b,
+J1, K1b, K2b, K3b2, K4.
 
 ## Checklist
 
@@ -240,8 +280,44 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       Done (wave 2 pass 1 of the second round): the SFC forced lock of 13 / 15.4 step 3 at engine reset, through `IntelMemReset` and
       checked on the DG2 registers in IntelXeHpgDeviceTest (VCS0: lock `base + 0x88c`, in use / ack bits 0 / 1 of `base + 0x890`,
       GDRST bit 5 | 17; VECS0: `base + 0x201c` / `0x2018` / `0x2014`, GDRST 13 | 17; an SFC that never acknowledges: Timeout, no
-      GDRST write, the lock cleared; a fused-off SFC (HSW_PAVP_FUSE1 bit 24 + n) is not locked). Open: codec programming and VEBOX.
-- [ ] K2 PXP on Meteor Lake (13.2).
+      GDRST write, the lock cleared; a fused-off SFC (HSW_PAVP_FUSE1 bit 24 + n) is not locked). Open: codec programming and VEBOX,
+      split into K1a and K1b.
+- [x] K1a The decode frame layer of `XeHPG.VideoProgramming.md` sections 1 to 7 (`IntelXeHpgVideo.hpp/.cpp`): every command of
+      `XeHPG.CommandsVideo.md` generated (`IntelXeHpgVideoCommandTables.hpp`, namespace `vcmd`: headers, every field, embedded
+      structures, arrays, plain fields wider than 64 bits as dword ranges) and the section 1 registers, the 4.1 and 5.1 cache-line
+      tables and the 38 AVP buffers of 6.1 generated (`IntelXeHpgVideoTables.hpp`, generate_video.py); `vdbox_register` (absolute
+      offsets on VCS n as commands use them) and `vdbox_register_mmio` (+0x380000 on the media GT); `video_frame_plan` for AVC, MPEG-2,
+      JPEG, VP8, HEVC, VP9 and AV1 (the MI_FORCE_WAKEUP well, the pipe, VD_CONTROL_STATE or AVP_VD_CONTROL_STATE, the
+      VD_PIPELINE_FLUSH bits, the status registers); `XeHpgVideoFrame`, the frame wrapper of section 2 (MI_FORCE_WAKEUP with both
+      masks, the aux-table pairs on Meteor Lake / Arrow Lake, the status start tag, VD_CONTROL_STATE initialization once, every
+      pipe-mode select between two MFX_WAIT with its header and length checked, scalable-mode pipe lock / unlock, the end: memory
+      implicit flush, VD_PIPELINE_FLUSH, MI_FLUSH_DW with an optional fence, the status registers by MI_STORE_REGISTER_MEM, MI_FLUSH_DW,
+      the end tag, MI_BATCH_BUFFER_END; steps out of order NotReady, every step whole or not at all); the HuC stream-to-long run of
+      section 4 (HUC_IMEM_STATE, HUC_PIPE_MODE_SELECT between MFX_WAITs, HUC_IND_OBJ_BASE_ADDR_STATE, HUC_VIRTUAL_ADDR_STATE with up to
+      16 regions, HUC_DMEM_STATE to 0x2000, HUC_STREAM_OBJECT and HUC_START per slice, VD_PIPELINE_FLUSH; VCS0 only, HUC_STATUS and
+      HUC_STATUS2 stored after the codec's registers); `read_video_status` (the tags, MFX_ERROR_FLAG & 0xfbff, MFX_MB_COUNT 15:0,
+      HCP_DEC_STATUS 31:18, HCP_CABAC_STATUS & 0x0879, the CRCs, AVP_DEC_ERROR_STATUS, HUC_STATUS bit 15, HUC_STATUS2 bit 6, all-ones
+      Dead); the internal buffer sizes of AVC (3), HEVC (4.1, every buffer), VP9 (5.1) and AV1 (6.1, every class). IntelXeHpgVideoTest
+      (every dword of an AVC frame on DG2, a short-format HEVC frame with S2L and the aux table on Meteor Lake and an AV1 frame by hand;
+      every argument and order rule; a writer one dword short at every step; the status slot of every codec with every single-bit flip;
+      the sizes by hand from the formulas).
+- [ ] K1b The rest of 13.1: the picture, slice and tile encoders of each decode codec (sections 3 to 7: MFX_*, HCP_*, AVP_* state
+      from the codec's parameters, phantom slices, second-level slice batches), encode with VDENC (section 8, HuC BRC), VEBOX and SFC
+      (section 9, `XeHPG.CommandsVebox.md`), and the `IVideoCodecDevice` / `IVideoDecoder` / `IVideoEncoder` interface of contract 4.5
+      over XeHpgScheduler, with the HuC firmware of G4b for S2L and BRC.
+- [x] K2a The parts of 13.2 that need no running GSC (`IntelXeHpgPxp.hpp/.cpp`, added by the independent review after the fifth
+      round's pass 6): KCR_INIT's masked "allow display writes" value for init and teardown, the KCR_SIP session bit, the KCR event
+      decoding (bits 1 to 3, unknown bits reported), CRYPTO_RSVD_INTR_ENABLE / _MASK with the events in bits 31:16 and the lower half
+      kept; the session-selection commands of steps 1 to 6 and the termination of step 7 (CRYPTO_KEY_EXCHANGE, MFX_WAIT), and a
+      termination batch over several sessions with MI_BATCH_BUFFER_END (Meteor Lake / Arrow Lake only, sessions below 32, no session
+      twice, all or nothing); the GSC PXP messages of API 4.3 (INIT_SESSION with arbitrary-session mode, INVALIDATE_STREAM_KEY) and the
+      reply parser (header length, 64 KiB limit, API version unless the reply is the API version error, command, length field equal to
+      the bytes received) with the status codes of 13.2. IntelXeHpgPxpTest (every dword and byte by hand, every refusal, a writer short
+      at every length, every truncation and every bit flip of a reply).
+- [ ] K2b PXP sessions on Meteor Lake (13.2): the prerequisites (GSC proxy, HuC authenticated through the GSC), INIT_SESSION through
+      GSC_HECI_CMD_PKT and the KCR_SIP poll, termination on the interrupt, at suspend and on request (the K2a batch on a VCS, KCR_SIP
+      inactive, KCR_GLOBAL_TERMINATE, INVALIDATE_STREAM_KEY), the key instance that refuses buffers and queues of an older key, and the
+      PXP answers of the xe / i915 interfaces. Needs the running GSC of G4b.
 - [x] K3a OA streams (13.3) (`IntelXeHpgOa.hpp/.cpp`): the six report formats with unit, counter select, size and header width; the
       OAG unit and the three OAM units of the Meteor Lake / Arrow Lake media GT (SAG 0x13000, SCMI 0 0x14000, SCMI 1 0x14800 through the
       media uncore); the probe quiesce (OACONTROL 0, MMIO trigger disabled); `XeHpgOaStream::open` with steps 2 to 9 in order
@@ -255,10 +331,27 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       context, NOA and SQCNT1 settings and the DOP bits undone; every step runs, the first failure returned). A failure in open undoes
       what it did. IntelXeHpgOaTest (register order, wrap with a 192-byte format, a unit that does not stop, failures at every stage,
       four reader threads).
-- [ ] K3b OA exposed to user space: the xe OA ioctl / i915 perf open with their property parsing and the metric-set register
-      validation, the OA units in the xe query (N2a reports none), the OA buffer allocated in the GGTT and the batch runner
-      (`IXeHpgOaBatchRunner`) on an engine. Needs the buffer objects and exec queues of N2b.
-- [ ] K4 SR-IOV on ATS-M (13.4).
+- [x] K3b1 The xe observation interface without a running stream (`IntelXeHpgOaUapi.hpp/.cpp`): `xe_oa_units` (OAG id 0 on GT 0 with
+      the render and compute engines by logical instance; on Meteor Lake / Arrow Lake OAM id 1 on GT 1 with the video and video
+      enhancement engines; capabilities BASE, SYNCS, OA_BUFFER_SIZE, WAIT_NUM_REPORTS, OAM, OA_UNIT_GT_ID; each GT's OA timestamp
+      frequency), the format values (type | counter select << 8) and the MPEC formats only on Meteor Lake, the formats each unit type
+      takes; `XeHpgOaConfigs` (ADD_CONFIG: perfmon while observation_paranoid is on, the UUID in 8-4-4-4-12 form and only once
+      (EADDRINUSE), every (address, value) pair checked against the registers a metric set may write, lowest free id from 1;
+      REMOVE_CONFIG; a stream keeps the set it holds); `parse_xe_oa_open` (the extension chain of at most 16 links, every property's
+      limits, the default unit, queues only on OAG and not parallel, the privilege rule, no-preempt only with a queue, the engine on
+      the unit, the format the unit takes, a period only with sampling, the buffer size and the report count against it, syncs with
+      their array, the metric set) and `parse_xe_oa_config_change` (only the set and the syncs). IntelXeHpgOaUapiTest (every refusal,
+      reads that fail at every place including a register list that runs off mapped memory part-way, both platforms, four threads
+      adding and removing sets).
+- [ ] K3b2 The running stream behind the interface: the OA buffer allocated and pinned in the GGTT, the batch runner
+      (`IXeHpgOaBatchRunner`) on the request's engine through `XeHpgScheduler`, the stream fd (read, poll, ENABLE / DISABLE / CONFIG /
+      STATUS / INFO, the syncs signalled after a configuration), one stream per unit (EBUSY), i915 perf open / add config over the same
+      layer, and `xe_oa_units` wired into `make_xe_facts` (left out until streams open, so the query does not report OA that cannot
+      run). Needs integration request 27 (the OBSERVATION ioctl reaching this unit).
+- [ ] K4 SR-IOV on ATS-M (13.4). Implementable without the GuC and not written yet: the VF detection (`VF_CAP_REG` bit 0), the GGTT
+      entries with the owning VF in bits 11:2, the two-level LMTT (64-entry root directory, page tables of one entry per 2 MiB, the
+      35-bit and 37-bit pointer fields) built in 64 KiB-aligned local memory and enabled through `LMEM_CFG`. Needs the GuC of G4b:
+      the VF provisioning KLVs and the relay, and with them any VF that runs.
 
 ### L. Interrupts (14)
 
@@ -349,15 +442,100 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       xe topology masks (geometry DSS, compute DSS, L3 banks, EUs per DSS) and the i915 topology (one slice of 32 subslices of 16 EUs,
       geometry subslices); the OA clock of 13 (Wa_14015568240 / Wa_18013179988: the crystal), checked against the wave 1
       `oa_timestamp_frequency` for every crystal and shift. What is not running is reported absent: no hwconfig (E2), no GuC
-      submission or versions and HuC ENODEV (G4), PXP ENODEV (K2), no OA units (K3b), no EU stall; context isolation is reported
+      submission or versions and HuC ENODEV (G4), PXP ENODEV (K2), no OA units (K3b2), no EU stall; context isolation is reported
       once the default contexts are recorded (N1b). IntelXeHpgUapiTest brings up DG2-G10 and Meteor Lake on the board model and reads every
       answer back through `xe_device_query`, `i915_getparam_value` and `i915_query`; every refused input (no identity, missing or
       half GTs, a media GT on DG2, local memory on Meteor Lake or none on DG2, a clock not read, a GT of the wrong kind) leaves empty
       facts.
-- [ ] N2b Objects and operations (17.2) and the kernel guarantees (17.3): the family's `intel_mem::IIntelMemXeBackend` (buffer storage
-      in local / system memory with zeroed contents and a cleared flat CCS, eviction with the CCS, PPGTT address spaces and binds,
-      exec queues on the execlist port, submission) and its i915 counterpart. The per-engine port and the templates of N1b are there to
-      build on (`IntelMemExeclistEngine` per engine, `default_context()` for `create_from_golden`).
+- [x] N2b Objects and operations (17.2) and the kernel guarantees (17.3): the family's `intel_mem::IIntelMemXeBackend` and its i915
+      counterpart. Split in the fifth round:
+  - [x] N2b1 Exec queues and submission on the direct execlist ports (`IntelXeHpgScheduler.hpp/.cpp`, 10.1 to 10.4, 15.4): contexts
+        made from the recorded default image with their ring, indirect-context batch and (copy engine) per-context batch, bound into
+        the GGTT; jobs written into the ring once their waits signal (10.4, sequence number in the PPHWSP), a standalone fence per job;
+        three priority levels, lite restore, a software timeslice; a job past its timeout resets the engine through the device (GT
+        reset as fallback), bans the guilty context and replays the innocent ones; destroying a context on the hardware preempts it
+        with the idle context of 10.3. IntelXeHpgSchedulerTest runs real batches on every engine class of DG2 and on both GTs of
+        Meteor Lake on the command streamer model `tests/FakeIntelXeHpgGpu.hpp` (driven from the execlist model), checks ordering,
+        waits, priorities, a 600-job ring wrap, user fences, a hang with ban and an innocent context, allocation failure at every
+        index, and four submitting threads with the worker thread.
+  - [x] N2b2 Buffer storage and the 17.3 guarantees (`IntelXeHpgObjects.hpp/.cpp`, 9.1, 9.7): system objects zeroed by the CPU and
+        written back; local objects (64 KiB pages, CPU-visible on request) cleared by the migrate context on BCS0 (XY_FAST_COLOR_BLT
+        of the main surface, the flat CCS cleared from zeroed CCS bytes in 8 MiB requests) before anyone sees them; eviction to system
+        memory with XY_FAST_COPY_BLT and the CCS saved, restore into new pages with the CCS restored; deferred backing; purgeable
+        advice and purging. IntelXeHpgObjectsTest checks on the model, whose local memory starts with stale bytes and stale CCS, that
+        new and reused pages read zero in both, that an evicted and restored object keeps its bytes and its CCS, the placements and
+        their refusals, Meteor Lake without local memory, allocation failure at every index, and four threads.
+  - [x] N2b3 Address spaces and binds for user space (`IntelXeHpgVm.hpp/.cpp`, 9.4, 9.5, 9.8, 17.2): one `IntelMemPpgtt` per VM with
+        `ppgtt_options` (four levels, scratch page: Wa_22014953428), fault-mode VMs refused (Unsupported); binds of the wave 1
+        `XeBindStep` list: map an object (local memory with 64 KiB PS64 pages and the device-memory bit, system memory with 4 KiB pages,
+        the PAT index checked against 9.5's four / five entries, the 64 KiB rule of 9.1 for any object that may live in local memory,
+        deferred storage taken at the first bind, purged objects refused), map userptr (pinned at bind time through `IXeHpgUserPages`
+        so that an unmapped range fails the call with Fault, mapped page by page in contiguous runs), null mappings (bit 9), unmap of
+        any range (only the cut entries leave the table; the pieces keep their offsets), map over a mapped range replaces it,
+        prefetch (eviction to system memory or restore to local memory through `XeHpgObjects` after every mapping of the object in
+        every VM went to the scratch page and the TLBs were invalidated; this VM's mappings mapped again, the others by
+        `revalidate`; userptr ranges re-pinned when changed); each bind after its waits, in order within its bind queue (other queues
+        go ahead), applied at once when nothing waits, else by `process()` or the worker; a step that fails puts the VM back as it was
+        (only the differing mappings touched, no allocation) and fails the fence; after a bind that removed or changed present
+        entries, the 9.8 registers of every engine of both GTs (IntelMemTlb: every domain held, multicast and masked forms, 4 ms)
+        before the fence signals and before pins go back; a failed invalidation holds the pins, objects and page tables until one
+        succeeds (`object_busy`, `held_pins`); `repin_userptrs` (EXEC step 4: changed ranges pinned and mapped again, an unmapped one
+        left on the scratch page with Fault); `unbind_object_pages` / `revalidate` for eviction by the caller; `destroy_vm` fails
+        waiting binds and invalidates before the pins go. IntelXeHpgVmTest (DG2 and Meteor Lake on the board and command streamer
+        models: GPU writes through local, system, userptr and null mappings and into the scratch page of a hole, the TLB register
+        writes, every refusal, waits and queues, the worker, remap and munmap of user pages, an invalidation that never completes,
+        prefetch both ways with the other VM revalidated, allocation failure at every index of a bind with the VM unchanged, four
+        threads; also run under TSan by hand).
+  - [x] N2b4 The `IIntelMemXeBackend` over N2b1 to N2b3 (`IntelXeHpgXeBackend.hpp/.cpp`, `xe_device_config`, 17.2, 17.3, 10.5):
+        GEM_CREATE's placement mask to XeHpgObjects (local first, NEEDS_VISIBLE_VRAM, DEFER_BACKING; PXP ENODEV: no session, K2);
+        when local memory is full for a local-only object, purgeable objects purged (mappings to the scratch page first) and movable
+        objects that no VM maps evicted with their CCS, oldest first, else ENOSPC; objects freed only once `object_busy` clears
+        (a doomed list that `process()` empties; its room reserved so destroy cannot fail); VMs (fault mode EINVAL) with the reserved
+        page of 10.5 at 2^48 - 4 KiB on 12.55 to 12.71 (the copy engine's restore blit target, as i915 reserves one per address
+        space: maps / prefetches over it EINVAL, unmaps clipped, MADVISE leaves it); binds per bind queue (queue / VM checked);
+        the bind's user fence written by `process()` into the binding process's memory through `IXeHpgProcessMemory` (integration
+        request 22), then `IntelMemXeUserFenceEvents::notify()`; `user_fence_after` the same way; exec queues as scheduler contexts on
+        the least-loaded engine of the logical mask (logical instances as 17.1 numbers them), priority, timeslice, no job timeout for
+        long-running VMs, the hang-replay state read from the caller's memory over the default image after the status page
+        (`XeHpgContextDesc::replay`, `hang_replay_bytes`: 13 pages render / compute, 1 otherwise, the reference's sizes for
+        graphics below 20); width above 1 EOPNOTSUPP, groups and PXP ENODEV, the state-cache fix EOPNOTSUPP (all need the GuC or
+        another generation); EXEC with `revalidate` (MADVISE's zapped mappings and moved objects mapped again), the ring's TLB
+        invalidation when the VM changed since the queue's last job, the GPU-written user fence and its notify; queue status with
+        banned / reset for the guilty queue and the GPU-hang ban reason; ECANCELED for a banned queue; MADVISE through the new
+        `XeHpgVms::invalidate_range`. No engine-group mode switch is needed: no VM takes page faults on this family.
+        IntelXeHpgXeBackendTest drives the wave 1 `IntelMemXeFile` ioctls over the board and command streamer models (DG2 and
+        Meteor Lake media GT: batches through the PPGTT, both kinds of user fences read back by WAIT_USER_FENCE, a lost process, no
+        process interface, the reserved page, every create_queue refusal, virtual-engine placement, a hang with ban / EIO /
+        ECANCELED, a long-running queue past three timeouts, hang replay with EFAULT / ENOMEM / EOPNOTSUPP, MADVISE then exec,
+        eviction and purging in a 16 MiB local memory, a mapped object freed after its unmap, allocation failure at every index,
+        four threads with the three workers).
+  - [x] N2b5 The i915 counterpart (`IntelXeHpgI915Backend.hpp/.cpp`, `i915_gem_config`, `i915_pat_index`, 17.2, 17.3, 10.5, 15.4):
+        `XeHpgI915Device` implements `IIntelMemI915GemBackend`, `IIntelMemI915BindBackend` and `IIntelMemI915VmBackend` and owns the
+        wave 1 `IntelMemI915Gem`, `IntelMemI915Bindings` and `IntelMemSyncObjects` with the facts of `make_i915_facts`;
+        `XeHpgI915File` is one open file (contexts, objects, syncobjs, EXECBUFFER2) and the `IIntelMemI915Submission` of its
+        execbuffers. Objects: GEM_CREATE / CREATE_EXT placements to XeHpgObjects with deferred backing (pages at first use, local
+        first, CPU-visible unless the placement allows only local memory), ENOSPC for a full local memory made room in by evicting the
+        oldest movable object that no address space binds, put_pages with DONTNEED purging, userptr objects pinned through
+        `IXeHpgUserPages` (PROBE pins and unpins; read-only ENODEV: the PPGTT cannot map read-only, integration request 20), the
+        relocation / parser copies of system and userptr objects through the CPU; GEM_MMAP, set_tiling, set_caching, fences and the
+        GTT aperture refused as i915 refuses them from 12.55 (EOPNOTSUPP / ENODEV), the whole GGTT reported as the kernel's. VMs:
+        `create_vm` per context or VM_CREATE with the reserved page of 10.5 at 2^48 - 4 KiB on 12.55 to 12.71 (the VM's total ends
+        below it); binds of soft-pinned and placed objects as XeHpgVms map steps with the PAT index of the object's cache level (9.5:
+        DG2 none 3, LLC 0, WT 2; Meteor Lake none 2, LLC 3, WT 1), unbinds clipped to the space. Submission: one hardware context per
+        i915 context and engine in that context's VM, a virtual engine placed on its least-loaded sibling at its first request, the
+        execbuffer's MI_BATCH_BUFFER_START as the job's payload between the scheduler's flushes and breadcrumbs, the ring's TLB
+        invalidation when the VM changed since the hardware context's last job, waits merged and the scheduler's job slot reserved in
+        `emit` so that `queue` cannot fail; priorities to three levels; hangs: the guilty request's fence fails, the context is banned
+        at once when not recoverable, never when not bannable, otherwise at a second guilty hang within `kI915FastHangUs` (EIO from
+        then on), GET_RESET_STATS counts guilty and innocent hangs and the device's resets (the latter for CAP_SYS_ADMIN only); a
+        closed non-persistent context's requests cancelled; hardware contexts collected once nobody holds their i915 context (and
+        those of an execbuffer that failed before queuing). IntelXeHpgI915BackendTest drives the wave 1 ioctls over the board and
+        command streamer models: DG2 batches through the PPGTT writing local memory, the PAT index and page size of each mapping,
+        the reserved page, the copy, video (both, by BSD ring), enhance and compute engines, an engine map with a load-balanced
+        virtual engine, the three ban policies with GET_RESET_STATS, non-persistent and persistent contexts with a file closed under
+        running work, userptr writes and refusals, MADVISE with the shrinker, eviction in a 16 MiB local memory, Meteor Lake's media
+        GT, every refusal of the backends, the scheduler's job reservation, allocation failure at every index, four threads with the
+        three workers.
 
 ## Parts
 
@@ -390,12 +568,23 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 11.6 | `generate_surfaces.py`, `IntelXeHpgSurfaceTables.hpp` (generated), `IntelXeHpgSurface.hpp/.cpp` | IntelXeHpgSurfaceTest (swizzles against the document's bit strings over every coordinate) | complete |
 | 6.3 cross-check | `IntelXeHpgTopology.hpp/.cpp` (`check_steering`, `read_mcr`) | IntelXeHpgTopologyTest | complete against the device model |
 | 8.2, 8.3, 8.4 | `IntelXeHpgFirmware.hpp/.cpp` (over the GuCHuC unit) | IntelXeHpgFirmwareTest | complete (E2a, G3, G4a); fetch at bring-up and loading (E2b, G4b) open |
+| `XeHPG.CommandsVideo.md` | `generate_commands.py`, `IntelXeHpgVideoCommandTables.hpp` (generated) | IntelXeHpgVideoTest (headers by hand) | generated |
+| `XeHPG.VideoProgramming.md` 1, 4.1, 5.1, 6.1 tables | `generate_video.py`, `IntelXeHpgVideoTables.hpp` (generated) | IntelXeHpgVideoTest (table checks) | generated |
+| 13.1, `XeHPG.VideoProgramming.md` 1 to 7 (K1a) | `IntelXeHpgVideo.hpp/.cpp` | IntelXeHpgVideoTest (exact dwords by hand, every refusal and short writer, bit flips of the status slot) | K1a complete; K1b open |
+| 13.2 (K2a) | `IntelXeHpgPxp.hpp/.cpp` | IntelXeHpgPxpTest (dwords and bytes by hand, truncation and bit flips of a reply) | K2a complete; sessions (K2b) open |
 | 13.3 | `IntelXeHpgOa.hpp/.cpp` | IntelXeHpgOaTest (OA unit model, a batch runner double that runs the LRIs; four reader threads) | complete against the device model; user-space side K3b open |
+| 13.3, 17.2 | `IntelXeHpgOaUapi.hpp/.cpp` | IntelXeHpgOaUapiTest (fake user memory, both platforms, four threads) | K3b1 complete; the stream behind it (K3b2) open |
 | 17.1 | `IntelXeHpgUapi.hpp/.cpp`, `IntelXeHpgDevice::uapi_inputs` | IntelXeHpgUapiTest (through the wave 1 xe / i915 query handlers) | complete against the board model |
 | 4.2, 7.1, 15.4 unload, 15.7, the per-GT initialization after a reset | `IntelXeHpgDevice.hpp/.cpp` | IntelXeHpgDeviceTest (with `tests/FakeIntelXeHpgBoard.hpp`; the thread half in its own thread; also run under TSan) | complete against the board model |
 | Registration, instance, probe | `IntelXeHpgRegistration.cpp`, `IntelXeHpgInstance.hpp/.cpp` | IntelXeHpgRegistrationTest (`DriverHost` bind, suspend_all, resume_all, stop_all) | complete against the board model |
 | Whole card for the device tests (configuration space with an optional MSI capability, BAR 0, GGTT, BAR 2 pages, interrupt lines, DMA arena) | `tests/FakeIntelXeHpgBoard.hpp` | (used by the two tests above) | assumptions listed in its header |
 | Execlist port and CSB of every engine (10.3, 12.50 CSB format; runs LRI batches, saves the image) | `tests/FakeIntelXeHpgExeclist.hpp` | (used by the board) | assumptions listed in its header |
+| 10.1 to 10.4, 15.4 job timeout (N2b1) | `IntelXeHpgScheduler.hpp/.cpp` | IntelXeHpgSchedulerTest (command streamer model; four submitting threads and the worker) | complete against the board model |
+| 9.1, 9.7, 17.3 storage (N2b2) | `IntelXeHpgObjects.hpp/.cpp` | IntelXeHpgObjectsTest (local memory and CCS of the model start stale; four threads) | complete against the board model |
+| 9.4, 9.5, 9.8, 17.2 address spaces and binds (N2b3) | `IntelXeHpgVm.hpp/.cpp` | IntelXeHpgVmTest (fake user pages; four threads and the worker; also run under TSan) | complete against the board model |
+| 17.2, 17.3, 15.4 i915 backends (N2b5) | `IntelXeHpgI915Backend.hpp/.cpp` | IntelXeHpgI915BackendTest (through the wave 1 i915 ioctls; four threads and the workers) | complete against the board model |
+| 17.2, 17.3 xe backend (N2b4) | `IntelXeHpgXeBackend.hpp/.cpp` | IntelXeHpgXeBackendTest (through the wave 1 xe ioctls; four threads and the workers) | complete against the board model |
+| Command streamer of every engine (ring and batches in the GGTT / PPGTT, MI and blitter commands, local memory and flat CCS store) | `tests/FakeIntelXeHpgGpu.hpp` | (used by the board through `execute_commands()`) | assumptions listed in its header |
 | BAR 0 device model (forcewake wells of both GTs, pcode mailbox, FLR, steering semaphore, fuses, memory registers) | `tests/FakeIntelXeHpgGt.hpp` | (used by the tests above) | assumptions listed in its header |
 
 ## Never run on hardware
@@ -408,6 +597,16 @@ manifest is integrated; no machine at hand has one of these GPUs.
 
 | Gap | Cause |
 |---|---|
+| xe backend (N2b4): local memory is made room in only by purging and by evicting objects that no VM maps; a mapped object is not evicted under pressure, and an evicted object goes back to local memory only by a prefetch bind | eviction of a mapped object must wait for the jobs that use it; their fences are the DRM layer's (`IntelMemXeObject::fences`), which the backend interface does not hand over |
+| xe backend (N2b4): the top 4 KiB of every VM is the kernel's on 12.55 to 12.71 (EINVAL for binds there) although the xe query reports 48 VA bits | 10.5 needs a reserved page in the context's address space for the copy engine's restore blit; the xe interface has no way to report a smaller VM |
+| xe backend (N2b4): a sync-only user fence whose process memory cannot be reached is dropped (counted) | `IIntelMemXeBackend::user_fence_after` returns nothing (and integration request 22) |
+| xe backend (N2b4): no fault reports reach the VM fault logs | page-fault reports come from the GuC (G4b) |
+| i915 backends (N2b5): a context that is bannable is banned at its second guilty hang within 120 s (`kI915FastHangUs`) | the document gives no ban policy; the period is the reference driver's (i915 `CONTEXT_FAST_HANG_JIFFIES`), to be checked against the hardware documentation. The client-level ban score of i915 (a file banned after repeated hangs) is not kept: `IntelMemI915File::set_banned` is never called |
+| i915 backends (N2b5): an I915_EXEC_FENCE_SUBMIT dependency waits for the other request to finish, not to start | the direct execlist ports (10.3) give no event when a request starts on another engine; waiting longer is never wrong, only slower. Batches of a parallel (bonded) submission run on their engines without a start-together guarantee for the same reason (without the GuC, IntelMemI915File already allows only one sibling per slot) |
+| i915 backends (N2b5): the kernel's copies (relocations, the command parser) of an object in local memory are ENODEV | on 12.55 and later relocations are refused and the parser is not used, so wave 1 never asks for them on this family; BAR 2 covers only part of local memory (9.1, small BAR) |
+| i915 backends (N2b5): an imported (PRIME) object has no backing here | wave 1's `IntelMemI915Gem::make_imported` keeps the exporter's pages and never calls `init_object`; the backend refuses an imported object in every call (EINVAL: it is never mistaken for one of its own objects whatever its token), so an imported object cannot be bound or run (integration request 25) |
+| i915 backends (N2b5): local memory is made room in only by evicting objects that no address space binds; DONTNEED objects are purged only when the shrinker or put_pages asks | eviction of a bound object needs the bindings' eviction of idle VMAs (`IntelMemI915AddressSpace::evict_idle`), which the GEM layer calls only from its own paths |
+| i915 backends (N2b5): put_pages of an object that keeps its pages leaves its storage in place | there is no swap; the storage goes with the object |
 | ATS-M dies | 1.1 says ATS-M150 is a G10 and ATS-M75 a G11 die; the unit uses those dies' stepping tables for 0x56C0/0x56C2 (G10) and 0x56C1 (G11). |
 | DG2 display stepping between rows | 1.3 gives the "next higher" rule for graphics steppings only; the unit applies it to the display table too. |
 | Arrow Lake 0x7D67 / 0xB640 | Placed in the Arrow Lake U group (1.2 lists them without H). |
@@ -418,6 +617,10 @@ manifest is integrated; no machine at hand has one of these GPUs.
 | MOCS read-back | 9.6 does not say these registers read back; the unit reads them back (steered) and treats a difference as Invalid. |
 | Workaround conditions by GT | The companion gives graphics and media version ranges without naming the GT. The unit matches graphics-version terms only on the GT that carries the graphics IP, media-version terms on the GT that carries the media IP (the one GT of DG2, the media GT of Meteor Lake), and the DG2 / ATS-M platform terms only on the primary GT. |
 | Context rules without an engine class | Applied to every engine class; the companion lists them under the render context but gives no class. |
+| Execlist scheduling without the GuC | Until G4b loads the GuC, submission is the direct execlist port of 10.3 (one context per engine at a time). Priorities (three levels), the timeslice (`kDefaultTimesliceUs`, 1 ms) and the job timeout (`kJobTimeoutUs`, 5 s) are the unit's choices: 10 and 15.4 give the mechanism, not the values. |
+| Virtual-engine queues | A queue that may run on several engines of a class is bound to one engine (instance given at creation); load balancing across engines is not done. |
+| Migrate context | One copy at a time, the caller waits (`kMigrateTimeoutUs`, twice the job timeout so that a hung copy is reset first). Blits treat memory as linear 32 bpp rows of 16 KiB; 256 MiB per job. |
+| Command streamer model | `tests/FakeIntelXeHpgGpu.hpp` executes the commands the unit emits as the document describes them; untested against hardware (see "Never run on hardware"). |
 | xe and i915 rows together | The unit takes the union of section 1 (xe) and the section 2 (i915) rows that add bits, merged per register; a bit wanted 0 and 1 is refused as Invalid (none in the current tables, checked for every device, stepping, GT and engine). |
 | Early Meteor Lake | "Early" is graphics 12.70-12.71 with stepping before B0, as the section 2 rows bound it. |
 | Unused whitelist slots | 7.3 does not say what to write in unused FORCE_TO_NONPRIV slots; the unit points them read-only at the engine's RING_NOPID (`base + 0x94`). |
@@ -487,7 +690,8 @@ manifest is integrated; no machine at hand has one of these GPUs.
 | OA partial reports and wrap | 13.3 does not say that the tail moves in 64-byte steps or that a 192 / 320-byte report crosses the buffer end; resolved from the xe driver: the tail is cut back to whole reports, a report is copied in two parts at the end, and when the buffer is not a multiple of the report size the whole report is zeroed (its slot moves from lap to lap). A tail outside the buffer means a dead or reset device. |
 | OA waits | 13.3 gives 50 ms for the enable bit; the OA TLB wait has no time in the document, the unit uses the xe driver's 50 ms. |
 | OA buffer overflow | 13.3 reports the status bits to the consumer and says nothing more; the xe driver also reinitializes the buffer after an overflow. The unit reports and goes on (the consumer may close and open again). |
-| OA metric-set validation | 13.3 says the metric set is a list supplied by user space and names no allowed register ranges; `XeHpgOaStream` loads what it is given, and the user-space side (K3b) must check the list before it reaches the stream. |
+| OA metric-set validation | 13.3 says the metric set is a list supplied by user space and names no allowed register ranges. `oa_config_register_valid` takes the ranges of the xe driver (read as facts, not code): EU_PERF_CNTL0-6; the B counters 0xdc48, 0xdd00-0xdd48, 0x2b2c, 0xd900-0xd97c, 0xdc00-0xdc44 and the OAM ones 0x393000-0x39307c, 0x393200-0x39323c (on every part, as xe does); the NOA multiplexer 0xd00-0xd04, 0xd0c-0xd2c, 0x9840, 0x9884-0x9888 plus 0x20cc below 12.70 or 0x38d100-0x38d114 from 12.70. Values are not checked (xe checks none). |
+| OA units in the xe query | 13.3 lists three OAM units on the Meteor Lake media GT (SAG, SCMI0, SCMI1); the xe interface exposes only the SAG one (id 1, type OAM) and reserves the GSC engine, so `xe_oa_units` does the same. The capability bits and the limits of the properties (16 links, exponent 31, 1024 syncs, 16 MiB default buffer, perfmon under observation_paranoid, EADDRINUSE for a second UUID, ENODEV for an unknown set in CONFIG) come from the xe driver; MemoryAndSubmission.UapiXe.md gives the structures and values only. |
 | OA on the media GT | SQCNT1, RPM_CONFIG1 and OA_TLB_INV_CR are written on the stream's own GT (the media GT's copies for an OAM stream), as the xe driver does; 13.3 does not say which GT. The OA_TLB_INV_CR rule (graphics 12.70 and earlier) is applied by graphics version on both GTs. OAMERT (in the register companion) is not used: 13.3 does not list it for this family. |
 | OA debug on close | 13.3 says to undo the debug settings; the unit returns OA_DEBUG to the probe state (only the MMIO trigger disabled) and OAGLBCTXCTRL to 0. |
 | URB, TBIMR, mesh pitch and CPS units | 11.7 and the command tables give these fields without a unit or encoding (URB entry size and starting addresses, the TBIMR batch size, the mesh per-vertex / per-primitive pitches, the CPS surface pitch, width, height and surface type); the encoders take them in the field's own encoding and check only the field width, and `emit_urb_allocation` cannot check a layout against the URB size per slice. |
@@ -502,7 +706,24 @@ manifest is integrated; no machine at hand has one of these GPUs.
 | Hwconfig engine counts | 8.4 names keys 23 to 27 "number of ... engines" without saying whether fused-off engines count; `check_hwconfig` only requires the fused-on engines not to exceed them. The L3 check only requires a live bank when the table gives a bank size (8.4 has no bank-count key). |
 | GS threads on Meteor Lake / Arrow Lake | Wa_18040209780 gives a GS maximum of 312 and says the table's 336 is ignored; the unit uses 312 on these parts whatever the table says, and with no table too. |
 | Architectures | The GuCHuC unit is built for x86_64 and aarch64 only, and a needed unit must be built for the same architectures, so this unit's manifest is `arch: x86_64 aarch64` (it was `all`) since it links the GuCHuC unit (integration request 18). |
+| Video commands of odd length | `XeHPG.CommandsVideo.md` gives HCP_PAK_OBJECT, HCP_RDOQ_STATE and HCP_VP9_PAK_OBJECT a length shorter than their field rows and no fixed DWord Length; the generator takes them as variable length (kDwords 0), so an encoder must set the length. They are encode commands that no code of this unit emits yet. |
+| VD_PIPELINE_FLUSH bits the programming companion leaves open | Section 6 gives AVP done and AVP flush for AV1; the unit also waits for the VD command parser, as the media driver's AV1 packet does (reference tree, `decode_av1_packet.cpp`). Section 5 gives VP9 no bits; it runs on the HCP pipe and takes HEVC's (HEVC done, HEVC flush, parser done). Section 4 says "wait for HuC done, flush HuC" after the S2L run, but VD_PIPELINE_FLUSH has no HuC bits; the unit uses HEVC done, HEVC flush and parser done, the bits the media driver uses after its HuC runs (`decode_huc_prob_update_packet.cpp`). |
+| HUC_STREAM_OBJECT for the S2L | Section 4 says only "the slice data"; the unit sets HuC processing, the HuC bitstream, the start-code search for 00 00 01 and emulation-prevention removal, no stream-out, as the media driver's S2L packet does (reference tree, `decode_huc_s2l_packet.cpp`). The DMEM parameter block and the 16 regions are the caller's: their layout belongs to the HuC firmware, which the document does not describe. |
+| MEMORYADDRESSATTRIBUTES MOCS | The structure gives a 7-bit MOCS field without saying whether it holds the index or index << 1; the HuC encoders take the field's value (0 to 127) from the caller. |
+| Video status decoding | AVP_DEC_ERROR_STATUS has no error mask in the document; the unit treats any non-zero value as an error and reports no block count. The VP8 path's concealed-macroblock count is not read (section 1: the sources disagree between MFX_MB_COUNT 15:0 and 31:18). An HCP frame with a non-zero errored-CTB count is reported as an error. The HuC error mask 0xfffe of section 4 is not used (the document cannot say which register it covers). An S2L run whose HUC_STATUS2 does not report the firmware loaded is an error. |
+| Video picture size bound | The document gives no maximum picture size; the buffer-size functions refuse pictures over 16384 pixels on a side (`kVideoMaxDimension`), which keeps every product inside 64 bits. HEVC bit depths 8 to 12 and AV1 8 and 10 bits only (the 6.1 table has no 12-bit columns); HEVC monochrome is refused for the buffers whose cache-line tables have no row for it (intra and SAO), sized for the others. |
+| AV1 encode-only buffers | 6.1 gives the tile-size, tile-statistics, CU stream-out and SSE buffers "in bytes before the final multiplication by 64", which can be read either way; they are not computed until encode (K1b) is built and can be checked against the media driver on hardware. |
+| PXP command lengths | 13.2 gives MFX_WAIT, MI_SET_APPID and CRYPTO_KEY_EXCHANGE each "followed by a zero dword" and MI_FLUSH_DW "with the immediate-data length" and three (or two) more dwords; the unit writes MI_FLUSH_DW with DWord Length 2 (four dwords) and CRYPTO_KEY_EXCHANGE with DWord Length 0 (the command is not in `XeHPG.CommandsVideo.md`), as the steps count the dwords. MI_SET_APPID's application-type bit 7 is left 0 (13.2 names only bits 6:0). |
+| PXP sessions below 32 | The stream ID has 16 session bits and MI_SET_APPID 7, but KCR_SIP has one bit per session; the unit refuses sessions from 32 on, so that every session it starts can be polled. |
+| PXP reply status | 13.2 says the reply is "the header with a status" without its place; the unit reads it at dword 2, where a request has the stream ID. INIT_SESSION's protection mode is refused unless 2, the only mode the document names. NEW_HUC_AUTH is left to G4b (13.2 does not give the width of its size field). |
 | Default batch register limit | One MI_LOAD_REGISTER_IMM holds at most 126 register pairs; a context list longer than that is refused as BadArgument (the longest current list has far fewer). |
+| 2 MiB and 1 GiB leaves in user VMs | Not used: `driver::PageTableBuilder` cannot replace a block entry by a table in one store, so unmapping part of a 2 MiB leaf would put the rest of it on the scratch page for a moment while the GPU may use it. User mappings use 64 KiB (local) and 4 KiB (system, userptr) pages: correct, but more TLB misses for large buffers (integration request 21). |
+| Read-only binds | 9.4 has a writable bit, but `IntelMemPpgtt::map` refuses `read_only` from graphics version 11; the unit returns Unsupported for DRM_XE_VM_BIND_FLAG_READONLY (integration request 20). |
+| Userptr pages | Pinned through `IXeHpgUserPages`, which the DRM layer does not provide yet (integration request 19); without it userptr binds are Unsupported. Tested only with the test's model of the process's memory. |
+| Fault-mode VMs | Refused (Unsupported): the document gives this family no recoverable page-fault reporting (unmapped addresses hit the scratch page, 9.4); CPU-address mirror bindings are refused with it. |
+| Moving a busy object | `unbind_object_pages`, prefetch and the caller's evict / restore assume no job uses the object; the bind's waits (or the caller, N2b4) must carry the object's fences. |
+| A TLB invalidation that never completes | The bind fails and what it took out (pins, objects, a destroyed VM's tables) is held until an invalidation succeeds; no GT reset is started for it. |
+| DRM_XE_VM_BIND_FLAG_DUMPABLE / IMMEDIATE | Accepted without effect on the page tables: IMMEDIATE only matters for fault-mode VMs (binds here are always made at once), DUMPABLE marks ranges for a device core dump, which this unit does not write. |
 
 ## Integration requests
 
@@ -554,7 +775,7 @@ Requests to the wave 1 unit `Intel/MemoryAndSubmission` (this unit builds and pa
     them plainly.
 
 16. TSan set (`tests/run_host_tests.sh`): build IntelXeHpgSubmissionTest, IntelXeHpgDeviceTest, IntelXeHpgInterruptsTest,
-    IntelXeHpgLocalMemoryTest, IntelXeHpgPowerTest and IntelXeHpgOaTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
+    IntelXeHpgLocalMemoryTest, IntelXeHpgPowerTest, IntelXeHpgOaTest, IntelXeHpgSchedulerTest, IntelXeHpgObjectsTest and IntelXeHpgVmTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
     --unit src/Hardware/GraphicsProcessingUnit/Intel/XeHPG <Test>` prints them, plus `src/Hardware/Bus/Pci/PciMsi.cpp`).
 17. Display (item J1): `IntelXeHpgDevice` exposes the identity (display version 13 on DG2, 14 on Meteor Lake / Arrow Lake), BAR 0,
     the GGTT (`ggtt()`), the display bit of the interrupt tree (14.2) and the opregion flag; the display unit (`DisplaySkylakeAndLater`
@@ -564,6 +785,43 @@ Requests to the wave 1 unit `Intel/MemoryAndSubmission` (this unit builds and pa
 18. `Intel/GuCHuC` (`Driver.unit`, `arch: x86_64 aarch64`): build it for every architecture (`arch: all`), so that this unit, which now
     needs it for 8.2 to 8.4, can go back to `arch: all` (riscv64 and loongarch64 boards with a PCIe slot can carry an Arc card). Until
     then this unit is built for x86_64 and aarch64.
+
+19. User pages for userptr binds (17.2, item N2b3): the DRM layer's process memory gives `IXeHpgUserPages` (`IntelXeHpgVm.hpp`):
+    pin the 4 KiB pages of a user range for device access and report their bus addresses (get_user_pages), unpin them, and tell
+    whether the process's mapping of a pinned range changed since (an MMU notifier sequence). Pass it to `XeHpgVms`; until then
+    userptr binds are Unsupported.
+20. `IntelMemPpgtt::map` (`IntelMemPpgtt.cpp`): accept `read_only` on 12.55 to 12.74 (XeHPG.md 9.4 has the writable bit 1, which
+    the xe driver clears for DRM_XE_VM_BIND_FLAG_READONLY); this unit then passes the flag through instead of refusing it.
+21. `driver::PageTableBuilder`: a way to replace a block entry by a table that maps the same pages (fill the table, then one store of
+    the directory entry), so that part of a 2 MiB leaf can be unmapped without the rest going to the scratch page; then user VMs
+    can use 2 MiB leaves (XeHPG.md 18 step 14).
+
+22. Process memory for user fences and the hang-replay state (17.2, item N2b4): the DRM layer gives `IXeHpgProcessMemory`
+    (`IntelXeHpgXeBackend.hpp`): a reference to the calling process's address space taken on the ioctl's thread (mmgrab), reads and
+    writes of it from a kernel thread (kthread_use_mm + copy_to_user / copy_from_user), and its release. Pass it to
+    `XeHpgXeBackend`; until then bind user fences and hang-replay states are EOPNOTSUPP and the user fences of sync-only EXECs are
+    counted lost (`counters().user_fences_lost`): `user_fence_after` has no way to report the failure.
+23. MADVISE's PAT attribute (`IIntelMemXeBackend::invalidate_range`, `IntelMemXeSubmit.cpp`): the backend is told only the range, so
+    the mappings it maps again at the next EXEC keep the PAT index they were bound with. Change: pass the new PAT index (or the
+    attribute) with the range, so that `XeHpgVms` can remap with it (the reference rebinds with the VMA's new `pat_index`).
+24. Wiring (integration): the DRM layer makes `XeHpgScheduler`, `XeHpgObjects`, `XeHpgVms` and `XeHpgXeBackend` once the device runs
+    (after `record_default_contexts`), starts their workers, makes `IntelMemXeDevice` with `xe_device_config()` and the facts of
+    `make_xe_facts`, and calls `attach_user_fence_events(&device.user_fence_events())`; `object_backing` serves mmap().
+
+25. Wiring of the i915 side (integration, item N2b5): the DRM layer makes `XeHpgI915Device::create` with an `XeHpgI915Config`
+    (system memory totals, `IXeHpgUserPages` of integration request 19 for GEM_USERPTR, the sync-file table `IIntelMemSyncFiles`
+    and a fence waiter for syncobj waits), starts its worker, opens one `XeHpgI915File` per file and serves mmap() of system objects
+    from `object_backing`. PRIME: imported objects need a pages path in `IntelMemI915Gem` (the exporter's DMA addresses handed to
+    `IIntelMemI915GemBackend::get_pages` or a new `import_object` call) before this unit can bind them.
+
+26. GuCHuC (`UcGucOptions`, `IntelUcGuc.cpp`): an option that sets `UcBootOptions::disable_scheduler` (GUC_CTL_FEATURE bit 14) so
+    that this unit can load the GuC for SLPC, HuC authentication and the hwconfig table while it keeps submitting through execlists
+    (G4b, then E2b, K2, K4). Without it the loaded GuC takes over scheduling and the execlist submission of H stops working. Also:
+    `UcGucInterrupts` writes 0x190038 / 0x1900E8 through the GT's register space, so the media GT's space must add the 0x380000 offset
+    only below 0x40000 (XeHPG.md 7.1); this unit's media `IRegisterSpace` will do so when G4b is built.
+27. The OBSERVATION ioctl (xe, MemoryAndSubmission.UapiXe.md) reaching the device unit: the wave 1 xe ioctl table has no entry for
+    it. The DRM layer should hand `observation_type`, `observation_op` and `param` with the caller to the device (OA type 0 only;
+    EU stall type 1 returns EOPNOTSUPP until a unit implements it), and expose stream fds the unit returns. Needed by K3b2.
 
 ## How to check
 
@@ -576,14 +834,16 @@ One test by name: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingU
 Regenerate the generated headers after a change of the documents:
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_registers.py`,
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_workarounds.py`,
-`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py` and
-`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py`.
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py` (also the video commands),
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py` and
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_video.py`.
 
 Tests: IntelXeHpgDeviceTest, IntelXeHpgRegistrationTest, IntelXeHpgPlatformTest, IntelXeHpgTopologyTest, IntelXeHpgGuTest, IntelXeHpgMemoryTest, IntelXeHpgMocsTest,
 IntelXeHpgWorkaroundsTest, IntelXeHpgEnginesTest, IntelXeHpgBlitTest, IntelXeHpgAuxTableTest, IntelXeHpgGttTest, IntelXeHpgPciTest,
 IntelXeHpgLocalMemoryTest, IntelXeHpgInterruptsTest, IntelXeHpgPowerTest, IntelXeHpgResetTest, IntelXeHpgSubmissionTest,
 IntelXeHpgDefaultContextTest, IntelXeHpgRenderStateTest, IntelXeHpgPipeline3dTest, IntelXeHpgRayTracingTest, IntelXeHpgSurfaceTest, IntelXeHpgUapiTest,
-IntelXeHpgOaTest, IntelXeHpgFirmwareTest. All link `tests/HostThreads.cpp`;
+IntelXeHpgOaTest, IntelXeHpgOaUapiTest, IntelXeHpgFirmwareTest, IntelXeHpgSchedulerTest, IntelXeHpgObjectsTest, IntelXeHpgVmTest,
+IntelXeHpgXeBackendTest, IntelXeHpgI915BackendTest, IntelXeHpgVideoTest, IntelXeHpgPxpTest. All link `tests/HostThreads.cpp`;
 IntelXeHpgLocalMemoryTest (four threads, pass 3), IntelXeHpgInterruptsTest (a handler thread and three waiter threads) and
 IntelXeHpgPowerTest (four energy readers) were also built with `-fsanitize=thread` instead of `address,undefined` (clean, pass 4; the
 only TSan notes are `-Wtsan` warnings about `atomic_thread_fence` in the wave 1 file IntelMemI915Gem.cpp).
@@ -594,12 +854,15 @@ pass 1): clean. IntelXeHpgOaTest (four reader threads) was built and run under T
 The TSan list of `tests/run_host_tests.sh` is not this unit's to edit:
 integration request 16.
 
-Last check (review after the fourth round's pass 6, 2026-12-29, `--clean` and again after the review's edits):
+Last check (independent review after the fifth round's pass 6, 2026-12-29): the full clean check, all 34 tests passed:
 
 ```
-compile x86_64: ok (27 sources, 0 warnings)
-compile aarch64: ok (27 sources, 0 warnings)
-test IntelXeHpgPlatformTest ... IntelXeHpgFirmwareTest: passed (26 tests)
+compile x86_64: ok (35 sources, 0 warnings)
+compile aarch64: ok (35 sources, 0 warnings)
+test IntelXeHpgVideoTest: passed
+test IntelXeHpgPxpTest: passed
 driver-unit-check: IntelXeHpg passed
 ```
-(riscv64 and loongarch64 are no longer built: see integration request 18.)
+(riscv64 and loongarch64 are no longer built: see integration request 18.) IntelXeHpgSchedulerTest and IntelXeHpgObjectsTest (four threads
+each, the scheduler's worker thread) were built and run under TSan the same way (output under `build/hosttmp/IntelXeHpg/tsan/`):
+no ThreadSanitizer reports.

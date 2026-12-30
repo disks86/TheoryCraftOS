@@ -95,7 +95,7 @@ struct CsSurface {
 [[nodiscard]] CsSurfaceError cs_surface_check(const CsGeometry& geometry, CsSurface& surface);
 
 // `offset + layer_bytes * layers <= size`, without overflow.
-bool cs_fits(uint64_t offset, uint64_t layer_bytes, uint64_t layers, uint64_t size);
+[[nodiscard]] bool cs_fits(uint64_t offset, uint64_t layer_bytes, uint64_t layers, uint64_t size);
 
 // Pixels to blocks of `format` (rounded up); 0 for an unknown format.
 uint32_t cs_blocks_x(uint32_t format, uint32_t pixels);

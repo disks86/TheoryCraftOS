@@ -120,6 +120,13 @@ struct UmcDfHash {
   bool hash_64k = false, hash_2m = false, hash_1g = false;
 };
 
+// 7.5 step 4 and 9.8: the DF 3.6 address-hash settings (DF_CS_UMC_AON0_DfGlobalCtrl GlbHashIntlvCtl64K [20], 2M [21], 1G [22],
+// DF segment 0 index 0xFE). They give the TCP hash of GC 9.4.1 / 9.4.2 (TCP_ADDR_CONFIG ENABLE64KHASH / 2MHASH / 1GHASH) and the hash
+// terms of the UMC 6.7 address conversion. `read_df_hash` is empty on a chip whose DF is not 3.6 (Vega 20, Arcturus, Aldebaran have
+// it) and for an all-ones read (a lost device); the caller then keeps every hash off.
+UmcDfHash df_hash_from_global_ctrl(uint32_t df_global_ctrl);
+[[nodiscard]] Optional<UmcDfHash> read_df_hash(amd_core::AmdCoreMmio& mmio, Chip chip, const Bases& bases);
+
 // 9.8 address conversion. UMC 6.1: ((err & ~0xFF) << 5) | (channel index << 8) | (err & 0xFF). UMC 6.7: the same with bit 12 replaced
 // by (channel index >> 4) ^ PA[20] (64 KiB hash) ^ PA[25] (2 MiB hash) ^ PA[34] (1 GiB hash).
 uint64_t umc61_physical_address(uint64_t err, uint32_t channel_index);
@@ -183,7 +190,7 @@ struct UmcRasParams {
   uint32_t die_id = 0;              // SMUIO die ID (UMC 6.7: bit 0 picks the channel-index table)
   bool cpu_attached_xgmi = false;   // UMC 6.7 RAS is not used on a CPU-attached part
   UmcDfHash hash;                   // UMC 6.7 address conversion
-  IUmcPlatform* platform = nullptr; // required on Arcturus
+  IUmcPlatform* platform = nullptr; // required on Arcturus for query()
 };
 
 class AmdGfx9UmcRas {
@@ -196,7 +203,8 @@ class AmdGfx9UmcRas {
   // True on Vega 20, Arcturus and Aldebaran.
   static bool supported(Chip chip);
 
-  // Counter initialisation of every channel (7.2 step 5.7). kBadArgument on Arcturus without a platform object.
+  // Counter initialisation of every channel (7.2 step 5.7). Sends no SMU message (also on Arcturus, which needs the platform object
+  // for query() only).
   [[nodiscard]] UmcStatus init();
   // The register query of every channel: counts, then the counter reset, then the error-address pass (with the STATUST0 clear of each
   // channel whose status was non-zero). Addresses go to `records` (at most records.size(); `out->records` counts them all).
@@ -213,7 +221,7 @@ class AmdGfx9UmcRas {
   };
   [[nodiscard]] bool rsmu_enter(IndexMode* mode);
   [[nodiscard]] bool rsmu_leave(const IndexMode& mode);
-  [[nodiscard]] UmcStatus usable() const;
+  [[nodiscard]] UmcStatus usable(bool needs_platform) const;
   [[nodiscard]] UmcStatus init_locked();
   [[nodiscard]] UmcStatus count_channel(uint32_t dword, UmcQuery* out);
   [[nodiscard]] UmcStatus address_channel(uint32_t dword, uint32_t umc, uint32_t channel, UmcQuery* out,

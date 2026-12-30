@@ -20,9 +20,11 @@
 // contract 4.5), on the client submission of IntelSklClient.
 //
 //  - IntelSklVideoDevice: what the instance offers through video_codec(). It announces only the codecs whose sessions are written
-//    (MPEG-2 decode, IntelSklMpeg2Decoder; VC-1 decode, IntelSklVc1Decoder); create_decoder() for any other codec and create_encoder()
-//    return an empty pointer, as info()
-//    says. The rest of the table of 13 is open in the status file (K2).
+//    (H.264 decode, IntelSklAvcDecoder; MPEG-2 decode, IntelSklMpeg2Decoder; VC-1 decode, IntelSklVc1Decoder; HEVC decode on the HCP pipeline of VCS0,
+//    IntelSklHevcDecoder; VP9 decode on the same pipeline where the part has it, IntelSklVp9Decoder; JPEG decode, IntelSklJpegDecoder);
+//    create_decoder() for any other
+//    codec and create_encoder() return an empty pointer, as info() says. The rest
+//    of the table of 13 is open in the status file (K2).
 //  - SklVideoShared: what the device and its sessions share, kept alive by every session (SharedPointer), so a session the caller still
 //    holds after the device shut down only finds the engine gone: the GT pointer, the open/suspended/closed state, one lock per VDBox (a
 //    picture is one batch, so a picture holds its engine's lock from the batch build to the read-back) and the registry of live sessions
@@ -48,20 +50,30 @@
 
 namespace hardware::intel_skl {
 
-// Media companion 5: the decode status registers of the first VDBox; the second (VCS1, GT3 and GT4) has them 0xA000 higher.
+// Media companion 5: the decode status registers of the first VDBox; the second (VCS1, GT3 and GT4) has them 0xA000 higher. The HCP
+// registers exist on VCS0 only (the HCP unit is in VDBox 0 alone).
 inline constexpr uint32_t kMfxErrorFlag = 0x12800;
 inline constexpr uint32_t kMfxFrameCrc = 0x12850;
 inline constexpr uint32_t kMfxMbCount = 0x12868;
+inline constexpr uint32_t kHcpDecStatus = 0x1E900;
+inline constexpr uint32_t kHcpCabacStatus = 0x1E904;
 inline constexpr uint32_t kSecondVdboxDelta = 0xA000;
 constexpr uint32_t vdbox_register(Engine engine, uint32_t vcs0_offset) {
   return vcs0_offset + (engine == Engine::Vcs1 ? kSecondVdboxDelta : 0u);
 }
 
+// Which status registers run() stores behind a job (Media 5): the MFX ones (MPEG-2, VC-1) or the HCP ones (HEVC, VCS0 only).
+enum class SklStatusSet : uint8_t { Mfx, Hcp };
+
+// Which VDBox a session may use: either (MFX work, 13) or VCS0 alone (work with HCP or SFC commands, 13).
+enum class SklEngineChoice : uint8_t { Any, Vcs0Only };
+
 // What run() reads back after a picture (Media 5).
 struct SklDecodeStatus {
-  uint32_t error_flags = 0;   // MFX_ERROR_FLAG
-  uint32_t frame_crc = 0;     // MFX_FRAME_CRC
-  uint32_t mb_count = 0;      // MFX_MB_COUNT
+  uint32_t error_flags = 0;   // MFX_ERROR_FLAG; for an HCP job HCP_CABAC_STATUS (what the iHD driver reports as the error status)
+  uint32_t frame_crc = 0;     // MFX_FRAME_CRC (MFX jobs)
+  uint32_t mb_count = 0;      // MFX_MB_COUNT (MFX jobs)
+  uint32_t dec_status = 0;    // HCP_DEC_STATUS (HCP jobs)
 };
 
 // The owner of a SklVideoSession (a decoder): release_engine() frees its own GPU memory (surfaces, scratch), called with the session's
@@ -120,8 +132,9 @@ class SklVideoSession {
   SklVideoSession(const SklVideoSession&) = delete;
   SklVideoSession& operator=(const SklVideoSession&) = delete;
 
-  // Registers `owner` with the device and picks its engine. False when the device is not open or memory runs out.
-  [[nodiscard]] bool attach(ISklVideoSessionOwner& owner);
+  // Registers `owner` with the device and picks its engine (Vcs0Only: VCS0 whatever the load). False when the device is not open or
+  // memory runs out.
+  [[nodiscard]] bool attach(ISklVideoSessionOwner& owner, SklEngineChoice choice = SklEngineChoice::Any);
   // Unregisters and releases the engine memory (the owner's destructor). Safe when not attached.
   void detach();
   bool attached() const { return owner_ != nullptr; }
@@ -141,9 +154,9 @@ class SklVideoSession {
   [[nodiscard]] intel_mem::MemStatus begin_batch(IntelSklGt& gt, uint64_t dwords, ArrayView<uint32_t>* space);
   // The `dwords` written at the start of begin_batch()'s space, closed with MI_FLUSH_DW (video bit), the Media 5 decode status stores
   // and MI_BATCH_BUFFER_END; submitted on the session's context (made on the first picture) and waited for (kPictureTimeoutUs).
-  // `*status` the registers read back. Timeout leaves the request to the GT's hang recovery (the memory stays until it ended);
-  // Invalid when a reset lost it; NotReady when the GT takes no requests.
-  [[nodiscard]] intel_mem::MemStatus run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus* status);
+  // `*status` the registers of `set` read back. Timeout leaves the request to the GT's hang recovery (the memory stays until it
+  // ended); Invalid when a reset lost it; NotReady when the GT takes no requests; BadArgument for HCP status on VCS1.
+  [[nodiscard]] intel_mem::MemStatus run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus* status, SklStatusSet set = SklStatusSet::Mfx);
   bool released() const { return released_; }
   uint64_t pictures_run() const { return runs_; }
   const IntelSklClientContext* context() const { return context_.get(); }
@@ -189,6 +202,8 @@ class IntelSklVideoDevice final : public IVideoCodecDevice {
   // and an MPEG-2 slice stays within one row (Commands companion; Media companion 1 caps decoding at 4096 x 4096). The VC-1 session
   // keeps to the same size (MFD_VC1_LONG_PIC_STATE's 8-bit sizes, MFD_VC1_BSD_OBJECT's 8-bit start row).
   static constexpr uint32_t kMaxWidthMbs = 255, kMaxHeightMbs = 256;
+  // The HEVC and VP9 sessions: Media companion 1 (decoding up to 4096 x 4096).
+  static constexpr uint32_t kMaxHevcSide = 4096;
   static constexpr uint32_t kExpectedSessions = 8;
 
   IntelSklVideoDevice(allocators::IAllocator& allocator, IntelSklGt& gt) : allocator_(allocator), gt_(gt) {}
@@ -196,7 +211,7 @@ class IntelSklVideoDevice final : public IVideoCodecDevice {
   IntelSklVideoDevice(const IntelSklVideoDevice&) = delete;
   IntelSklVideoDevice& operator=(const IntelSklVideoDevice&) = delete;
 
-  const char* name() const override { return "Intel Gen9 video engine (MFX)"; }
+  const char* name() const override { return "Intel Gen9 video engine (MFX, HCP)"; }
   // Open when the GT takes requests and has VCS0; false otherwise (or memory for the shared state ran out).
   bool initialize() override;
   // Closed: every live session's context and buffers released (each waits for its picture in progress), later pictures refused and

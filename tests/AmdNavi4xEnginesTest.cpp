@@ -28,6 +28,8 @@
 //   check that refuses to resume a chip whose security OS kept running;
 // - interrupts serviced on one thread while two others submit fenced work.
 #include <stdio.h>
+#include <string.h>
+#include <algorithm>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -36,6 +38,7 @@
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeAmdNavi4xEngines.hpp"
+#include "FakeAmdNavi4xMmVram.hpp"
 #include "FakeAmdNavi4xVram.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
@@ -497,6 +500,126 @@ void test_suspend_resume() {
   CHECK(rig.clean() && !rig.engines.suspended());
 }
 
+// --- FirmwarePspSmu 8.11: GDDR6 memory training in step 1 of the PSP load ------------------------------------------------------------------
+
+void test_memory_training() {
+  constexpr uint64_t kBist = amd_fw::kTrainingBistBytes;
+  const uint64_t area = (16384ull << 20) - (32ull << 20);   // beyond the 64 MiB aperture: the area is reached through MM_INDEX
+  const uint64_t data = area + amd_fw::kGddr6TrainingDataOffset;
+  std::vector<uint8_t> trained(amd_fw::kGddr6TrainingDataBytes);
+  for (size_t i = 0; i < trained.size(); ++i) trained[i] = static_cast<uint8_t>(i * 13 + 5);
+  EngineInputs in = Rig::inputs();
+  in.memory_training = true;
+  in.training_area = TrainingArea{area, 1ull << 20};
+  {
+    Rig rig;
+    drivertest::FakeNavi4xMmVram mm(rig.gpu.regs, rig.vram);
+    rig.vram.fill(0, kBist, 0x3C);
+    std::vector<uint8_t> low_before;
+    size_t stages_at_training = 99;
+    // The PSP plays the BIST (the lowest 32 MiB overwritten) and writes the training data into the area.
+    rig.machine.psp->on_training = [&](const drivertest::FakeNavi4xPsp::Training& t) {
+      stages_at_training = rig.machine.psp->stages.size();
+      low_before = rig.vram.snapshot(0, kBist);
+      rig.vram.fill(0, kBist, 0xEE);
+      if (t.long_train) mm.put(t.offset + amd_fw::kGddr6TrainingDataOffset, trained);
+    };
+    EngineReport report;
+    CHECK(rig.engines.start(in, rig.firmware, EngineConfig(), &report) == EngineStep::kNone && rig.engines.running());
+    CHECK(no_errors(rig) && mm.errors.empty());
+    // Step 1, before any bootloader stage: one long training at the area (offset >> 20 in C2PMSG_36), then saved into the cache.
+    CHECK(rig.machine.psp->trainings.size() == 1 && rig.machine.psp->trainings[0].long_train && rig.machine.psp->trainings[0].offset == area);
+    CHECK(stages_at_training == 0 && !rig.machine.psp->stages.empty());
+    CHECK(report.training_operations == (amd_fw::kTrainLong | amd_fw::kTrainSave) && report.training_step == amd_fw::TrainingStep::None);
+    CHECK(rig.engines.psp()->training_cache_valid());
+    const ConstByteView cache = rig.engines.psp()->training_cache();
+    CHECK(cache.size() == trained.size() && memcmp(cache.data(), trained.data(), trained.size()) == 0);
+    // The BIST range was saved before the training and written back after it.
+    CHECK(low_before.size() == kBist && low_before[0] == 0x3C && rig.vram.snapshot(0, kBist) == low_before);
+    // The area is kept out of the video memory allocator.
+    CHECK(!rig.engines.memory().vram().reserve(area, 0x1000) && !rig.engines.memory().vram().reserve(area + 0xFF000, 0x1000));
+    CHECK(rig.engines.memory().vram().reserve(area + (1ull << 20), 0x1000));
+
+    // Resume: a short training from the cache, which is written to the area first; nothing saved again.
+    CHECK(rig.engines.suspend() == EngineStep::kNone);
+    mm.put(data, std::vector<uint8_t>(trained.size(), 0x00));
+    std::vector<uint8_t> at_short;
+    rig.machine.psp->on_training = [&](const drivertest::FakeNavi4xPsp::Training& t) {
+      at_short = mm.get(t.offset + amd_fw::kGddr6TrainingDataOffset, trained.size());
+    };
+    rig.machine.restart_mes();
+    CHECK(rig.engines.resume(&report) == EngineStep::kNone && rig.engines.running());
+    CHECK(rig.machine.psp->trainings.size() == 2 && !rig.machine.psp->trainings[1].long_train && rig.machine.psp->trainings[1].offset == area);
+    CHECK(at_short == trained);
+    CHECK(report.training_operations == (amd_fw::kTrainShort | amd_fw::kTrainRestore) && rig.engines.psp()->training_cache_valid());
+
+    // A short training the PSP refuses: the resume fails at the training, the cache is no longer trusted.
+    CHECK(rig.engines.suspend() == EngineStep::kNone);
+    rig.machine.psp->training_status = 0x0017;
+    rig.machine.restart_mes();
+    CHECK(rig.engines.resume(&report) == EngineStep::kPsp && report.psp == PspBootError::kLoad);
+    CHECK(report.psp_load == amd_fw::PspLoadStep::Training && report.training_step == amd_fw::TrainingStep::Command);
+    CHECK(rig.clean());
+  }
+  {
+    // A long training the PSP refuses: the start fails at step 1, the BIST range is written back all the same, nothing is kept.
+    Rig rig;
+    drivertest::FakeNavi4xMmVram mm(rig.gpu.regs, rig.vram);
+    rig.vram.fill(0, kBist, 0x5A);
+    rig.machine.psp->training_status = 1;
+    rig.machine.psp->on_training = [&](const drivertest::FakeNavi4xPsp::Training&) { rig.vram.fill(0, kBist, 0xEE); };
+    EngineReport report;
+    CHECK(rig.engines.start(in, rig.firmware, EngineConfig(), &report) == EngineStep::kPsp && report.psp == PspBootError::kLoad);
+    CHECK(report.psp_load == amd_fw::PspLoadStep::Training && report.training_step == amd_fw::TrainingStep::Command);
+    CHECK(report.training_operations == (amd_fw::kTrainLong | amd_fw::kTrainSave));
+    const std::vector<uint8_t> low = rig.vram.snapshot(0, kBist);
+    CHECK(low.size() == kBist && std::all_of(low.begin(), low.end(), [](uint8_t v) { return v == 0x5A; }));
+    CHECK(rig.machine.psp->stages.empty() && rig.clean());
+  }
+  {
+    // Out of device memory at each allocation up to the training: the one that fails the 32 MiB copy of the BIST range stops the
+    // training before its command; every failure gives everything back.
+    bool bist_refused = false;
+    for (uint32_t n = 0; n < 64 && !bist_refused; ++n) {
+      Rig rig;
+      drivertest::FakeNavi4xMmVram mm(rig.gpu.regs, rig.vram);
+      rig.arena.fail_after(n, true);
+      EngineReport report;
+      const EngineStep step = rig.engines.start(in, rig.firmware, EngineConfig(), &report);
+      rig.arena.clear_failures();
+      if (report.training_step == amd_fw::TrainingStep::BistSave) {
+        bist_refused = true;
+        CHECK(step == EngineStep::kPsp && rig.machine.psp->trainings.empty() && rig.clean());
+      }
+      if (!rig.machine.psp->trainings.empty()) break;   // past the training without meeting it
+    }
+    CHECK(bist_refused);
+  }
+  {
+    // An area that is not free video memory (it overlaps the pre-OS reservation at offset 0): refused at step 2.
+    Rig rig;
+    EngineInputs bad = in;
+    bad.training_area = TrainingArea{0, 1ull << 20};
+    EngineReport report;
+    CHECK(rig.engines.start(bad, rig.firmware, EngineConfig(), &report) == EngineStep::kMemory && report.memory == MemoryStatus::kBadLayout);
+    CHECK(rig.machine.psp->trainings.empty() && rig.clean());
+  }
+  {
+    // Only the PSP trains: a direct load ignores the request.
+    Rig rig;
+    EngineConfig config;
+    config.load = FirmwareLoad::kDirect;
+    CHECK(rig.engines.start(in, rig.firmware, config) == EngineStep::kNone && rig.machine.psp->trainings.empty());
+    CHECK(rig.engines.memory().vram().reserve(area, 0x1000));   // and the area is not reserved
+  }
+  {
+    // Training not asked for: no bootloader training command, no cache.
+    Rig rig;
+    CHECK(rig.start() == EngineStep::kNone && rig.machine.psp->trainings.empty() && rig.engines.psp()->training_cache().empty());
+    CHECK(!rig.engines.psp()->training_cache_valid());
+  }
+}
+
 // --- 15.8 RAS and 13.2 LSDMA in the bring-up ------------------------------------------------------------------------------------------------------
 
 void test_ras_and_lsdma() {
@@ -561,6 +684,79 @@ void test_ras_and_lsdma() {
   }
 }
 
+// --- 15.4 BACO runtime power management (FirmwarePspSmu 15.8, 15.10) ------------------------------------------------------------------------
+
+void test_runtime_pm() {
+  using Message = amd_fw::swsmu::Message;
+  constexpr uint32_t kScratch0 = 0x5C9;
+  const uint64_t scratch6 = (uint64_t{kScratch0} + 6) * 4;
+  const uint32_t smc = amd_fw::psp_fw_type(amd_fw::IpVersion{14, 0, 3}, amd_fw::UcodeId::Smc);
+  auto smc_loads = [&](const Rig& rig) {
+    uint32_t n = 0;
+    for (uint32_t type : rig.machine.psp->loaded_types()) n += type == smc;
+    return n;
+  };
+  {   // No BIOS scratch base (no video BIOS): no runtime PM, nothing touched.
+    Rig rig;
+    CHECK(rig.start() == EngineStep::kNone && !rig.engines.runtime_pm_available());
+    EngineReport report;
+    CHECK(rig.engines.runtime_suspend(false, &report) == EngineStep::kSmu && report.smu_status == amd_fw::SmuStatus::NotSupported);
+    CHECK(rig.engines.running() && !rig.engines.suspended() && rig.machine.smu->count(Message::EnterBaco) == 0);
+    CHECK(rig.engines.runtime_resume() == EngineStep::kNotReady);
+  }
+  Rig rig;
+  EngineInputs in = Rig::inputs();
+  in.bios_scratch0 = kScratch0;
+  CHECK(rig.engines.runtime_suspend(false) == EngineStep::kNotReady);   // not started
+  CHECK(rig.engines.start(in, rig.firmware, EngineConfig()) == EngineStep::kNone && rig.engines.runtime_pm_available());
+  CHECK(smc_loads(rig) == 1);
+  // Down as for S3, then BAMACO (the table has BACO and MACO).
+  CHECK(rig.engines.runtime_suspend(false) == EngineStep::kNone);
+  CHECK(rig.engines.suspended() && rig.engines.runtime_suspended() && !rig.engines.running() && !rig.engines.runtime_pm_available());
+  CHECK(rig.machine.smu->arguments_of(Message::EnterBaco) == std::vector<uint32_t>({2}));
+  CHECK(!rig.engines.ih().enabled() && !rig.engines.memory().enabled() && !rig.doorbell_aperture());
+  CHECK(rig.engines.runtime_suspend(false) == EngineStep::kNotReady);
+  CHECK(rig.engines.resume() == EngineStep::kNotReady);   // out of BACO only through runtime_resume()
+  // Out: ExitBaco and the scratch registers, then the bring-up without the S3 check (no 100 ms double read: the driver powered the chip
+  // down itself) and without loading the PMFW again.
+  rig.gpu.regs.poke(scratch6, 0x77);
+  rig.machine.restart_mes();
+  EngineReport report;
+  const uint64_t reads81 = rig.gpu.regs.read_count(rig.gpu.at(reg::kMpaspSmnC2pmsg81));
+  CHECK(rig.engines.runtime_resume(&report) == EngineStep::kNone && rig.engines.running() && !rig.engines.runtime_suspended());
+  CHECK(rig.gpu.regs.read_count(rig.gpu.at(reg::kMpaspSmnC2pmsg81)) - reads81 < 2);
+  CHECK(no_errors(rig));
+  CHECK(rig.machine.smu->count(Message::ExitBaco) == 1 && rig.gpu.regs.peek(scratch6) == 0);
+  CHECK(smc_loads(rig) == 1);   // PspLoadOptions::runtime_pm_baco
+  CHECK(rig.engines.smu() && rig.engines.smu()->temperature_millicelsius() == 45000 && rig.engines.runtime_pm_available());
+  CHECK(rig.engines.sdma_ring(0)->ring_test() == SdmaStatus::kOk);
+  // With audio: ArmD3 in and out.
+  CHECK(rig.engines.runtime_suspend(true) == EngineStep::kNone && rig.machine.smu->count(Message::EnterBaco) == 1);
+  rig.machine.restart_mes();
+  const EngineStep audio_step = rig.engines.runtime_resume(&report);
+  if (audio_step != EngineStep::kNone) printf("  runtime resume: %s, smu %s\n", engine_step_name(audio_step), amd_fw::smu_status_name(report.smu_status));
+  CHECK(no_errors(rig));
+  CHECK(audio_step == EngineStep::kNone && rig.machine.smu->arguments_of(Message::ArmD3) == std::vector<uint32_t>({2, 3}));
+  // The SMU refuses BACO: the blocks are down as for S3 and resume() brings them back.
+  rig.machine.smu->failing.insert(Message::EnterBaco);
+  CHECK(rig.engines.runtime_suspend(false, &report) == EngineStep::kSmu && report.smu_status != amd_fw::SmuStatus::Ok);
+  CHECK(rig.engines.suspended() && !rig.engines.runtime_suspended());
+  rig.machine.smu->failing.clear();
+  rig.machine.restart_mes();
+  CHECK(rig.engines.resume() == EngineStep::kNone && rig.engines.running());
+  // ExitBaco refused: the engines stop.
+  CHECK(rig.engines.runtime_suspend(false) == EngineStep::kNone);
+  rig.machine.restart_mes();
+  rig.machine.smu->failing.insert(Message::ExitBaco);
+  CHECK(rig.engines.runtime_resume(&report) == EngineStep::kSmu && rig.clean());
+  rig.machine.smu->failing.clear();
+  // stop() while in BACO leaves BACO first.
+  Rig other;
+  CHECK(other.engines.start(in, other.firmware, EngineConfig()) == EngineStep::kNone && other.engines.runtime_suspend(false) == EngineStep::kNone);
+  other.engines.stop();
+  CHECK(other.machine.smu->count(Message::ExitBaco) == 1 && other.clean() && !other.engines.runtime_suspended());
+}
+
 // --- threads -----------------------------------------------------------------------------------------------------------------------------------
 
 void test_threads() {
@@ -612,7 +808,9 @@ int main() {
   test_block_failures();
   test_allocation_failures();
   test_suspend_resume();
+  test_memory_training();
   test_ras_and_lsdma();
+  test_runtime_pm();
   test_threads();
   if (g_failed != 0) {
     printf("AmdNavi4xEnginesTest: %d failed\n", g_failed);

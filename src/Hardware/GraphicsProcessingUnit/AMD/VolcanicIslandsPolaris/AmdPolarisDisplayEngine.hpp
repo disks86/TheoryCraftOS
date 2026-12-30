@@ -51,6 +51,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDdc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplay.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisHdmi.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -103,6 +104,76 @@ struct DisplayConnector {
   uint8_t ddc_line = 0;                           // the GPIO_I2C_Info line id
   amd_display::AmdDisplayHpdConnector hpd_kind = amd_display::AmdDisplayHpdConnector::Dvi;
   bool panel = false;                             // eDP or LVDS (12.10)
+  bool dual_link = false;                         // a dual-link DVI connector (ObjectID.h ids 0x02 DVI-I, 0x04 DVI-D)
+};
+
+// --- The output path of one stream (AtomBios.md 12.8, 12.10, 12.11, 15.3; DisplayCore.md 12.7, 12.12) -------------------------------
+
+// The signal a connector carries for a mode. An HDMI connector carries HDMI mode (AtomBios.md 12.10, AmdPolarisHdmi: the AVI frame and,
+// for a sink with audio, an audio endpoint) when its sink's EDID has the HDMI block, else DVI mode.
+enum class OutputSignal : uint8_t { DisplayPort, Edp, Dvi, DviDualLink, Hdmi };
+const char* output_signal_name(OutputSignal signal);
+
+// The TMDS limits of DVI mode (AtomBios.md 12.10, SetPixelClock crev 7): one link to 165 MHz, a dual link to twice that.
+inline constexpr uint32_t kTmdsSingleLinkMaxKhz = 165000;
+inline constexpr uint32_t kTmdsDualLinkMaxKhz = 2 * kTmdsSingleLinkMaxKhz;
+// The colour depth of a stream unless the caller asks for HDMI deep colour (enable_output's `bpc`): the scan-out surfaces are 8 bits a
+// component; DP, eDP and DVI streams are always 8 bpc.
+inline constexpr uint8_t kOutputBpc = 8;
+// The audio endpoint of an output without one.
+inline constexpr uint8_t kNoAudioEndpoint = 0xFF;
+
+// The signal of `connector` at `pixel_clock_khz`: DP and eDP connectors carry DP; HDMI and DVI connectors DVI mode, a dual link above
+// 165 MHz on a dual-link DVI connector. NotSupported for a clock DVI mode cannot carry on the connector, an LVDS panel (neither document
+// gives the power-up of an LVDS DIG output: status file) and an encoder this unit does not drive; BadArgument for a clock of 0.
+[[nodiscard]] DisplayEngineStatus output_signal(const DisplayConnector& connector, uint32_t pixel_clock_khz, OutputSignal* out);
+// The same with the sink's HDMI facts (null: none) and the colour depth: an HDMI connector whose sink is HDMI carries HDMI mode while the
+// TMDS clock at `bpc` (hdmi_tmds_clock_khz) is within hdmi_sink_max_tmds_khz and the sink takes the depth; NotSupported otherwise. Every
+// other signal needs `bpc` 8 (NotSupported).
+[[nodiscard]] DisplayEngineStatus output_signal(const DisplayConnector& connector, uint32_t pixel_clock_khz, const HdmiSinkInfo* sink, uint8_t bpc,
+                                                OutputSignal* out);
+
+// The PLL SetPixelClock programs for a stream (DisplayCore.md 12.7 and AtomBios.md 12.17's PLL ids): on DCE 11.2 and 11.22 the per-OTG
+// DP DTO for DP and eDP and the combo PHY PLL of the transmitter (UNIPHY A..F = COMBOPHY_PLL0..5) for TMDS; on DCE 10 and 11.0 the
+// external (DCPLL) clock source for DP and eDP and a free pixel PLL (PPLL1, then PPLL2) for TMDS. `pixel_plls_in_use` has bit n set
+// for each ATOM PLL id n another lit TMDS stream holds. False when no PLL is free (or for UNIPHY G on DCE 11.2: no PLL id is listed).
+[[nodiscard]] bool output_pll(amd_display::AmdDisplayVersion version, OutputSignal signal, uint8_t transmitter, uint32_t pixel_plls_in_use,
+                              uint8_t* pll);
+
+// The DP link settings that carry a stream, in the order they are tried: AtomBios.md 12.8's choice (the lowest rate, then the fewest
+// lanes) first, then the entries after it in DisplayCore.md 12.12's fallback order (8b/10b rates up to HBR2: the DCE limit) that carry
+// the stream within the sink's limits. Returns the count written to `out` (0: none carries it).
+inline constexpr uint32_t kDpLinkSettings = 9;   // 4xHBR2 .. 1xRBR
+uint32_t dp_link_candidates(uint32_t pixel_clock_khz, uint8_t bpc, uint32_t sink_max_rate_khz, uint8_t sink_max_lanes,
+                            ArrayView<amd_atom::AtomDpLinkConfig> out);
+// DisplayCore.md 12.12 step 6: at most 4 training attempts for a stream, 50 ms before the second, growing by 50 ms per attempt.
+inline constexpr uint32_t kDpTrainingAttempts = 4;
+inline constexpr uint32_t kDpRetryDelayStepUs = 50000;
+
+// ATOM_DEVICE_*_INDEX of a device tag (exactly one ATOM_DEVICE_*_SUPPORT bit, CRT1 .. DFP5). False otherwise.
+[[nodiscard]] bool device_index_of(uint16_t device_tag, uint8_t* index);
+
+struct DisplayOutputMode {
+  amd_display::AmdDceTiming timing;
+  uint32_t pixel_clock_khz = 0;
+};
+
+// What a lit connector is driven with.
+struct DisplayOutputState {
+  bool active = false;
+  uint8_t crtc = 0;
+  OutputSignal signal = OutputSignal::DisplayPort;
+  uint8_t pll = 0;                 // the ATOM PLL id SetPixelClock was given
+  uint32_t pixel_clock_khz = 0;
+  uint8_t lanes = 0;               // DP: the trained lanes; TMDS: 4 or 8
+  uint32_t link_rate_khz = 0;      // DP: the trained link rate
+  uint8_t lane_set = 0;            // DP: the voltage swing / pre-emphasis byte the link trained at
+  uint8_t training_attempts = 0;   // DP: link trainings run (1 when the first succeeded)
+  uint8_t panel_mode = 0;          // DP: DP_PANEL_MODE_* (AtomBios.md 12.8)
+  uint8_t dpcd_revision = 0;       // DP: DPCD 0x000
+  uint32_t backlight = 0;          // eDP: the 16.16 level restored after the panel lit
+  uint8_t bpc = kOutputBpc;        // the colour depth of the stream
+  uint8_t audio_endpoint = kNoAudioEndpoint;   // HDMI: the Azalia endpoint routed to the stream (kNoAudioEndpoint: no audio)
 };
 
 // What the encoder mode and HPD debounce of a connector type are; false for a type this unit does not drive (VGA, TV, DIN).
@@ -167,12 +238,40 @@ class AmdPolarisDisplayEngine final {
   // The CRTCs the scan-out enabled (bit mask).
   uint32_t active_crtcs() const;
 
+  // Lights `connector` on `crtc` (AtomBios.md 12.10 and 12.11, DisplayCore.md 12.2.6, 12.7, 12.8, 12.12):
+  //   1. the signal and, for DP, the receiver capabilities (DPCD 0x000..0x00E), the link settings (12.8) and the panel mode (internal
+  //      DP2 also writes EDP_CONFIGURATION_SET = 1); an eDP panel is powered first (the T12 wait, transmitter POWER_ON, HPD polled
+  //      every 1 ms for up to 300 ms), since its AUX answers only then;
+  //   2. the PLL (output_pll); on DCE 10 / 11.0 spread spectrum off on a TMDS stream's PLL, then SetPixelClock;
+  //   3. SelectCRTC_Source to the connector's DIG; the CRTC timing, the surface and EnableCRTC (program_scanout);
+  //   4. the DIG output enable sequence: encoder SETUP, SETUP_PANEL_MODE (DP), transmitter ENABLE, DP link training then VIDEO_ON, the
+  //      eDP backlight restored; a failed training is retried over dp_link_candidates() with the 12.12 attempts and delays;
+  //   5. the connection bits of the device (BIOS_SCRATCH_0 / 3 / 6).
+  //   6. HDMI mode (`sink` is an HDMI sink on an HDMI connector): the stream encoder's HDMI attributes and AVI frame (AmdPolarisHdmi),
+  //      then, for a sink with audio, the first connected Azalia endpoint no other output holds (none free: the stream lights without
+  //      audio) with the sink's ELD, routing, DTO and N / CTS.
+  // A failure undoes what was done (output disabled, scan-out off, panel unpowered, the device marked inactive). BadArgument for a
+  // connector or CRTC that does not exist, a connector already lit, or a CRTC another connector uses; NotSupported per output_signal()
+  // or when no PLL is free; Failed for a table failure or a DP link that did not train. `bpc` above 8 only for HDMI mode (deep colour).
+  [[nodiscard]] DisplayEngineStatus enable_output(uint32_t connector, uint32_t crtc, const DisplayOutputMode& mode,
+                                                  const amd_display::AmdDceSurface& surface, const HdmiSinkInfo* sink = nullptr,
+                                                  uint8_t bpc = kOutputBpc);
+  // The disable sequence (DP VIDEO_OFF, the eDP backlight off, DP sink D3, transmitter DISABLE, eDP panel power off), the scan-out off
+  // and the device marked inactive. Every step runs; the first failure is returned. BadArgument for a connector that is not lit.
+  [[nodiscard]] DisplayEngineStatus disable_output(uint32_t connector);
+  // The state of a connector's output (active false when it is not lit).
+  [[nodiscard]] DisplayEngineStatus output_state(uint32_t connector, DisplayOutputState* out) const;
+
   // 12.15: the sink's EDID (the base block and the extension blocks that checked) into *out. DP and eDP connectors read it with I2C over
   // AUX, the others over their DDC line through the hardware I2C table (only blocks 0 and 1: see AmdPolarisDdc.hpp). NotSupported for a
   // connector without a DDC line, or whose line the hardware I2C engine cannot drive (line id bit 7 clear) on a non-DP connector;
   // Failed when block 0 never checked. An eDP panel must be powered (AmdDisplayPanel) before its AUX answers. The engine's lock is
   // not held during the transfer, so hot-plug handling goes on meanwhile.
   [[nodiscard]] DisplayEngineStatus read_edid(uint32_t connector, ByteBuffer* out);
+  // read_edid() for any connector, an eDP panel included: an eDP panel that is not lit is powered for the read (12.10.1: the T12 wait,
+  // POWER_ON with HPD polled) and powered off after it, as its AUX answers only while it has power. Takes the output lock (not with a
+  // mode set in progress). The power-up's Timeout / Failed is returned when the panel did not come up.
+  [[nodiscard]] DisplayEngineStatus read_sink_edid(uint32_t connector, ByteBuffer* out);
   // Native DPCD reads and writes of a DP or eDP connector (12.15: the receiver capabilities at 0x000..0x00F, 0x2200; the link status
   // at 0x200..0x205). BadArgument for another connector type; Failed when the sink did not answer every byte (aux_failure() says why).
   [[nodiscard]] DisplayEngineStatus read_dpcd(uint32_t connector, uint32_t address, ByteView out);
@@ -196,6 +295,18 @@ class AmdPolarisDisplayEngine final {
   // A copy of a started engine's connector, taken under the lock; BadArgument / NotStarted otherwise.
   [[nodiscard]] DisplayEngineStatus connector_copy(uint32_t connector, DisplayConnector* out, IPolarisChannelTables** tables) const;
   [[nodiscard]] DisplayEngineStatus dpcd_access(uint32_t connector, uint32_t address, ByteView read, ConstByteView write);
+  // Output helpers (AmdPolarisDisplayOutput.cpp); output_mutex_ is held, mutex_ is not.
+  struct OutputJob;
+  class OutputDpcd;
+  class OutputHpd;
+  class OutputHooks;
+  [[nodiscard]] DisplayEngineStatus enable_output_locked(OutputJob& job, const DisplayOutputMode& mode, const amd_display::AmdDceSurface& surface);
+  [[nodiscard]] DisplayEngineStatus light_dig(OutputJob& job);
+  [[nodiscard]] DisplayEngineStatus light_hdmi(OutputJob& job);
+  void dark_hdmi(const DisplayConnector& connector, const DisplayOutputState& state);
+  [[nodiscard]] DisplayEngineStatus disable_output_locked(uint32_t connector);
+  void disable_all_outputs();
+  [[nodiscard]] DisplayEngineStatus edp_power(OutputJob& job, bool on);
 
   allocators::IAllocator& allocator_;
   const ChipInfo& chip_;
@@ -226,6 +337,12 @@ class AmdPolarisDisplayEngine final {
   AuxFailure aux_failure_ = AuxFailure::None;   // under mutex_
   // One transfer at a time on each connector's channel: an I2C-over-AUX transfer spans several table runs.
   mutable kernel::Mutex channel_mutex_[kMaxDisplayConnectors];
+  // One output mode set at a time (enable_output, disable_output, stop); taken before mutex_ and never inside it, since a mode set does
+  // DPCD transfers and DP link training, which take mutex_ and the channel locks themselves.
+  kernel::Mutex output_mutex_;
+  DisplayOutputState outputs_[kMaxDisplayConnectors];   // under mutex_
+  // The 16.16 backlight level an eDP panel had when its output was last disabled (0: none yet, full scale is restored). Under mutex_.
+  uint32_t saved_backlight_[kMaxDisplayConnectors] = {};
 };
 
 }  // namespace hardware::amd_polaris

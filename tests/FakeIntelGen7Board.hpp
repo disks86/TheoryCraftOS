@@ -30,13 +30,16 @@
 //  3. Effects: PIPE_CONTROL with post-sync "write immediate" and the GGTT bit stores DW3 at the GGTT address in DW2; MI_STORE_DWORD_INDEX
 //     stores DW2 at status page + DW1; MI_FLUSH_DW with "store dword" stores DW2 at status page + DW1 (store index) or at GGTT DW1;
 //     MI_USER_INTERRUPT sets the engine's GTIIR bit (Haswell VEBOX: PMIIR bit 10) unless GTIMR (PMIMR) masks it; MI_SET_CONTEXT and
-//     MI_BATCH_BUFFER_START are recorded. A batch start at `hang_batch` stops the engine there (a hang) until a GDRST reset.
+//     MI_BATCH_BUFFER_START are recorded. A batch start at `hang_batch` stops the engine there (a hang) until a GDRST reset. A batch
+//     start is otherwise handed to `on_batch` (when set) before the ring goes on, which plays the engine's work on the batch (the
+//     video tests' MFX model); returning false hangs the engine as `hang_batch` does.
 //  4. RING_MI_MODE is masked; it shows MODE_IDLE (bit 9) while STOP_RING is set or the ring is empty and the engine not hung.
 //     RING_INSTPM's sync-flush bit clears after one read. GEN6_GDRST bits clear at once: bit 0 returns every GT register to its reset
 //     value; an engine bit clears that engine's ring registers and its hang.
 //  5. GTIIR, GEN6_PMIIR, DEIIR, SDEIIR and VLV_IIR are write-one-to-clear.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -171,6 +174,8 @@ class FakeIntelGen7Board final : public hardware::driver::IRegisterSpaceSource {
   }
   uint32_t full_resets = 0, engine_resets = 0;
   uint32_t hang_batch = 0;   // a batch start at this address hangs its engine
+  // Called for every batch start that does not hang (engine base, DW0, the batch address); false hangs the engine.
+  std::function<bool(uint32_t engine_base, uint32_t dw0, uint32_t address)> on_batch;
 
   FakeIntelGen7Pci pci;
   FakeIntelGen7Gt gt;
@@ -251,9 +256,15 @@ class FakeIntelGen7Board final : public hardware::driver::IRegisterSpaceSource {
         std::lock_guard<std::mutex> g(m_);
         contexts_.push_back({base, d[1]});
       } else if (type == 0 && opcode == 0x31) {                 // MI_BATCH_BUFFER_START
-        std::lock_guard<std::mutex> g(m_);
-        batches_.push_back({base, d[0], d[1]});
-        if (hang_batch != 0 && d[1] == hang_batch) {
+        bool hang = false;
+        {
+          std::lock_guard<std::mutex> g(m_);
+          batches_.push_back({base, d[0], d[1]});
+          hang = hang_batch != 0 && d[1] == hang_batch;
+        }
+        if (!hang && on_batch) hang = !on_batch(base, d[0], d[1]);
+        if (hang) {
+          std::lock_guard<std::mutex> g(m_);
           hung_[base] = true;
           break;
         }

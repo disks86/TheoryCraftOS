@@ -71,6 +71,8 @@ bool NvTuringInstance::suspend() {
   suspended_chipset_ = identity_.decoded42.chipset;
   // 15.2. When GSP-RM cannot be suspended it is unloaded instead (or reset, when it could not be brought down): resume() then boots it
   // cold.
+  // The host without GSP-RM: the kernel channels finish what they were given, then it stops (its channels do not survive: K2).
+  if (host_ && host_->running()) (void)host_->suspend();
   bool keep = false;
   if (gsp_ && gsp_->running()) {
     const NvTuringGspResult suspended = gsp_->suspend();
@@ -173,8 +175,64 @@ bool NvTuringInstance::bring_up() {
   status_ = "identified";
   // 8. 7.4: GSP-RM.
   if (!start_gsp()) [[unlikely]] return false;
+  // 9. Without GSP-RM: the host of 7.2.
+  if (!gsp_running()) start_host();
   running_ = true;
   return true;
+}
+
+void NvTuringInstance::set_host_status(const char* step, const char* text) {
+  uint32_t used = 0;
+  append(host_status_buffer_, sizeof(host_status_buffer_), &used, status_);
+  append(host_status_buffer_, sizeof(host_status_buffer_), &used, "; host: ");
+  if (step != nullptr) {
+    append(host_status_buffer_, sizeof(host_status_buffer_), &used, step);
+    append(host_status_buffer_, sizeof(host_status_buffer_), &used, ": ");
+  }
+  append(host_status_buffer_, sizeof(host_status_buffer_), &used, text);
+  status_ = host_status_buffer_;
+}
+
+void NvTuringInstance::start_host() {
+  const driver::DriverServices& services = context_.services;
+  const NvTuringChip& chip = *identity_.chip;
+  if (chip.gsp_only() || services.allocator == nullptr || !engines_listed_ || !bars_.bar1.valid() || !bars_.bar2.valid()) return;
+  // A GSP-RM boot that failed after the booter ran leaves WPR2 set: the host does not start on a GPU in that state (GspRm.md 7.2).
+  if (!chip.fsp_boot && nv_gsp::nv_gsp_check_wpr2_clear(*bar0_) != nv_gsp::NvGspPrepareStatus::Ok) {
+    set_host_status(nullptr, "not started: WPR2 is set");
+    return;
+  }
+  // The boot display: a VGA-class function whose I/O decoding the firmware left on is the one its console draws on (the same test as the
+  // primary-display check of the PCI layer). The host would take the framebuffer's memory controller set-up away from it.
+  const bool vga = context_.pci_device.class_code == 0x03 && context_.pci_device.subclass == 0x00;
+  if (vga && (command_ & 0x1u) != 0) {
+    set_host_status(nullptr, "not started on the boot display (the firmware console keeps it)");
+    return;
+  }
+  driver::IRegisterSpace* bar2 = driver::driver_register_space(services, bars_.bar2.base, bars_.bar2.bytes, bar2_storage_);
+  if (bar2 == nullptr) return;   // the platform does not map the instance aperture: the probe only
+  host_ = UniquePointer<NvTuringHost>::make(*services.allocator, *services.allocator);
+  if (!host_) [[unlikely]] {
+    set_host_status(nullptr, "out of memory");
+    return;
+  }
+  NvTuringHostSetup setup;
+  setup.chip = &chip;
+  setup.bar0 = bar0_;
+  setup.bar2 = bar2;
+  setup.bar1_bytes = bars_.bar1.bytes;
+  setup.bar2_bytes = bars_.bar2.bytes;
+  setup.time = services.time;
+  setup.allocator = services.allocator;
+  setup.irq = &irq_.value();
+  setup.engines = &engines_;
+  const NvTuringHostResult started = host_->start(setup);
+  if (!started.ok()) [[unlikely]] {
+    set_host_status(nv_turing_host_step_name(started.step), started.text);
+    return;   // host_ stays (stopped) until tear_down, for the flush page
+  }
+  const NvTuringVprResult& vpr = host_->vpr();
+  set_host_status(nullptr, vpr.locked && vpr.image_missing ? "running; VRAM partly locked by VPR (no scrubber image)" : "running");
 }
 
 void NvTuringInstance::set_gsp_status(const char* reason) {
@@ -196,6 +254,17 @@ bool NvTuringInstance::reset_and_discard_gsp() {
   gsp_->discard();
   gsp_.reset();
   return reset;
+}
+
+void NvTuringInstance::make_video() {
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  if (!video_engine_) video_engine_ = UniquePointer<NvTuringGspVideoEngine>::make(allocator, allocator);
+  if (!video_engine_ || codec_) return;
+  // The method groups are written in the host's push buffer format (10.5), the chip's own.
+  nv_memfifo::NvMemFifoChip chip;
+  if (!nv_memfifo::nvmf_describe_chip(identity_.decoded42.chipset, &chip)) [[unlikely]] return;
+  codec_ = UniquePointer<NvTuringVideoCodec>::make(allocator, allocator, *video_engine_, chip, context_.pci_device.address, vram_bytes_);
+  if (codec_) (void)codec_->initialize();
 }
 
 bool NvTuringInstance::start_gsp() {
@@ -235,6 +304,8 @@ bool NvTuringInstance::start_gsp() {
     set_gsp_status("out of memory");
     return true;
   }
+  make_video();
+  gsp_->set_video(video_engine_ ? video_engine_.get() : nullptr);
   const NvTuringGspResult started = gsp_->start(irq_.value());
   if (started.ok()) {
     status_ = "running GSP-RM";
@@ -258,7 +329,9 @@ bool NvTuringInstance::start_gsp() {
 
 void NvTuringInstance::tear_down(bool keep_suspended_gsp) {
   running_ = false;
-  // GSP-RM first: it needs BAR0 and takes its vector off the interrupt path.
+  // The host first: it needs BAR0, BAR2 and the interrupt path.
+  if (host_) host_->stop();
+  // GSP-RM next: it needs BAR0 and takes its vector off the interrupt path.
   if (gsp_) {
     // A suspended device is kept as it is (suspend() already took its vector off); anything else is unloaded and given back.
     if (!(keep_suspended_gsp && gsp_->suspended())) {
@@ -270,6 +343,8 @@ void NvTuringInstance::tear_down(bool keep_suspended_gsp) {
   msi_.reset();
   if (command_saved_) nv_turing_pci_restore(config_, command_);
   command_saved_ = false;
+  // Bus mastering is back as the firmware left it: the GPU can no longer write the host's flush page, so it may go.
+  host_.reset();
   bar0_ = nullptr;
 }
 

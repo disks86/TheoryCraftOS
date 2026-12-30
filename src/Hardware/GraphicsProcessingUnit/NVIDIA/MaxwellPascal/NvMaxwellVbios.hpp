@@ -37,6 +37,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDisplayTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosGpio.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMemory.hpp"
@@ -89,6 +90,8 @@ class NvMaxwellVbios {
   const nv_vbios::NvVbiosGpioTable* gpio_table() const { return has_gpio_ ? &gpio_ : nullptr; }
   const nv_vbios::NvVbiosConnectorTable* connectors() const { return has_connectors_ ? &connectors_ : nullptr; }
   const nv_vbios::NvVbiosMemoryToken* memory() const { return has_memory_ ? &memory_ : nullptr; }
+  // BIT 'C' (the PLL limits table), 0 without it.
+  uint32_t pll_limits_pointer() const { return tokens_.pll_limits_table.present ? tokens_.pll_limits_table.value : 0; }
   // The fan tachometer line of the GPIO table (function 0x3d), for the GM107 tachometer (15).
   Optional<uint8_t> fan_tach_line(const nv_vbios::NvVbiosPciIds& ids) const;
 
@@ -119,7 +122,9 @@ class NvMaxwellVbios {
 // The devinit inputs of one chip and the host interpreter's environment behind them (GM107/GM108). Lives as long as one devinit.
 class NvMaxwellScripts {
  public:
-  NvMaxwellScripts(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvMaxwellVbios& vbios);
+  // `dp` (optional): the DisplayPort table, so that the display's scripts can test the DP flags (VideoBios.md "DisplayPort table").
+  NvMaxwellScripts(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvMaxwellVbios& vbios,
+                   const nv_vbios::NvVbiosDpTable* dp = nullptr);
   NvMaxwellScripts(const NvMaxwellScripts&) = delete;
   NvMaxwellScripts& operator=(const NvMaxwellScripts&) = delete;
 

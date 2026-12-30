@@ -51,6 +51,7 @@ constexpr StateField kRegisterBlocks[] = {
     {3, 0, 6},    // 3DSTATE_PS DW3 5:0
     {3, 20, 6},   // 3DSTATE_MESH_SHADER DW3 25:20
     {3, 20, 6},   // 3DSTATE_TASK_SHADER DW3 25:20
+    {10, 0, 6},   // 3DSTATE_PS DW10 5:0, kernel start pointer 1 (Xe3P only)
 };
 static_assert(sizeof(kRegisterBlocks) / sizeof(kRegisterBlocks[0]) == static_cast<uint32_t>(ShaderState::Count), "one field per state");
 
@@ -151,7 +152,8 @@ uint32_t threads_per_eu_estimate(uint8_t value) {
 bool set_register_blocks(ArrayView<uint32_t> state, ShaderState which, RenderGeneration generation, uint8_t value) {
   const StateField f = register_blocks_field(which);
   const uint32_t mask = (1u << f.width) - 1;
-  if (generation == RenderGeneration::Xe2 || !blocks_allowed(value) || value > mask || state.size() <= f.dword) [[unlikely]] {
+  const bool missing = generation == RenderGeneration::Xe2 || (which == ShaderState::PsKsp1 && generation != RenderGeneration::Xe3P);
+  if (missing || !blocks_allowed(value) || value > mask || state.size() <= f.dword) [[unlikely]] {
     return false;
   }
   state[f.dword] = (state[f.dword] & ~(mask << f.shift)) | (uint32_t{value} << f.shift);

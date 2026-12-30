@@ -291,7 +291,15 @@ void full_start(uint16_t device, bool posted) {
   CHECK(instance->probe() == nullptr);
   CHECK(instance->start());
   CHECK(StringView(instance->status()).equals(StringView("running")));
-  CHECK(instance->probe() != nullptr && instance->display() == nullptr && instance->graphics_device() == nullptr);
+  CHECK(instance->probe() != nullptr && instance->display() == nullptr);
+  // The shader compiler and (where the graphics interface compiles) the 3D device over the running device; the same one each time.
+  CHECK(instance->shader_backend() != nullptr && instance->shader_backend()->supports(hardware::gpu::ShaderBackendStage::Fragment));
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* gd = instance->graphics_device();
+  CHECK(gd != nullptr && gd == instance->graphics_device() && gd->info().accelerated);
+#else
+  CHECK(instance->graphics_device() == nullptr);
+#endif
   CHECK(StringView(instance->name()).first(4).equals(StringView("AMD ")));
   CHECK(evergreen.platform()->bios_source() == hardware::amd_radeon::BiosSource::ExpansionRom);
   CHECK(evergreen.platform()->asic_init_calls() == (posted ? 0u : 1u));
@@ -315,11 +323,17 @@ void full_start(uint16_t device, bool posted) {
   int32_t t = instance->probe()->temperature_millicelsius();
   CHECK(t != -1);
   CHECK(instance->suspend());
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  CHECK(instance->graphics_device() == nullptr);   // not while suspended; the device is kept
+#endif
   CHECK(instance->resume());
   CHECK(rig.board.cp.ibs() == 2);
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  CHECK(instance->graphics_device() == gd);
+#endif
   instance->stop();
   CHECK((rig.command() & 4) == 0);
-  CHECK(instance->probe() == nullptr);
+  CHECK(instance->probe() == nullptr && instance->shader_backend() == nullptr && instance->graphics_device() == nullptr);
   CHECK(rig.board.arena.live_device_allocations() == 0);
 }
 

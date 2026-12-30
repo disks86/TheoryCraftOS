@@ -48,6 +48,10 @@ inline constexpr uint32_t kNvTuringSmDispatchControl = 0x419ba4;        // Volta
 inline constexpr uint32_t kNvTuringSmDispatchControlHopper = 0x4243a4;  // Hopper and later
 inline constexpr uint32_t kNvTuringWarpErrorReportMask = 0x419ea8;      // Volta to Ada; bit 14
 inline constexpr uint32_t kNvTuringWarpErrorReportMaskHopper = 0x4246a8;
+// The conservative rasterisation control register NVK also writes through SET_PRIV_REG (11.10): bits 24:23.
+inline constexpr uint32_t kNvTuringConservativeRasterControl = 0x418800;        // Volta to Ada
+inline constexpr uint32_t kNvTuringConservativeRasterControlHopper = 0x420800;  // Hopper and later
+inline constexpr uint32_t kNvTuringConservativeRasterMask = 0x3u << 23;
 
 // The SET_VARIABLE_PIXEL_RATE_SAMPLE_ORDER(0..12) values of 11.2 step 8.
 inline constexpr uint32_t kNvTuringVariablePixelRateSampleOrder[13] = {0xa23eb139, 0xfb72ea61, 0xd950c843, 0x88fac4e5, 0x1ab3e1b6,
@@ -69,5 +73,12 @@ struct NvTuring3dSetup {
 // (including its pools, step 12) is nv_turing_compute_init. Writes nothing on failure.
 [[nodiscard]] bool nv_turing_3d_init(nv_memfifo::NvMemFifoPushWriter& push, uint16_t threed_class, const NvTuringMacroLibrary& library,
                                      const NvTuring3dSetup& setup);
+
+// 11.10: bits 24:23 of the conservative rasterisation control register (0x418800, Hopper and later 0x420800) set to `field` through
+// the SET_PRIV_REG macro, the other bits left as they are. 11.10 names the register and its mask, not what each value of the field
+// selects: the caller passes the field as its compiler or API layer defines it. False (nothing written) for a class that is not a 3D
+// class of this family, a library not built for it, or a field above 3.
+[[nodiscard]] bool nv_turing_set_conservative_raster_priv(nv_memfifo::NvMemFifoPushWriter& push, uint16_t threed_class,
+                                                          const NvTuringMacroLibrary& library, uint32_t field);
 
 }  // namespace hardware::nv_turing

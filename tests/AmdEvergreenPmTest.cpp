@@ -156,6 +156,19 @@ void states_cypress_and_barts() {
     PowerStateTable t;
     CHECK(read_power_states(i2.image, chip(kBarts), kDefaults, &t) == PowerTableSource::PowerPlay);
     CHECK(t.default_state == 0 && t.default_sclk_10khz == 72500 && t.states[0].type == PmStateType::Performance);
+    CHECK(t.states[1].vclk_10khz == 0 && t.states[1].dclk_10khz == 0);
+  }
+  {
+    // The UVD clocks of a state (ulVCLK, ulDCLK of the non-clock info) and the UVD classification.
+    std::vector<NonClock> nc = kNonClocks;
+    nc[2] = {static_cast<uint16_t>(0x0005 | power_state::kClassUvd), 0, 53300, 40000};
+    const std::vector<uint8_t> t2 = pplib(kStates, kClocks, nc);
+    Image i2;
+    CHECK(build(i2, &t2));
+    PowerStateTable t;
+    CHECK(read_power_states(i2.image, chip(kCypress), kDefaults, &t) == PowerTableSource::PowerPlay);
+    CHECK(t.states[2].vclk_10khz == 53300 && t.states[2].dclk_10khz == 40000 && (t.states[2].classification & power_state::kClassUvd) != 0);
+    CHECK(t.states[0].vclk_10khz == 0 && t.states[1].dclk_10khz == 0);
   }
   {
     // The boot state not first.

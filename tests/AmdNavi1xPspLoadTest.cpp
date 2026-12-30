@@ -145,6 +145,10 @@ void test_navi10() {
     AmdNavi1xPspLoad load(rig.gpu, rig.psp, rig.mp0);
     CHECK(load.load(chip_info(Chip::kNavi10), firmware, PspLoadContext{}) == PspLoadStatus::kOk);
     CHECK(load.report().failed_step == amd_fw::PspLoadStep::None && load.psp_status() == amd_fw::PspStatus::Ok);
+    // The address the PSP answered for the VCN image (where VCN's window 0 points, 13), and 0 for an image this load did not carry.
+    CHECK(load.report().loaded.has(amd_fw::UcodeId::Vcn));
+    CHECK(load.image_address(amd_fw::UcodeId::Vcn) == load.report().tmr_address[static_cast<uint32_t>(amd_fw::UcodeId::Vcn)]);
+    CHECK(!load.report().loaded.has(amd_fw::UcodeId::Cap) && load.image_address(amd_fw::UcodeId::Cap) == 0);
     CHECK(rig.gpu.hdp_flushes > flushes_before);
 
     // The firmware buffer: GTT, 4 KiB aligned, each image at its place with the bytes 8.6.1 copies, the page tails zero.

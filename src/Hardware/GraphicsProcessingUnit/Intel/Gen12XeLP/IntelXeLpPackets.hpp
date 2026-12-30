@@ -710,6 +710,871 @@ inline constexpr Field kDestinationYOffset{6, 16, 14, false};
 inline constexpr Field kFillColor{7, 0, 32, false};
 }  // namespace xy_fast_color_blt
 
+// 7 dwords, length bias 2, engine: render, header dword `0x7B000005`, defined in gen120.xml.
+namespace cmd3d_primitive {
+inline constexpr uint32_t kHeader = 0x7b000005;
+inline constexpr uint32_t kDwords = 7;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 5
+inline constexpr Field kPredicateEnable{0, 8, 1, false};
+inline constexpr Field kUAVCoherencyRequired{0, 9, 1, false};
+inline constexpr Field kIndirectParameterEnable{0, 10, 1, false};
+inline constexpr Field kExtendedParametersPresent{0, 11, 1, false};
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 0
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 3
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPrimitiveTopologyType{1, 0, 6, false};
+inline constexpr Field kVertexAccessType{1, 8, 1, false};   // 0=SEQUENTIAL, 1=RANDOM
+inline constexpr Field kEndOffsetEnable{1, 9, 1, false};
+inline constexpr Field kVertexCountPerInstance{2, 0, 32, false};
+inline constexpr Field kStartVertexLocation{3, 0, 32, false};
+inline constexpr Field kInstanceCount{4, 0, 32, false};
+inline constexpr Field kStartInstanceLocation{5, 0, 32, false};
+inline constexpr Field kBaseVertexLocation{6, 0, 32, false};
+inline constexpr Field kExtendedParameter0{7, 0, 32, false};
+inline constexpr Field kExtendedParameter1{8, 0, 32, false};
+inline constexpr Field kExtendedParameter2{9, 0, 32, false};
+}  // namespace cmd3d_primitive
+
+// 9 dwords, length bias 2, engine: render, header dword `0x78100007`, defined in gen110.xml.
+namespace state3d_vs {
+inline constexpr uint32_t kHeader = 0x78100007;
+inline constexpr uint32_t kDwords = 9;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 7
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 16
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kKernelStartPointer{1, 6, 58, false};
+inline constexpr Field kSoftwareExceptionEnable{3, 7, 1, false};
+inline constexpr Field kAccessesUAV{3, 12, 1, false};
+inline constexpr Field kIllegalOpcodeExceptionEnable{3, 13, 1, false};
+inline constexpr Field kFloatingPointMode{3, 16, 1, false};   // 0=IEEE-754, 1=Alternate
+inline constexpr Field kThreadDispatchPriority{3, 17, 1, false};   // 1=High
+inline constexpr Field kBindingTableEntryCount{3, 18, 8, false};
+inline constexpr Field kSamplerCount{3, 27, 3, false};   // 0=No Samplers, 1=1-4 Samplers, 2=5-8 Samplers, 3=9-12 Samplers, 4=13-16 Samplers
+inline constexpr Field kVectorMaskEnable{3, 30, 1, false};
+inline constexpr Field kPerThreadScratchSpace{4, 0, 4, false};
+inline constexpr Field kScratchSpaceBasePointer{4, 10, 54, true};
+inline constexpr Field kVertexURBEntryReadOffset{6, 4, 6, false};
+inline constexpr Field kVertexURBEntryReadLength{6, 11, 6, false};
+inline constexpr Field kDispatchGRFStartRegisterForURBData{6, 20, 5, false};
+inline constexpr Field kEnable{7, 0, 1, false};
+inline constexpr Field kVertexCacheDisable{7, 1, 1, false};
+inline constexpr Field kSIMD8DispatchEnable{7, 2, 1, false};
+inline constexpr Field kSIMD8SingleInstanceDispatchEnable{7, 9, 1, false};
+inline constexpr Field kStatisticsEnable{7, 10, 1, false};
+inline constexpr Field kMaximumNumberOfThreads{7, 22, 10, false};
+inline constexpr Field kUserClipDistanceCullTestEnableBitmask{8, 0, 8, false};
+inline constexpr Field kUserClipDistanceClipTestEnableBitmask{8, 8, 8, false};
+inline constexpr Field kVertexURBEntryOutputLength{8, 16, 5, false};
+inline constexpr Field kVertexURBEntryOutputReadOffset{8, 21, 6, false};
+}  // namespace state3d_vs
+
+// 9 dwords, length bias 2, engine: render, header dword `0x781B0007`, defined in gen120.xml.
+namespace state3d_hs {
+inline constexpr uint32_t kHeader = 0x781b0007;
+inline constexpr uint32_t kDwords = 9;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 7
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 27
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kSoftwareExceptionEnable{1, 12, 1, false};
+inline constexpr Field kIllegalOpcodeExceptionEnable{1, 13, 1, false};
+inline constexpr Field kFloatingPointMode{1, 16, 1, false};   // 0=IEEE-754, 1=alternate
+inline constexpr Field kThreadDispatchPriority{1, 17, 1, false};   // 1=High
+inline constexpr Field kBindingTableEntryCount{1, 18, 8, false};
+inline constexpr Field kSamplerCount{1, 27, 3, false};   // 0=No Samplers, 1=1-4 Samplers, 2=5-8 Samplers, 3=9-12 Samplers, 4=13-16 Samplers
+inline constexpr Field kInstanceCount{2, 0, 5, false};
+inline constexpr Field kMaximumNumberOfThreads{2, 8, 9, false};
+inline constexpr Field kStatisticsEnable{2, 29, 1, false};
+inline constexpr Field kEnable{2, 31, 1, false};
+inline constexpr Field kKernelStartPointer{3, 6, 58, false};
+inline constexpr Field kPerThreadScratchSpace{5, 0, 4, false};
+inline constexpr Field kScratchSpaceBasePointer{5, 10, 54, true};
+inline constexpr Field kIncludePrimitiveID{7, 0, 1, false};
+inline constexpr Field kPatchCountThreshold{7, 1, 3, false};
+inline constexpr Field kVertexURBEntryReadOffset{7, 4, 6, false};
+inline constexpr Field kVertexURBEntryReadLength{7, 11, 6, false};
+inline constexpr Field kDispatchMode{7, 17, 2, false};   // 0=SINGLE_PATCH, 2=8_PATCH
+inline constexpr Field kDispatchGRFStartRegisterForURBData{7, 19, 5, false};
+inline constexpr Field kIncludeVertexHandles{7, 24, 1, false};
+inline constexpr Field kAccessesUAV{7, 25, 1, false};
+inline constexpr Field kVectorMaskEnable{7, 26, 1, false};
+inline constexpr Field kSingleProgramFlow{7, 27, 1, false};
+inline constexpr Field kDispatchGRFStartRegisterForURBData5{7, 28, 1, false};
+}  // namespace state3d_hs
+
+// 11 dwords, length bias 2, engine: render, header dword `0x781D0009`, defined in gen120.xml.
+namespace state3d_ds {
+inline constexpr uint32_t kHeader = 0x781d0009;
+inline constexpr uint32_t kDwords = 11;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 9
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 29
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kKernelStartPointer{1, 6, 58, false};
+inline constexpr Field kSoftwareExceptionEnable{3, 7, 1, false};
+inline constexpr Field kIllegalOpcodeExceptionEnable{3, 13, 1, false};
+inline constexpr Field kAccessesUAV{3, 14, 1, false};
+inline constexpr Field kFloatingPointMode{3, 16, 1, false};   // 0=IEEE-754, 1=Alternate
+inline constexpr Field kThreadDispatchPriority{3, 17, 1, false};   // 1=High
+inline constexpr Field kBindingTableEntryCount{3, 18, 8, false};
+inline constexpr Field kSamplerCount{3, 27, 3, false};   // 0=No Samplers, 1=1-4 Samplers, 2=5-8 Samplers, 3=9-12 Samplers, 4=13-16 Samplers
+inline constexpr Field kVectorMaskEnable{3, 30, 1, false};
+inline constexpr Field kPerThreadScratchSpace{4, 0, 4, false};
+inline constexpr Field kScratchSpaceBasePointer{4, 10, 54, true};
+inline constexpr Field kPatchURBEntryReadOffset{6, 4, 6, false};
+inline constexpr Field kPatchURBEntryReadLength{6, 11, 7, false};
+inline constexpr Field kDispatchGRFStartRegisterForURBData{6, 20, 5, false};
+inline constexpr Field kEnable{7, 0, 1, false};
+inline constexpr Field kCacheDisable{7, 1, 1, false};
+inline constexpr Field kComputeWCoordinateEnable{7, 2, 1, false};
+inline constexpr Field kDispatchMode{7, 3, 2, false};   // 1=SIMD8_SINGLE_PATCH, 2=SIMD8_SINGLE_OR_DUAL_PATCH
+inline constexpr Field kPrimitiveIDNotRequired{7, 9, 1, false};
+inline constexpr Field kStatisticsEnable{7, 10, 1, false};
+inline constexpr Field kMaximumNumberOfThreads{7, 21, 10, false};
+inline constexpr Field kUserClipDistanceCullTestEnableBitmask{8, 0, 8, false};
+inline constexpr Field kUserClipDistanceClipTestEnableBitmask{8, 8, 8, false};
+inline constexpr Field kVertexURBEntryOutputLength{8, 16, 5, false};
+inline constexpr Field kVertexURBEntryOutputReadOffset{8, 21, 6, false};
+inline constexpr Field kDUALPATCHKernelStartPointer{9, 6, 58, false};
+}  // namespace state3d_ds
+
+// 10 dwords, length bias 2, engine: render, header dword `0x78110008`, defined in gen110.xml.
+namespace state3d_gs {
+inline constexpr uint32_t kHeader = 0x78110008;
+inline constexpr uint32_t kDwords = 10;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 8
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 17
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kKernelStartPointer{1, 6, 58, false};
+inline constexpr Field kExpectedVertexCount{3, 0, 6, false};
+inline constexpr Field kSoftwareExceptionEnable{3, 7, 1, false};
+inline constexpr Field kMaskStackExceptionEnable{3, 11, 1, false};
+inline constexpr Field kAccessesUAV{3, 12, 1, false};
+inline constexpr Field kIllegalOpcodeExceptionEnable{3, 13, 1, false};
+inline constexpr Field kFloatingPointMode{3, 16, 1, false};   // 0=IEEE-754, 1=Alternate
+inline constexpr Field kThreadDispatchPriority{3, 17, 1, false};   // 1=High
+inline constexpr Field kBindingTableEntryCount{3, 18, 8, false};
+inline constexpr Field kSamplerCount{3, 27, 3, false};   // 0=No Samplers, 1=1-4 Samplers, 2=5-8 Samplers, 3=9-12 Samplers, 4=13-16 Samplers
+inline constexpr Field kVectorMaskEnable{3, 30, 1, false};
+inline constexpr Field kSingleProgramFlow{3, 31, 1, false};
+inline constexpr Field kPerThreadScratchSpace{4, 0, 4, false};
+inline constexpr Field kScratchSpaceBasePointer{4, 10, 54, true};
+inline constexpr Field kDispatchGRFStartRegisterForURBData{6, 0, 4, false};
+inline constexpr Field kVertexURBEntryReadOffset{6, 4, 6, false};
+inline constexpr Field kIncludeVertexHandles{6, 10, 1, false};
+inline constexpr Field kVertexURBEntryReadLength{6, 11, 6, false};
+inline constexpr Field kOutputTopology{6, 17, 6, false};
+inline constexpr Field kOutputVertexSize{6, 23, 6, false};
+inline constexpr Field kDispatchGRFStartRegisterForURBData54{6, 29, 2, false};
+inline constexpr Field kEnable{7, 0, 1, false};
+inline constexpr Field kDiscardAdjacency{7, 1, 1, false};
+inline constexpr Field kReorderMode{7, 2, 1, false};   // 0=LEADING, 1=TRAILING
+inline constexpr Field kHint{7, 3, 1, false};
+inline constexpr Field kIncludePrimitiveID{7, 4, 1, false};
+inline constexpr Field kInvocationsIncrementValue{7, 5, 5, false};
+inline constexpr Field kStatisticsEnable{7, 10, 1, false};
+inline constexpr Field kDispatchMode{7, 11, 2, false};   // 3=SIMD8
+inline constexpr Field kDefaultStreamId{7, 13, 2, false};
+inline constexpr Field kInstanceControl{7, 15, 5, false};
+inline constexpr Field kControlDataHeaderSize{7, 20, 4, false};
+inline constexpr Field kMaximumNumberOfThreads{8, 0, 9, false};
+inline constexpr Field kStaticOutputVertexCount{8, 16, 11, false};
+inline constexpr Field kStaticOutput{8, 30, 1, false};
+inline constexpr Field kControlDataFormat{8, 31, 1, false};   // 0=CUT, 1=SID
+inline constexpr Field kUserClipDistanceCullTestEnableBitmask{9, 0, 8, false};
+inline constexpr Field kUserClipDistanceClipTestEnableBitmask{9, 8, 8, false};
+inline constexpr Field kVertexURBEntryOutputLength{9, 16, 5, false};
+inline constexpr Field kVertexURBEntryOutputReadOffset{9, 21, 6, false};
+}  // namespace state3d_gs
+
+// 5 dwords, length bias 2, engine: render, header dword `0x781C0003`, defined in gen120.xml.
+namespace state3d_te {
+inline constexpr uint32_t kHeader = 0x781c0003;
+inline constexpr uint32_t kDwords = 5;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 3
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 28
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kTEEnable{1, 0, 1, false};
+inline constexpr Field kTEMode{1, 1, 2, false};   // 0=HW_TESS
+inline constexpr Field kTEDomain{1, 4, 2, false};   // 0=QUAD, 1=TRI, 2=ISOLINE
+inline constexpr Field kOutputTopology{1, 8, 2, false};   // 0=POINT, 1=LINE, 2=TRI_CW, 3=TRI_CCW
+inline constexpr Field kPartitioning{1, 12, 2, false};   // 0=INTEGER, 1=ODD_FRACTIONAL, 2=EVEN_FRACTIONAL
+inline constexpr Field kTessellationScaleFactorEnable{1, 19, 1, false};
+inline constexpr Field kTessellationFactorFormat{1, 20, 1, false};   // 0=FLOAT32, 1=FLOAT16
+inline constexpr Field kPatchHeaderLayout{1, 22, 2, false};   // 0=LEGACY, 2=REVERSED, 3=REVERSED_TRI_INSIDE_SEPARATE
+inline constexpr Field kMaximumTessellationFactorOdd{2, 0, 32, false};
+inline constexpr Field kMaximumTessellationFactorNotOdd{3, 0, 32, false};
+inline constexpr Field kTessellationScaleFactor{4, 0, 32, false};
+}  // namespace state3d_te
+
+// 5 dwords, length bias 2, engine: render, header dword `0x781E0003`, defined in gen80.xml.
+namespace state3d_streamout {
+inline constexpr uint32_t kHeader = 0x781e0003;
+inline constexpr uint32_t kDwords = 5;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 3
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 30
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kForceRendering{1, 23, 2, false};   // 1=Resreved, 2=Force_Off, 3=Force_on
+inline constexpr Field kSOStatisticsEnable{1, 25, 1, false};
+inline constexpr Field kReorderMode{1, 26, 1, false};   // 0=LEADING, 1=TRAILING
+inline constexpr Field kRenderStreamSelect{1, 27, 2, false};
+inline constexpr Field kRenderingDisable{1, 30, 1, false};
+inline constexpr Field kSOFunctionEnable{1, 31, 1, false};
+inline constexpr Field kStream0VertexReadLength{2, 0, 5, false};
+inline constexpr Field kStream0VertexReadOffset{2, 5, 1, false};
+inline constexpr Field kStream1VertexReadLength{2, 8, 5, false};
+inline constexpr Field kStream1VertexReadOffset{2, 13, 1, false};
+inline constexpr Field kStream2VertexReadLength{2, 16, 5, false};
+inline constexpr Field kStream2VertexReadOffset{2, 21, 1, false};
+inline constexpr Field kStream3VertexReadLength{2, 24, 5, false};
+inline constexpr Field kStream3VertexReadOffset{2, 29, 1, false};
+inline constexpr Field kBuffer0SurfacePitch{3, 0, 12, false};
+inline constexpr Field kBuffer1SurfacePitch{3, 16, 12, false};
+inline constexpr Field kBuffer2SurfacePitch{4, 0, 12, false};
+inline constexpr Field kBuffer3SurfacePitch{4, 16, 12, false};
+}  // namespace state3d_streamout
+
+// 4 dwords, length bias 2, engine: render, header dword `0x78120002`, defined in gen80.xml.
+namespace state3d_clip {
+inline constexpr uint32_t kHeader = 0x78120002;
+inline constexpr uint32_t kDwords = 4;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 2
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 18
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kUserClipDistanceCullTestEnableBitmask{1, 0, 8, false};
+inline constexpr Field kStatisticsEnable{1, 10, 1, false};
+inline constexpr Field kForceClipMode{1, 16, 1, false};
+inline constexpr Field kForceUserClipDistanceClipTestEnableBitmask{1, 17, 1, false};
+inline constexpr Field kEarlyCullEnable{1, 18, 1, false};
+inline constexpr Field kVertexSubPixelPrecisionSelect{1, 19, 1, false};   // 0=8 Bit, 1=4 Bit
+inline constexpr Field kForceUserClipDistanceCullTestEnableBitmask{1, 20, 1, false};
+inline constexpr Field kTriangleFanProvokingVertexSelect{2, 0, 2, false};
+inline constexpr Field kLineStripListProvokingVertexSelect{2, 2, 2, false};
+inline constexpr Field kTriangleStripListProvokingVertexSelect{2, 4, 2, false};
+inline constexpr Field kNonPerspectiveBarycentricEnable{2, 8, 1, false};
+inline constexpr Field kPerspectiveDivideDisable{2, 9, 1, false};
+inline constexpr Field kClipMode{2, 13, 3, false};   // 0=CLIPMODE_NORMAL, 3=CLIPMODE_REJECT_ALL, 4=CLIPMODE_ACCEPT_ALL
+inline constexpr Field kUserClipDistanceClipTestEnableBitmask{2, 16, 8, false};
+inline constexpr Field kGuardbandClipTestEnable{2, 26, 1, false};
+inline constexpr Field kViewportXYClipTestEnable{2, 28, 1, false};
+inline constexpr Field kAPIMode{2, 30, 1, false};   // 0=APIMODE_OGL, 1=APIMODE_D3D
+inline constexpr Field kClipEnable{2, 31, 1, false};
+inline constexpr Field kMaximumVPIndex{3, 0, 4, false};
+inline constexpr Field kForceZeroRTAIndexEnable{3, 5, 1, false};
+inline constexpr Field kMaximumPointWidth{3, 6, 11, false};
+inline constexpr Field kMinimumPointWidth{3, 17, 11, false};
+}  // namespace state3d_clip
+
+// 4 dwords, length bias 2, engine: render, header dword `0x78130002`, defined in gen120.xml.
+namespace state3d_sf {
+inline constexpr uint32_t kHeader = 0x78130002;
+inline constexpr uint32_t kDwords = 4;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 2
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 19
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kViewportTransformEnable{1, 1, 1, false};
+inline constexpr Field kStatisticsEnable{1, 10, 1, false};
+inline constexpr Field kLegacyGlobalDepthBiasEnable{1, 11, 1, false};
+inline constexpr Field kLineWidth{1, 12, 18, false};
+inline constexpr Field kLineEndCapAntialiasingRegionWidth{2, 16, 2, false};   // 0=0.5 pixels, 1=1.0 pixels, 2=2.0 pixels, 3=4.0 pixels
+inline constexpr Field kDerefBlockSize{2, 29, 2, false};   // 0=Block Deref Size 32, 1=Per Poly Deref Mode, 2=Block Deref Size 8
+inline constexpr Field kPointWidth{3, 0, 11, false};
+inline constexpr Field kPointWidthSource{3, 11, 1, false};   // 0=Vertex, 1=State
+inline constexpr Field kVertexSubPixelPrecisionSelect{3, 12, 1, false};   // 0=8 Bit, 1=4 Bit
+inline constexpr Field kSmoothPointEnable{3, 13, 1, false};
+inline constexpr Field kAALineDistanceMode{3, 14, 1, false};   // 1=AALINEDISTANCE_TRUE
+inline constexpr Field kTriangleFanProvokingVertexSelect{3, 25, 2, false};
+inline constexpr Field kLineStripListProvokingVertexSelect{3, 27, 2, false};
+inline constexpr Field kTriangleStripListProvokingVertexSelect{3, 29, 2, false};
+inline constexpr Field kLastPixelEnable{3, 31, 1, false};
+}  // namespace state3d_sf
+
+// 5 dwords, length bias 2, engine: render, header dword `0x78500003`, defined in gen90.xml.
+namespace state3d_raster {
+inline constexpr uint32_t kHeader = 0x78500003;
+inline constexpr uint32_t kDwords = 5;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 3
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 80
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kViewportZNearClipTestEnable{1, 0, 1, false};
+inline constexpr Field kScissorRectangleEnable{1, 1, 1, false};
+inline constexpr Field kAntialiasingEnable{1, 2, 1, false};
+inline constexpr Field kBackFaceFillMode{1, 3, 2, false};   // 0=SOLID, 1=WIREFRAME, 2=POINT
+inline constexpr Field kFrontFaceFillMode{1, 5, 2, false};   // 0=SOLID, 1=WIREFRAME, 2=POINT
+inline constexpr Field kGlobalDepthOffsetEnablePoint{1, 7, 1, false};
+inline constexpr Field kGlobalDepthOffsetEnableWireframe{1, 8, 1, false};
+inline constexpr Field kGlobalDepthOffsetEnableSolid{1, 9, 1, false};
+inline constexpr Field kDXMultisampleRasterizationMode{1, 10, 2, false};   // 0=MSRASTMODE_ OFF_PIXEL, 1=MSRASTMODE_ OFF_PATTERN, 2=MSRASTMODE_ ON_PIXEL, 3=MSRASTMODE_ ON_PATTERN
+inline constexpr Field kDXMultisampleRasterizationEnable{1, 12, 1, false};
+inline constexpr Field kSmoothPointEnable{1, 13, 1, false};
+inline constexpr Field kForceMultisampling{1, 14, 1, false};
+inline constexpr Field kCullMode{1, 16, 2, false};   // 0=BOTH, 1=NONE, 2=FRONT, 3=BACK
+inline constexpr Field kForcedSampleCount{1, 18, 3, false};   // 0=NUMRASTSAMPLES_0, 1=NUMRASTSAMPLES_1, 2=NUMRASTSAMPLES_2, 3=NUMRASTSAMPLES_4, 4=NUMRASTSAMPLES_8, 5=NUMRASTSAMPLES_16
+inline constexpr Field kFrontWinding{1, 21, 1, false};   // 0=Clockwise, 1=Counter Clockwise
+inline constexpr Field kAPIMode{1, 22, 2, false};   // 0=DX9/OGL, 1=DX10.0, 2=DX10.1+
+inline constexpr Field kConservativeRasterizationEnable{1, 24, 1, false};
+inline constexpr Field kViewportZFarClipTestEnable{1, 26, 1, false};
+inline constexpr Field kGlobalDepthOffsetConstant{2, 0, 32, false};
+inline constexpr Field kGlobalDepthOffsetScale{3, 0, 32, false};
+inline constexpr Field kGlobalDepthOffsetClamp{4, 0, 32, false};
+}  // namespace state3d_raster
+
+// 6 dwords, length bias 2, engine: render, header dword `0x781F0004`, defined in gen90.xml.
+namespace state3d_sbe {
+inline constexpr uint32_t kHeader = 0x781f0004;
+inline constexpr uint32_t kDwords = 6;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr uint32_t kArrayDword = 4, kArrayElementBits = 2;
+inline constexpr uint32_t kArrayElements = 32;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 4
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 31
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPrimitiveIDOverrideAttributeSelect{1, 0, 5, false};
+inline constexpr Field kVertexURBEntryReadOffset{1, 5, 6, false};
+inline constexpr Field kVertexURBEntryReadLength{1, 11, 5, false};
+inline constexpr Field kPrimitiveIDOverrideComponentX{1, 16, 1, false};
+inline constexpr Field kPrimitiveIDOverrideComponentY{1, 17, 1, false};
+inline constexpr Field kPrimitiveIDOverrideComponentZ{1, 18, 1, false};
+inline constexpr Field kPrimitiveIDOverrideComponentW{1, 19, 1, false};
+inline constexpr Field kPointSpriteTextureCoordinateOrigin{1, 20, 1, false};   // 0=UPPERLEFT, 1=LOWERLEFT
+inline constexpr Field kAttributeSwizzleEnable{1, 21, 1, false};
+inline constexpr Field kNumberOfSFOutputAttributes{1, 22, 6, false};
+inline constexpr Field kForceVertexURBEntryReadOffset{1, 28, 1, false};
+inline constexpr Field kForceVertexURBEntryReadLength{1, 29, 1, false};
+inline constexpr Field kPointSpriteTextureCoordinateEnable{2, 0, 32, false};
+inline constexpr Field kConstantInterpolationEnable{3, 0, 32, false};
+inline constexpr Field kAttributeActiveComponentFormat{4, 0, 2, false};   // 0=DISABLED, 1=XY, 2=XYZ, 3=XYZW
+}  // namespace state3d_sbe
+
+// 11 dwords, length bias 2, engine: render, header dword `0x78510009`, defined in gen80.xml.
+namespace state3d_sbe_swiz {
+inline constexpr uint32_t kHeader = 0x78510009;
+inline constexpr uint32_t kDwords = 11;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr uint32_t kArray0Dword = 1, kArray0ElementBits = 16;
+inline constexpr uint32_t kArray0Elements = 16;
+inline constexpr uint32_t kArray1Dword = 9, kArray1ElementBits = 4;
+inline constexpr uint32_t kArray1Elements = 16;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 9
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 81
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kAttribute{1, 0, 16, false};
+inline constexpr Field kAttributeWrapShortestEnables{9, 0, 4, false};
+}  // namespace state3d_sbe_swiz
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78140000`, defined in gen80.xml.
+namespace state3d_wm {
+inline constexpr uint32_t kHeader = 0x78140000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 20
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kForceKillPixelEnable{1, 0, 2, false};   // 1=ForceOff, 2=ForceON
+inline constexpr Field kPointRasterizationRule{1, 2, 1, false};   // 0=RASTRULE_UPPER_LEFT, 1=RASTRULE_UPPER_RIGHT
+inline constexpr Field kLineStippleEnable{1, 3, 1, false};
+inline constexpr Field kPolygonStippleEnable{1, 4, 1, false};
+inline constexpr Field kLineAntialiasingRegionWidth{1, 6, 2, false};   // 0=0.5 pixels, 1=1.0 pixels, 2=2.0 pixels, 3=4.0 pixels
+inline constexpr Field kLineEndCapAntialiasingRegionWidth{1, 8, 2, false};   // 0=0.5 pixels, 1=1.0 pixels, 2=2.0 pixels, 3=4.0 pixels
+inline constexpr Field kBarycentricInterpolationMode{1, 11, 6, false};   // 1=BIM_PERSPECTIVE_PIXEL, 2=BIM_PERSPECTIVE_CENTROID, 4=BIM_PERSPECTIVE_SAMPLE, 8=BIM_LINEAR_PIXEL, 16=BIM_LINEAR_CENTROID, 32=BIM_LINEAR_SAMPLE
+inline constexpr Field kPositionZWInterpolationMode{1, 17, 2, false};   // 0=INTERP_PIXEL, 2=INTERP_CENTROID, 3=INTERP_SAMPLE
+inline constexpr Field kForceThreadDispatchEnable{1, 19, 2, false};   // 1=ForceOff, 2=ForceON
+inline constexpr Field kEarlyDepthStencilControl{1, 21, 2, false};   // 0=EDSC_NORMAL, 1=EDSC_PSEXEC, 2=EDSC_PREPS
+inline constexpr Field kLegacyDiamondLineRasterization{1, 26, 1, false};
+inline constexpr Field kLegacyHierarchicalDepthBufferResolveEnable{1, 27, 1, false};
+inline constexpr Field kLegacyDepthBufferResolveEnable{1, 28, 1, false};
+inline constexpr Field kLegacyDepthBufferClearEnable{1, 30, 1, false};
+inline constexpr Field kStatisticsEnable{1, 31, 1, false};
+}  // namespace state3d_wm
+
+// 12 dwords, length bias 2, engine: render, header dword `0x7820000A`, defined in gen120.xml.
+namespace state3d_ps {
+inline constexpr uint32_t kHeader = 0x7820000a;
+inline constexpr uint32_t kDwords = 12;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 10
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 32
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kKernelStartPointer0{1, 6, 58, false};
+inline constexpr Field kSoftwareExceptionEnable{3, 7, 1, false};
+inline constexpr Field kMaskStackExceptionEnable{3, 11, 1, false};
+inline constexpr Field kIllegalOpcodeExceptionEnable{3, 13, 1, false};
+inline constexpr Field kRoundingMode{3, 14, 2, false};   // 0=RTNE, 1=RU, 2=RD, 3=RTZ
+inline constexpr Field kFloatingPointMode{3, 16, 1, false};   // 0=IEEE-754, 1=Alternate
+inline constexpr Field kThreadDispatchPriority{3, 17, 1, false};   // 1=High
+inline constexpr Field kBindingTableEntryCount{3, 18, 8, false};
+inline constexpr Field kSinglePrecisionDenormalMode{3, 26, 1, false};   // 0=Flushed to Zero, 1=Retained
+inline constexpr Field kSamplerCount{3, 27, 3, false};   // 0=No Samplers, 1=1-4 Samplers, 2=5-8 Samplers, 3=9-12 Samplers, 4=13-16 Samplers
+inline constexpr Field kVectorMaskEnable{3, 30, 1, false};
+inline constexpr Field kSingleProgramFlow{3, 31, 1, false};
+inline constexpr Field kPerThreadScratchSpace{4, 0, 4, false};
+inline constexpr Field kScratchSpaceBasePointer{4, 10, 54, true};
+inline constexpr Field k8PixelDispatchEnable{6, 0, 1, false};
+inline constexpr Field k16PixelDispatchEnable{6, 1, 1, false};
+inline constexpr Field k32PixelDispatchEnable{6, 2, 1, false};
+inline constexpr Field kPositionXYOffsetSelect{6, 3, 2, false};   // 0=POSOFFSET_NONE, 2=POSOFFSET_CENTROID, 3=POSOFFSET_SAMPLE
+inline constexpr Field kDualSIMD8DispatchEnable{6, 5, 1, false};
+inline constexpr Field kRenderTargetResolveType{6, 6, 2, false};   // 0=RESOLVE_DISABLED, 1=RESOLVE_PARTIAL, 2=FAST_CLEAR_0, 3=RESOLVE_FULL
+inline constexpr Field kRenderTargetFastClearEnable{6, 8, 1, false};
+inline constexpr Field kOverlappingSubspansEnable{6, 9, 1, false};
+inline constexpr Field kPushConstantEnable{6, 11, 1, false};
+inline constexpr Field kMaximumNumberOfThreadsPerPSD{6, 23, 9, false};
+inline constexpr Field kDispatchGRFStartRegisterForConstantSetupData2{7, 0, 7, false};
+inline constexpr Field kDispatchGRFStartRegisterForConstantSetupData1{7, 8, 7, false};
+inline constexpr Field kDispatchGRFStartRegisterForConstantSetupData0{7, 16, 7, false};
+inline constexpr Field kKernelStartPointer1{8, 6, 58, false};
+inline constexpr Field kKernelStartPointer2{10, 6, 58, false};
+}  // namespace state3d_ps
+
+// 2 dwords, length bias 2, engine: render, header dword `0x784F0000`, defined in gen110.xml.
+namespace state3d_ps_extra {
+inline constexpr uint32_t kHeader = 0x784f0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 79
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kInputCoverageMaskState{1, 0, 2, false};   // 0=NONE, 1=NORMAL, 2=INNER_CONSERVATIVE, 3=DEPTH_COVERAGE
+inline constexpr Field kPixelShaderHasUAV{1, 2, 1, false};
+inline constexpr Field kPixelShaderPullsBary{1, 3, 1, false};
+inline constexpr Field kPixelShaderIsPerCoarsePixel{1, 4, 1, false};
+inline constexpr Field kPixelShaderComputesStencil{1, 5, 1, false};
+inline constexpr Field kPixelShaderIsPerSample{1, 6, 1, false};
+inline constexpr Field kPixelShaderDisablesAlphaToCoverage{1, 7, 1, false};
+inline constexpr Field kAttributeEnable{1, 8, 1, false};
+inline constexpr Field kSimplePSHint{1, 9, 1, false};
+inline constexpr Field kPixelShaderRequiresSubpixelSampleOffsets{1, 18, 1, false};
+inline constexpr Field kPixelShaderRequiresNonPerspectiveBaryPlaneCoefficients{1, 19, 1, false};
+inline constexpr Field kPixelShaderRequiresPerspectiveBaryPlaneCoefficients{1, 20, 1, false};
+inline constexpr Field kPixelShaderRequiresSourceDepthAndOrWPlaneCoefficients{1, 21, 1, false};
+inline constexpr Field kPixelShaderRequiresRequestedCoarsePixelShadingSize{1, 22, 1, false};
+inline constexpr Field kPixelShaderUsesSourceW{1, 23, 1, false};
+inline constexpr Field kPixelShaderUsesSourceDepth{1, 24, 1, false};
+inline constexpr Field kForceComputedDepth{1, 25, 1, false};
+inline constexpr Field kPixelShaderComputedDepthMode{1, 26, 2, false};   // 0=PSCDEPTH_OFF, 1=PSCDEPTH_ON, 2=PSCDEPTH_ON_GE, 3=PSCDEPTH_ON_LE
+inline constexpr Field kPixelShaderKillsPixel{1, 28, 1, false};
+inline constexpr Field kOMaskPresentToRenderTarget{1, 29, 1, false};
+inline constexpr Field kPixelShaderDoesNotWriteToRT{1, 30, 1, false};
+inline constexpr Field kPixelShaderValid{1, 31, 1, false};
+}  // namespace state3d_ps_extra
+
+// 2 dwords, length bias 2, engine: render, header dword `0x784D0000`, defined in gen90.xml.
+namespace state3d_ps_blend {
+inline constexpr uint32_t kHeader = 0x784d0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 77
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kIndependentAlphaBlendEnable{1, 7, 1, false};
+inline constexpr Field kAlphaTestEnable{1, 8, 1, false};
+inline constexpr Field kDestinationBlendFactor{1, 9, 5, false};
+inline constexpr Field kSourceBlendFactor{1, 14, 5, false};
+inline constexpr Field kDestinationAlphaBlendFactor{1, 19, 5, false};
+inline constexpr Field kSourceAlphaBlendFactor{1, 24, 5, false};
+inline constexpr Field kColorBufferBlendEnable{1, 29, 1, false};
+inline constexpr Field kHasWriteableRT{1, 30, 1, false};
+inline constexpr Field kAlphaToCoverageEnable{1, 31, 1, false};
+}  // namespace state3d_ps_blend
+
+// 4 dwords, length bias 2, engine: render, header dword `0x784E0002`, defined in gen120.xml.
+namespace state3d_wm_depth_stencil {
+inline constexpr uint32_t kHeader = 0x784e0002;
+inline constexpr uint32_t kDwords = 4;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 2
+inline constexpr Field kStencilReferenceValueModifyDisable{0, 8, 1, false};
+inline constexpr Field kStencilTestMaskModifyDisable{0, 9, 1, false};
+inline constexpr Field kStencilWriteMaskModifyDisable{0, 10, 1, false};
+inline constexpr Field kStencilStateModifyDisable{0, 11, 1, false};
+inline constexpr Field kDepthStateModifyDisable{0, 12, 1, false};
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 78
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kDepthBufferWriteEnable{1, 0, 1, false};
+inline constexpr Field kDepthTestEnable{1, 1, 1, false};
+inline constexpr Field kStencilBufferWriteEnable{1, 2, 1, false};
+inline constexpr Field kStencilTestEnable{1, 3, 1, false};
+inline constexpr Field kDoubleSidedStencilEnable{1, 4, 1, false};
+inline constexpr Field kDepthTestFunction{1, 5, 3, false};
+inline constexpr Field kStencilTestFunction{1, 8, 3, false};
+inline constexpr Field kBackfaceStencilPassDepthPassOp{1, 11, 3, false};
+inline constexpr Field kBackfaceStencilPassDepthFailOp{1, 14, 3, false};
+inline constexpr Field kBackfaceStencilFailOp{1, 17, 3, false};
+inline constexpr Field kBackfaceStencilTestFunction{1, 20, 3, false};
+inline constexpr Field kStencilPassDepthPassOp{1, 23, 3, false};
+inline constexpr Field kStencilPassDepthFailOp{1, 26, 3, false};
+inline constexpr Field kStencilFailOp{1, 29, 3, false};
+inline constexpr Field kBackfaceStencilWriteMask{2, 0, 8, false};
+inline constexpr Field kBackfaceStencilTestMask{2, 8, 8, false};
+inline constexpr Field kStencilWriteMask{2, 16, 8, false};
+inline constexpr Field kStencilTestMask{2, 24, 8, false};
+inline constexpr Field kBackfaceStencilReferenceValue{3, 0, 8, false};
+inline constexpr Field kStencilReferenceValue{3, 8, 8, false};
+}  // namespace state3d_wm_depth_stencil
+
+// 2 dwords, length bias 2, engine: render, header dword `0x780D0000`, defined in gen80.xml.
+namespace state3d_multisample {
+inline constexpr uint32_t kHeader = 0x780d0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 13
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kNumberOfMultisamples{1, 1, 3, false};
+inline constexpr Field kPixelLocation{1, 4, 1, false};   // 0=CENTER, 1=UL_CORNER
+inline constexpr Field kPixelPositionOffsetEnable{1, 5, 1, false};   // default 0
+}  // namespace state3d_multisample
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78180000`, defined in gen80.xml.
+namespace state3d_sample_mask {
+inline constexpr uint32_t kHeader = 0x78180000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 24
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kSampleMask{1, 0, 16, false};
+}  // namespace state3d_sample_mask
+
+// 2 dwords, length bias 2, engine: render, header dword `0x780C0000`, defined in gen110.xml.
+namespace state3d_vf {
+inline constexpr uint32_t kHeader = 0x780c0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field kIndexedDrawCutIndexEnable{0, 8, 1, false};
+inline constexpr Field kComponentPackingEnable{0, 9, 1, false};
+inline constexpr Field kSequentialDrawCutIndexEnable{0, 10, 1, false};
+inline constexpr Field kVertexIDOffsetEnable{0, 11, 1, false};
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 12
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kCutIndex{1, 0, 32, false};
+}  // namespace state3d_vf
+
+// 2 dwords, length bias 2, engine: render, header dword `0x784B0000`, defined in gen80.xml.
+namespace state3d_vf_topology {
+inline constexpr uint32_t kHeader = 0x784b0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 75
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPrimitiveTopologyType{1, 0, 6, false};
+}  // namespace state3d_vf_topology
+
+// 1 dwords, length bias 1, engine: render, header dword `0x680B0000`, defined in gen45.xml.
+namespace state3d_vf_statistics {
+inline constexpr uint32_t kHeader = 0x680b0000;
+inline constexpr uint32_t kDwords = 1;
+inline constexpr uint32_t kLengthBias = 1;
+inline constexpr Field kStatisticsEnable{0, 0, 1, false};
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 11
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 1
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+}  // namespace state3d_vf_statistics
+
+// 2 dwords, length bias 2, engine: render, header dword `0x784A0000`, defined in gen80.xml.
+namespace state3d_vf_sgvs {
+inline constexpr uint32_t kHeader = 0x784a0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 74
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kVertexIDElementOffset{1, 0, 6, false};
+inline constexpr Field kVertexIDComponentNumber{1, 13, 2, false};   // 0=COMP_0, 1=COMP_1, 2=COMP_2, 3=COMP_3
+inline constexpr Field kVertexIDEnable{1, 15, 1, false};
+inline constexpr Field kInstanceIDElementOffset{1, 16, 6, false};
+inline constexpr Field kInstanceIDComponentNumber{1, 29, 2, false};   // 0=COMP_0, 1=COMP_1, 2=COMP_2, 3=COMP_3
+inline constexpr Field kInstanceIDEnable{1, 31, 1, false};
+}  // namespace state3d_vf_sgvs
+
+// 3 dwords, length bias 2, engine: render, header dword `0x78490001`, defined in gen80.xml.
+namespace state3d_vf_instancing {
+inline constexpr uint32_t kHeader = 0x78490001;
+inline constexpr uint32_t kDwords = 3;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 1
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 73
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kVertexElementIndex{1, 0, 6, false};
+inline constexpr Field kInstancingEnable{1, 8, 1, false};
+inline constexpr Field kInstanceDataStepRate{2, 0, 32, false};
+}  // namespace state3d_vf_instancing
+
+// variable length, length bias 2, engine: render, header dword `0x78090001`, defined in gen40.xml.
+namespace state3d_vertex_elements {
+inline constexpr uint32_t kHeader = 0x78090001;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr uint32_t kArrayDword = 1, kArrayElementBits = 64;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 1
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 9
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kElement{1, 0, 64, false};
+}  // namespace state3d_vertex_elements
+
+// 5 dwords, length bias 2, engine: render, header dword `0x780A0003`, defined in gen120.xml.
+namespace state3d_index_buffer {
+inline constexpr uint32_t kHeader = 0x780a0003;
+inline constexpr uint32_t kDwords = 5;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 3
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 10
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kMOCS{1, 0, 7, false};   // must be non-zero
+inline constexpr Field kIndexFormat{1, 8, 2, false};   // 0=BYTE, 1=WORD, 2=DWORD
+inline constexpr Field kL3BypassDisable{1, 11, 1, false};
+inline constexpr Field kBufferStartingAddress{2, 0, 64, true};
+inline constexpr Field kBufferSize{4, 0, 32, false};
+}  // namespace state3d_index_buffer
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78230000`, defined in gen70.xml.
+namespace state3d_viewport_state_pointers_cc {
+inline constexpr uint32_t kHeader = 0x78230000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 35
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kCCViewportPointer{1, 5, 27, false};
+}  // namespace state3d_viewport_state_pointers_cc
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78210000`, defined in gen70.xml.
+namespace state3d_viewport_state_pointers_sf_clip {
+inline constexpr uint32_t kHeader = 0x78210000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 33
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kSFClipViewportPointer{1, 6, 26, false};
+}  // namespace state3d_viewport_state_pointers_sf_clip
+
+// 2 dwords, length bias 2, engine: render, header dword `0x780F0000`, defined in gen60.xml.
+namespace state3d_scissor_state_pointers {
+inline constexpr uint32_t kHeader = 0x780f0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 15
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kScissorRectPointer{1, 5, 27, false};
+}  // namespace state3d_scissor_state_pointers
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78240000`, defined in gen80.xml.
+namespace state3d_blend_state_pointers {
+inline constexpr uint32_t kHeader = 0x78240000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 36
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kBlendStatePointerValid{1, 0, 1, false};
+inline constexpr Field kBlendStatePointer{1, 6, 26, false};
+}  // namespace state3d_blend_state_pointers
+
+// 2 dwords, length bias 2, engine: render, header dword `0x780E0000`, defined in gen80.xml.
+namespace state3d_cc_state_pointers {
+inline constexpr uint32_t kHeader = 0x780e0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 14
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kColorCalcStatePointerValid{1, 0, 1, false};
+inline constexpr Field kColorCalcStatePointer{1, 6, 26, false};
+}  // namespace state3d_cc_state_pointers
+
+// 2 dwords, length bias 2, engine: render, header dword `0x78260000`, defined in gen70.xml.
+namespace state3d_binding_table_pointers_vs {
+inline constexpr uint32_t kHeader = 0x78260000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 38
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPointerToVSBindingTable{1, 5, 11, false};
+}  // namespace state3d_binding_table_pointers_vs
+
+// 2 dwords, length bias 2, engine: render, header dword `0x782A0000`, defined in gen70.xml.
+namespace state3d_binding_table_pointers_ps {
+inline constexpr uint32_t kHeader = 0x782a0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 42
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPointerToPSBindingTable{1, 5, 11, false};
+}  // namespace state3d_binding_table_pointers_ps
+
+// 2 dwords, length bias 2, engine: render, header dword `0x782B0000`, defined in gen70.xml.
+namespace state3d_sampler_state_pointers_vs {
+inline constexpr uint32_t kHeader = 0x782b0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 43
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPointerToVSSamplerState{1, 5, 27, false};
+}  // namespace state3d_sampler_state_pointers_vs
+
+// 2 dwords, length bias 2, engine: render, header dword `0x782F0000`, defined in gen70.xml.
+namespace state3d_sampler_state_pointers_ps {
+inline constexpr uint32_t kHeader = 0x782f0000;
+inline constexpr uint32_t kDwords = 2;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 0
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 47
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kPointerToPSSamplerState{1, 5, 27, false};
+}  // namespace state3d_sampler_state_pointers_ps
+
+// 11 dwords, length bias 2, engine: render, header dword `0x78150009`, defined in gen90.xml.
+namespace state3d_constant_vs {
+inline constexpr uint32_t kHeader = 0x78150009;
+inline constexpr uint32_t kDwords = 11;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 9
+inline constexpr Field kMOCS{0, 8, 7, false};   // must be non-zero
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 21
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr uint32_t kConstantBodyDword = 1;   // Constant Body
+}  // namespace state3d_constant_vs
+
+// 11 dwords, length bias 2, engine: render, header dword `0x78170009`, defined in gen110.xml.
+namespace state3d_constant_ps {
+inline constexpr uint32_t kHeader = 0x78170009;
+inline constexpr uint32_t kDwords = 11;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 9
+inline constexpr Field kMOCS{0, 8, 7, false};   // must be non-zero
+inline constexpr Field kDisableGatherAtSetShaderHint{0, 15, 1, false};
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 23
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr uint32_t kConstantBodyDword = 1;   // Constant Body
+}  // namespace state3d_constant_ps
+
+// 3 dwords, length bias 2, engine: render, header dword `0x78040001`, defined in gen80.xml.
+namespace state3d_clear_params {
+inline constexpr uint32_t kHeader = 0x78040001;
+inline constexpr uint32_t kDwords = 3;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 1
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 4
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kDepthClearValue{1, 0, 32, false};
+inline constexpr Field kDepthClearValueValid{2, 0, 1, false};
+}  // namespace state3d_clear_params
+
+// 3 dwords, length bias 2, engine: render, header dword `0x78580001`, defined in gen120.xml.
+namespace state3d_urb_alloc_vs {
+inline constexpr uint32_t kHeader = 0x78580001;
+inline constexpr uint32_t kDwords = 3;
+inline constexpr uint32_t kLengthBias = 2;
+inline constexpr Field kDWordLength{0, 0, 8, false};   // default 1
+inline constexpr Field k3DCommandSubOpcode{0, 16, 8, false};   // default 88
+inline constexpr Field k3DCommandOpcode{0, 24, 3, false};   // default 0
+inline constexpr Field kCommandSubType{0, 27, 2, false};   // default 3
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 3
+inline constexpr Field kVSURBEntryAllocationSize{1, 0, 10, false};
+inline constexpr Field kVSURBStartingAddressSlice0{1, 10, 8, false};
+inline constexpr Field kVSURBStartingAddressSliceN{1, 21, 8, false};
+inline constexpr Field kVSNumberOfURBEntriesSlice0{2, 0, 16, false};
+inline constexpr Field kVSNumberOfURBEntriesSliceN{2, 16, 16, false};
+}  // namespace state3d_urb_alloc_vs
+
+// 1 dwords, length bias 1, engine: any, header dword `0x05000000`, defined in gen110.xml.
+namespace mi_batch_buffer_end {
+inline constexpr uint32_t kHeader = 0x05000000;
+inline constexpr uint32_t kDwords = 1;
+inline constexpr uint32_t kLengthBias = 1;
+inline constexpr Field kEndContext{0, 0, 1, false};
+inline constexpr Field kMICommandOpcode{0, 23, 6, false};   // default 10
+inline constexpr Field kCommandType{0, 29, 3, false};   // default 0
+}  // namespace mi_batch_buffer_end
+
 // 16 dwords, defined in gen120.xml.
 namespace render_surface_state {
 inline constexpr uint32_t kDwords = 16;
@@ -824,6 +1689,337 @@ inline constexpr Field kVertexBufferIndex{0, 26, 6, false};
 inline constexpr Field kBufferStartingAddress{1, 0, 64, true};
 inline constexpr Field kBufferSize{3, 0, 32, false};
 }  // namespace vertex_buffer_state
+
+// 2 dwords, defined in gen60.xml.
+namespace vertex_element_state {
+inline constexpr uint32_t kDwords = 2;
+inline constexpr Field kSourceElementOffset{0, 0, 12, false};
+inline constexpr Field kEdgeFlagEnable{0, 15, 1, false};
+inline constexpr Field kSourceElementFormat{0, 16, 9, false};
+inline constexpr Field kValid{0, 25, 1, false};
+inline constexpr Field kVertexBufferIndex{0, 26, 6, false};
+inline constexpr Field kComponent3Control{1, 16, 3, false};
+inline constexpr Field kComponent2Control{1, 20, 3, false};
+inline constexpr Field kComponent1Control{1, 24, 3, false};
+inline constexpr Field kComponent0Control{1, 28, 3, false};
+}  // namespace vertex_element_state
+
+// 1 dwords, defined in gen60.xml.
+namespace sf_output_attribute_detail {
+inline constexpr uint32_t kDwords = 1;
+inline constexpr Field kSourceAttribute{0, 0, 5, false};
+inline constexpr Field kSwizzleSelect{0, 6, 2, false};   // 0=INPUTATTR, 1=INPUTATTR_FACING, 2=INPUTATTR_W, 3=INPUTATTR_FACING_W
+inline constexpr Field kConstantSource{0, 9, 2, false};   // 0=CONST_0000, 1=CONST_0001_FLOAT, 2=CONST_1111_FLOAT, 3=PRIM_ID
+inline constexpr Field kSwizzleControlMode{0, 11, 1, false};
+inline constexpr Field kComponentOverrideX{0, 12, 1, false};
+inline constexpr Field kComponentOverrideY{0, 13, 1, false};
+inline constexpr Field kComponentOverrideZ{0, 14, 1, false};
+inline constexpr Field kComponentOverrideW{0, 15, 1, false};
+}  // namespace sf_output_attribute_detail
+
+// 16 dwords, defined in gen80.xml.
+namespace sf_clip_viewport {
+inline constexpr uint32_t kDwords = 16;
+inline constexpr Field kViewportMatrixElementM00{0, 0, 32, false};
+inline constexpr Field kViewportMatrixElementM11{1, 0, 32, false};
+inline constexpr Field kViewportMatrixElementM22{2, 0, 32, false};
+inline constexpr Field kViewportMatrixElementM30{3, 0, 32, false};
+inline constexpr Field kViewportMatrixElementM31{4, 0, 32, false};
+inline constexpr Field kViewportMatrixElementM32{5, 0, 32, false};
+inline constexpr Field kXMinClipGuardband{8, 0, 32, false};
+inline constexpr Field kXMaxClipGuardband{9, 0, 32, false};
+inline constexpr Field kYMinClipGuardband{10, 0, 32, false};
+inline constexpr Field kYMaxClipGuardband{11, 0, 32, false};
+inline constexpr Field kXMinViewPort{12, 0, 32, false};
+inline constexpr Field kXMaxViewPort{13, 0, 32, false};
+inline constexpr Field kYMinViewPort{14, 0, 32, false};
+inline constexpr Field kYMaxViewPort{15, 0, 32, false};
+}  // namespace sf_clip_viewport
+
+// 2 dwords, defined in gen40.xml.
+namespace cc_viewport {
+inline constexpr uint32_t kDwords = 2;
+inline constexpr Field kMinimumDepth{0, 0, 32, false};
+inline constexpr Field kMaximumDepth{1, 0, 32, false};
+}  // namespace cc_viewport
+
+// 2 dwords, defined in gen40.xml.
+namespace scissor_rect {
+inline constexpr uint32_t kDwords = 2;
+inline constexpr Field kScissorRectangleXMin{0, 0, 16, false};
+inline constexpr Field kScissorRectangleYMin{0, 16, 16, false};
+inline constexpr Field kScissorRectangleXMax{1, 0, 16, false};
+inline constexpr Field kScissorRectangleYMax{1, 16, 16, false};
+}  // namespace scissor_rect
+
+// 1 dwords, defined in gen80.xml.
+namespace blend_state {
+inline constexpr uint32_t kDwords = 1;
+inline constexpr uint32_t kArrayDword = 1, kArrayElementBits = 64;
+inline constexpr Field kYDitherOffset{0, 19, 2, false};
+inline constexpr Field kXDitherOffset{0, 21, 2, false};
+inline constexpr Field kColorDitherEnable{0, 23, 1, false};
+inline constexpr Field kAlphaTestFunction{0, 24, 3, false};
+inline constexpr Field kAlphaTestEnable{0, 27, 1, false};
+inline constexpr Field kAlphaToCoverageDitherEnable{0, 28, 1, false};
+inline constexpr Field kAlphaToOneEnable{0, 29, 1, false};
+inline constexpr Field kIndependentAlphaBlendEnable{0, 30, 1, false};
+inline constexpr Field kAlphaToCoverageEnable{0, 31, 1, false};
+inline constexpr Field kEntry{1, 0, 64, false};
+}  // namespace blend_state
+
+// 2 dwords, defined in gen80.xml.
+namespace blend_state_entry {
+inline constexpr uint32_t kDwords = 2;
+inline constexpr Field kWriteDisableBlue{0, 0, 1, false};
+inline constexpr Field kWriteDisableGreen{0, 1, 1, false};
+inline constexpr Field kWriteDisableRed{0, 2, 1, false};
+inline constexpr Field kWriteDisableAlpha{0, 3, 1, false};
+inline constexpr Field kAlphaBlendFunction{0, 5, 3, false};
+inline constexpr Field kDestinationAlphaBlendFactor{0, 8, 5, false};
+inline constexpr Field kSourceAlphaBlendFactor{0, 13, 5, false};
+inline constexpr Field kColorBlendFunction{0, 18, 3, false};
+inline constexpr Field kDestinationBlendFactor{0, 21, 5, false};
+inline constexpr Field kSourceBlendFactor{0, 26, 5, false};
+inline constexpr Field kColorBufferBlendEnable{0, 31, 1, false};
+inline constexpr Field kPostBlendColorClampEnable{1, 0, 1, false};
+inline constexpr Field kPreBlendColorClampEnable{1, 1, 1, false};
+inline constexpr Field kColorClampRange{1, 2, 2, false};   // 0=COLORCLAMP_UNORM, 1=COLORCLAMP_SNORM, 2=COLORCLAMP_RTFORMAT
+inline constexpr Field kPreBlendSourceOnlyClampEnable{1, 4, 1, false};
+inline constexpr Field kLogicOpFunction{1, 27, 4, false};
+inline constexpr Field kLogicOpEnable{1, 31, 1, false};
+}  // namespace blend_state_entry
+
+// 6 dwords, defined in gen90.xml.
+namespace color_calc_state {
+inline constexpr uint32_t kDwords = 6;
+inline constexpr Field kAlphaTestFormat{0, 0, 1, false};   // 0=ALPHATEST_UNORM8, 1=ALPHATEST_FLOAT32
+inline constexpr Field kRoundDisableFunctionDisable{0, 15, 1, false};
+inline constexpr Field kAlphaReferenceValueAsUNORM8{1, 0, 32, false};
+inline constexpr Field kAlphaReferenceValueAsFLOAT32{1, 0, 32, false};
+inline constexpr Field kBlendConstantColorRed{2, 0, 32, false};
+inline constexpr Field kBlendConstantColorGreen{3, 0, 32, false};
+inline constexpr Field kBlendConstantColorBlue{4, 0, 32, false};
+inline constexpr Field kBlendConstantColorAlpha{5, 0, 32, false};
+}  // namespace color_calc_state
+
+// 4 dwords, defined in gen120.xml.
+namespace sampler_state {
+inline constexpr uint32_t kDwords = 4;
+inline constexpr Field kAnisotropicAlgorithm{0, 0, 1, false};   // 0=LEGACY, 1=EWA Approximation
+inline constexpr Field kTextureLODBias{0, 1, 13, false};
+inline constexpr Field kMinModeFilter{0, 14, 3, false};   // 0=NEAREST, 1=LINEAR, 2=ANISOTROPIC, 6=MONO
+inline constexpr Field kMagModeFilter{0, 17, 3, false};   // 0=NEAREST, 1=LINEAR, 2=ANISOTROPIC, 6=MONO
+inline constexpr Field kMipModeFilter{0, 20, 2, false};   // 0=NONE, 1=NEAREST, 3=LINEAR
+inline constexpr Field kCoarseLODQualityMode{0, 22, 5, false};
+inline constexpr Field kLODPreClampMode{0, 27, 2, false};   // 0=NONE, 2=OGL
+inline constexpr Field kTextureBorderColorMode{0, 29, 1, false};   // 0=DX10/OGL, 1=DX9
+inline constexpr Field kCPSLODCompensationEnable{0, 30, 1, false};
+inline constexpr Field kSamplerDisable{0, 31, 1, false};
+inline constexpr Field kCubeSurfaceControlMode{1, 0, 1, false};   // 0=PROGRAMMED, 1=OVERRIDE
+inline constexpr Field kShadowFunction{1, 1, 3, false};   // 0=ALWAYS, 1=NEVER, 2=LESS, 3=EQUAL, 4=LEQUAL, 5=GREATER, 6=NOTEQUAL, 7=GEQUAL
+inline constexpr Field kChromaKeyMode{1, 4, 1, false};   // 0=KEYFILTER_KILL_ON_ANY_MATCH, 1=KEYFILTER_REPLACE_BLACK
+inline constexpr Field kChromaKeyIndex{1, 5, 2, false};
+inline constexpr Field kChromaKeyEnable{1, 7, 1, false};
+inline constexpr Field kMaxLOD{1, 8, 12, false};
+inline constexpr Field kMinLOD{1, 20, 12, false};
+inline constexpr Field kLODClampMagnificationMode{2, 0, 1, false};   // 0=MIPNONE, 1=MIPFILTER
+inline constexpr Field kSRGBDECODE{2, 1, 1, false};   // 0=DECODE_EXT, 1=SKIP_DECODE_EXT
+inline constexpr Field kReturnFilterWeightForNullTexels{2, 2, 1, false};
+inline constexpr Field kReturnFilterWeightForBorderTexels{2, 3, 1, false};
+inline constexpr Field kForceGather4Behavior{2, 5, 1, false};
+inline constexpr Field kBorderColorPointer{2, 6, 26, false};
+inline constexpr Field kTCZAddressControlMode{3, 0, 3, false};
+inline constexpr Field kTCYAddressControlMode{3, 3, 3, false};
+inline constexpr Field kTCXAddressControlMode{3, 6, 3, false};
+inline constexpr Field kReductionTypeEnable{3, 9, 1, false};
+inline constexpr Field kNonNormalizedCoordinateEnable{3, 10, 1, false};
+inline constexpr Field kTrilinearFilterQuality{3, 11, 2, false};   // 0=FULL, 1=HIGH, 2=MED, 3=LOW
+inline constexpr Field kRAddressMinFilterRoundingEnable{3, 13, 1, false};
+inline constexpr Field kRAddressMagFilterRoundingEnable{3, 14, 1, false};
+inline constexpr Field kVAddressMinFilterRoundingEnable{3, 15, 1, false};
+inline constexpr Field kVAddressMagFilterRoundingEnable{3, 16, 1, false};
+inline constexpr Field kUAddressMinFilterRoundingEnable{3, 17, 1, false};
+inline constexpr Field kUAddressMagFilterRoundingEnable{3, 18, 1, false};
+inline constexpr Field kMaximumAnisotropy{3, 19, 3, false};   // 0=RATIO 2:1, 1=RATIO 4:1, 2=RATIO 6:1, 3=RATIO 8:1, 4=RATIO 10:1, 5=RATIO 12:1, 6=RATIO 14:1, 7=RATIO 16:1
+inline constexpr Field kReductionType{3, 22, 2, false};   // 0=STD_FILTER, 1=COMPARISON, 2=MINIMUM, 3=MAXIMUM
+inline constexpr Field kAllowLowQualityLODCalculation{3, 24, 1, false};
+inline constexpr Field kLowQualityFilter{3, 26, 1, false};
+}  // namespace sampler_state
+
+// 1 dwords, defined in gen80.xml.
+namespace binding_table_state {
+inline constexpr uint32_t kDwords = 1;
+inline constexpr Field kSurfaceStatePointer{0, 6, 26, false};
+}  // namespace binding_table_state
+
+// 10 dwords, defined in gen80.xml.
+namespace state3d_constant_body {
+inline constexpr uint32_t kDwords = 10;
+inline constexpr uint32_t kArray0Dword = 0, kArray0ElementBits = 16;
+inline constexpr uint32_t kArray0Elements = 4;
+inline constexpr uint32_t kArray1Dword = 2, kArray1ElementBits = 64;
+inline constexpr uint32_t kArray1Elements = 4;
+inline constexpr Field kReadLength{0, 0, 16, false};
+inline constexpr Field kBuffer{2, 5, 59, true};
+}  // namespace state3d_constant_body
+
+// 3D_Color_Buffer_Blend_Factor (Structures companion, enumeration).
+namespace enum_3d_color_buffer_blend_factor {
+inline constexpr uint32_t kONE = 1;
+inline constexpr uint32_t kSRCCOLOR = 2;
+inline constexpr uint32_t kSRCALPHA = 3;
+inline constexpr uint32_t kDSTALPHA = 4;
+inline constexpr uint32_t kDSTCOLOR = 5;
+inline constexpr uint32_t kSRCALPHASATURATE = 6;
+inline constexpr uint32_t kCONSTCOLOR = 7;
+inline constexpr uint32_t kCONSTALPHA = 8;
+inline constexpr uint32_t kSRC1COLOR = 9;
+inline constexpr uint32_t kSRC1ALPHA = 10;
+inline constexpr uint32_t kZERO = 17;
+inline constexpr uint32_t kINVSRCCOLOR = 18;
+inline constexpr uint32_t kINVSRCALPHA = 19;
+inline constexpr uint32_t kINVDSTALPHA = 20;
+inline constexpr uint32_t kINVDSTCOLOR = 21;
+inline constexpr uint32_t kINVCONSTCOLOR = 23;
+inline constexpr uint32_t kINVCONSTALPHA = 24;
+inline constexpr uint32_t kINVSRC1COLOR = 25;
+inline constexpr uint32_t kINVSRC1ALPHA = 26;
+}  // namespace enum_3d_color_buffer_blend_factor
+
+// 3D_Color_Buffer_Blend_Function (Structures companion, enumeration).
+namespace enum_3d_color_buffer_blend_function {
+inline constexpr uint32_t kADD = 0;
+inline constexpr uint32_t kSUBTRACT = 1;
+inline constexpr uint32_t kREVERSESUBTRACT = 2;
+inline constexpr uint32_t kMIN = 3;
+inline constexpr uint32_t kMAX = 4;
+}  // namespace enum_3d_color_buffer_blend_function
+
+// 3D_Compare_Function (Structures companion, enumeration).
+namespace enum_3d_compare_function {
+inline constexpr uint32_t kALWAYS = 0;
+inline constexpr uint32_t kNEVER = 1;
+inline constexpr uint32_t kLESS = 2;
+inline constexpr uint32_t kEQUAL = 3;
+inline constexpr uint32_t kLEQUAL = 4;
+inline constexpr uint32_t kGREATER = 5;
+inline constexpr uint32_t kNOTEQUAL = 6;
+inline constexpr uint32_t kGEQUAL = 7;
+}  // namespace enum_3d_compare_function
+
+// 3D_Prim_Topo_Type (Structures companion, enumeration).
+namespace enum_3d_prim_topo_type {
+inline constexpr uint32_t kPOINTLIST = 1;
+inline constexpr uint32_t kLINELIST = 2;
+inline constexpr uint32_t kLINESTRIP = 3;
+inline constexpr uint32_t kTRILIST = 4;
+inline constexpr uint32_t kTRISTRIP = 5;
+inline constexpr uint32_t kTRIFAN = 6;
+inline constexpr uint32_t kQUADLIST = 7;
+inline constexpr uint32_t kQUADSTRIP = 8;
+inline constexpr uint32_t kLINELISTADJ = 9;
+inline constexpr uint32_t kLINESTRIPADJ = 10;
+inline constexpr uint32_t kTRILISTADJ = 11;
+inline constexpr uint32_t kTRISTRIPADJ = 12;
+inline constexpr uint32_t kTRISTRIPREVERSE = 13;
+inline constexpr uint32_t kPOLYGON = 14;
+inline constexpr uint32_t kRECTLIST = 15;
+inline constexpr uint32_t kLINELOOP = 16;
+inline constexpr uint32_t kPOINTLISTBF = 17;
+inline constexpr uint32_t kLINESTRIPCONT = 18;
+inline constexpr uint32_t kLINESTRIPBF = 19;
+inline constexpr uint32_t kLINESTRIPCONTBF = 20;
+inline constexpr uint32_t kTRIFANNOSTIPPLE = 22;
+inline constexpr uint32_t kPATCHLIST1 = 32;
+inline constexpr uint32_t kPATCHLIST2 = 33;
+inline constexpr uint32_t kPATCHLIST3 = 34;
+inline constexpr uint32_t kPATCHLIST4 = 35;
+inline constexpr uint32_t kPATCHLIST5 = 36;
+inline constexpr uint32_t kPATCHLIST6 = 37;
+inline constexpr uint32_t kPATCHLIST7 = 38;
+inline constexpr uint32_t kPATCHLIST8 = 39;
+inline constexpr uint32_t kPATCHLIST9 = 40;
+inline constexpr uint32_t kPATCHLIST10 = 41;
+inline constexpr uint32_t kPATCHLIST11 = 42;
+inline constexpr uint32_t kPATCHLIST12 = 43;
+inline constexpr uint32_t kPATCHLIST13 = 44;
+inline constexpr uint32_t kPATCHLIST14 = 45;
+inline constexpr uint32_t kPATCHLIST15 = 46;
+inline constexpr uint32_t kPATCHLIST16 = 47;
+inline constexpr uint32_t kPATCHLIST17 = 48;
+inline constexpr uint32_t kPATCHLIST18 = 49;
+inline constexpr uint32_t kPATCHLIST19 = 50;
+inline constexpr uint32_t kPATCHLIST20 = 51;
+inline constexpr uint32_t kPATCHLIST21 = 52;
+inline constexpr uint32_t kPATCHLIST22 = 53;
+inline constexpr uint32_t kPATCHLIST23 = 54;
+inline constexpr uint32_t kPATCHLIST24 = 55;
+inline constexpr uint32_t kPATCHLIST25 = 56;
+inline constexpr uint32_t kPATCHLIST26 = 57;
+inline constexpr uint32_t kPATCHLIST27 = 58;
+inline constexpr uint32_t kPATCHLIST28 = 59;
+inline constexpr uint32_t kPATCHLIST29 = 60;
+inline constexpr uint32_t kPATCHLIST30 = 61;
+inline constexpr uint32_t kPATCHLIST31 = 62;
+inline constexpr uint32_t kPATCHLIST32 = 63;
+}  // namespace enum_3d_prim_topo_type
+
+// 3D_Stencil_Operation (Structures companion, enumeration).
+namespace enum_3d_stencil_operation {
+inline constexpr uint32_t kKEEP = 0;
+inline constexpr uint32_t kZERO = 1;
+inline constexpr uint32_t kREPLACE = 2;
+inline constexpr uint32_t kINCRSAT = 3;
+inline constexpr uint32_t kDECRSAT = 4;
+inline constexpr uint32_t kINCR = 5;
+inline constexpr uint32_t kDECR = 6;
+inline constexpr uint32_t kINVERT = 7;
+}  // namespace enum_3d_stencil_operation
+
+// 3D_Vertex_Component_Control (Structures companion, enumeration).
+namespace enum_3d_vertex_component_control {
+inline constexpr uint32_t kNOSTORE = 0;
+inline constexpr uint32_t kSTORESRC = 1;
+inline constexpr uint32_t kSTORE0 = 2;
+inline constexpr uint32_t kSTORE1FP = 3;
+inline constexpr uint32_t kSTORE1INT = 4;
+inline constexpr uint32_t kSTOREPID = 7;
+}  // namespace enum_3d_vertex_component_control
+
+// Texture Coordinate Mode (Structures companion, enumeration).
+namespace enum_texture_coordinate_mode {
+inline constexpr uint32_t kWRAP = 0;
+inline constexpr uint32_t kMIRROR = 1;
+inline constexpr uint32_t kCLAMP = 2;
+inline constexpr uint32_t kCUBE = 3;
+inline constexpr uint32_t kCLAMPBORDER = 4;
+inline constexpr uint32_t kMIRRORONCE = 5;
+inline constexpr uint32_t kHALFBORDER = 6;
+inline constexpr uint32_t kMIRROR101 = 7;
+}  // namespace enum_texture_coordinate_mode
+
+// Shader Channel Select (Structures companion, enumeration).
+namespace enum_shader_channel_select {
+inline constexpr uint32_t kZERO = 0;
+inline constexpr uint32_t kONE = 1;
+inline constexpr uint32_t kRED = 4;
+inline constexpr uint32_t kGREEN = 5;
+inline constexpr uint32_t kBLUE = 6;
+inline constexpr uint32_t kALPHA = 7;
+}  // namespace enum_shader_channel_select
+
+// Surface formats (docs/Hardware/Intel/Gen9Skylake.Formats.md, the table section 11 inherits through Gen11).
+namespace surface_format {
+inline constexpr uint32_t kB8G8R8A8UNORM = 0x0c0;
+inline constexpr uint32_t kR8G8B8A8UNORM = 0x0c7;
+inline constexpr uint32_t kB8G8R8A8UNORMSRGB = 0x0c1;
+inline constexpr uint32_t kR8G8B8A8UNORMSRGB = 0x0c8;
+inline constexpr uint32_t kR32FLOAT = 0x0d8;
+inline constexpr uint32_t kR32G32FLOAT = 0x085;
+inline constexpr uint32_t kR32G32B32FLOAT = 0x040;
+inline constexpr uint32_t kR32G32B32A32FLOAT = 0x000;
+}  // namespace surface_format
 
 // MMIO offset `0x20d8`, 32 bits, defined in gen90.xml.
 namespace cs_debug_mode2 {

@@ -42,7 +42,9 @@
 //   shader_backend()  the ExecutionUnitIsa unit's EU compiler for this device while the GT runs (IntelSklShaders: Gen9, the platform for
 //              Broxton and Gemini Lake, the stepping of 1.2). Vertex and fragment programs (DriverArchitecture.md 4.4).
 //
-// graphics_device() is not offered (status file J11).
+//   graphics_device()  the 3D device while the GT runs (IntelSklGraphicsDevice: render passes as RCS0 batches with the shader_backend()
+//              kernels, image copies on BCS0, present() to display(); status file J11). Shut down before the GT stops; submits and
+//              presents refused while suspended. No compute (status file R6).
 //
 // A start() that fails leaves the function as it found it (status() names the step); the instance is then destroyed by the host.
 #pragma once
@@ -50,6 +52,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklDisplay.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklGt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklI915.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPci.hpp"
@@ -103,6 +106,8 @@ class IntelSklInstance final : public driver::IDriverInstance {
   IVideoCodecDevice* video_codec() override { return video_ && video_->open() ? video_.get() : nullptr; }
   IntelSklVideoDevice* video_unit() { return video_.get(); }
   gpu::IShaderBackend* shader_backend() override { return gt_ && gt_->running() && shader_.has_value() ? &*shader_ : nullptr; }
+  graphics::IGraphicsDevice* graphics_device() override { return gt_ && gt_->running() && graphics_ && graphics_->ready() ? graphics_.get() : nullptr; }
+  IntelSklGraphicsDevice* graphics_unit() { return graphics_.get(); }
 
   IntelSklGt* gt() { return gt_.get(); }
   // Why the last start() of the GT failed (kept after the GT is gone).
@@ -160,6 +165,7 @@ class IntelSklInstance final : public driver::IDriverInstance {
   UniquePointer<IntelSklVideoDevice> video_; // shut down before gt_ stops (its sessions' contexts and buffers live in the GT)
   UniquePointer<intel_mem::I915DeviceFacts> facts_;
   Optional<intel_eu::IntelEuShaderBackend> shader_;   // made once the identity is known; offered while the GT runs
+  UniquePointer<IntelSklGraphicsDevice> graphics_;    // compiles with shader_; shut down before shader_ and gt_ go
 };
 
 // The status text of a start that failed at `step` of the GT.

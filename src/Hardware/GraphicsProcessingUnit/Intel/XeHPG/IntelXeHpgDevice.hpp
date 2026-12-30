@@ -179,7 +179,9 @@ class IntelXeHpgDevice {
   // the media GT on DG2 / ATS-M; the reset's status (Timeout, NoWake, Dead) otherwise, after which the device is stopped.
   [[nodiscard]] XeHpgStatus reset_gt(GtKind gt);
   // 15.4 engine reset of one engine, then its engine workaround list again for every engine whose state the reset took.
-  [[nodiscard]] XeHpgStatus reset_engine(GtKind gt, intel_mem::EngineClass engine_class, uint32_t instance);
+  // `*affected` (if given) gets the engines the reset took, bit i for engines.engines[i] of the GT (a render reset takes the compute
+  // engines with it, 15.4).
+  [[nodiscard]] XeHpgStatus reset_engine(GtKind gt, intel_mem::EngineClass engine_class, uint32_t instance, uint32_t* affected = nullptr);
 
   // The interrupt's fast routine (14.2 steps 1 and 2): true when the interrupt was this device's.
   static bool fast_routine(void* context);
@@ -215,6 +217,20 @@ class IntelXeHpgDevice {
   // 7.1 step 18: the recorded default image of an engine class on a GT (what IntelMemLogicalContext::create_from_golden takes); null for
   // a class the GT does not have, the GSC engine, or before start().
   const intel_mem::IntelMemGoldenContext* default_context(GtKind gt, intel_mem::EngineClass engine_class) const;
+  // The CPU view and GGTT address of the global status page of engine `index` of a GT (7.6 step 2). False for an engine the GT does not
+  // have or before start().
+  [[nodiscard]] bool engine_status_page(GtKind gt, uint32_t index, ArrayView<uint32_t>* view, uint64_t* ggtt);
+  // The uncore of a GT (null where there is none).
+  intel_mem::IntelMemUncore* uncore(GtKind gt) const;
+  intel_mem::IntelMemMcr* mcr(GtKind gt) const;
+  // Called by the interrupt's thread half (and poll()) after every interrupt it serviced, with the report, outside the device's locks:
+  // the scheduler's completion path (context switches and user interrupts of the engines, 14.2). Null clears it. Set it while no
+  // interrupt can run its thread half concurrently with the change (before the scheduler starts, after it stopped).
+  using EngineListener = void (*)(void* context, const XeHpgInterruptReport& report);
+  void set_engine_listener(EngineListener listener, void* context) {
+    __atomic_store_n(&listener_context_, context, __ATOMIC_RELEASE);
+    __atomic_store_n(&listener_, listener, __ATOMIC_RELEASE);
+  }
   // The software context IDs of the direct port (10.3), shared by every context this device submits.
   XeHpgSoftwareIds& software_ids() { return software_ids_; }
   // 17.1: what user space is told about the running device (make_xe_facts / make_i915_facts take it). `system_memory_bytes` and
@@ -294,6 +310,8 @@ class IntelXeHpgDevice {
   uint64_t serviced_ = 0;
   XeHpgInterruptReport last_report_;
   kernel::Mutex service_mutex_;          // the thread half and poll() take turns
+  EngineListener listener_ = nullptr;
+  void* listener_context_ = nullptr;
 };
 
 }  // namespace hardware::intel_xehpg

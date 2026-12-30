@@ -149,6 +149,8 @@ class IntelXe2Device final : private IXe2WedgeSink, private IXe2InterruptSink {
   IntelXe2Interrupts* interrupts() { return interrupts_.has_value() ? &*interrupts_ : nullptr; }
   IntelXe2Steering* steering() { return steering_.has_value() ? &*steering_ : nullptr; }
   IntelXe2Forcewake* forcewake() { return forcewake_.has_value() ? &*forcewake_ : nullptr; }
+  // The GGTT memory the GuC and the contexts live in (the parts' uc_ggtt, else the device's own) from step 16 of probe() on; null before.
+  intel_uc::IUcGgtt* uc_ggtt() { return uc_ggtt_; }
 
  private:
   // IXe2WedgeSink
@@ -185,6 +187,7 @@ class IntelXe2Device final : private IXe2WedgeSink, private IXe2InterruptSink {
   Optional<IntelXe2Interrupts> interrupts_;
   Optional<IntelXe2Tlb> tlb_;
   Optional<IntelXe2UcGgtt> own_uc_ggtt_;
+  intel_uc::IUcGgtt* uc_ggtt_ = nullptr;
   Optional<IntelXe2Gt> gts_[2];
   uint32_t gt_count_ = 0;
   driver::DmaBuffer scratch_;

@@ -55,6 +55,17 @@ class FakeNavi4xVram final : public hardware::driver::IRegisterSpace {
     if (offset <= memory_.size() - 8) memcpy(&value, memory_.data() + offset, 8);
     return value;
   }
+  // Bulk test access (no access counted): a copy of [offset, offset + bytes), and a fill of it (the BIST of a memory training).
+  std::vector<uint8_t> snapshot(uint64_t offset, uint64_t bytes) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (offset > memory_.size() || bytes > memory_.size() - offset) return {};
+    return std::vector<uint8_t>(memory_.begin() + static_cast<ptrdiff_t>(offset), memory_.begin() + static_cast<ptrdiff_t>(offset + bytes));
+  }
+  void fill(uint64_t offset, uint64_t bytes, uint8_t value) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (offset > memory_.size() || bytes > memory_.size() - offset) return;
+    memset(memory_.data() + offset, value, bytes);
+  }
   uint64_t writes() {
     std::lock_guard<std::mutex> guard(mutex_);
     return writes_;

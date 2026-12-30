@@ -63,6 +63,8 @@ const char* bring_up_error_name(BringUpError error) {
     case BringUpError::kSmuImage: return "SMU image not loaded by the PSP";
     case BringUpError::kSmu: return "SMU bring-up failed";
     case BringUpError::kSdma: return "SDMA bring-up failed";
+    case BringUpError::kGc: return "graphics core bring-up failed";
+    case BringUpError::kVcn: return "VCN bring-up failed";
   }
   return "?";
 }
@@ -100,11 +102,32 @@ bool AmdNavi2xBringUp::init(const BringUpConfig& config) {
   if (firmware && config.firmware.psp->for_virtual_function() != config.virtual_function) [[unlikely]] {
     return fail(BringUpError::kBadArgument);
   }
-  // The SDMA image comes with the PSP's step: no SDMA block without the firmware blocks.
-  if (config.sdma != nullptr && !firmware) [[unlikely]] return fail(BringUpError::kBadArgument);
-  blocks_[kPspIndex] = config.firmware.psp;
-  blocks_[kSdmaIndex] = config.sdma;
+  // The GC and SDMA images come with the PSP's step: no GC or SDMA block without the firmware blocks.
+  if ((config.sdma != nullptr || config.gc != nullptr || config.vcn != nullptr) && !firmware) [[unlikely]] return fail(BringUpError::kBadArgument);
+  // The VCN rings are reached through the bus window, which a VF does not have.
+  if ((config.vcn != nullptr && !config.bus_window) || (config.bus_window && config.virtual_function)) [[unlikely]]
+    return fail(BringUpError::kBadArgument);
+  slots_[kPspIndex] = config.firmware.psp;
+  slots_[kGcSlot] = config.gc;
+  slots_[kSdmaSlot] = config.sdma;
+  slots_[kVcnSlot] = config.vcn;
+  uint32_t count = 0;
+  gc_index_ = -1;
+  sdma_index_ = -1;
+  vcn_index_ = -1;
+  for (uint32_t i = 0; i < kSlots; ++i) {
+    // Without the firmware blocks only COMMON, GMC and IH run (the SMU block is the bring-up's own, but needs the caller's SMU).
+    if (slots_[i] == nullptr || (!firmware && i >= kPspIndex)) continue;
+    if (i == kGcSlot) gc_index_ = static_cast<int32_t>(count);
+    if (i == kSdmaSlot) sdma_index_ = static_cast<int32_t>(count);
+    if (i == kVcnSlot) vcn_index_ = static_cast<int32_t>(count);
+    list_[count++] = slots_[i];
+  }
   if (config.sdma) config.sdma->set_s0ix(false);
+  if (config.gc) {
+    config.gc->set_s0ix(false);
+    config.gc->attach_writeback(nullptr);   // the page of this init, attached after the GMC's hardware init
+  }
   if (firmware) config.firmware.psp->set_s0ix(false);
   config_ = config;
   config_.s0ix = false;   // a resume parameter (resume() sets it)
@@ -113,8 +136,7 @@ bool AmdNavi2xBringUp::init(const BringUpConfig& config) {
   // A fresh sequencer per init (it records which blocks got how far). With the firmware blocks the PSP loads every image (GFX10.3 is
   // later than Vega 10: AmdgpuCore.md 7.3 step 5); without them there is no firmware step.
   amd_core::IBringUpPlatform& platform = *this;
-  const uint32_t count = !firmware ? 3 : config.sdma ? 6 : 5;
-  sequencer_ = UniquePointer<amd_core::AmdCoreBringUp>::make(allocator_, ArrayView<amd_core::IAmdBlock* const>(blocks_, count), platform,
+  sequencer_ = UniquePointer<amd_core::AmdCoreBringUp>::make(allocator_, ArrayView<amd_core::IAmdBlock* const>(list_, count), platform,
                                                               firmware, config.virtual_function);
   if (!sequencer_) [[unlikely]] return fail(BringUpError::kBadArgument);
   result_ = sequencer_->init();
@@ -148,6 +170,7 @@ bool AmdNavi2xBringUp::suspend(bool s0ix) {
   config_.s0ix = s0ix;
   if (config_.firmware.psp) config_.firmware.psp->set_s0ix(s0ix);
   if (config_.sdma) config_.sdma->set_s0ix(s0ix);
+  if (config_.gc) config_.gc->set_s0ix(s0ix);
   result_ = sequencer_->suspend();
   running_ = false;   // whatever the outcome, the blocks that suspended are down
   if (!result_.ok) [[unlikely]] {
@@ -164,6 +187,7 @@ bool AmdNavi2xBringUp::resume(bool s0ix, bool after_baco) {
   config_.after_baco = after_baco;
   if (config_.firmware.psp) config_.firmware.psp->set_s0ix(s0ix);
   if (config_.sdma) config_.sdma->set_s0ix(s0ix);
+  if (config_.gc) config_.gc->set_s0ix(s0ix);
   result_ = sequencer_->resume();
   if (!result_.ok) [[unlikely]] {
     classify_failure();
@@ -184,7 +208,41 @@ void AmdNavi2xBringUp::fini() {
 void AmdNavi2xBringUp::classify_failure() {
   if (error_ != BringUpError::kNone) return;
   if (result_.block == static_cast<int32_t>(kPspIndex) && config_.firmware.psp) error_ = BringUpError::kPsp;
-  if (result_.block == static_cast<int32_t>(kSdmaIndex) && config_.sdma) error_ = BringUpError::kSdma;
+  if (result_.block >= 0 && result_.block == sdma_index_) error_ = BringUpError::kSdma;
+  if (result_.block >= 0 && result_.block == gc_index_) error_ = BringUpError::kGc;
+  if (result_.block >= 0 && result_.block == vcn_index_) error_ = BringUpError::kVcn;
+}
+
+// --- the VCN block's platform --------------------------------------------------------------------------------------------------------
+
+bool AmdNavi2xBringUp::VcnPlatform::set_vcn_power(uint32_t instance, bool on) {
+  AmdNavi2xSmu* smu = up_.config_.firmware.smu;
+  return smu != nullptr && smu->set_vcn_power(instance, on) == amd_fw::SmuStatus::Ok;
+}
+
+bool AmdNavi2xBringUp::VcnPlatform::set_jpeg_power(bool on) {
+  AmdNavi2xSmu* smu = up_.config_.firmware.smu;
+  return smu != nullptr && smu->set_jpeg_power(on) == amd_fw::SmuStatus::Ok;
+}
+
+bool AmdNavi2xBringUp::VcnPlatform::vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const {
+  const IAmdNavi2xPspBlock* psp = up_.config_.firmware.psp;
+  return psp != nullptr && psp->vcn_image(ucode_bytes, ucode_version);
+}
+
+uint64_t AmdNavi2xBringUp::VcnPlatform::vcn_tmr_address(uint32_t instance) const {
+  const IAmdNavi2xPspBlock* psp = up_.config_.firmware.psp;
+  return psp != nullptr ? psp->vcn_tmr_address(instance) : 0;
+}
+
+bool AmdNavi2xBringUp::VcnPlatform::load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) {
+  IAmdNavi2xPspBlock* psp = up_.config_.firmware.psp;
+  return psp != nullptr && psp->load_vcn_sram(instance, address, bytes);
+}
+
+uint64_t AmdNavi2xBringUp::VcnPlatform::bus_window_end() const {
+  const amd_core::McLayout& w = up_.windows_;
+  return up_.bus_window_ && w.agp_start == 0 && w.agp_bytes != 0 ? w.agp_end + 1 : 0;
 }
 
 // --- the SDMA engines' platform ------------------------------------------------------------------------------------------------------
@@ -257,6 +315,8 @@ bool AmdNavi2xBringUp::after_gmc_hw_init() {
     release_writeback();
     return fail(BringUpError::kWriteback);
   }
+  // The GC block's rings take their slots from this page (its software init runs later in the list, its teardown before the GMC's).
+  if (config_.gc) config_.gc->attach_writeback(writeback_.get());
   return true;
 }
 
@@ -316,6 +376,7 @@ void AmdNavi2xBringUp::release_ib_pools() {
 }
 
 void AmdNavi2xBringUp::release_writeback() {
+  if (config_.gc) config_.gc->attach_writeback(nullptr);
   writeback_ = UniquePointer<amd_core::AmdCoreWriteback>();
   memory_.release(writeback_buffer_);
 }
@@ -411,6 +472,11 @@ bool AmdNavi2xBringUp::GmcBlock::sw_init() {
   if (place_windows(*up_.id_.info, location, c.vram_bytes, c.extra_gart_bytes, c.virtual_function, &up_.windows_) != GpuMemoryStatus::kOk)
       [[unlikely]] {
     return up_.fail(BringUpError::kWindows);
+  }
+  up_.bus_window_ = false;
+  if (c.bus_window) {
+    if (place_bus_window(c.virtual_function, &up_.windows_) != GpuMemoryStatus::kOk) [[unlikely]] return up_.fail(BringUpError::kWindows);
+    up_.bus_window_ = true;
   }
   GpuMemorySetup setup;
   setup.windows = up_.windows_;

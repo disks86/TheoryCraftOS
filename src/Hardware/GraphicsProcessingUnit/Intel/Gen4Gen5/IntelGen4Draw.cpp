@@ -111,26 +111,55 @@ DrawStatus build_program(allocators::IAllocator& allocator, Group group, const P
   out.primitive = desc.primitive;
   out.first_vertex_convention = desc.first_vertex_convention;
   out.d3d_depth = desc.d3d_depth;
+  out.raster = desc.raster;
+  const ProgramRaster& pr = desc.raster;
+  if (desc.primitive != DrawClass::Triangles && (pr.wireframe || pr.depth_bias || pr.cull_front || pr.cull_back)) [[unlikely]]
+    return DrawStatus::BadArgument;
   out.vs = VsStateDesc{};
   out.wm = WmStateDesc{};
   if (!apply_vertex_kernel(group, vm, out.vs)) [[unlikely]] return DrawStatus::BadArgument;
   if (!apply_pixel_kernel(group, fm, 0, out.wm)) [[unlikely]] return DrawStatus::BadArgument;
-  // VertexID / InstanceID need the system-value element and its driver buffer (11.5): not offered by this version.
-  if (vm.target[st::kSgvElement] != st::kNone) [[unlikely]] return DrawStatus::Unsupported;
   out.vertex_elements = vm.target[st::kVertexElements];
   if (out.vertex_elements > kMaxVertexElements) [[unlikely]] return DrawStatus::TooLarge;
+  // VertexID / InstanceID (11.5): the back end puts them in one element after the attributes.
+  const uint32_t sgv = vm.target[st::kSgvElement];
+  out.system_values = sgv != st::kNone;
+  out.vertex_id_component = kNoComponent;
+  out.instance_id_component = kNoComponent;
+  out.attribute_elements = out.vertex_elements;
+  if (out.system_values) {
+    if (out.vertex_elements == 0 || sgv != out.vertex_elements - 1) [[unlikely]] return DrawStatus::BadArgument;
+    const uint32_t vid = vm.target[st::kVertexIdComponent], iid = vm.target[st::kInstanceIdComponent];
+    if ((vid != st::kNone && vid != 0) || (iid != st::kNone && iid > 3) || vid == iid) [[unlikely]] return DrawStatus::Unsupported;
+    out.vertex_id_component = vid == st::kNone ? kNoComponent : static_cast<uint8_t>(vid);
+    out.instance_id_component = iid == st::kNone ? kNoComponent : static_cast<uint8_t>(iid);
+    out.attribute_elements = out.vertex_elements - 1;
+  }
+  // Which vertex input each attribute element is (the inputs' locations are their element numbers).
+  for (uint8_t& e : out.element_input) e = 0;
+  uint32_t mapped = 0;
+  for (uint32_t i = 0; i < vm.input_count && i < gpu::ShaderMetadata::kMaxInputs; ++i) {
+    const uint16_t location = vm.inputs[i].location;
+    if (location == gpu::ShaderLink::kNoLocation) continue;
+    if (location >= out.attribute_elements) [[unlikely]] return DrawStatus::BadArgument;
+    out.element_input[location] = static_cast<uint8_t>(i);
+    ++mapped;
+  }
+  if (mapped != out.attribute_elements) [[unlikely]] return DrawStatus::BadArgument;
   out.vs_constant_registers = vm.target[st::kConstantRegisters];
   out.fs_constant_registers = fm.target[st::kConstantRegisters];
   out.vs_constant_rows = vm.constant_rows;
   out.fs_constant_rows = fm.constant_rows;
   out.texture_binding_base = fm.target[st::kTextureBindingBase];
+  out.render_target_mask = fm.target[st::kRenderTargetMask];
   out.fs_setup_inputs = fm.target[st::kSetupInputs];
   out.textures = fm.samplers_used ? 32u - static_cast<uint32_t>(__builtin_clz(fm.samplers_used)) : 0u;
   if (out.texture_binding_base + out.textures > kMaxBindingTableEntries) [[unlikely]] return DrawStatus::TooLarge;
 
   // The setup kernel linked to the two programs, and the clip kernel for the VUE (with the same flat slots).
+  // A wireframe program's setup kernel gets lines from the clip kernel: it picks the class from the topology.
   SfKernelDesc sf;
-  switch (link_setup(vm, fm, sf_class(desc.primitive), sf)) {
+  switch (link_setup(vm, fm, pr.wireframe ? SfPrimitiveClass::Any : sf_class(desc.primitive), sf)) {
     case LinkStatus::Ok: break;
     case LinkStatus::TooManyVaryings: return DrawStatus::TooLarge;
     default: return DrawStatus::BadArgument;
@@ -142,6 +171,14 @@ DrawStatus build_program(allocators::IAllocator& allocator, Group group, const P
   clip.vue_slots = sf.vue_slots;
   clip.d3d_depth = desc.d3d_depth;
   clip.first_vertex_convention = desc.first_vertex_convention;
+  clip.depth_clip = pr.depth_clip;
+  clip.wireframe = pr.wireframe;
+  clip.cull_front = pr.wireframe && pr.cull_front;
+  clip.cull_back = pr.wireframe && pr.cull_back;
+  clip.front_ccw = pr.front_ccw;
+  clip.depth_bias = pr.depth_bias;
+  out.clip_raster = clip_reads_raster(clip);
+  out.clip_constant_registers = clip_constant_registers(clip);
   const uint32_t out_slots = sf_output_slots(sf);
   for (uint32_t s = 3; s < out_slots && s < kSfMaxVueSlots; ++s) {
     if (sf.slots[s] != SfInterpolation::Flat) continue;
@@ -210,10 +247,31 @@ DrawStatus IntelGen4DrawBuilder::place_state(const DrawState& d, GpuHeap& heap, 
   const Features feats = features(group_, false);
 
   // URB (11.3) for the VUE, the setup output and the CURBE (11.4).
+  // The clip kernel's raster constants (IntelGen4ClipKernel.hpp) go after the six fixed planes of the CURBE's clip part, as the planes
+  // 6 to 9 (two registers; the read covers whole units).
   CurbeRequest creq;
   creq.wm_floats = p.fs_constant_registers * 8;
   creq.vs_floats = p.vs_constant_registers * 8;
+  uint32_t raster[kClipRasterDwords] = {};
+  if (p.clip_raster) {
+    creq.user_clip = true;
+    creq.user_planes = kClipRasterDwords / 4;
+    ClipRasterInput ri;
+    ri.m00 = d.viewport.m00;
+    ri.m11 = d.viewport.m11;
+    ri.m22 = d.viewport.m22;
+    ri.m32 = d.viewport.m32;
+    if (p.raster.depth_bias) {
+      ri.constant = d.depth_bias.constant;
+      ri.slope = d.depth_bias.slope;
+      ri.clamp = d.depth_bias.clamp;
+      ri.unorm_bits = d.depth_bias.unorm_bits;
+    }
+    if (!fill_clip_raster_constants(ri, ArrayView<uint32_t>(raster, kClipRasterDwords))) [[unlikely]] return fail(DrawStatus::BadArgument, "clip raster constants");
+  }
   if (layout_curbe(creq, &pl.curbe_layout) != MemStatus::Ok) [[unlikely]] return fail(DrawStatus::TooLarge, "CURBE layout");
+  if (p.clip_raster && pl.curbe_layout.read_length(pl.curbe_layout.clip_units) != p.clip_constant_registers) [[unlikely]]
+    return fail(DrawStatus::Kernel, "clip constant layout");
   UrbSizes sizes;
   sizes.vs_rows = vue_rows(p.vue_slots);
   sizes.sf_rows = 2 * p.sf_attribute_rows;
@@ -231,7 +289,8 @@ DrawStatus IntelGen4DrawBuilder::place_state(const DrawState& d, GpuHeap& heap, 
     uint32_t curbe[kCurbeMaxUnits * kCurbeFloatsPerUnit] = {};
     const ArrayView<const uint32_t> wm = d.fs_constants.first(d.fs_constants.size() < creq.wm_floats ? d.fs_constants.size() : creq.wm_floats);
     const ArrayView<const uint32_t> vs = d.vs_constants.first(d.vs_constants.size() < creq.vs_floats ? d.vs_constants.size() : creq.vs_floats);
-    if (fill_curbe(pl.curbe_layout, wm, ArrayView<const uint32_t>(), vs, ArrayView<uint32_t>(curbe, curbe_dwords)) != MemStatus::Ok) [[unlikely]]
+    const ArrayView<const uint32_t> planes = p.clip_raster ? ArrayView<const uint32_t>(raster, kClipRasterDwords) : ArrayView<const uint32_t>();
+    if (fill_curbe(pl.curbe_layout, wm, planes, vs, ArrayView<uint32_t>(curbe, curbe_dwords)) != MemStatus::Ok) [[unlikely]]
       return fail(DrawStatus::BadArgument, "CURBE fill");
     store_dwords(curbe_cpu, ArrayView<const uint32_t>(curbe, curbe_dwords));
   }
@@ -269,9 +328,15 @@ DrawStatus IntelGen4DrawBuilder::place_state(const DrawState& d, GpuHeap& heap, 
       return fail(DrawStatus::BadArgument, "clip kernel pointer");
     clip.kernel.grf_registers = p.clip_grf;
     clip.vue_slots = p.vue_slots;
-    clip.mode = ClipMode::Normal;
+    // Every triangle that is not rejected goes through the kernel when it carries out the rasterizer state (11.8: "clip non-rejected"
+    // when the kernel must see every primitive).
+    clip.mode = p.clip_raster ? ClipMode::ClipNonRejected : ClipMode::Normal;
+    if (p.clip_raster) {
+      clip.constant_read_offset = pl.curbe_layout.read_offset(pl.curbe_layout.clip_start);
+      clip.constant_read_length = p.clip_constant_registers;
+    }
     clip.user_planes = 0;
-    clip.depth_clip = true;
+    clip.depth_clip = p.raster.depth_clip;
     clip.d3d_mode = p.d3d_depth;
     clip.clip_viewport = pl.clip_viewport;
     for (uint32_t& w : dwords) w = 0;
@@ -322,23 +387,31 @@ DrawStatus IntelGen4DrawBuilder::place_state(const DrawState& d, GpuHeap& heap, 
     if (!place_scratch(heap, wm.scratch_bytes, feats.max_wm_threads, &wm.scratch_base)) [[unlikely]] return fail(DrawStatus::NoHeap, "WM scratch");
     pl.wm_scratch = wm.scratch_base;
     wm.ieee_float = true;
-    wm.binding_table_entries = p.textures ? p.texture_binding_base + p.textures : 1u;   // the table place_surfaces built
+    wm.binding_table_entries = binding_entries(d);   // the table place_surfaces built
     wm.sampler_state = p.textures ? pl.samplers : 0u;
     wm.constant_read_offset = pl.curbe_layout.read_offset(pl.curbe_layout.wm_start);
     wm.constant_read_length = p.fs_constant_registers;
     // Setup URB entry read length = varying slots * 2 (11.10): the pixel kernel's setup inputs, two 256-bit rows each.
     wm.varying_slots = p.fs_setup_inputs;
     wm.depth_write = d.cc.depth_write;
+    wm.stencil_write = d.cc.stencil && (d.cc.front.write_mask != 0 || (d.cc.two_sided && d.cc.back.write_mask != 0));
     wm.alpha_test = d.cc.alpha_test;
     wm.statistics = d.statistics;
     // Thread dispatch only when the kernel has an effect (11.10): a colour target it writes, depth, or discards.
-    wm.writes_color = wm.writes_color && d.has_color;
+    wm.writes_color = wm.writes_color && (d.has_color || !d.extra_colors.empty());
     for (uint32_t& w : dwords) w = 0;
     if (build_wm_state(group_, wm, ArrayView<uint32_t>(dwords, wm_state_dwords(gen_))) != MemStatus::Ok) [[unlikely]]
       return fail(DrawStatus::BadArgument, "WM_STATE");
     if (!put_state(wm_state_dwords(gen_), 32, &pl.wm)) [[unlikely]] return fail(DrawStatus::NoHeap, "WM_STATE");
   }
   return DrawStatus::Ok;
+}
+
+uint32_t IntelGen4DrawBuilder::binding_entries(const DrawState& d) {
+  const IntelGen4Program& p = *d.program;
+  const uint32_t targets = static_cast<uint32_t>(1u + d.extra_colors.size());
+  const uint32_t textures = p.textures ? p.texture_binding_base + p.textures : 0u;
+  return textures > targets ? textures : targets;
 }
 
 DrawStatus IntelGen4DrawBuilder::place_surfaces(const DrawState& d, GpuHeap& heap, StateBases bases) {
@@ -353,16 +426,20 @@ DrawStatus IntelGen4DrawBuilder::place_surfaces(const DrawState& d, GpuHeap& hea
     return fail(DrawStatus::BadArgument, "null surface");
   if (!heap.put(ArrayView<const uint32_t>(dwords, sdw), 32, &null_surface)) [[unlikely]] return fail(DrawStatus::NoHeap, "null surface");
 
+  // The render targets take the entries below the kernel's texture base (11.12).
+  const uint64_t targets = 1u + d.extra_colors.size();
+  if (targets > kMaxRenderTargets || (p.textures && targets > p.texture_binding_base)) [[unlikely]] return fail(DrawStatus::BadArgument, "render targets");
   uint32_t entries[kMaxBindingTableEntries] = {};
-  const uint32_t count = p.textures ? p.texture_binding_base + p.textures : 1u;
+  const uint32_t count = binding_entries(d);
   for (uint32_t i = 0; i < count; ++i) entries[i] = null_surface;
-  if (d.has_color) {
-    RenderSurfaceDesc rt = d.color;
+  for (uint32_t t = 0; t < targets; ++t) {
+    if (t == 0 && !d.has_color) continue;
+    RenderSurfaceDesc rt = t == 0 ? d.color : d.extra_colors[t - 1];
     rt.role = SurfaceRole::RenderTarget;
     for (uint32_t& w : dwords) w = 0;
     const MemStatus st = build_surface_state(gen_, rt, ArrayView<uint32_t>(dwords, sdw));
     if (st != MemStatus::Ok) [[unlikely]] return fail(st == MemStatus::Unsupported ? DrawStatus::Unsupported : DrawStatus::BadArgument, "render target");
-    if (!heap.put(ArrayView<const uint32_t>(dwords, sdw), 32, &entries[0])) [[unlikely]] return fail(DrawStatus::NoHeap, "render target");
+    if (!heap.put(ArrayView<const uint32_t>(dwords, sdw), 32, &entries[t])) [[unlikely]] return fail(DrawStatus::NoHeap, "render target");
   }
   if (d.textures.size() < p.textures) [[unlikely]] return fail(DrawStatus::BadArgument, "textures");
   pl.samplers = 0;
@@ -441,9 +518,19 @@ DrawStatus IntelGen4DrawBuilder::emit_commands(const DrawState& d, StateBases ba
     st = emit_constant_color(gen_, d.constant_color[0], d.constant_color[1], d.constant_color[2], d.constant_color[3], w);
   if (st == MemStatus::Ok) st = emit_vertex_buffers(gen_, d.vertex_buffers, w);
   if (st == MemStatus::Ok) {
-    if (d.attributes.size() < p.vertex_elements) [[unlikely]] return fail(DrawStatus::BadArgument, "vertex attributes");
+    if (d.attributes.size() < p.attribute_elements) [[unlikely]] return fail(DrawStatus::BadArgument, "vertex attributes");
     VertexElementsRequest req;
-    req.attributes = d.attributes.first(p.vertex_elements);
+    req.attributes = d.attributes.first(p.attribute_elements);
+    if (p.system_values) {
+      bool listed = false;
+      for (const VertexBuffer& b : d.vertex_buffers) listed = listed || (b.index == d.system_buffer && !b.per_instance);
+      if (!listed) [[unlikely]] return fail(DrawStatus::BadArgument, "system-value buffer");
+      req.system_values = true;
+      req.system_from_buffer = true;
+      req.system_buffer = d.system_buffer;
+      req.vertex_id_component = p.vertex_id_component;
+      req.instance_id_component = p.instance_id_component;
+    }
     st = emit_vertex_elements(gen_, req, w);
   }
   if (st == MemStatus::Ok && d.indexed) st = emit_index_buffer(gen_, d.index, w);

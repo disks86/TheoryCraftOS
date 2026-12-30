@@ -574,8 +574,11 @@ void test_refusals() {
   gpu::ShaderBinary bin(g_arena);
   struct Refused { const char* text; ShaderBackendStage stage; ShaderError error; };
   const Refused cases[] = {
-      {"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nTEX OUT[0], IN[0], SAMP[0], 2D\nEND\n",
+      {"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nTEX OUT[0], IN[0], SAMP[1]\nEND\n",
+       ShaderBackendStage::Fragment, ShaderError::Parse},
+      {"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], CUBE_ARRAY, FLOAT\nTXB OUT[0], IN[0], SAMP[0], CUBE_ARRAY\nEND\n",
        ShaderBackendStage::Fragment, ShaderError::Unsupported},
+      {"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nKILL_IF IN[0]\nEND\n", ShaderBackendStage::Fragment, ShaderError::Unsupported},
       {"FRAG\nDCL OUT[0], COLOR\nKILL\nEND\n", ShaderBackendStage::Fragment, ShaderError::Unsupported},
       {"VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nELSE\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Vertex, ShaderError::Parse},
       {"VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nENDIF\nEND\n", ShaderBackendStage::Vertex, ShaderError::Parse},
@@ -784,7 +787,633 @@ void test_model_strictness() {
 
 }  // namespace
 
+// ---- texture sampling ------------------------------------------------------------------------------------------------------------------------
+
+// A texture in the TPU model's layout (FakePvrRogueUsc.hpp: linear, level after level) and the state words that describe it.
+struct TexDesc {
+  uint32_t textype = 1, format = 12, width = 1, height = 1, depth = 1, levels = 1;
+  uint32_t swiz[4] = {0, 1, 2, 3};
+  uint32_t mag = 0, min = 0;   // FILTER: POINT 0, LINEAR 1
+  bool mipfilter = false;
+  uint32_t addr[3] = {2, 2, 2};   // CLAMP_TO_EDGE
+  uint32_t minlod = 0, maxlod = 959, dadjust = 4095;
+};
+
+void state_words(const TexDesc& t, uint64_t address, uint32_t words[8]) {
+  const uint64_t w0 = uint64_t{t.textype} | uint64_t{t.swiz[3]} << 5 | uint64_t{t.swiz[2]} << 8 | uint64_t{t.swiz[1]} << 11 | uint64_t{t.swiz[0]} << 14 |
+                      uint64_t{t.format} << 27 | uint64_t{t.width - 1} << 34 | uint64_t{t.height - 1} << 48;
+  const uint64_t w1 = uint64_t{t.levels > 1 ? t.levels : 0u} | uint64_t{t.depth - 1} << 4 | uint64_t{t.levels > 1 ? 1u : 0u} << 15 | (address >> 2) << 16;
+  const uint64_t s0 = uint64_t{t.dadjust} | uint64_t{t.minlod} << 13 | uint64_t{t.maxlod} << 23 | uint64_t{t.mag} << 36 | uint64_t{t.min} << 38 |
+                      uint64_t{t.mipfilter ? 1u : 0u} << 40 | uint64_t{t.addr[0]} << 41 | uint64_t{t.addr[1]} << 44 | uint64_t{t.addr[2]} << 56;
+  const uint64_t v[4] = {w0, w1, s0, 0};
+  for (uint32_t k = 0; k < 4; ++k) {
+    words[2 * k] = static_cast<uint32_t>(v[k]);
+    words[2 * k + 1] = static_cast<uint32_t>(v[k] >> 32);
+  }
+}
+
+constexpr uint64_t kTexBase = 0x10000;
+
+struct TexWorld {
+  std::vector<uint8_t> memory;
+  std::vector<std::vector<uint32_t>> states;   // per SAMP index: eight words (empty: none)
+  uint64_t add(const TexDesc& t, const std::vector<uint8_t>& bytes, uint32_t sampler) {
+    while (memory.size() % 64) memory.push_back(0);
+    const uint64_t address = kTexBase + memory.size();
+    memory.insert(memory.end(), bytes.begin(), bytes.end());
+    if (states.size() <= sampler) states.resize(sampler + 1);
+    states[sampler].assign(8, 0);
+    state_words(t, address, states[sampler].data());
+    return address;
+  }
+  void attach(UscMachine& m) const {
+    m.memory = memory.data();
+    m.memory_base = kTexBase;
+    m.memory_size = memory.size();
+  }
+};
+
+// Shared registers from the uniforms: constants from `consts`, texture words from the world's states.
+void load_shared_tex(UscMachine& m, const gpu::ShaderBinary& bin, const TexWorld& w, const std::vector<uint32_t>& consts = {}) {
+  uint32_t k = 0;
+  for (const gpu::ShaderUniform& u : bin.uniforms) {
+    uint32_t v = u.bits;
+    if (u.kind == gpu::ShaderUniform::Kind::Constant) {
+      const size_t i = static_cast<size_t>(u.index) * 4 + u.component;
+      v = i < consts.size() ? consts[i] : 0;
+    } else if (u.kind == gpu::ShaderUniform::Kind::Target) {
+      const uint32_t smp = usc_uniform::texture_word_sampler(u.bits), word = usc_uniform::texture_word_index(u.bits);
+      v = smp < w.states.size() && !w.states[smp].empty() ? w.states[smp][word] : 0;
+    }
+    m.shared[k++] = v;
+  }
+  w.attach(m);
+}
+
+void put_f32(std::vector<uint8_t>& b, float f) {
+  const uint32_t u = fbits(f);
+  for (uint32_t k = 0; k < 4; ++k) b.push_back(static_cast<uint8_t>(u >> (8 * k)));
+}
+
+// Level l of the 4x4 U8888 texture: texel (x, y) = (60x + 5l, 60y, 100l, 255).
+std::vector<uint8_t> mip_texture() {
+  std::vector<uint8_t> b;
+  for (uint32_t l = 0; l < 3; ++l) {
+    const uint32_t n = 4 >> l;
+    for (uint32_t y = 0; y < n; ++y) {
+      for (uint32_t x = 0; x < n; ++x) {
+        b.push_back(static_cast<uint8_t>(60 * x + 5 * l));
+        b.push_back(static_cast<uint8_t>(60 * y));
+        b.push_back(static_cast<uint8_t>(100 * l));
+        b.push_back(255);
+      }
+    }
+  }
+  return b;
+}
+bool mip_texel(const float got[4], uint32_t x, uint32_t y, uint32_t l) {
+  const float want[4] = {(60.0f * x + 5.0f * l) / 255.0f, 60.0f * y / 255.0f, 100.0f * l / 255.0f, 1.0f};
+  bool ok = true;
+  for (uint32_t c = 0; c < 4; ++c) ok = ok && close(got[c], want[c], 1e-6f);
+  if (!ok) printf("  texel (%u, %u) level %u: got %g %g %g %g\n", x, y, l, got[0], got[1], got[2], got[3]);
+  return ok;
+}
+
+// A vertex program sampling: declarations `decl`, `body` writing OUT[1] from IN[0] (and IN[1]); OUT[1] back as floats.
+bool run_vertex_tex(const std::string& decl, const std::string& body, const float in0[4], const TexWorld& world, float out[4], UscMachine* keep = nullptr,
+                    const float in1[4] = nullptr) {
+  const std::string text = std::string(kVertexHeader) + decl + "MOV OUT[0], IN[0]\n" + body + "END\n";
+  gpu::ShaderBinary bin(g_arena);
+  const ShaderError e = compile(text, ShaderBackendStage::Vertex, bin);
+  if (e != ShaderError::None) {
+    printf("  compile of '%s' failed: %s (%s)\n", body.c_str(), gpu::shader_error_name(e), bin.message);
+    return false;
+  }
+  UscMachine local;
+  UscMachine& m = keep ? *keep : local;
+  for (uint32_t i = 0; i < 4; ++i) {
+    m.vtxin[i] = fbits(in0[i]);
+    m.vtxin[4 + i] = fbits(in1 ? in1[i] : 0.0f);
+    m.vtxin[8 + i] = 0;
+  }
+  load_shared_tex(m, bin, world);
+  if (!run(m, bin)) {
+    printf("  while running '%s'\n", body.c_str());
+    return false;
+  }
+  for (uint32_t i = 0; i < 4; ++i) out[i] = bitsf(m.vo[4 + i]);
+  return m.endtask && m.vo_written[4] && m.vo_written[7];
+}
+
+const char* kSamp2D = "DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n";
+
+void test_texture_2d() {
+  TexWorld w;
+  TexDesc t;
+  t.width = t.height = 4;
+  t.levels = 3;
+  w.add(t, mip_texture(), 0);
+  // TEX in a vertex program: the LOD is replaced by 0 (no derivatives): level 0, texel centres.
+  for (uint32_t y = 0; y < 4; ++y) {
+    for (uint32_t x = 0; x < 4; ++x) {
+      const float in0[4] = {(x + 0.5f) / 4, (y + 0.5f) / 4, 0, 1};
+      float out[4];
+      UscMachine m;
+      CHECK(run_vertex_tex(kSamp2D, "TEX OUT[1], IN[0], SAMP[0], 2D\n", in0, w, out, &m));
+      CHECK(mip_texel(out, x, y, 0));
+      CHECK(m.smp_groups == 1 && m.smp_dmn == 2 && m.smp_lodm == static_cast<uint32_t>(usc_isa::Lodm::kReplace) && m.smp_pplod && !m.smp_array &&
+            m.wdf_groups == 1);
+    }
+  }
+  // TXL: the level from .w, nearest level (0.4 -> 0, 0.6 -> 1, 1 -> 1, 2 -> 2), clamped to the last level and to minlod.
+  struct Lod { float lod; uint32_t level; };
+  for (const Lod& l : {Lod{0.0f, 0}, Lod{0.4f, 0}, Lod{0.6f, 1}, Lod{1.0f, 1}, Lod{2.0f, 2}, Lod{7.0f, 2}, Lod{-3.0f, 0}}) {
+    const float in0[4] = {0.8f, 0.3f, 0, l.lod};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D, "TXL OUT[1], IN[0], SAMP[0], 2D\n", in0, w, out));
+    const uint32_t n = 4 >> l.level;
+    CHECK(mip_texel(out, static_cast<uint32_t>(0.8f * n), static_cast<uint32_t>(0.3f * n), l.level));
+  }
+  // The LOD from a swizzled, negated register: -(-1.0) = level 1.
+  {
+    const float in0[4] = {0.1f, 0.9f, 0, 0}, in1[4] = {-1.0f, 0, 0, 0};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D + std::string("DCL TEMP[2]\n"), "MOV TEMP[2], IN[0]\nMOV TEMP[2].w, -IN[1].xxxx\nTXL OUT[1], TEMP[2], SAMP[0], 2D\n", in0, w,
+                         out, nullptr, in1));
+    CHECK(mip_texel(out, 0, 1, 1));
+  }
+  // The sampler's own bias (dadjust 1.0 = 4095 + 256) and maxlod (1.0 = 64 in 4.6) apply after the shader's LOD.
+  {
+    TexWorld w2;
+    TexDesc t2 = t;
+    t2.dadjust = 4095 + 256;
+    t2.maxlod = 64;
+    w2.add(t2, mip_texture(), 0);
+    const float in0[4] = {0.6f, 0.6f, 0, 0};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D, "TEX OUT[1], IN[0], SAMP[0], 2D\n", in0, w2, out));
+    CHECK(mip_texel(out, 1, 1, 1));
+    const float in2[4] = {0.6f, 0.6f, 0, 2.0f};
+    CHECK(run_vertex_tex(kSamp2D, "TXL OUT[1], IN[0], SAMP[0], 2D\n", in2, w2, out));
+    CHECK(mip_texel(out, 1, 1, 1));   // 3.0 clamped to maxlod 1
+  }
+  // Bilinear: halfway between texels 1 and 2 in x on row 0 (level 0).
+  {
+    TexWorld w2;
+    TexDesc t2 = t;
+    t2.mag = t2.min = 1;
+    w2.add(t2, mip_texture(), 0);
+    const float in0[4] = {0.5f, 0.125f, 0, 1};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D, "TEX OUT[1], IN[0], SAMP[0], 2D\n", in0, w2, out));
+    CHECK(close(out[0], 90.0f / 255.0f, 1e-6f) && close(out[1], 0, 1e-6f) && close(out[3], 1, 1e-6f));
+  }
+  // The image's swizzle (B, G, R, 0), and the address modes past the edge: CLAMP_TO_EDGE, REPEAT, FLIP.
+  {
+    TexWorld w2;
+    TexDesc t2 = t;
+    t2.swiz[0] = 2;
+    t2.swiz[1] = 1;
+    t2.swiz[2] = 0;
+    t2.swiz[3] = 5;
+    w2.add(t2, mip_texture(), 0);
+    const float in0[4] = {0.375f, 0.625f, 0, 1};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D, "TEX OUT[1], IN[0], SAMP[0], 2D\n", in0, w2, out));
+    CHECK(close(out[0], 0, 1e-6f) && close(out[1], 120.0f / 255, 1e-6f) && close(out[2], 60.0f / 255, 1e-6f) && out[3] == 0.0f);
+  }
+  struct Wrap { uint32_t mode; uint32_t x; };
+  for (const Wrap& wr : {Wrap{2, 3}, Wrap{0, 0}, Wrap{1, 3}}) {   // u = 1.125: clamp to texel 3, repeat to 0, flip to 3
+    TexWorld w2;
+    TexDesc t2 = t;
+    t2.addr[0] = wr.mode;
+    w2.add(t2, mip_texture(), 0);
+    const float in0[4] = {1.125f, 0.125f, 0, 1};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D, "TEX OUT[1], IN[0], SAMP[0], 2D\n", in0, w2, out));
+    CHECK(mip_texel(out, wr.x, 0, 0));
+  }
+  // The write mask, _SAT on F32 texels, and a destination that is also the coordinate register.
+  {
+    TexWorld w2;
+    TexDesc t2;
+    t2.format = 61;
+    t2.width = 2;
+    std::vector<uint8_t> b;
+    for (float f : {2.5f, -1.0f, 0.25f, 7.0f, 0.5f, 0.5f, 0.5f, 0.5f}) put_f32(b, f);
+    w2.add(t2, b, 0);
+    const float in0[4] = {0.25f, 0.5f, 0, 1};
+    float out[4];
+    CHECK(run_vertex_tex(kSamp2D + std::string("DCL TEMP[2]\n"),
+                         "MOV TEMP[2], IN[1]\nMOV TEMP[1], IN[0]\nTEX_SAT TEMP[2].xyw, TEMP[1], SAMP[0], 2D\nTEX TEMP[1], TEMP[1], SAMP[0], 2D\n"
+                         "ADD TEMP[2].z, TEMP[1].wwww, TEMP[1].zzzz\nMOV OUT[1], TEMP[2]\n",
+                         in0, w2, out, nullptr, in0));
+    CHECK(out[0] == 1.0f && out[1] == 0.0f && close(out[2], 7.25f, 1e-6f) && out[3] == 1.0f);
+  }
+}
+
+void test_texture_targets() {
+  // 1D F32F32F32F32, eight texels of value i.
+  {
+    TexWorld w;
+    TexDesc t;
+    t.textype = 0;
+    t.format = 61;
+    t.width = 8;
+    std::vector<uint8_t> b;
+    for (uint32_t i = 0; i < 8; ++i) for (uint32_t c = 0; c < 4; ++c) put_f32(b, static_cast<float>(i) + 0.25f * c);
+    w.add(t, b, 0);
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float in0[4] = {(i + 0.5f) / 8, 99.0f, 99.0f, 1};
+      float out[4];
+      UscMachine m;
+      CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], 1D, FLOAT\n", "TEX OUT[1], IN[0], SAMP[0], 1D\n", in0, w, out, &m));
+      CHECK(out[0] == static_cast<float>(i) && out[3] == static_cast<float>(i) + 0.75f && m.smp_dmn == 1);
+    }
+  }
+  // 3D F32 2x2x2: voxel (x, y, z) = x + 2y + 4z; and a 2D array of three 2x2 layers (layer = round(z), clamped).
+  {
+    TexWorld w;
+    TexDesc t;
+    t.textype = 2;
+    t.format = 18;
+    t.width = t.height = t.depth = 2;
+    std::vector<uint8_t> b;
+    for (uint32_t i = 0; i < 8; ++i) put_f32(b, static_cast<float>(i));
+    w.add(t, b, 0);
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float in0[4] = {(i & 1) ? 0.75f : 0.25f, (i & 2) ? 0.75f : 0.25f, (i & 4) ? 0.75f : 0.25f, 1};
+      float out[4];
+      UscMachine m;
+      CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], 3D, FLOAT\n", "TEX OUT[1], IN[0], SAMP[0], 3D\n", in0, w, out, &m));
+      CHECK(out[0] == static_cast<float>(i) && out[1] == 0.0f && out[3] == 1.0f && m.smp_dmn == 3);
+    }
+  }
+  {
+    TexWorld w;
+    TexDesc t;
+    t.format = 18;
+    t.width = t.height = 2;
+    t.depth = 3;
+    std::vector<uint8_t> b;
+    for (uint32_t l = 0; l < 3; ++l) for (uint32_t i = 0; i < 4; ++i) put_f32(b, static_cast<float>(10 * l + i));
+    w.add(t, b, 0);
+    struct Case { float layer; uint32_t want; };
+    for (const Case& c : {Case{0.0f, 0}, Case{1.2f, 1}, Case{1.6f, 2}, Case{2.6f, 2}, Case{-4.0f, 0}}) {
+      const float in0[4] = {0.75f, 0.25f, c.layer, 1};
+      float out[4];
+      UscMachine m;
+      CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], 2D_ARRAY, FLOAT\n", "TEX OUT[1], IN[0], SAMP[0], 2D_ARRAY\n", in0, w, out, &m));
+      CHECK(out[0] == static_cast<float>(10 * c.want + 1) && m.smp_array && m.smp_dmn == 2);
+    }
+    // TXL on an array: the LOD from .w, the layer from .z.
+    const float in0[4] = {0.25f, 0.75f, 2.0f, 0.0f};
+    float out[4];
+    CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], 2D_ARRAY, FLOAT\n", "TXL OUT[1], IN[0], SAMP[0], 2D_ARRAY\n", in0, w, out));
+    CHECK(out[0] == 22.0f);
+  }
+  // 1D array: layer from .y.
+  {
+    TexWorld w;
+    TexDesc t;
+    t.textype = 0;
+    t.format = 18;
+    t.width = 2;
+    t.depth = 2;
+    std::vector<uint8_t> b;
+    for (float f : {1.0f, 2.0f, 3.0f, 4.0f}) put_f32(b, f);
+    w.add(t, b, 0);
+    const float in0[4] = {0.75f, 1.0f, 0, 1};
+    float out[4];
+    CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], 1D_ARRAY, FLOAT\n", "TEX OUT[1], IN[0], SAMP[0], 1D_ARRAY\n", in0, w, out));
+    CHECK(out[0] == 4.0f);
+  }
+  // Cube map 1x1 per face, face k holding k; and a cube array of two such cubes (layer from .w).
+  {
+    TexWorld w;
+    TexDesc t;
+    t.textype = 3;
+    t.format = 18;
+    std::vector<uint8_t> b;
+    for (uint32_t f = 0; f < 12; ++f) put_f32(b, static_cast<float>(f));
+    TexDesc one = t;
+    w.add(one, b, 0);
+    TexDesc two = t;
+    two.depth = 2;
+    w.add(two, b, 1);
+    const float dirs[6][3] = {{1, 0.2f, -0.3f}, {-1, 0.5f, 0.1f}, {0.1f, 2, 0.4f}, {0.3f, -3, -0.2f}, {0.2f, 0.1f, 1}, {-0.4f, 0.3f, -1}};
+    for (uint32_t f = 0; f < 6; ++f) {
+      const float in0[4] = {dirs[f][0], dirs[f][1], dirs[f][2], 1};
+      float out[4];
+      CHECK(run_vertex_tex("DCL SAMP[0]\nDCL SVIEW[0], CUBE, FLOAT\n", "TEX OUT[1], IN[0], SAMP[0], CUBE\n", in0, w, out));
+      CHECK(out[0] == static_cast<float>(f));
+      UscMachine m;
+      CHECK(run_vertex_tex("DCL SAMP[0..1]\nDCL SVIEW[0], CUBE, FLOAT\nDCL SVIEW[1], CUBE_ARRAY, FLOAT\n", "TEX OUT[1], IN[0], SAMP[1], CUBE_ARRAY\n", in0,
+                           w, out, &m));
+      CHECK(out[0] == static_cast<float>(6 + f) && m.smp_array && m.smp_dmn == 3);
+    }
+  }
+}
+
+// Fragment programs: TEX with the LOD the TPU derives (normal), TXB adding the bias to it; the coordinates from a varying.
+void test_texture_fragment() {
+  TexWorld w;
+  TexDesc t;
+  t.width = t.height = 4;
+  t.levels = 3;
+  w.add(t, mip_texture(), 0);
+  auto frag = [&](const char* op, float implicit_lod, float bias, uint32_t level) {
+    const std::string text = std::string("FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\n") + kSamp2D + op + " OUT[0], IN[0], SAMP[0], 2D\nEND\n";
+    gpu::ShaderBinary bin(g_arena);
+    CHECK(compile(text, ShaderBackendStage::Fragment, bin) == ShaderError::None);
+    UscMachine m;
+    m.x = 0;
+    m.y = 0;
+    set_plane(m, 0, 0, 0, 1);   // W = 1
+    const float in[4] = {0.9f, 0.1f, 0, bias};
+    for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, in[c]);
+    m.implicit_lod = implicit_lod;
+    load_shared_tex(m, bin, w);
+    CHECK(run(m, bin));
+    float got[4];
+    for (uint32_t c = 0; c < 4; ++c) got[c] = bitsf(m.pixout[c]);
+    const uint32_t n = 4 >> level;
+    CHECK(mip_texel(got, static_cast<uint32_t>(0.9f * n), static_cast<uint32_t>(0.1f * n), level));
+    CHECK(m.smp_groups == 1 && m.wdf_groups == 2 && m.smp_lodm == static_cast<uint32_t>(std::string(op) == "TEX" ? usc_isa::Lodm::kNormal : usc_isa::Lodm::kBias));
+    CHECK(m.smp_pplod == (std::string(op) != "TEX"));
+    CHECK(bin.metadata.samplers_used == 1);
+  };
+  frag("TEX", 0.0f, 0, 0);
+  frag("TEX", 1.0f, 0, 1);
+  frag("TEX", 5.0f, 0, 2);
+  frag("TXB", 0.0f, 1.0f, 1);
+  frag("TXB", 2.0f, -1.0f, 1);
+  frag("TXB", 0.0f, 2.0f, 2);
+  // TEX inside IF: an instance that does not enter does not sample.
+  const std::string cond = std::string("FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\n") + kSamp2D +
+                           "IMM[0] FLT32 { 0.0, 0.0, 0.0, 0.0 }\nMOV OUT[0], IMM[0]\nIF IN[0].wwww\nTEX OUT[0], IN[0], SAMP[0], 2D\nENDIF\nEND\n";
+  gpu::ShaderBinary bin(g_arena);
+  CHECK(compile(cond, ShaderBackendStage::Fragment, bin) == ShaderError::None);
+  for (float enter : {0.0f, 1.0f}) {
+    UscMachine m;
+    set_plane(m, 0, 0, 0, 1);
+    const float in[4] = {0.1f, 0.1f, 0, enter};
+    for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, in[c]);
+    load_shared_tex(m, bin, w);
+    CHECK(run(m, bin));
+    CHECK(m.smp_groups == (enter != 0 ? 1u : 0u));
+    CHECK(m.pixout[3] == fbits(enter != 0 ? 1.0f : 0.0f));
+  }
+}
+
+// The shared-register layout with textures: CONST rows, IMM rows, a block of eight words per sampled SAMP in SAMP order, then the literals;
+// the metadata and target words; bit flips and a cut program; an allocation failure at every point.
+void test_texture_layout() {
+  const std::string text = std::string(kVertexHeader) +
+                           "DCL CONST[0]\nDCL SAMP[0..2]\nDCL SVIEW[0], 2D, FLOAT\nDCL SVIEW[1], 2D, FLOAT\nDCL SVIEW[2], 1D, FLOAT\n"
+                           "IMM[0] FLT32 { 0.5, 0.5, 0.0, 0.0 }\nMOV OUT[0], IN[0]\n"
+                           "TEX TEMP[0], IMM[0], SAMP[2], 1D\nTEX TEMP[1], IN[0], SAMP[0], 2D\nSIN TEMP[1].y, IN[1].xxxx\n"
+                           "ADD OUT[1], TEMP[0], TEMP[1]\nEND\n";
+  gpu::ShaderBinary bin(g_arena);
+  CHECK(compile(text, ShaderBackendStage::Vertex, bin) == ShaderError::None);
+  const gpu::ShaderMetadata& md = bin.metadata;
+  CHECK(md.samplers_used == 0b101 && md.target[usc_target::kTextureCount] == 2 && md.target[usc_target::kTextureStateBase] == 8);
+  CHECK(bin.uniforms.count() > 8 + 16);
+  for (uint32_t k = 0; k < 16; ++k) {
+    const gpu::ShaderUniform& u = bin.uniforms[8 + k];
+    CHECK(u.kind == gpu::ShaderUniform::Kind::Target && u.bits == usc_uniform::texture_word(k < 8 ? 0 : 2, k % 8));
+  }
+  for (uint32_t k = 24; k < bin.uniforms.count(); ++k) CHECK(bin.uniforms[k].kind == gpu::ShaderUniform::Kind::Literal);
+  CHECK(md.target[usc_target::kSharedRegisters] == bin.uniforms.count());
+  // Run it: SAMP[2] a 1D texture of two F32 texels, SAMP[0] a 2D one; the SIN's literals sit after the texture blocks.
+  TexWorld w;
+  TexDesc t1;
+  t1.textype = 0;
+  t1.format = 18;
+  t1.width = 2;
+  std::vector<uint8_t> b1;
+  put_f32(b1, 3.0f);
+  put_f32(b1, 5.0f);
+  w.add(t1, b1, 2);
+  TexDesc t0;
+  t0.width = t0.height = 4;
+  t0.levels = 3;
+  w.add(t0, mip_texture(), 0);
+  UscMachine m;
+  m.vtxin[0] = fbits(0.125f);
+  m.vtxin[1] = fbits(0.875f);
+  m.vtxin[2] = 0;
+  m.vtxin[3] = fbits(1);
+  m.vtxin[4] = fbits(0.5f);
+  load_shared_tex(m, bin, w);
+  CHECK(run(m, bin));
+  CHECK(m.smp_groups == 2);
+  CHECK(close(bitsf(m.vo[4]), 5.0f + 0.0f, 1e-6f));                       // TEMP[0].x (texel 1 of the 1D texture) + red of (0, 3)
+  CHECK(close(bitsf(m.vo[5]), 0.0f + sinf(0.5f), 2e-6f));                  // TEMP[0].y 0 + sin
+  CHECK(close(bitsf(m.vo[6]), 0.0f, 1e-6f) && close(bitsf(m.vo[7]), 2.0f, 1e-6f));
+  // Without textures the words say so.
+  gpu::ShaderBinary none(g_arena);
+  CHECK(compile(std::string(kVertexHeader) + "MOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Vertex, none) == ShaderError::None);
+  CHECK(none.metadata.samplers_used == 0 && none.metadata.target[usc_target::kTextureCount] == 0 &&
+        none.metadata.target[usc_target::kTextureStateBase] == 0xFFFFFFFFu);
+  // Flipped bits and a cut program: caught or still run, never out of bounds.
+  std::vector<uint8_t> code(bin.code.view().data(), bin.code.view().data() + bin.code.size());
+  uint32_t rejected = 0;
+  for (size_t byte = 0; byte < code.size(); ++byte) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      std::vector<uint8_t> flipped = code;
+      flipped[byte] ^= static_cast<uint8_t>(1u << bit);
+      UscMachine mf;
+      mf.vtxin[0] = fbits(0.125f);
+      mf.vtxin[1] = fbits(0.875f);
+      load_shared_tex(mf, bin, w);
+      UscModel model(mf);
+      if (!model.run(flipped.data(), static_cast<uint32_t>(flipped.size()), 2000)) ++rejected;
+    }
+  }
+  CHECK(rejected > code.size());
+  {
+    UscMachine mc;
+    load_shared_tex(mc, bin, w);
+    UscModel model(mc);
+    CHECK(!model.run(code.data(), static_cast<uint32_t>(code.size() / 2)));
+  }
+  // State words that describe a texture the model cannot read are refused by the model, not misread: a STRIDE texture.
+  {
+    TexWorld ws = w;
+    ws.states[0][0] = (ws.states[0][0] & ~7u) | 4u;
+    UscMachine ms;
+    ms.vtxin[0] = fbits(0.125f);
+    ms.vtxin[1] = fbits(0.875f);
+    ms.vtxin[3] = fbits(1);
+    ms.vtxin[4] = fbits(0.5f);
+    load_shared_tex(ms, bin, ws);
+    UscModel model(ms);
+    CHECK(!model.run(bin.code.view().data(), static_cast<uint32_t>(bin.code.size())) && ms.error.find("STRIDE") != std::string::npos);
+  }
+  // An allocation failure at every point.
+  gcn::TgsiShader parsed(g_arena);
+  const char* error = nullptr;
+  uint32_t line = 0;
+  CHECK(gcn::parse_tgsi(g_arena, StringView(text.c_str(), text.size()), &parsed, &error, &line));
+  PvrRogueShaderBackend backend(g_arena);
+  gpu::ShaderSource source;
+  source.stage = ShaderBackendStage::Vertex;
+  source.parsed = &parsed;
+  uint32_t failures = 0;
+  for (uint32_t n = 0; n < 400; ++n) {
+    gpu::ShaderBinary b(g_arena);
+    g_arena.fail_after(n);
+    const ShaderError e = backend.compile(source, gpu::ShaderOptions{}, b);
+    g_arena.clear_failures();
+    CHECK(e == ShaderError::None || e == ShaderError::OutOfMemory);
+    if (e == ShaderError::None) break;
+    ++failures;
+  }
+  CHECK(failures > 2);
+}
+
+// The unorm8 byte the backend's U8888 packing gives for x: clamped to [0, 1] (NaN to 0), x * 255 + 0.5 truncated.
+uint32_t unorm8(float x) {
+  const float c = isnan(x) ? 0.0f : x < 0 ? 0.0f : x > 1 ? 1.0f : x;
+  return static_cast<uint32_t>(c * 255.0f + 0.5f);
+}
+
+gpu::ShaderError compile_targets(const std::string& text, gpu::ShaderBinary& out, std::vector<UscColourFormat> formats, uint32_t targets) {
+  PvrRogueShaderBackend backend(g_arena);
+  gpu::ShaderSource source;
+  source.stage = ShaderBackendStage::Fragment;
+  source.text = StringView(text.c_str(), text.size());
+  gpu::ShaderOptions options;
+  options.color_targets = targets;
+  return backend.compile_for_targets(source, options, ArrayView<const UscColourFormat>(formats.data(), formats.size()), out);
+}
+
+// U8888 colour targets (compile_for_targets): one packed register per target, the targets in order, F32x4 and U8888 mixed; clamping,
+// NaN, rounding; the target words; refusals; bit flips and an allocation failure at every point.
+void test_packed_targets() {
+  const std::string one = "FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n";
+  gpu::ShaderBinary bin(g_arena);
+  CHECK(compile_targets(one, bin, {UscColourFormat::U8888}, 1) == ShaderError::None);
+  CHECK(bin.metadata.target[usc_target::kPixelOutputs] == 1 && bin.metadata.target[usc_target::kPixelOutputFormat] == 1 &&
+        bin.metadata.target[usc_target::kPixelOutputBases] == 0 && bin.metadata.color_outputs == 1);
+  const float cases[][4] = {{0.0f, 1.0f, 0.5f, 0.25f}, {-1.0f, 2.0f, NAN, 0.75f}, {0.1f, 0.2f, 0.3f, 0.9f}, {1.0f, 1.0f, 1.0f, 1.0f},
+                            {-0.0f, INFINITY, -INFINITY, 0.999f}};
+  for (const auto& v : cases) {
+    UscMachine m;
+    m.x = 3;
+    m.y = 5;
+    set_plane(m, 0, 0, 0, 1.0f);
+    for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, v[c]);
+    load_shared(m, bin, {});
+    CHECK(run(m, bin) && m.ended);
+    const uint32_t want = unorm8(v[0]) | unorm8(v[1]) << 8 | unorm8(v[2]) << 16 | unorm8(v[3]) << 24;
+    CHECK(m.pixout_written[0] && m.pixout[0] == want && !m.pixout_written[1]);
+    if (m.pixout[0] != want) printf("  packed %08X, want %08X\n", m.pixout[0], want);
+  }
+  // Three targets: U8888 at register 0, F32x4 at 1..4, U8888 at 5.
+  const std::string three =
+      "FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR[0]\nDCL OUT[1], COLOR[1]\nDCL OUT[2], COLOR[2]\nIMM[0] FLT32 { 0.5, 0.25, 0.75, 1.0 }\n"
+      "MOV OUT[0], IN[0]\nMOV OUT[1], IMM[0]\nMUL OUT[2], IN[0], IMM[0].yyyy\nEND\n";
+  gpu::ShaderBinary mixed(g_arena);
+  CHECK(compile_targets(three, mixed, {UscColourFormat::U8888, UscColourFormat::F32x4, UscColourFormat::U8888}, 3) == ShaderError::None);
+  CHECK(mixed.metadata.target[usc_target::kPixelOutputs] == 6 && mixed.metadata.target[usc_target::kPixelOutputFormat] == 5 &&
+        mixed.metadata.target[usc_target::kPixelOutputBases] == (0u | 1u << 4 | 5u << 8) && mixed.metadata.color_outputs == 7);
+  {
+    UscMachine m;
+    set_plane(m, 0, 0, 0, 1.0f);
+    const float in[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+    for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, in[c]);
+    load_shared(m, mixed, {});
+    CHECK(run(m, mixed) && m.ended);
+    CHECK(m.pixout[0] == (unorm8(in[0]) | unorm8(in[1]) << 8 | unorm8(in[2]) << 16 | unorm8(in[3]) << 24));
+    const float imm[4] = {0.5f, 0.25f, 0.75f, 1.0f};
+    for (uint32_t c = 0; c < 4; ++c) CHECK(m.pixout_written[1 + c] && m.pixout[1 + c] == fbits(imm[c]));
+    CHECK(m.pixout[5] == (unorm8(in[0] * 0.25f) | unorm8(in[1] * 0.25f) << 8 | unorm8(in[2] * 0.25f) << 16 | unorm8(in[3] * 0.25f) << 24));
+  }
+  // COLOR0 to every target, four U8888 targets in registers 0..3.
+  gpu::ShaderBinary all(g_arena);
+  CHECK(compile_targets("FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL OUT[0], COLOR\nIMM[0] FLT32 { 1.0, 0.0, 0.5, 1.0 }\nMOV OUT[0], IMM[0]\nEND\n", all,
+                        std::vector<UscColourFormat>(4, UscColourFormat::U8888), 4) == ShaderError::None);
+  CHECK(all.metadata.target[usc_target::kPixelOutputs] == 4 && all.metadata.target[usc_target::kPixelOutputFormat] == 0xF &&
+        all.metadata.target[usc_target::kPixelOutputBases] == (0u | 1u << 4 | 2u << 8 | 3u << 12));
+  {
+    UscMachine m;
+    load_shared(m, all, {});
+    CHECK(run(m, all) && m.ended);
+    for (uint32_t t = 0; t < 4; ++t) CHECK(m.pixout_written[t] && m.pixout[t] == 0xFF80'00FFu);
+  }
+  // compile() is compile_for_targets with F32x4 everywhere: the same code.
+  gpu::ShaderBinary f32(g_arena), f32_explicit(g_arena);
+  CHECK(compile(one, ShaderBackendStage::Fragment, f32) == ShaderError::None);
+  CHECK(compile_targets(one, f32_explicit, {UscColourFormat::F32x4}, 1) == ShaderError::None);
+  CHECK(f32.code.size() == f32_explicit.code.size() && memcmp(f32.code.view().data(), f32_explicit.code.view().data(), f32.code.size()) == 0);
+  CHECK(f32.metadata.target[usc_target::kPixelOutputFormat] == 0 && f32.metadata.target[usc_target::kPixelOutputs] == 4);
+  // Refusals: fewer formats than targets, a format value that does not exist, more registers than eight.
+  gpu::ShaderBinary bad(g_arena);
+  CHECK(compile_targets(three, bad, {UscColourFormat::U8888}, 3) == ShaderError::BadArgument);
+  CHECK(compile_targets(one, bad, {static_cast<UscColourFormat>(7)}, 1) == ShaderError::BadArgument);
+  CHECK(compile_targets(three, bad, {UscColourFormat::F32x4, UscColourFormat::F32x4, UscColourFormat::U8888}, 3) == ShaderError::TooLarge);
+  // A vertex program ignores the formats.
+  gpu::ShaderBinary vs(g_arena);
+  {
+    const std::string vtext = std::string(kVertexHeader) + "MOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n";
+    PvrRogueShaderBackend backend(g_arena);
+    gpu::ShaderSource source;
+    source.stage = ShaderBackendStage::Vertex;
+    source.text = StringView(vtext.c_str(), vtext.size());
+    CHECK(backend.compile_for_targets(source, gpu::ShaderOptions{}, ArrayView<const UscColourFormat>(), vs) == ShaderError::None);
+  }
+  // Bit flips of the packed program are caught or still run, never read out of bounds; a cut program is refused.
+  std::vector<uint8_t> code(bin.code.view().data(), bin.code.view().data() + bin.code.size());
+  for (size_t byte = 0; byte < code.size(); ++byte) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      std::vector<uint8_t> flipped = code;
+      flipped[byte] ^= static_cast<uint8_t>(1u << bit);
+      UscMachine m;
+      set_plane(m, 0, 0, 0, 1.0f);
+      for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, 0.5f);
+      load_shared(m, bin, {});
+      UscModel model(m);
+      (void)model.run(flipped.data(), static_cast<uint32_t>(flipped.size()), 400);
+    }
+  }
+  {
+    UscMachine m;
+    set_plane(m, 0, 0, 0, 1.0f);
+    for (uint32_t c = 0; c < 4; ++c) set_plane(m, 1 + c, 0, 0, 0.5f);
+    load_shared(m, bin, {});
+    UscModel model(m);
+    CHECK(!model.run(code.data(), static_cast<uint32_t>(code.size() / 2)));
+  }
+  // An allocation failure at every point (of the compile: the program is parsed first, as TgsiParse reports its own failures as parse errors).
+  gcn::TgsiShader parsed(g_arena);
+  const char* error = nullptr;
+  uint32_t line = 0;
+  CHECK(gcn::parse_tgsi(g_arena, StringView(three.c_str(), three.size()), &parsed, &error, &line));
+  PvrRogueShaderBackend backend(g_arena);
+  gpu::ShaderSource source;
+  source.stage = ShaderBackendStage::Fragment;
+  source.parsed = &parsed;
+  gpu::ShaderOptions options;
+  options.color_targets = 3;
+  const UscColourFormat formats[3] = {UscColourFormat::U8888, UscColourFormat::F32x4, UscColourFormat::U8888};
+  uint32_t failures = 0;
+  for (uint32_t n = 0; n < 400; ++n) {
+    gpu::ShaderBinary out(g_arena);
+    g_arena.fail_after(n);
+    const ShaderError e = backend.compile_for_targets(source, options, ArrayView<const UscColourFormat>(formats, 3), out);
+    g_arena.clear_failures();
+    if (e != ShaderError::None && e != ShaderError::OutOfMemory) printf("  allocation failure %u: %s (%s)\n", n, gpu::shader_error_name(e), out.message);
+    CHECK(e == ShaderError::None || e == ShaderError::OutOfMemory);
+    if (e == ShaderError::None) break;
+    ++failures;
+  }
+  CHECK(failures > 2);
+}
+
 int main() {
+  test_packed_targets();
   test_float_ops();
   test_round_trunc_trig();
   test_integer_ops();
@@ -792,6 +1421,10 @@ int main() {
   test_vertex_layout();
   test_fragment();
   test_depth_output();
+  test_texture_2d();
+  test_texture_targets();
+  test_texture_fragment();
+  test_texture_layout();
   test_flow_control();
   test_refusals();
   test_allocation_failures();

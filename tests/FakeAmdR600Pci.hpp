@@ -38,6 +38,22 @@ class FakeAmdR600Pci final : public hardware::IPciBus, public hardware::driver::
   }
 
   void set_bar(uint8_t index, uint64_t base) { if (index < 6) bars_[index] = base; }
+  // BAR `index` as a sized memory BAR in configuration space (64-bit: it takes index + 1 too): the base dword(s) read back, an all-ones
+  // write reads back the size mask until the base is written again (PCI 3.0 6.2.5.1). Without it the BAR registers read 0.
+  void set_bar_size(uint8_t index, uint64_t bytes, bool is64 = true) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (index >= 6 || (is64 && index >= 5)) return;
+    sized_[index] = {bytes, is64, false};
+    config_[(0x10 >> 2) + index] = static_cast<uint32_t>(bars_[index]) | (is64 ? 0x4u : 0u) | 0x8u;
+    if (is64) config_[(0x10 >> 2) + index + 1] = static_cast<uint32_t>(bars_[index] >> 32);
+  }
+  void set_command(uint16_t command) {
+    std::lock_guard<std::mutex> g(lock_);
+    config_[1] = (config_[1] & 0xFFFF0000u) | command;
+  }
+  uint16_t command() const { std::lock_guard<std::mutex> g(lock_); return static_cast<uint16_t>(config_[1]); }
+  // Memory decoding was off at some point (the BAR probe).
+  bool decode_was_off() const { std::lock_guard<std::mutex> g(lock_); return decode_off_; }
   // A capability (id) at `offset` (0x40..0xF8), chained after the previous one.
   void add_capability(uint8_t id, uint16_t offset) {
     config_[1] |= 1u << 20;
@@ -77,10 +93,31 @@ class FakeAmdR600Pci final : public hardware::IPciBus, public hardware::driver::
     }
     return config_[offset >> 2];
   }
-  void write32(hardware::PciAddress address, uint16_t, uint32_t) const override {
+  void write32(hardware::PciAddress address, uint16_t offset, uint32_t value) const override {
     std::lock_guard<std::mutex> g(lock_);
-    if (!mine(address)) ++foreign_;
+    if (!mine(address)) {
+      ++foreign_;
+      ++writes_;
+      return;
+    }
     ++writes_;
+    if (offset == 0x04) {
+      config_[1] = (config_[1] & 0xFFFF0000u) | (value & 0xFFFFu);
+      if ((value & 0x2u) == 0) decode_off_ = true;
+      return;
+    }
+    if (offset < 0x10 || offset >= 0x28 || (offset & 3) != 0) return;
+    const uint32_t reg = (offset - 0x10) / 4;
+    for (uint32_t i = 0; i < 6; ++i) {
+      const Sized& b = sized_[i];
+      if (b.bytes == 0) continue;
+      const uint64_t mask = ~(b.bytes - 1);
+      if (reg == i) {
+        config_[(0x10 >> 2) + i] = value == 0xFFFFFFFFu ? (static_cast<uint32_t>(mask) & ~0xFu) | (b.is64 ? 0x4u : 0u) | 0x8u : value;
+      } else if (b.is64 && reg == i + 1) {
+        config_[(0x10 >> 2) + i + 1] = value == 0xFFFFFFFFu ? static_cast<uint32_t>(mask >> 32) : value;
+      }
+    }
   }
   uint64_t memory_bar(hardware::PciAddress address, uint8_t index) const override {
     return mine(address) && index < 6 ? bars_[index] : 0;
@@ -109,8 +146,15 @@ class FakeAmdR600Pci final : public hardware::IPciBus, public hardware::driver::
 
   hardware::PciAddress address_;
   hardware::PciDeviceInfo info_{};
-  uint32_t config_[64] = {};
+  mutable uint32_t config_[64] = {};
   uint64_t bars_[6] = {};
+  struct Sized {
+    uint64_t bytes = 0;
+    bool is64 = false;
+    bool unused = false;
+  };
+  Sized sized_[6];
+  mutable bool decode_off_ = false;
   uint16_t last_cap_ = 0;
   uint64_t lent_base_ = 0;
   hardware::driver::IRegisterSpace* lent_ = nullptr;

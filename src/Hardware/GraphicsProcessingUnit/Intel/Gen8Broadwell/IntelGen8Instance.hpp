@@ -25,6 +25,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8DisplayPart.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8GraphicsPart.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Gt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Pci.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8VideoPart.hpp"
@@ -65,6 +66,11 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   IIntelGen8VideoPart* video_part() { return video_.get(); }
   // The video part made at the next start() (the registration passes gen8_make_video; null: no video).
   void set_video_factory(Gen8VideoFactory factory) { video_factory_ = factory; }
+  // The 3D device (section 11, through the graphics factory): made after the GT, shut down before it, suspended before the GT and
+  // resumed after it; it presents through the display part. Null without a factory, when not running, or when it did not initialize.
+  graphics::IGraphicsDevice* graphics_device() override { return running() && graphics_ && graphics_->ready() ? graphics_.get() : nullptr; }
+  IIntelGen8GraphicsPart* graphics_part() { return graphics_.get(); }
+  void set_graphics_factory(Gen8GraphicsFactory factory) { graphics_factory_ = factory; }
 
   // For the layers on top and for tests; null before start() and after stop().
   IntelGen8Gt* gt() { return gt_.get(); }
@@ -120,6 +126,7 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   void start_display();
   void drop_display(const char* why);
   static bool on_interrupt(void* context);
+  static IGraphicsProcessingUnit* present_target(void* context);
   static void on_work(void* context);
   static void heartbeat_main(void* context);
 
@@ -140,6 +147,8 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   UniquePointer<IntelGen8Gt> gt_;
   UniquePointer<IIntelGen8VideoPart> video_;
   Gen8VideoFactory video_factory_ = nullptr;
+  UniquePointer<IIntelGen8GraphicsPart> graphics_;
+  Gen8GraphicsFactory graphics_factory_ = nullptr;
   IntelGen8Gt* live_gt_ = nullptr;   // what the fast routine and the threads read (atomic)
   Optional<IntelGen8Msi> msi_;
   Optional<uint64_t> destination_;

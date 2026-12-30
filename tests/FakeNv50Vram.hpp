@@ -74,6 +74,27 @@ class FakeNv50Vram final : public hardware::nv_nv50::INv50VramWindows {
     return ByteView(vram_.data() + *first, bar3_bytes);
   }
 
+  // The BAR1 aperture from VM address 0 (9.4: BAR1 is the low part of the BAR VM): as far as its pages translate to consecutive VRAM
+  // from the first one, in 64 KiB steps (the display maps its scanout with 64 KiB pages). Empty when VM address 0 is not mapped. A real
+  // aperture shows whatever each PTE says; the run is what the display's scanout mapping promises.
+  ByteView bar1() override {
+    if (refuse_bar1) return ByteView();
+    const uint64_t block = (bar0_.peek(0x1704) & 0x3fffffff) << 12;
+    const std::optional<uint64_t> first = translate(block, 0);
+    if (!first || *first < stolen_base || *first - stolen_base >= vram_.size()) return ByteView();
+    const uint64_t start = *first - stolen_base;
+    uint64_t bytes = 0;
+    while (bytes < bar1_limit && start + bytes < vram_.size()) {
+      const std::optional<uint64_t> physical = translate(block, bytes);
+      if (!physical || *physical - stolen_base != start + bytes) break;
+      bytes += 0x10000;
+    }
+    if (start + bytes > vram_.size()) bytes = vram_.size() - start;
+    return ByteView(vram_.data() + start, bytes);
+  }
+  uint64_t bar1_limit = 256ull << 20;
+  bool refuse_bar1 = false;
+
   // The MMU's translation of `va` in the address space whose page directory is in the instance block at `block` (9.2).
   std::optional<uint64_t> translate(uint64_t block, uint64_t va) const {
     const uint64_t pd = block + (g80_ ? 0x1400 : 0x200);

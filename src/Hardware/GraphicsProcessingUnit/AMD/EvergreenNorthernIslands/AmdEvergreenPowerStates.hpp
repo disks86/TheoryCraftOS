@@ -40,8 +40,16 @@ inline constexpr uint16_t kVoltageFlagMask = 0xFF00;
 // ATOM_PPLIB_CLASSIFICATION_* (AtomBios.PowerPlay companion).
 inline constexpr uint16_t kClassUiMask = 0x0007, kClassUiBattery = 1, kClassUiBalanced = 3, kClassUiPerformance = 5;
 inline constexpr uint16_t kClassBoot = 0x0008, kClass3dPerformance = 0x0100;
-// ATOM_PPLIB_SINGLE_DISPLAY_ONLY of ulCapsAndSettings.
-inline constexpr uint32_t kCapsSingleDisplayOnly = 0x1;
+inline constexpr uint16_t kClassAcpi = 0x1000;
+inline constexpr uint16_t kClassThermal = 0x0010, kClassUvd = 0x0400, kClassHd2 = 0x2000, kClassHd = 0x4000, kClassSd = 0x8000;
+// ATOM_PPLIB_SINGLE_DISPLAY_ONLY and ATOM_PPLIB_DISALLOW_ON_DC of ulCapsAndSettings.
+inline constexpr uint32_t kCapsSingleDisplayOnly = 0x1, kCapsDisallowOnDc = 0x4000;
+// ATOM_PPLIB_R600_FLAGS_* of an Evergreen clock info's ulFlags.
+inline constexpr uint32_t kFlagPcieGen2 = 0x1, kFlagBackbias = 0x4;
+// ATOM_PP_PLATFORM_CAP_* of the PPLib header's ulPlatformCaps.
+inline constexpr uint32_t kPlatformBackbias = 0x1, kPlatformHardwareDc = 0x20, kPlatformStepVddc = 0x80, kPlatformRegulatorHot = 0x10000;
+// ATOM_PP_THERMALCONTROLLER_* of the header's thermal controller.
+inline constexpr uint8_t kThermalNone = 0, kThermalEvergreen = 12, kThermalEmc2103WithInternal = 0x8D;
 }  // namespace power_state
 
 inline bool voltage_is_flag(uint16_t mv) { return (mv & power_state::kVoltageFlagMask) == power_state::kVoltageFlagMask; }
@@ -51,13 +59,17 @@ struct PowerClockMode {
   uint32_t sclk_10khz = 0, mclk_10khz = 0;
   uint16_t vddc = 0, vddci = 0;     // 0: no voltage control for this mode
   uint32_t flags = 0;               // the clock info's ulFlags
+  uint8_t vddc_index = 0;           // IGP (Sumo layout): the 2-bit voltage index
+  uint16_t tdp_limit = 0;           // IGP (Sumo layout): the level's TDP limit
 };
 
 struct PowerState {
   amd_radeon::PmStateType type = amd_radeon::PmStateType::Other;
   bool boot = false;
   bool single_display_only = false;
-  uint16_t classification = 0;
+  uint16_t classification = 0, classification2 = 0;
+  uint32_t caps = 0;                // the non-clock info's ulCapsAndSettings
+  uint32_t vclk_10khz = 0, dclk_10khz = 0;   // the non-clock info's UVD clocks (ulVCLK, ulDCLK; 0 in a version 1 entry)
   uint32_t mode_count = 0;
   PowerClockMode modes[power_state::kMaxModes];
 };
@@ -79,6 +91,10 @@ struct PowerStateTable {
   // firmware, so the boot clocks are the strobe-mode ones); elsewhere the FirmwareInfo clocks and no voltage.
   uint32_t default_sclk_10khz = 0, default_mclk_10khz = 0;
   uint16_t default_vddc = 0, default_vddci = 0;
+  // The PPLib header (0 without a PowerPlay table): platform caps, the voltage and back-bias response times (us), the thermal controller.
+  uint32_t platform_caps = 0;
+  uint16_t voltage_time_us = 0, backbias_time_us = 0;
+  uint8_t thermal_controller = power_state::kThermalNone;
   PowerState states[power_state::kMaxStates];
 
   // RadeonKmsCore's view (type and clock-mode count of each state) for pm_init_profiles.

@@ -69,6 +69,7 @@ struct Nv50PllLimits {
   uint32_t in_min = 0, in_max = 0;       // kHz, the reference divided by M
   uint32_t m_min = 1, m_max = 255, n_min = 1, n_max = 255;
   uint32_t p_min = 0, p_max = 0;         // p_max: the table's usable P maximum
+  uint32_t p_bias = 0;                   // the table's P bias (the MPLL word of 15.6 step 6 carries it in bits 21:19)
 };
 struct Nv50PllSolution {
   uint32_t n = 0, m = 0, p = 0;

@@ -207,8 +207,9 @@ NvMaxwellStatus NvMaxwellScheduler::add_runlist(uint8_t runlist, const NvMaxwell
 
 NvMaxwellStatus NvMaxwellScheduler::create_tsg(uint8_t runlist, uint32_t id, nv_memfifo::NvMemFifoTimeslice timeslice) {
   kernel::ScopedMutex lock(mutex_);
+  // 10.2: the TSG header holds the timeslice scale in bits 15:14, so it is at most 3 (a larger value would spill into bits 17:16).
   if (runlist >= kMaxRunlists || !runlists_[runlist].present || id > kMaxId || id >= channels_ || timeslice.timeout == 0 ||
-      timeslice.scale > 0xf) [[unlikely]]
+      timeslice.scale > kTsgTimesliceScaleMax) [[unlikely]]
     return NvMaxwellStatus::BadArgument;
   if (tsg_index(id) >= 0) [[unlikely]] return NvMaxwellStatus::InUse;
   Tsg t;

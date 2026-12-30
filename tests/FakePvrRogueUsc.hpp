@@ -25,7 +25,7 @@
 // 64-bit multiply-add (high word to FTE), the end flag; conditional execution (section 9): the execute flag Pe and predicate P0 (written by a
 // phase-2 test with pwen), the header's cc (run when Pe is set, with P0 or !P0, or whatever Pe holds), the CND st / ef / sm / end control
 // instructions on the mask count in S0, written to W0, with their adjust and condition. A group that does not run is still decoded in full,
-// and changes nothing. Only what the backend emits is
+// and changes nothing. Texture sampling (SMP, section 10) through a TPU model (UscTpu below). Only what the backend emits is
 // decoded; anything else is reported as an error, as are reads of undefined or still-pending temporaries and writes to read-only banks.
 #pragma once
 #include <math.h>
@@ -64,8 +64,88 @@ struct UscMachine {
   bool pe = true;                // the execute flag: an instance starts running
   bool p0 = false;               // predicate 0
   uint32_t cnd_groups = 0, skipped_groups = 0;
+  // Texture memory the TPU model reads (GPU address `memory_base` is byte 0), and the LOD the TPU would derive from the quad's coordinate
+  // derivatives (the model runs one instance, so the test says what it is).
+  const uint8_t* memory = nullptr;
+  uint64_t memory_base = 0, memory_size = 0;
+  float implicit_lod = 0;
+  uint32_t smp_groups = 0;
+  uint32_t smp_dmn = 0, smp_lodm = 0;   // of the last SMP
+  bool smp_array = false, smp_pplod = false;
   std::string error;
 };
+
+// A model of the texture unit for SMP, from the state words of PowerVrRogue.ControlStream.md (rogue/texstate.xml). What the document does
+// not give is the model's own choice, and the graphics device has to write the same: width, height and depth are stored minus one; the
+// texels are stored linearly (row after row, slice after slice, level after level from level 0, each level max(1, size >> level); cube maps
+// six faces +X, -X, +Y, -Y, +Z, -Z per layer); twiddled and STRIDE layouts, border colours and the OGL clamp are refused. Formats:
+// U8U8U8U8 and U8 (with FCNORM), F32 and F32F32F32F32. Filters: point and linear, mipmaps nearest or linear (mipfilter). LOD: the normal LOD
+// is UscMachine::implicit_lod, a bias adds S3, replace takes S3; then the sampler's dadjust bias, clamped to minlod..maxlod (4.6 fixed point).
+namespace tpu {
+inline uint64_t bits64(uint32_t lo, uint32_t hi) { return uint64_t{lo} | uint64_t{hi} << 32; }
+inline uint32_t field(uint64_t w, uint32_t hi, uint32_t lo) { return static_cast<uint32_t>((w >> lo) & ((uint64_t{1} << (hi - lo + 1)) - 1)); }
+
+struct Texture {
+  uint32_t textype = 0, format = 0, swiz[4] = {}, width = 1, height = 1, depth = 1, levels = 1;
+  bool mipmaps = false;
+  uint64_t address = 0;
+  uint32_t addr[3] = {}, mag = 0, min = 0;
+  bool mipfilter = false, nncoords = false;
+  float minlod = 0, maxlod = 0, bias = 0;
+};
+
+inline bool decode(const uint32_t image[4], const uint32_t sampler[4], Texture* t, std::string* error) {
+  const uint64_t w0 = bits64(image[0], image[1]), w1 = bits64(image[2], image[3]), s0 = bits64(sampler[0], sampler[1]);
+  t->textype = field(w0, 2, 0);
+  t->format = field(w0, 33, 27);
+  t->swiz[0] = field(w0, 16, 14);
+  t->swiz[1] = field(w0, 13, 11);
+  t->swiz[2] = field(w0, 10, 8);
+  t->swiz[3] = field(w0, 7, 5);
+  t->width = field(w0, 47, 34) + 1;
+  t->height = field(w0, 61, 48) + 1;
+  if (t->textype == 4 || t->textype == 5 || t->textype == 6) { *error = "a texture type the TPU model does not read (STRIDE, PAGETILE, BUFFER_LOOKUP)"; return false; }
+  t->depth = field(w1, 14, 4) + 1;
+  t->levels = field(w1, 3, 0);
+  t->mipmaps = field(w1, 15, 15);
+  t->address = static_cast<uint64_t>(field(w1, 53, 16)) << 2;
+  if (field(w1, 63, 54) != 0 || field(w0, 63, 62) != 0 || field(w0, 26, 17) != 0 || field(w0, 4, 3) != 0) {
+    *error = "image state bits the TPU model does not read";
+    return false;
+  }
+  if (!t->mipmaps) t->levels = 1;
+  if (t->levels == 0) t->levels = 1;
+  t->addr[0] = field(s0, 43, 41);
+  t->addr[1] = field(s0, 46, 44);
+  t->addr[2] = field(s0, 58, 56);
+  t->mag = field(s0, 37, 36);
+  t->min = field(s0, 39, 38);
+  t->mipfilter = field(s0, 40, 40);
+  t->nncoords = field(s0, 49, 49);
+  t->maxlod = field(s0, 32, 23) / 64.0f;
+  t->minlod = field(s0, 22, 13) / 64.0f;
+  t->bias = (static_cast<int32_t>(field(s0, 12, 0)) - 4095) / 256.0f;
+  if (field(s0, 35, 33) != 0 || field(s0, 48, 47) != 0 || field(s0, 61, 59) != 0 || field(s0, 55, 50) != 0 || sampler[2] != 0 || sampler[3] != 0) {
+    *error = "sampler state the TPU model does not read (anisotropy, lumakey, comparison, border, planes)";
+    return false;
+  }
+  if (t->nncoords) { *error = "unnormalised coordinates are not modelled"; return false; }
+  return true;
+}
+
+inline uint32_t texel_bytes(uint32_t format) { return format == 12 ? 4 : format == 0 ? 1 : format == 18 ? 4 : format == 61 ? 16 : 0; }
+
+// Wraps an integer texel coordinate into 0..size-1 by the address mode; false for a mode the model does not run.
+inline bool wrap(int32_t i, uint32_t size, uint32_t mode, uint32_t* out) {
+  const int32_t n = static_cast<int32_t>(size);
+  switch (mode) {
+    case 0: *out = static_cast<uint32_t>(((i % n) + n) % n); return true;                                 // REPEAT
+    case 1: { int32_t m = ((i % (2 * n)) + 2 * n) % (2 * n); *out = static_cast<uint32_t>(m < n ? m : 2 * n - 1 - m); return true; }   // FLIP
+    case 2: *out = static_cast<uint32_t>(i < 0 ? 0 : i >= n ? n - 1 : i); return true;                     // CLAMP_TO_EDGE
+    default: return false;
+  }
+}
+}  // namespace tpu
 
 namespace detail {
 
@@ -405,8 +485,10 @@ class UscModel {
     if (has_be) {
       static const uint32_t kBe[] = {static_cast<uint32_t>(BackendVariant::kUvswWriteImm), static_cast<uint32_t>(BackendVariant::kUvswWriteEmitEndtaskImm),
                                      static_cast<uint32_t>(BackendVariant::kUvswEmitEndtask), static_cast<uint32_t>(BackendVariant::kFitr),
-                                     static_cast<uint32_t>(BackendVariant::kVistestDepthf)};
-      be_variant = detail::match(BitSet::kBackend, kBe, 5, g + pos, rem(pos));
+                                     static_cast<uint32_t>(BackendVariant::kVistestDepthf), static_cast<uint32_t>(BackendVariant::kSmpBrief),
+                                     static_cast<uint32_t>(BackendVariant::kSmpExta), static_cast<uint32_t>(BackendVariant::kSmpExtab),
+                                     static_cast<uint32_t>(BackendVariant::kSmpExtabc)};
+      be_variant = detail::match(BitSet::kBackend, kBe, 9, g + pos, rem(pos));
       if (be_variant == 0xFFFF) return fail("a backend instruction the model does not run");
       be_off = pos;
       pos += usc_variants(BitSet::kBackend)[be_variant].bytes;
@@ -455,8 +537,9 @@ class UscModel {
     const bool uvsw_reads = be_variant == static_cast<uint32_t>(BackendVariant::kUvswWriteImm) ||
                             be_variant == static_cast<uint32_t>(BackendVariant::kUvswWriteEmitEndtaskImm) ||
                             be_variant == static_cast<uint32_t>(BackendVariant::kVistestDepthf);
-    const bool lower = has_p0 || pck || uvsw_reads || fitr;
-    const bool upper = has_p1 || fitr;
+    const bool smp = be_variant >= static_cast<uint32_t>(BackendVariant::kSmpBrief) && be_variant <= static_cast<uint32_t>(BackendVariant::kSmpExtabc);
+    const bool lower = has_p0 || pck || uvsw_reads || fitr || smp;
+    const bool upper = has_p1 || fitr || smp;
     Operand s[6];
     bool mux = false;
     uint32_t mux_value = 0, used = 0;
@@ -661,6 +744,9 @@ class UscModel {
           ++m_.fitr_groups;
           break;
         }
+        case BackendVariant::kSmpBrief: case BackendVariant::kSmpExta: case BackendVariant::kSmpExtab: case BackendVariant::kSmpExtabc:
+          if (!sample(bp, be_variant, len, s)) return false;
+          break;
         default:
           return fail("a backend instruction the model does not run");
       }
@@ -671,6 +757,182 @@ class UscModel {
     }
     if (end) m_.ended = true;
     *consumed = total;
+    return true;
+  }
+
+  // SMP (UscSemantics section 10): image state at S0 and sampler state at S2 (four shared registers each), coordinates from S1 on (the
+  // dimension's count, then the layer with .ARRAY), the LOD at S3 with bias / replace, the channels to S4 on (pending until WDF).
+  bool sample(const uint8_t* bp, uint32_t variant, uint32_t len, const Operand* s) {
+    const BitSet B = BitSet::kBackend;
+    auto g = [&](BackendField f) { return detail::get(B, f, bp, len); };
+    const bool exta = variant != static_cast<uint32_t>(BackendVariant::kSmpBrief);
+    const bool extb = variant == static_cast<uint32_t>(BackendVariant::kSmpExtab) || variant == static_cast<uint32_t>(BackendVariant::kSmpExtabc);
+    const bool extc = variant == static_cast<uint32_t>(BackendVariant::kSmpExtabc);
+    const uint32_t dmn = g(BackendField::kDmn), chan = g(BackendField::kChan), lodm = g(BackendField::kLodm);
+    const bool pplod = exta && g(BackendField::kPplod), array = extc && g(BackendField::kArray);
+    if (g(BackendField::kDrc) != 0) return fail("SMP on a data-return counter the program never waits for");
+    if (!g(BackendField::kFcnorm)) return fail("SMP without FCNORM (integer texel data) is not modelled");
+    if (exta && (g(BackendField::kProj) || g(BackendField::kSbmode) || g(BackendField::kNncoords) || g(BackendField::kSno) || g(BackendField::kSoo) ||
+                 g(BackendField::kTao)))
+      return fail("an SMP modifier the model does not run");
+    if (extb && (g(BackendField::kF16) || g(BackendField::kSwap) || g(BackendField::kCachemodeSmpLdSt) || g(BackendField::kSmpW))) return fail("an SMP option the model does not run");
+    if (extc && g(BackendField::kInteger)) return fail("integer coordinates are not modelled");
+    if (dmn == 0) return fail("SMP with no dimension");
+    if (lodm == static_cast<uint32_t>(Lodm::kGradients)) return fail("SMP with gradients is not modelled");
+    if (lodm != static_cast<uint32_t>(Lodm::kNormal) && !pplod) return fail("a task-wide LOD is not modelled");
+    for (uint32_t k : {0u, 1u, 2u, 4u}) {
+      if (!s[k].valid) return fail("SMP without its operands");
+    }
+    if (s[0].bank != static_cast<uint32_t>(Regbank::kShared) || s[2].bank != static_cast<uint32_t>(Regbank::kShared)) return fail("texture or sampler state outside the shared registers");
+    if (s[1].bank != static_cast<uint32_t>(Regbank::kTemp) || s[4].bank != static_cast<uint32_t>(Regbank::kTemp)) return fail("SMP coordinates or destination outside the temporaries");
+    if (s[0].index + 4 > UscMachine::kShared || s[2].index + 4 > UscMachine::kShared) return fail("state out of range");
+    const uint32_t n = dmn + (array ? 1u : 0u);
+    if (s[1].index + n > UscMachine::kTemps || s[4].index + chan > UscMachine::kTemps) return fail("SMP registers out of range");
+    float coord[4] = {};
+    for (uint32_t k = 0; k < n; ++k) {
+      uint32_t v = 0;
+      if (!read(Operand{true, s[1].bank, s[1].index + k}, &v)) return false;
+      coord[k] = bitsf(v);
+    }
+    float lod = m_.implicit_lod;
+    if (lodm != static_cast<uint32_t>(Lodm::kNormal)) {
+      uint32_t v = 0;
+      if (!s[3].valid || !read(s[3], &v)) return fail("SMP without its LOD");
+      lod = lodm == static_cast<uint32_t>(Lodm::kBias) ? lod + bitsf(v) : bitsf(v);
+    }
+    tpu::Texture t;
+    if (!tpu::decode(&m_.shared[s[0].index], &m_.shared[s[2].index], &t, &m_.error)) return false;
+    // TEXTYPE 1D 0, 2D 1, 3D 2, CUBE 3 against the dimension.
+    const uint32_t want_dmn = t.textype == 0 ? 1u : t.textype == 1 ? 2u : 3u;
+    if (dmn != want_dmn) return fail("the SMP dimension does not match the texture type");
+    if (tpu::texel_bytes(t.format) == 0) return fail("a texture format the TPU model does not read");
+    // Cube maps: the face by the major axis (+X, -X, +Y, -Y, +Z, -Z), its two coordinates; then 2D on that face.
+    uint32_t dims = dmn;
+    uint32_t layer = 0;
+    float u[3] = {coord[0], coord[1], coord[2]};
+    uint32_t face = 0;
+    if (t.textype == 3) {
+      const float x = coord[0], y = coord[1], z = coord[2], ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
+      float sc, tc, ma;
+      if (ax >= ay && ax >= az) { face = x >= 0 ? 0 : 1; ma = ax; sc = x >= 0 ? -z : z; tc = -y; }
+      else if (ay >= az) { face = y >= 0 ? 2 : 3; ma = ay; sc = x; tc = y >= 0 ? z : -z; }
+      else { face = z >= 0 ? 4 : 5; ma = az; sc = z >= 0 ? x : -x; tc = -y; }
+      if (ma == 0) return fail("a cube coordinate of length 0");
+      u[0] = (sc / ma + 1) * 0.5f;
+      u[1] = (tc / ma + 1) * 0.5f;
+      dims = 2;
+    }
+    uint32_t layers = 1;
+    if (array) {
+      layers = t.depth;
+      const float l = floorf(coord[dmn] + 0.5f);
+      layer = l <= 0 ? 0u : l >= static_cast<float>(layers - 1) ? layers - 1 : static_cast<uint32_t>(l);
+    } else if (t.textype != 2 && t.depth != 1) {
+      return fail("a depth on a texture that is neither 3D nor an array");
+    }
+    const uint32_t faces = t.textype == 3 ? 6u : 1u;
+    lod += t.bias;
+    lod = lod < t.minlod ? t.minlod : lod > t.maxlod ? t.maxlod : lod;
+    const float max_level = static_cast<float>(t.levels - 1);
+    if (lod > max_level) lod = max_level;
+    // Level offsets in the linear layout.
+    auto level_size = [&](uint32_t base, uint32_t l) { const uint32_t v = base >> l; return v == 0 ? 1u : v; };
+    const uint32_t bpt = tpu::texel_bytes(t.format);
+    auto level_dim = [&](uint32_t l, uint32_t* w, uint32_t* h, uint32_t* d) {
+      *w = level_size(t.width, l);
+      *h = dims >= 2 ? level_size(t.height, l) : 1u;
+      *d = t.textype == 2 ? level_size(t.depth, l) : 1u;
+    };
+    auto level_offset = [&](uint32_t level) {
+      uint64_t off = 0;
+      for (uint32_t l = 0; l < level; ++l) {
+        uint32_t w, h, d;
+        level_dim(l, &w, &h, &d);
+        off += uint64_t{w} * h * d * faces * layers * bpt;
+      }
+      return off;
+    };
+    auto fetch_texel = [&](uint32_t level, uint32_t x, uint32_t y, uint32_t z, float out[4]) -> bool {
+      uint32_t w, h, d;
+      level_dim(level, &w, &h, &d);
+      const uint64_t slice = (uint64_t{layer} * faces + face) * d + z;
+      const uint64_t addr = t.address + level_offset(level) + ((slice * h + y) * w + x) * bpt;
+      if (addr < m_.memory_base || addr - m_.memory_base + bpt > m_.memory_size || !m_.memory) return fail("a texel outside the texture memory");
+      const uint8_t* p = m_.memory + (addr - m_.memory_base);
+      float c[4] = {0, 0, 0, 1};
+      switch (t.format) {
+        case 12: for (uint32_t k = 0; k < 4; ++k) c[k] = p[k] / 255.0f; break;
+        case 0: c[0] = p[0] / 255.0f; break;
+        case 18: memcpy(&c[0], p, 4); break;
+        case 61: memcpy(c, p, 16); break;
+        default: return fail("a texture format the TPU model does not read");
+      }
+      for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t sw = t.swiz[k];
+        out[k] = sw <= 3 ? c[sw] : sw == 4 ? 1.0f : 0.0f;
+      }
+      return true;
+    };
+    auto filter_level = [&](uint32_t level, uint32_t filter, float out[4]) -> bool {
+      uint32_t size[3];
+      level_dim(level, &size[0], &size[1], &size[2]);
+      int32_t i0[3] = {0, 0, 0};
+      float frac[3] = {0, 0, 0};
+      const uint32_t fd = t.textype == 2 ? 3u : dims;
+      for (uint32_t a = 0; a < fd; ++a) {
+        const float x = u[a] * static_cast<float>(size[a]);
+        if (filter == 0) {
+          i0[a] = static_cast<int32_t>(floorf(x));
+        } else {
+          const float xs = x - 0.5f;
+          i0[a] = static_cast<int32_t>(floorf(xs));
+          frac[a] = xs - floorf(xs);
+        }
+      }
+      if (filter > 1) return fail("bicubic filtering is not modelled");
+      for (uint32_t k = 0; k < 4; ++k) out[k] = 0;
+      const uint32_t taps = filter == 0 ? 1u : 1u << fd;
+      for (uint32_t tap = 0; tap < taps; ++tap) {
+        uint32_t idx[3] = {0, 0, 0};
+        float weight = 1;
+        for (uint32_t a = 0; a < fd; ++a) {
+          const uint32_t hi = (tap >> a) & 1;
+          // Cube faces clamp to their edge (seamless filtering is not modelled).
+          if (!tpu::wrap(i0[a] + static_cast<int32_t>(hi), size[a], t.textype == 3 ? 2u : t.addr[a], &idx[a])) return fail("an address mode the TPU model does not run");
+          weight *= filter == 0 ? 1.0f : (hi ? frac[a] : 1 - frac[a]);
+        }
+        float c[4];
+        if (!fetch_texel(level, idx[0], idx[1], idx[2], c)) return false;
+        for (uint32_t k = 0; k < 4; ++k) out[k] += weight * c[k];
+      }
+      return true;
+    };
+    float result[4];
+    const uint32_t filter = lod > 0 ? t.min : t.mag;
+    if (!t.mipfilter || lod <= 0) {
+      // The nearest level (mipfilter clear: a point between levels), level 0 for a magnified lookup.
+      uint32_t level = lod <= 0.5f ? 0u : static_cast<uint32_t>(ceilf(lod + 0.5f)) - 1u;
+      if (level > t.levels - 1) level = t.levels - 1;
+      if (t.mipfilter) level = 0;
+      if (!filter_level(level, filter, result)) return false;
+    } else {
+      const uint32_t l0 = static_cast<uint32_t>(floorf(lod));
+      const uint32_t l1 = l0 + 1 > t.levels - 1 ? t.levels - 1 : l0 + 1;
+      const float f = lod - floorf(lod);
+      float a[4], b[4];
+      if (!filter_level(l0, filter, a) || !filter_level(l1, filter, b)) return false;
+      for (uint32_t k = 0; k < 4; ++k) result[k] = a[k] * (1 - f) + b[k] * f;
+    }
+    for (uint32_t k = 0; k < chan; ++k) {
+      m_.temp[s[4].index + k] = fbits(result[k]);
+      m_.temp_defined[s[4].index + k] = true;
+      m_.temp_pending[s[4].index + k] = true;
+    }
+    ++m_.smp_groups;
+    m_.smp_dmn = dmn;
+    m_.smp_lodm = lodm;
+    m_.smp_array = array;
+    m_.smp_pplod = pplod;
     return true;
   }
 

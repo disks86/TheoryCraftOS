@@ -89,6 +89,14 @@ struct GttBuffer {
   bool valid() const { return id != kNone; }
 };
 
+// A buffer in VRAM (the CPU-visible part after the scratch page): the CPU view, its MC address and its VRAM offset.
+struct VramBuffer {
+  ByteView cpu;
+  uint64_t mc = 0;
+  uint64_t offset = 0;
+  bool valid() const { return !cpu.empty(); }
+};
+
 // The table goes at a 64 KiB boundary (the hub's fragment unit for VRAM, and clear of the reservation's last page).
 inline constexpr uint64_t kGartTableAlignment = 64 * 1024;
 inline constexpr uint64_t kGpuPageBytes = 4096;
@@ -96,6 +104,7 @@ inline constexpr uint64_t kGpuPageBytes = 4096;
 class AmdNavi3xMemory {
  public:
   static constexpr uint32_t kMaxBuffers = 64;
+  static constexpr uint32_t kMaxVramBuffers = 32;
 
   explicit AmdNavi3xMemory(allocators::IAllocator& allocator) : allocator_(allocator) {}
   ~AmdNavi3xMemory() { fini(); }
@@ -114,9 +123,20 @@ class AmdNavi3xMemory {
 
   // `bytes` (non-zero) of zeroed memory bound into the GART. kNoMemory, kNoRoom, kGart (nothing kept) or kTlb (the buffer is kept and
   // bound; the caller decides whether a failed flush is fatal: before the first use by the GPU it is not).
-  [[nodiscard]] MemoryStatus allocate(uint64_t bytes, GttBuffer* out);
+  // `alignment` (a power of two, at least one page) aligns the GART address.
+  [[nodiscard]] MemoryStatus allocate(uint64_t bytes, GttBuffer* out, uint64_t alignment = kGpuPageBytes);
   // Clears the buffer's entries, flushes, frees the memory. kUnknown for a buffer that is not allocated here.
   [[nodiscard]] MemoryStatus release(const GttBuffer& buffer);
+  // `bytes` (non-zero) of zeroed VRAM aligned to `alignment` (a power of two) inside the CPU-visible part after the scratch page: the kernel
+  // buffers the PSP wants in VRAM (the TMR on discrete chips, FirmwarePspSmu.md 4). kNoRoom when it does not fit, kBadConfig for a bad size
+  // or alignment. VRAM contents are lost with VRAM (15.4): the owner re-creates what it keeps there.
+  [[nodiscard]] MemoryStatus allocate_vram(uint64_t bytes, uint64_t alignment, VramBuffer* out);
+  // kUnknown for a buffer that is not allocated here.
+  [[nodiscard]] MemoryStatus release_vram(const VramBuffer& buffer);
+  uint32_t vram_buffers() const;
+  // The VRAM the kernel holds (INFO VRAM_GTT / MEMORY): from offset 0 to the end of the scratch page (the firmware's reservation, the
+  // GART table, the scratch page) and every VRAM buffer; 0 before init().
+  uint64_t vram_bytes_held() const;
   // Writes every live buffer's entries again (after a resume or a reset that lost VRAM, 15.4) and flushes.
   [[nodiscard]] MemoryStatus rebind();
 
@@ -153,6 +173,10 @@ class AmdNavi3xMemory {
   Optional<amd_core::AmdCoreGart> gart_;
   driver::DmaBuffer dummy_;
   RangeAllocator<kMaxBuffers> space_;   // GART page indices
+  RangeAllocator<kMaxVramBuffers> vram_space_;   // VRAM offsets after the scratch page
+  ByteView vram_cpu_;
+  uint32_t vram_used_ = 0;
+  uint64_t vram_bytes_ = 0;
   Slot slots_[kMaxBuffers];
   IGartTlbFlush* tlb_ = nullptr;
   uint64_t flags_ = 0;

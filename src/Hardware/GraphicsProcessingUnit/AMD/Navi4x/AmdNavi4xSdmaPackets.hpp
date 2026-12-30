@@ -28,8 +28,8 @@
 namespace hardware::amd_navi4x::sdma7 {
 
 // 10.6 opcodes (header bits 7:0) and sub-opcodes (15:8).
-inline constexpr uint32_t kOpCopy = 1, kOpConstFill = 11, kOpPtePde = 12, kOpGcrReq = 17;
-inline constexpr uint32_t kSubCopyLinear = 0, kSubPtePdeGen = 0;
+inline constexpr uint32_t kOpCopy = 1, kOpWrite = 2, kOpConstFill = 11, kOpPtePde = 12, kOpGcrReq = 17;
+inline constexpr uint32_t kSubCopyLinear = 0, kSubWriteLinear = 0, kSubPtePdeGen = 0;
 
 // Header bits of the linear copy and the constant fill (10.6).
 inline constexpr uint32_t kCopyTmz = 1u << 18, kCopyCpv = 1u << 19;
@@ -37,6 +37,9 @@ inline constexpr uint32_t kFillCompress = 1u << 16;
 inline constexpr uint32_t kFillSizeDword = 2u << 30;   // fill size code 2: a 32-bit fill value (see the status file)
 
 inline constexpr uint32_t kCopyDwords = 8, kFillDwords = 5, kPteGenDwords = 10, kGcrDwords = 5;
+// Write literal data: four dwords of header and destination, then the data. The document does not give the width of the count field;
+// a packet carries at most 1024 dwords (one page table of 512 entries), far below any count width of the SDMA 5-7 layouts.
+inline constexpr uint32_t kWriteHeaderDwords = 4, kMaxWriteDwords = 1024;
 inline constexpr uint64_t kMaxCopyBytes = 1ull << 30, kMaxFillBytes = 1ull << 30;   // 10.6: 2^30 bytes per packet
 // PTEPDE GEN: the width of the entry count is not in the document; runs are cut at 2^19 entries, the width of the PTEPDE COPY count
 // (Navi4x.Structures.md section 3), so a packet never depends on a wider field (status file, open gaps).
@@ -69,6 +72,9 @@ inline constexpr uint32_t kGcrFullFlush = kGcrGl2Invalidate | kGcrGl2Writeback |
 // and `compression` as the eighth dword. `out` must hold kCopyDwords.
 [[nodiscard]] bool encode_copy(ArrayView<uint32_t> out, uint64_t source, uint64_t destination, uint64_t bytes, uint32_t compression = 0,
                                bool tmz = false);
+// Write literal data (10.6, opcode 2 sub-opcode 0): `data` (1..kMaxWriteDwords dwords) at `destination` (4-byte aligned). `out` must
+// hold kWriteHeaderDwords + data.size().
+[[nodiscard]] bool encode_write(ArrayView<uint32_t> out, uint64_t destination, ArrayView<const uint32_t> data);
 // Constant fill of `bytes` (a multiple of 4, 4..2^30) at `destination` (4-byte aligned) with the 32-bit `value`, "compress" set.
 [[nodiscard]] bool encode_fill(ArrayView<uint32_t> out, uint64_t destination, uint32_t value, uint64_t bytes);
 // PTEPDE GEN: `count` (1..kMaxPteGenEntries) 64-bit entries at `destination` (8-byte aligned), the first `first_value` | `flags`, each

@@ -474,6 +474,116 @@ void test_suspend_resume_reset() {
   CHECK(early.smu.prepare(kMp1) == SmuStep::kNotReady);
 }
 
+// --- 15.4 / FirmwarePspSmu 15.8: BACO for runtime PM; 15.3: the boot clocks of DPM-off clocks
+
+void test_baco() {
+  constexpr uint32_t kScratch0 = 0x5C9;
+  const uint64_t scratch6 = (uint64_t{kScratch0} + 6) * 4, scratch7 = scratch6 + 4;
+  {
+    Rig rig;
+    CHECK(!rig.smu.baco_usable() && !rig.smu.in_baco());
+    CHECK(rig.smu.enter_baco(false) == SmuStatus::InvalidArgument);   // never started
+    CHECK(rig.smu.exit_baco(kScratch0) == SmuStatus::InvalidArgument);
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone);
+    // The default table has BACO and MACO, FEATURE_BACO is enabled: BAMACO.
+    CHECK(rig.smu.baco_usable() && rig.smu.baco_sequence() == 2);
+    CHECK(rig.smu.enter_baco(false) == SmuStatus::InvalidArgument);   // running: suspend first
+    CHECK(rig.smu.suspend() == SmuStatus::Ok);
+    const uint64_t before = rig.gpu.time.now_us();
+    CHECK(rig.smu.enter_baco(false) == SmuStatus::Ok && rig.smu.in_baco());
+    CHECK(rig.model().arguments_of(Message::EnterBaco) == std::vector<uint32_t>({2}) && rig.model().count(Message::ArmD3) == 0);
+    CHECK(rig.gpu.time.now_us() - before >= AmdNavi4xSmu::kBacoEnterWaitUs);
+    CHECK(rig.smu.enter_baco(false) == SmuStatus::InvalidArgument);   // already in BACO
+    rig.gpu.regs.poke(scratch6, 0xAB);
+    rig.gpu.regs.poke(scratch7, 0xCD);
+    CHECK(rig.smu.exit_baco(0) == SmuStatus::InvalidArgument && rig.smu.in_baco());            // no scratch base
+    CHECK(rig.smu.exit_baco(0x40000000u) == SmuStatus::InvalidArgument && rig.smu.in_baco());  // outside the BAR
+    CHECK(rig.model().count(Message::ExitBaco) == 0);
+    CHECK(rig.smu.exit_baco(kScratch0) == SmuStatus::Ok && !rig.smu.in_baco());
+    CHECK(rig.model().count(Message::ExitBaco) == 1 && rig.gpu.regs.peek(scratch6) == 0 && rig.gpu.regs.peek(scratch7) == 0);
+    CHECK(rig.smu.resume() == SmuStep::kNone && rig.smu.running() && rig.smu.baco_usable());
+    CHECK(rig.model().errors.empty());
+    rig.smu.stop();
+    CHECK(rig.device.live_vram_buffers() == 0 && rig.base.live_buffers() == 0);
+  }
+  {   // With audio: ArmD3 with the sequence; out: 10 ms, then ArmD3 ULPS. The scratch registers are left alone.
+    Rig rig;
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone && rig.smu.suspend() == SmuStatus::Ok);
+    CHECK(rig.smu.enter_baco(true) == SmuStatus::Ok && rig.smu.in_baco() && rig.model().count(Message::EnterBaco) == 0);
+    rig.gpu.regs.poke(scratch6, 0xAB);
+    const uint64_t before = rig.gpu.time.now_us();
+    CHECK(rig.smu.exit_baco(kScratch0) == SmuStatus::Ok && !rig.smu.in_baco());
+    CHECK(rig.gpu.time.now_us() - before >= AmdNavi4xSmu::kBacoEnterWaitUs);
+    CHECK(rig.model().arguments_of(Message::ArmD3) == std::vector<uint32_t>({2, 3}) && rig.model().count(Message::ExitBaco) == 0);
+    CHECK(rig.gpu.regs.peek(scratch6) == 0xAB);
+  }
+  {   // BACO without MACO: sequence 0.
+    Rig rig;
+    FakeNavi4xPowerplay pp;
+    pp.platform_caps = 0x4 | 0x8;
+    rig.model().combo = combo_bytes(pp);
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone && rig.smu.baco_usable() && rig.smu.baco_sequence() == 0);
+    CHECK(rig.smu.suspend() == SmuStatus::Ok && rig.smu.enter_baco(false) == SmuStatus::Ok);
+    CHECK(rig.model().arguments_of(Message::EnterBaco) == std::vector<uint32_t>({0}));
+  }
+  {   // No BACO on the platform: not usable, nothing sent.
+    Rig rig;
+    FakeNavi4xPowerplay pp;
+    pp.platform_caps = 0x4 | 0x10;   // MACO alone means nothing
+    rig.model().combo = combo_bytes(pp);
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone && !rig.smu.baco_usable());
+    CHECK(rig.smu.suspend() == SmuStatus::Ok && rig.smu.enter_baco(false) == SmuStatus::NotSupported && !rig.smu.in_baco());
+    CHECK(rig.model().count(Message::EnterBaco) == 0);
+  }
+  {   // FEATURE_BACO present but not enabled: not usable.
+    Rig rig;
+    CHECK(rig.smu.prepare(kMp1) == SmuStep::kNone);
+    uint8_t bit = 0;
+    CHECK(rig.smu.control() && rig.smu.control()->feature_bit(amd_fw::swsmu::Feature::Baco, &bit) && bit == 19);
+    rig.model().supported_features &= ~(uint64_t{1} << bit);
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone && !rig.smu.baco_usable());
+  }
+  {   // The SMU refuses: EnterBaco fails (not in BACO); ExitBaco fails (still in BACO, scratch untouched), then succeeds.
+    Rig rig;
+    CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone && rig.smu.suspend() == SmuStatus::Ok);
+    rig.model().failing.insert(Message::EnterBaco);
+    CHECK(rig.smu.enter_baco(false) != SmuStatus::Ok && !rig.smu.in_baco());
+    CHECK(rig.smu.exit_baco(kScratch0) == SmuStatus::InvalidArgument);
+    rig.model().failing.clear();
+    CHECK(rig.smu.enter_baco(false) == SmuStatus::Ok);
+    rig.model().failing.insert(Message::ExitBaco);
+    rig.gpu.regs.poke(scratch6, 0x11);
+    CHECK(rig.smu.exit_baco(kScratch0) != SmuStatus::Ok && rig.smu.in_baco() && rig.gpu.regs.peek(scratch6) == 0x11);
+    rig.model().failing.clear();
+    CHECK(rig.smu.exit_baco(kScratch0) == SmuStatus::Ok && !rig.smu.in_baco() && rig.gpu.regs.peek(scratch6) == 0);
+    // ArmD3 refused with audio.
+    rig.model().failing.insert(Message::ArmD3);
+    CHECK(rig.smu.enter_baco(true) != SmuStatus::Ok && !rig.smu.in_baco());
+  }
+}
+
+void test_boot_clocks() {
+  Rig rig;
+  CHECK(rig.smu.prepare(kMp1) == SmuStep::kNone);
+  uint8_t fclk = 0, soc = 0;
+  CHECK(rig.smu.control()->feature_bit(amd_fw::swsmu::Feature::DpmFclk, &fclk) &&
+        rig.smu.control()->feature_bit(amd_fw::swsmu::Feature::DpmSocclk, &soc));
+  rig.model().supported_features &= ~((uint64_t{1} << fclk) | (uint64_t{1} << soc));
+  SmuConfig c;
+  c.boot_mhz[0] = 1234;   // GFXCLK: DPM on, the SMU's levels win
+  c.boot_mhz[3] = 1000;   // FCLK: DPM off, the boot value is the one level
+  CHECK(rig.smu.start(kMp1, kThm, c) == SmuStep::kNone);
+  const DpmClockTable* f = rig.smu.dpm_table(amd_fw::swsmu::Clock::Fclk);
+  CHECK(f && f->count == 1 && f->mhz[0] == 1000 && !f->fine_grained);
+  CHECK(rig.smu.dpm_table(amd_fw::swsmu::Clock::Socclk) == nullptr);   // DPM off and no boot value
+  const DpmClockTable* gfx = rig.smu.dpm_table(amd_fw::swsmu::Clock::Gfxclk);
+  CHECK(gfx && gfx->count == 3 && gfx->mhz[2] == 2970);
+  // No GetDpmFreqByIndex for the clocks whose DPM is off.
+  for (uint32_t arg : rig.model().arguments_of(Message::GetDpmFreqByIndex)) {
+    CHECK((arg >> 16) != clock_id(amd_fw::swsmu::Clock::Fclk) && (arg >> 16) != clock_id(amd_fw::swsmu::Clock::Socclk));
+  }
+}
+
 void test_threads() {
   Rig rig;
   CHECK(rig.smu.start(kMp1, kThm, SmuConfig()) == SmuStep::kNone);
@@ -503,6 +613,8 @@ int main() {
   test_failing_messages();
   test_allocation_failures();
   test_suspend_resume_reset();
+  test_baco();
+  test_boot_clocks();
   test_threads();
   if (g_failed) {
     printf("AmdNavi4xSmuTest: %d failed\n", g_failed);

@@ -53,6 +53,20 @@ bool encode_copy(ArrayView<uint32_t> out, uint64_t source, uint64_t destination,
   return true;
 }
 
+bool encode_write(ArrayView<uint32_t> out, uint64_t destination, ArrayView<const uint32_t> data) {
+  if (data.size() == 0 || data.size() > kMaxWriteDwords || out.size() != kWriteHeaderDwords + data.size() || (destination & 3) != 0 ||
+      !range_fits(destination, data.size() * 4)) [[unlikely]] {
+    return false;
+  }
+  out[0] = header(kOpWrite, kSubWriteLinear);
+  out[1] = low(destination);
+  out[2] = high(destination);
+  out[3] = static_cast<uint32_t>(data.size() - 1);
+  uint64_t at = kWriteHeaderDwords;
+  for (const uint32_t word : data) out[at++] = word;
+  return true;
+}
+
 bool encode_fill(ArrayView<uint32_t> out, uint64_t destination, uint32_t value, uint64_t bytes) {
   if (out.size() != kFillDwords || bytes == 0 || bytes > kMaxFillBytes || (bytes & 3) != 0 || (destination & 3) != 0 ||
       !range_fits(destination, bytes)) [[unlikely]] {

@@ -33,11 +33,17 @@
 //      status says why ("identified", "identified; GSP-RM: no firmware: ..."). A boot that left the GPU in a state it could not be
 //      brought down from is followed by a function level reset before the device's memory is given back (GspRm R3).
 //
-// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size): channels, display, the 3D
-// device and video are not brought up by this instance yet (status file items E, H2, I, M3), so it offers no display(), graphics_device()
-// or video_codec(). The temperature belongs to GSP-RM (15) and is reported as unknown.
+//   9. without GSP-RM (no firmware, or a boot that failed and left WPR2 clear) on a chip nouveau drives without it (1.4): the host of 7.2
+//      (NvTuringHost: PMC, VRAM and VPR, FB, BAR2 and BAR1, the fault buffer, PFIFO, runlists, the FIFO interrupt), which offers kernel
+//      copy channels. It is not started on the boot display (VGA class with I/O decoding left on by the firmware), whose console the
+//      firmware still drives, nor when BAR2 cannot be mapped. A failed start is reported in the status and leaves the probe running.
 //
-// suspend() suspends GSP-RM (15.2) and lets go of the device (interrupts, message, decoding); resume() runs start() again, refusing a GPU
+// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size) and, while GSP-RM runs
+// with its NVDEC0 kernel channel, video_codec(): H.264 decoding on NVDEC (NvTuringVideoCodec, 13.3). Display and the 3D device are not
+// brought up by this instance yet (status file items E, H2, M3), so it offers no display() or graphics_device(). The temperature
+// belongs to GSP-RM (15) and is reported as unknown.
+//
+// suspend() waits for the host's kernel channels and stops the host (its channels do not survive), suspends GSP-RM (15.2) and lets go of the device (interrupts, message, decoding); resume() runs start() again, refusing a GPU
 // that now identifies as another chip, and resumes GSP-RM (15.3) where it was suspended, or boots it cold when the resume fails. stop()
 // unloads GSP-RM (15.1) and undoes everything start() did.
 #pragma once
@@ -47,8 +53,11 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGsp.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringVideoCodec.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringVideoEngine.hpp"
 #include "Utility/Optional.hpp"
 
 namespace hardware::nv_turing {
@@ -68,6 +77,9 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return running_ ? this : nullptr; }
+  // NVDEC through GSP-RM: null until GSP-RM and its NVDEC0 channel run. The device stays for the instance's life (a decoder made from
+  // it refuses work while the engine is down, and after a restart of the engine its session is broken).
+  IVideoCodecDevice* video_codec() override { return running_ && codec_ && video_engine_->running() ? codec_.get() : nullptr; }
 
   uint64_t vram_bytes() const override { return running_ ? vram_bytes_ : 0; }
   // 15: thermal control and its sensors are GSP-RM's (and the PMU firmware's without GSP); the host has no sensor of its own to read.
@@ -86,6 +98,8 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   // GSP-RM (7.4): null when it was not booted (no firmware source) or the boot failed and left nothing to keep.
   NvTuringGsp* gsp() { return gsp_ ? gsp_.get() : nullptr; }
   bool gsp_running() const { return gsp_ && gsp_->running(); }
+  // The host without GSP-RM (step 9): null when it is not running.
+  NvTuringHost* host() { return host_ && host_->running() ? host_.get() : nullptr; }
   // For wait loops of later parts: the interrupt path's poll (walks the tree when no line is attached, runs the deferred work).
   void poll();
 
@@ -95,9 +109,14 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   [[nodiscard]] bool reset_and_wait();
   // Step 8. False only when the instance had to refuse (a reset that failed); a failed boot leaves the probe running.
   [[nodiscard]] bool start_gsp();
+  // The video engine and its device (once; a failure leaves video_codec() null).
+  void make_video();
   // Gives the GSP device and its memory back, after a function level reset when it was left Failed. True when it reset the function.
   bool reset_and_discard_gsp();
   void set_gsp_status(const char* reason);
+  // Step 9.
+  void start_host();
+  void set_host_status(const char* step, const char* text);
   // `keep_suspended_gsp`: suspend() keeps a suspended GSP-RM for resume(); every other caller unloads or discards it.
   void tear_down(bool keep_suspended_gsp = false);
   void compose_name();
@@ -122,10 +141,18 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   // The message line of the first start, kept across stop/suspend and the next start: the platform cannot take a line back, so a
   // new one per resume would use up the vectors.
   Optional<driver::IInterruptLines::MessageLine> message_line_;
+  // The video engine and the device on it, made with the first GSP-RM start and kept for the instance's life (declared before gsp_,
+  // which holds a pointer to the engine, so they are destroyed after it).
+  UniquePointer<NvTuringGspVideoEngine> video_engine_;
+  UniquePointer<NvTuringVideoCodec> codec_;
   UniquePointer<NvTuringGsp> gsp_;
+  driver::MmioRegisterSpace bar2_storage_;
+  // Destroyed only after bus mastering is put back off (tear_down): the GPU's flush register keeps pointing at the host's flush page.
+  UniquePointer<NvTuringHost> host_;
   bool running_ = false;
   char name_buffer_[48] = {};
   char status_buffer_[128] = {};
+  char host_status_buffer_[192] = {};
   const char* name_ = "NVIDIA Turing or later";
   const char* status_ = "not started";
 };

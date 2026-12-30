@@ -449,6 +449,13 @@ void AmdGfx9Gc::rlc_start(bool discrete) {
   }
 }
 
+bool AmdGfx9Gc::program_rlc_debug_build() {
+  if (read(kRlcGpmGeneral6) != kRlcDebugBuild) return false;
+  write(kRlcGpmTimerInt3, kRlcDebugTimerInterval);
+  write(kRlcGpmGeneral12, kRlcDebugIdleGap);
+  return true;
+}
+
 GcStatus AmdGfx9Gc::program_csb(uint64_t address, uint32_t bytes) {
   if ((address & 3) != 0 || bytes == 0) [[unlikely]] return GcStatus::kBadArgument;
   GcStatus status = write_rlc(kRlcCsibAddrHi, static_cast<uint32_t>(address >> 32));

@@ -32,6 +32,7 @@
 #pragma once
 #include <stdint.h>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -83,6 +84,7 @@ class FakeAmdNavi2xCp {
   }
 
   uint32_t* host(uint64_t gpu) {
+    if (translate) return (gpu & 3) != 0 ? nullptr : translate(gpu);
     if (gpu < kGpuBase || (gpu & 3) != 0 || (gpu - kGpuBase) / 4 >= kMemWords) return nullptr;
     return memory.data() + (gpu - kGpuBase) / 4;
   }
@@ -102,6 +104,19 @@ class FakeAmdNavi2xCp {
       for (const Packet& p : q->packets) out.push_back(opcode_name(p.opcode));
     return out;
   }
+
+  // The GFX power domain lost its state (S3): every queue and the KIQ are gone, the queue registers read their reset value, and the next
+  // CP_HQD_ACTIVE = 1 starts the KIQ again. The packet records of the earlier queues go with them; the event list is kept.
+  void power_cycle() {
+    queues_.clear();
+    kiq_ready = false;
+    bar_.poke(uint64_t{kCpHqdActive} * 4, 0);
+    bar_.poke(uint64_t{kCpRbActive} * 4, 0);
+    bar_.poke(uint64_t{kCpRb1Active} * 4, 0);
+  }
+
+  // Where GPU addresses live when the test's memory is not the flat array (a GART and VRAM window): set, it replaces the flat array.
+  std::function<uint32_t*(uint64_t)> translate;
 
   // The state the model keeps.
   std::vector<uint32_t> memory;

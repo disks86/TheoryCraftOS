@@ -257,6 +257,12 @@ bool IntelGen8Instance::start() {
     video_ = video_factory_(*services.allocator, *gt_);
     if (video_ && !video_->initialize()) [[unlikely]] video_ = UniquePointer<IIntelGen8VideoPart>();
   }
+  // Section 11: the render engine as a graphics::IGraphicsDevice, presenting through the display part (asked at each present).
+  if (graphics_factory_ != nullptr) {
+    graphics_ = graphics_factory_(*services.allocator, *gt_);
+    if (graphics_) graphics_->set_display_source(&present_target, this);
+    if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<IIntelGen8GraphicsPart>();
+  }
 
   const bool attached = attach_interrupt();
   (void)work_.start("intel-gen8", &on_work, this);   // false: the waits poll
@@ -275,6 +281,9 @@ void IntelGen8Instance::stop() {
   // The video sessions' contexts and buffers go while the GT, its heartbeat and its deferred work still run.
   if (video_) video_->shutdown();
   video_ = UniquePointer<IIntelGen8VideoPart>();
+  // The 3D device's memory and context the same way.
+  if (graphics_) graphics_->shutdown();
+  graphics_ = UniquePointer<IIntelGen8GraphicsPart>();
   stop_heartbeat();
   detach_interrupt();
   work_.stop();
@@ -293,17 +302,26 @@ void IntelGen8Instance::stop() {
   status_ = "stopped";
 }
 
+// Where the 3D device presents: the display part's device while it runs.
+IGraphicsProcessingUnit* IntelGen8Instance::present_target(void* context) {
+  IntelGen8Instance* self = static_cast<IntelGen8Instance*>(context);
+  IIntelGen8DisplayPart* part = self->display_part();
+  return part != nullptr ? part->device() : nullptr;
+}
+
 // 15.3: the GT idles and switches to its kernel contexts, RPS and RC6 off, interrupts reset; the MSI capability does not survive a
 // power cut and is set up again on resume.
 bool IntelGen8Instance::suspend() {
   if (!running() || !gt_) [[unlikely]] return false;
   if (video_) video_->suspend();   // a picture in progress ends; new ones are refused until resume
+  if (graphics_) graphics_->suspend();   // a frame in progress ends; new submissions are refused until resume
   // DisplayLegacy 15.7 before the GT's 15.3 (its uninstall leaves the master register 0; the GT stays display-owned).
   if (IIntelGen8DisplayPart* part = display_part(); part && !part->suspend()) [[unlikely]] drop_display("suspend failed");
   if (gt_->suspend() != MemStatus::Ok) [[unlikely]] {
     // The GT stays up: the display comes back as it was.
     if (IIntelGen8DisplayPart* part = display_part(); part && !part->resume()) [[unlikely]] drop_display("resume failed");
     if (video_) video_->resume();
+    if (graphics_) graphics_->resume();
     status_ = "suspend failed";
     return false;
   }
@@ -324,12 +342,14 @@ bool IntelGen8Instance::resume() {
     // The GT took itself down; nothing more runs on this instance until it is stopped and started again.
     __atomic_store_n(&live_gt_, static_cast<IntelGen8Gt*>(nullptr), __ATOMIC_RELEASE);
     if (video_) video_->shutdown();   // the sessions find the engine gone (their memory is given back to the GT object)
+    if (graphics_) graphics_->shutdown();
     status_ = "resume failed";
     return false;
   }
   // The display after the GT (whose 14.3 setup left the master register 0 for the display's install).
   if (IIntelGen8DisplayPart* part = display_part(); part && !part->resume()) [[unlikely]] drop_display("resume failed");
   if (video_) video_->resume();
+  if (graphics_) graphics_->resume();
   const bool attached = attach_interrupt();
   const bool shown = display_factory_ == nullptr || display_part() != nullptr;
   status_ = attached ? (shown ? "running" : "running (no display)") : (shown ? "running (polling)" : "running (polling, no display)");

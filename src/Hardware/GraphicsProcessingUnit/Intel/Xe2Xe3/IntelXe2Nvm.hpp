@@ -92,7 +92,8 @@ struct NvmOptions {
   bool write_override = false;     // regions without write permission are writable (jumper or FDO mode)
 };
 // Battlemage: override from HECI2 FWSTS2 bit 3 clear; Crescent Island: FDO mode (PCODE_SCRATCH(0) bit 4, `fdo_mode`). Erase is
-// non-posted on both when GU_CNTL_PROTECTED bit 13 is clear. False when the platform has no NVM interface (1.5).
+// non-posted on both when GU_CNTL_PROTECTED bit 13 is clear. False when the platform has no NVM interface (1.5). Only the identity's
+// platform is used (a device in boot survivability has no IP versions).
 [[nodiscard]] bool nvm_options(const Xe2Identity& identity, IntelXe2Mmio& mmio, bool fdo_mode, NvmOptions* out);
 
 class IntelXe2Nvm {

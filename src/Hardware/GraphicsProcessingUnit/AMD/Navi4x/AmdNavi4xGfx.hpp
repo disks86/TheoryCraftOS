@@ -86,6 +86,18 @@ inline constexpr uint32_t kShMemAddressMode64 = 0;
 uint32_t sh_mem_config_value();
 void program_sh_mem(AmdNavi4xMmio& mmio, GrbmBanks& banks, uint32_t first_compute_vmid = 8);
 
+// --- 7.3 step 7 constants. Neither register is in the KernelRegisters companion; the offsets and fields are taken from the GC 12.0.0
+// register header (`regGRBM_CNTL` 0:0x0DA0 with READ_TIMEOUT [11:0], `regDB_RING_CONTROL` 0:0x13BB with COUNTER_CONTROL [1:0]; the
+// same indices as Navi2x.KernelRegisters.md, whose GRBM_CNTL field is narrower): a fact, not code (status file F8).
+inline constexpr reg::Reg kGrbmCntl{reg::Block::kGc, 0, 0x0DA0};
+inline constexpr reg::Field kGrbmCntl_ReadTimeout{0, 12};
+inline constexpr reg::Reg kDbRingControl{reg::Block::kGc, 0, 0x13BB};
+inline constexpr reg::Field kDbRingControl_CounterControl{0, 2};
+inline constexpr uint32_t kGrbmReadTimeout = 0xFF;
+// GRBM_CNTL.READ_TIMEOUT = 0xFF (not on a virtual function); DB_RING_CONTROL.COUNTER_CONTROL = 1 when only one graphics pipe is used
+// (the occlusion counters all go to that pipe). Both are read-modify-writes of their field.
+void program_gfx_constants(AmdNavi4xMmio& mmio, bool virtual_function, bool single_gfx_pipe);
+
 // --- 7.3.1 RLC
 void rlc_stop(AmdNavi4xMmio& mmio);
 // Steps 1-2 of a non-PSP start: stop, then RLC_CGCG_CGLS_CTRL = 0 and RLC_PG_CNTL = 0.

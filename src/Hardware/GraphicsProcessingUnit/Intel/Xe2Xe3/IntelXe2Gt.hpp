@@ -80,6 +80,9 @@ class IXe2GtClient {
   virtual bool on_guc_event(Gt gt, uint16_t action, uint32_t data0, ArrayView<const uint32_t> payload) = 0;
   // A refused fast request: true when it was the client's. CT receive path.
   virtual bool on_fast_request_failed(Gt gt, uint16_t fence, uint16_t action, uint16_t error, uint16_t hint) = 0;
+  // Every GT of the device is down (removal, or a probe undone after its GTs were made): give back all GGTT memory now, since the
+  // device drops the GGTT and the GuC's memory right after this call. Default: the client keeps none.
+  virtual void release_memory() {}
 
  protected:
   ~IXe2GtClient() = default;
@@ -162,6 +165,9 @@ class IntelXe2Gt final : private intel_uc::IUcGucOwner {
   [[nodiscard]] bool resume(bool lost_state);
   // 15.4: a full GT reset and the reload, from a worker (also what the GuC's reset request runs). False: the GT is wedged.
   [[nodiscard]] bool reset();
+  // Asks for reset() on the GT's worker (the submission backend's request_gt_reset, 15.4). Any context: an atomic and a signal. Done only
+  // while the GT runs; without a worker thread the next pump() runs it.
+  void request_reset();
   // Unload (also safe in any state; the GT is Off afterwards).
   void fini();
 

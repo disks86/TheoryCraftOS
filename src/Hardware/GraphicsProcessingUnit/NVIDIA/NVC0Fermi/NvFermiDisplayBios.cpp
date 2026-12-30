@@ -194,6 +194,18 @@ bool NvFermiDisplayBios::dcb_output(uint32_t index, ev::NvEvoDcbOutput& out) con
   return true;
 }
 
+// The connector table's hot-plug pins (VideoBios.md section 6, DisplayEvo.md 12.13.2): bits 0 - 6 are HPD A - G; the lowest set bit
+// is the pin the connector is watched on. Nothing without a connector table, for a skipped entry or one without a pin.
+Optional<uint32_t> NvFermiDisplayBios::hotplug_index(uint8_t connector) const {
+  const vb::NvVbiosConnectorTable* connectors = vbios_.loaded() ? vbios_.connectors() : nullptr;
+  if (connectors == nullptr) return {};
+  vb::NvVbiosConnector c;
+  if (vb::read_connector(vbios_.rom(), *connectors, connector, &c) != T::Ok || c.skip()) return {};
+  const uint32_t pins = c.hotplug & 0x7fu;
+  if (pins == 0) return {};
+  return static_cast<uint32_t>(__builtin_ctz(pins));
+}
+
 // --- Scripts ---------------------------------------------------------------------------------------------------------------------------------
 
 ES NvFermiDisplayBios::run(uint16_t script, const vb::NvVbiosDcbOutput& output, int head, int or_index, uint8_t link) {

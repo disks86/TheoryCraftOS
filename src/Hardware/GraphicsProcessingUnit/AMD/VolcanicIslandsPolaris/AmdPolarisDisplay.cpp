@@ -23,6 +23,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPixelClock.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomSpreadSpectrum.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisRegisters.hpp"
 
 namespace hardware::amd_polaris {
@@ -136,6 +137,13 @@ uint8_t atom_transmitter_action(AmdVbiosTransmitterAction action) {
 constexpr uint32_t kControllers = 6;
 constexpr uint8_t kUnsetPll = 0xFF;
 
+// The PLL ids SetPixelClock is given on these chips (AtomBios.md 12.11 and 12.17): PPLL1, PPLL2, PPLL0 / DCPLL, PPLL3, the DP DTO and
+// the combo PHY PLLs 0 to 5.
+bool pixel_pll_valid(uint8_t pll) {
+  return pll <= atomc::ATOM_PPLL3 || pll == atomc::ATOM_DP_DTO ||
+         uint32_t(pll - atomc::ATOM_COMBOPHY_PLL0) <= atomc::ATOM_COMBOPHY_PLL5 - atomc::ATOM_COMBOPHY_PLL0;
+}
+
 }  // namespace
 
 amd_atom::AmdAtomInterpreter* AmdPolarisDisplayVbios::interpreter() {
@@ -188,10 +196,9 @@ bool AmdPolarisDisplayVbios::enable_disp_power_gating(uint32_t controller, AmdVb
   return record(amd_atom::display_power_gating(*atom, bios_.image(), static_cast<uint8_t>(controller - 1), gate));
 }
 
-bool AmdPolarisDisplayVbios::transmitter_control(const amd_display::AmdVbiosTransmitter& t, AmdVbiosTransmitterAction action) {
-  amd_atom::AmdAtomInterpreter* atom = interpreter();
-  if (atom == nullptr) [[unlikely]] return record(AtomError::NotOpen);
-  if (t.transmitter >= kTransmitters) [[unlikely]] return record(AtomError::BadArgument);
+bool AmdPolarisDisplayVbios::transmitter_args(const amd_display::AmdVbiosTransmitter& t, AmdVbiosTransmitterAction action,
+                                              amd_atom::AtomTransmitterArgs* out) {
+  if (t.transmitter >= kTransmitters) [[unlikely]] return false;
   amd_atom::AtomTransmitterArgs a;
   a.action = atom_transmitter_action(action);
   a.phy = phy_link(t.transmitter);
@@ -217,6 +224,15 @@ bool AmdPolarisDisplayVbios::transmitter_control(const amd_display::AmdVbiosTran
   a.connector_id = static_cast<uint8_t>(t.connector_object_id & 0xFF);
   // 12.17: DC passes digfe_sel 0 on crev 6.
   a.dc_convention = true;
+  *out = a;
+  return true;
+}
+
+bool AmdPolarisDisplayVbios::transmitter_control(const amd_display::AmdVbiosTransmitter& t, AmdVbiosTransmitterAction action) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] return record(AtomError::NotOpen);
+  amd_atom::AtomTransmitterArgs a;
+  if (!transmitter_args(t, action, &a)) [[unlikely]] return record(AtomError::BadArgument);
   return record(amd_atom::transmitter_control(*atom, bios_.image(), a));
 }
 
@@ -227,7 +243,7 @@ bool AmdPolarisDisplayVbios::set_pixel_clock(const amd_display::AmdVbiosPixelClo
   if (!table.present()) [[unlikely]] return record(table.error);
   // crev 7 computes the dividers itself; 5 and 6 need a divider search no document describes.
   if (table.frev != 1 || table.crev != 7) [[unlikely]] return record(AtomError::BadRevision);
-  if (clock.otg >= kControllers || clock.pll > atomc::ATOM_PPLL3) [[unlikely]] return record(AtomError::BadArgument);
+  if (clock.otg >= kControllers || !pixel_pll_valid(clock.pll)) [[unlikely]] return record(AtomError::BadArgument);
   amd_atom::AtomPixelClockArgs a;
   if (!uniphy_encoder_object(clock.transmitter, &a.encoder_object_id)) [[unlikely]] return record(AtomError::BadArgument);
   a.crtc = clock.otg;
@@ -300,6 +316,102 @@ bool AmdPolarisDisplayVbios::enable_crtc(uint32_t crtc, bool enable) {
   if (atom == nullptr) [[unlikely]] return record(AtomError::NotOpen);
   if (crtc >= kControllers) [[unlikely]] return record(AtomError::BadArgument);
   return record(amd_atom::enable_crtc(*atom, bios_.image(), static_cast<uint8_t>(crtc), enable));
+}
+
+AtomError AmdPolarisDisplayVbios::select_crtc_source(uint32_t crtc, uint8_t dig, uint8_t encoder_mode, uint8_t bpc) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  const uint8_t encoder = amd_atom::asic_dig_encoder_id(dig);
+  if (crtc >= kControllers || encoder == 0xFF) [[unlikely]] {
+    (void)record(AtomError::BadArgument);
+    return AtomError::BadArgument;
+  }
+  amd_atom::AtomCrtcSourceArgs a;
+  a.crtc = static_cast<uint8_t>(crtc);
+  a.encoder_id = encoder;
+  a.encoder_mode = encoder_mode;
+  a.bpc = bpc;
+  const AtomError e = amd_atom::select_crtc_source(*atom, bios_.image(), a);
+  (void)record(e);
+  return e;
+}
+
+AtomError AmdPolarisDisplayVbios::enable_dig_output(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDigOutputHooks& hooks,
+                                                    amd_atom::IAtomHpdSense& hpd, driver::ITimeSource& time) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  const AtomError e = amd_atom::enable_dig_output(*atom, bios_.image(), output, hooks, hpd, time);
+  (void)record(e);
+  return e;
+}
+
+AtomError AmdPolarisDisplayVbios::disable_dig_output(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDigOutputHooks& hooks) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  const AtomError e = amd_atom::disable_dig_output(*atom, bios_.image(), output, hooks);
+  (void)record(e);
+  return e;
+}
+
+AtomError AmdPolarisDisplayVbios::train_dp_link(const amd_atom::AtomDigOutput& output, amd_atom::IAtomDpcd& dpcd, driver::ITimeSource& time,
+                                                const amd_atom::AtomDpLinkConfig& link, amd_atom::AtomDpTrainingResult* result) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  amd_atom::AtomDigTrainingHw hw(*atom, bios_.image(), output.encoder, output.transmitter);
+  const AtomError e = amd_atom::dp_link_train(dpcd, hw, time, link, result);
+  (void)record(e);
+  return e;
+}
+
+AtomError AmdPolarisDisplayVbios::edp_panel_power(const amd_atom::AtomTransmitterArgs& transmitter, bool on, amd_atom::IAtomHpdSense& hpd,
+                                                  driver::ITimeSource& time) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  const AtomError e = on ? amd_atom::edp_panel_power_on(*atom, bios_.image(), transmitter, hpd, time)
+                         : amd_atom::edp_panel_power_off(*atom, bios_.image(), transmitter);
+  (void)record(e);
+  return e;
+}
+
+AtomError AmdPolarisDisplayVbios::spread_spectrum_off(uint8_t pll, bool pll_shared) {
+  amd_atom::AmdAtomInterpreter* atom = interpreter();
+  if (atom == nullptr) [[unlikely]] {
+    (void)record(AtomError::NotOpen);
+    return AtomError::NotOpen;
+  }
+  // 15.3: P1PLL = PPLL1 (0), P2PLL = PPLL2 (1), DCPLL (2); disabling needs no amount or step.
+  if (pll > atomc::ATOM_DCPLL) [[unlikely]] {
+    (void)record(AtomError::BadArgument);
+    return AtomError::BadArgument;
+  }
+  amd_atom::AtomSsPll target;
+  target.pll = pll;
+  const AtomError e = amd_atom::program_ss(*atom, bios_.host(), amd_atom::AtomSsGeneration::Dce5, false, amd_atom::AtomSpreadSpectrum{}, target,
+                                           pll_shared);
+  (void)record(e);
+  return e;
+}
+
+bool AmdPolarisDisplayVbios::set_device_state(uint8_t device_index, bool connected, bool active) {
+  if (!prepared_ || !bios_.ready()) [[unlikely]] return record(AtomError::NotOpen);
+  if (device_index > atomc::ATOM_DEVICE_DFP5_INDEX) [[unlikely]] return record(AtomError::BadArgument);
+  return record(amd_atom::set_device_scratch(bios_.host(), bios_.plan().scratch_base, device_index, connected, active) ? AtomError::None
+                                                                                                                       : AtomError::BadArgument);
 }
 
 }  // namespace hardware::amd_polaris

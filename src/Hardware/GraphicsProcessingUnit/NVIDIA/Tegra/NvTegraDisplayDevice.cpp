@@ -62,13 +62,25 @@ bool NvTegraDisplayDevice::add_output(INvTegraDisplayOutput& output) {
   return true;
 }
 
+void NvTegraDisplayDevice::use_shared_domain(NvTegraIovaSpace* space) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!started_) shared_ = space && space->ready() ? space : nullptr;
+}
+
 bool NvTegraDisplayDevice::initialize() {
   kernel::ScopedMutex guard(mutex_);
   if (started_) return true;
   if (output_count_ == 0) [[unlikely]] return fail(NvTegraDisplayError::NotConnected);
   if (head_.nvdisplay()) {
     // 12.4: the head's output LUT, 1025 entries of (v << 32) | (v << 16) | v, in memory the DC reads.
-    if (!lut_.allocate(allocator_, uint64_t{kLutEntries} * 8, 4096, driver::DmaZone::Below4G)) [[unlikely]] return fail(NvTegraDisplayError::OutOfMemory);
+    NvTegraIovaRange* carveout = shared_ ? &shared_->region(NvTegraIovaSpace::Region::Carveout) : nullptr;
+    const uint64_t alignment = carveout && carveout->page_bytes() > 4096 ? carveout->page_bytes() : 4096;
+    if (!lut_.allocate(allocator_, uint64_t{kLutEntries} * 8, alignment, driver::DmaZone::Below4G)) [[unlikely]] return fail(NvTegraDisplayError::OutOfMemory);
+    // In the shared domain the LUT is a kernel allocation: the carveout (9.1).
+    if (carveout && !lut_map_.map(*carveout, lut_.bus(), lut_.size(), kIommuRead)) [[unlikely]] {
+      lut_.release();
+      return fail(NvTegraDisplayError::OutOfMemory);
+    }
     ArrayView<uint64_t> entries = lut_.view().first(uint64_t{kLutEntries} * 8).cast<uint64_t>();
     uint32_t i = 0;
     for (uint64_t& entry : entries) {
@@ -91,6 +103,8 @@ void NvTegraDisplayDevice::shutdown() {
   if (!started_) return;
   take_down();
   set_framebuffer(ByteView(), 0, 0, 0, true);
+  framebuffer_map_.reset();
+  lut_map_.reset();
   framebuffer_.release();
   lut_.release();
   fb_width_ = fb_height_ = fb_pitch_ = 0;
@@ -240,12 +254,20 @@ bool NvTegraDisplayDevice::show(uint32_t connector, uint32_t index) {
   const NvTegraMode mode = c.modes[index].mode;
   const uint32_t pitch = nv_tegra_framebuffer_pitch(mode.hdisplay);
   // The DC fetches 32-bit addresses on Tegra20-114 (9.3): the framebuffer lies below 4 GiB on every chip.
+  // In the shared domain it is mapped where the GEM objects go (it is a scanout buffer, as theirs are; 9.1), on an IOMMU page.
+  NvTegraIovaRange* buffers = shared_ ? &shared_->region(NvTegraIovaSpace::Region::Buffers) : nullptr;
+  const uint64_t alignment = buffers && buffers->page_bytes() > 4096 ? buffers->page_bytes() : 4096;
   driver::DmaBuffer fresh;
-  if (!fresh.allocate(allocator_, uint64_t{pitch} * mode.vdisplay, 4096, driver::DmaZone::Below4G)) [[unlikely]] return fail(NvTegraDisplayError::OutOfMemory);
+  if (!fresh.allocate(allocator_, uint64_t{pitch} * mode.vdisplay, alignment, driver::DmaZone::Below4G)) [[unlikely]] return fail(NvTegraDisplayError::OutOfMemory);
+  NvTegraIovaMapping fresh_map;
+  if (buffers && !fresh_map.map(*buffers, fresh.bus(), fresh.size(), kIommuRead)) [[unlikely]] return fail(NvTegraDisplayError::OutOfMemory);
+  const uint64_t fresh_address = fresh_map.mapped() ? fresh_map.iova() : fresh.bus();
   const uint32_t previous = shown_, previous_index = current_;
   take_down();
-  if (bring_up(c, mode, fresh.bus(), pitch)) {
+  if (bring_up(c, mode, fresh_address, pitch)) {
+    framebuffer_map_.reset();   // (the head reads the new one now; the old mapping goes before its memory)
     framebuffer_ = static_cast<driver::DmaBuffer&&>(fresh);
+    framebuffer_map_ = static_cast<NvTegraIovaMapping&&>(fresh_map);
     fb_width_ = mode.hdisplay;
     fb_height_ = mode.vdisplay;
     fb_pitch_ = pitch;
@@ -262,7 +284,7 @@ bool NvTegraDisplayDevice::show(uint32_t connector, uint32_t index) {
   const int code = errno_;
   if (previous != kNone && framebuffer_.view().size() != 0) {
     Connector& p = *connectors_[previous];
-    if (p.connected && previous_index < p.mode_count && bring_up(p, p.modes[previous_index].mode, framebuffer_.bus(), fb_pitch_)) {
+    if (p.connected && previous_index < p.mode_count && bring_up(p, p.modes[previous_index].mode, framebuffer_address(), fb_pitch_)) {
       shown_ = previous;
       current_ = previous_index;
     }
@@ -274,7 +296,7 @@ bool NvTegraDisplayDevice::bring_up(Connector& c, const NvTegraMode& mode, uint6
   INvTegraDisplayOutput& output = *c.output;
   int e = head_.enable(mode, output.dc_clock(mode), output.dc_output());
   if (e != 0) [[unlikely]] return fail(NvTegraDisplayError::Head, e);
-  e = output.enable(head_, mode, c.sink, head_.nvdisplay() ? lut_.bus() : 0);
+  e = output.enable(head_, mode, c.sink, head_.nvdisplay() ? lut_address() : 0);
   if (e != 0) [[unlikely]] {
     (void)head_.disable();
     failed_output_ = &output;

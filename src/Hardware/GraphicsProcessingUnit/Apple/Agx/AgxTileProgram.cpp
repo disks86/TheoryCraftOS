@@ -18,6 +18,7 @@
 
 // Background and end-of-tile programs (Agx.md 11.3) over the G5a encoder.
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTileProgram.hpp"
+#include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxSpilledTarget.hpp"
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxShaderEncoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxStateRecords.hpp"
 #include "Hardware/GraphicsProcessingUnit/Apple/Agx/AgxStructures.hpp"
@@ -30,6 +31,7 @@ using gpu::ShaderError;
 constexpr uint32_t kColorBase = 4;          // r(4 + 4i): target i's colour, as in the fragment convention
 constexpr uint32_t kCoordHalf = 2;          // r1: the pixel coordinates (two halves, or 32-bit x in r1, y in r2, sample in r3)
 constexpr uint32_t kMaxTileOffset = 0x200;  // st_tile's immediate offset is 9 bits
+constexpr uint32_t kLayerReg = 36;          // the layer << 16 of a multisampled layered background program (above every colour register)
 
 AgxOperand r32(uint32_t reg) { return AgxOperand::reg(reg * 2, 32); }
 
@@ -79,9 +81,8 @@ ShaderError agx_background_program(const AgxBackgroundKey& key, ByteBuffer& code
   if (!key.layout) [[unlikely]] return fail(message, ShaderError::BadArgument, "the background program needs the tilebuffer layout");
   const AgxTilebufferLayout& tib = *key.layout;
   if (tib.samples != 1 && tib.samples != 2 && tib.samples != 4) [[unlikely]] return fail(message, ShaderError::BadArgument, "a sample count other than 1, 2 or 4");
-  if (key.layered) [[unlikely]] return fail(message, ShaderError::Unsupported, "a layered pass (the layer index needs array texture support)");
 
-  uint32_t clears = 0, loads = 0;
+  uint32_t clears = 0, loads = 0, spilled_clears = 0;
   for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
     const AgxBackgroundOp op = key.op[i];
     if (op == AgxBackgroundOp::None) continue;
@@ -90,8 +91,7 @@ ShaderError agx_background_program(const AgxBackgroundKey& key, ByteBuffer& code
     if (e != ShaderError::None) [[unlikely]] return e;
     if (tib.spilled[i]) {
       // A spilled target lives in memory: there is nothing to load, but a clear must reach the image.
-      if (op == AgxBackgroundOp::Clear) [[unlikely]]
-        return fail(message, ShaderError::Unsupported, "a cleared spilled render target (needs an image write through the spilled target heap)");
+      if (op == AgxBackgroundOp::Clear) spilled_clears |= 1u << i;
       continue;
     }
     if (op == AgxBackgroundOp::Clear) clears |= 1u << i;
@@ -114,29 +114,73 @@ ShaderError agx_background_program(const AgxBackgroundKey& key, ByteBuffer& code
     highest = base + 3 > highest ? base + 3 : highest;
     info->uniform_halves = kAgxClearUniformBase + kAgxClearUniformStride * (i + 1);
   }
+  if (spilled_clears) {
+    // Spilled targets: the colour from the uniforms, then every sample of each pixel inside the image through the heap (no coverage:
+    // the background program fills every sample).
+    AgxSpillEmitter spill(w, tib.samples);
+    spill.begin();
+    for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
+      if (!((spilled_clears >> i) & 1)) continue;
+      const uint32_t base = kColorBase + 4 * i;
+      for (uint32_t c = 0; c < key.targets[i].components; ++c) {
+        const AgxOperand ops[] = {r32(base + c), AgxOperand::uniform(kAgxClearUniformBase + kAgxClearUniformStride * i + 2 * c, 32)};
+        (void)w.emit(AgxOp::Mov, ops);
+      }
+      spill.begin_target(i);
+      for (uint32_t s = 0; s < tib.samples; ++s) spill.store(i, s, base);
+      spill.end_target();
+      const uint32_t halves = kAgxClearUniformBase + kAgxClearUniformStride * (i + 1);
+      info->uniform_halves = halves > info->uniform_halves ? halves : info->uniform_halves;
+    }
+    highest = kAgxSpillLastRegister;
+    info->uses_spilled_heap = true;
+  }
   if (loads) {
-    // The pixel's coordinates: 16-bit x and y for one sample; for several, 32-bit x, y and the sample index (zero-extended by
-    // clearing the registers before the 16-bit reads).
+    // The pixel's coordinates: 16-bit x and y for an unlayered single-sampled pass; else 32-bit x in r1, y in r2 (zero-extended by
+    // clearing the registers before the 16-bit reads) and in r3 the sample index (2D MS), the layer (2D array: the layer is the
+    // threadgroup's z position in the grid of tiles and layers) or both, sample in the low and layer in the high half (2D MS array).
+    // The layer is in range (one threadgroup per layer the pass renders), so it is not clamped.
     const bool msaa = tib.samples > 1;
+    const bool wide = msaa || key.layered;
     const AgxSr sr[2] = {AgxSr::ThreadInGridX, AgxSr::ThreadInGridY};
     for (uint32_t k = 0; k < 2; ++k) {
-      if (msaa) {
+      if (wide) {
         const AgxOperand zero[] = {r32(1 + k)};
         const AgxFieldValue imm[] = {{AgxField::Imm, 0}};
         (void)w.emit(AgxOp::Ldimm32, zero, imm);
       }
-      const AgxOperand ops[] = {AgxOperand::reg(msaa ? 2 * (1 + k) : kCoordHalf + k, 16)};
+      const AgxOperand ops[] = {AgxOperand::reg(wide ? 2 * (1 + k) : kCoordHalf + k, 16)};
       const AgxFieldValue f[] = {{AgxField::Sr, static_cast<uint32_t>(sr[k])}};
       (void)w.emit(AgxOp::Mfsr, ops, f);
     }
-    const AgxOperand coord = msaa ? r32(1) : AgxOperand::reg(kCoordHalf, 16);
-    highest = msaa ? (highest > 3 ? highest : 3) : (highest > 1 ? highest : 1);
+    if (key.layered) {
+      // r3 = layer (array) or layer << 16 (MS array, the sample index ORed into the low half per pass below); r4 keeps the layer
+      // term for the MS passes.
+      const uint32_t layer_reg = msaa ? kLayerReg : 3;
+      const AgxOperand ops[] = {r32(layer_reg)};
+      const AgxFieldValue f[] = {{AgxField::Sr, static_cast<uint32_t>(AgxSr::ThreadgroupInGridZ)}};
+      (void)w.emit(AgxOp::Mfsr, ops, f);
+      const AgxOperand trim[] = {r32(layer_reg), r32(layer_reg), AgxOperand::imm(16)};
+      (void)w.emit(AgxOp::Shl, trim);   // the low 16 bits of the layer, in the high half
+      if (!msaa) {
+        const AgxOperand down[] = {r32(3), r32(3), AgxOperand::imm(16)};
+        (void)w.emit(AgxOp::Shr, down);
+      }
+    }
+    const AgxOperand coord = wide ? r32(1) : AgxOperand::reg(kCoordHalf, 16);
+    const uint32_t coord_top = msaa && key.layered ? kLayerReg : 3;
+    highest = wide ? (highest > coord_top ? highest : coord_top) : (highest > 1 ? highest : 1);
+    const AgxDim dim = msaa ? (key.layered ? AgxDim::V2dMsArray : AgxDim::V2dMs) : (key.layered ? AgxDim::V2dArray : AgxDim::V2d);
     // One pass per sample: fetch every loaded target (at most 8 outstanding in the wait group, Agx.md 11.9), wait, store.
     for (uint32_t s = 0; s < tib.samples; ++s) {
       if (msaa) {
         const AgxOperand ops[] = {r32(3)};
         const AgxFieldValue imm[] = {{AgxField::Imm, s}};
         (void)w.emit(AgxOp::Ldimm32, ops, imm);
+        if (key.layered) {
+          const AgxOperand merge[] = {r32(3), r32(3), r32(kLayerReg)};
+          (void)w.emit(AgxOp::Or, merge);
+        }
       }
       for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
         if (!((loads >> i) & 1)) continue;
@@ -145,7 +189,7 @@ ShaderError agx_background_program(const AgxBackgroundKey& key, ByteBuffer& code
         dest.mask = static_cast<uint8_t>(mask);
         const AgxOperand ops[] = {dest, AgxOperand::none(), AgxOperand::of(AgxValueKind::Ts, i), AgxOperand::of(AgxValueKind::Ss, 0), coord,
                                   AgxOperand::imm(0), AgxOperand::none()};
-        const AgxFieldValue fields[] = {{AgxField::Dim, static_cast<uint32_t>(msaa ? AgxDim::V2dMs : AgxDim::V2d)},
+        const AgxFieldValue fields[] = {{AgxField::Dim, static_cast<uint32_t>(dim)},
                                         {AgxField::Mask, mask},
                                         {AgxField::LodType, static_cast<uint32_t>(AgxLodType::AutoLod)}};
         (void)w.emit(AgxOp::Smpi, ops, fields);
@@ -174,7 +218,6 @@ ShaderError agx_end_of_tile_program(const AgxEndOfTileKey& key, ByteBuffer& code
   if (!key.layout) [[unlikely]] return fail(message, ShaderError::BadArgument, "the end-of-tile program needs the tilebuffer layout");
   const AgxTilebufferLayout& tib = *key.layout;
   if (tib.samples != 1 && tib.samples != 2 && tib.samples != 4) [[unlikely]] return fail(message, ShaderError::BadArgument, "a sample count other than 1, 2 or 4");
-  if (key.layered) [[unlikely]] return fail(message, ShaderError::Unsupported, "a layered pass (the layer index needs array texture support)");
   uint32_t stores = 0;
   for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
     if (!key.store[i]) continue;
@@ -186,7 +229,27 @@ ShaderError agx_end_of_tile_program(const AgxEndOfTileKey& key, ByteBuffer& code
   code.clear();
   AgxProgramWriter w(code);
   uint32_t highest = 0, k = 0;
-  const uint32_t dim = static_cast<uint32_t>(tib.samples > 1 ? AgxDim::V2dMs : AgxDim::V2d);
+  const bool msaa = tib.samples > 1;
+  const uint32_t dim = static_cast<uint32_t>(msaa ? (key.layered ? AgxDim::V2dMsArray : AgxDim::V2dMs)
+                                                  : (key.layered ? AgxDim::V2dArray : AgxDim::V2d));
+  // With implicit coordinates the coordinate operand of a layered store carries the layer (the threadgroup's z position in the grid of
+  // tiles and layers) in its low half, or in its high half with 0 in the low half for a multisampled one (Mesa's convention). Unlayered
+  // stores take r0, which the operand ignores.
+  uint32_t coord = 0;
+  if (stores != 0 && key.layered) {
+    coord = 1;
+    k = 1;
+    const AgxOperand ops[] = {r32(1)};
+    const AgxFieldValue f[] = {{AgxField::Sr, static_cast<uint32_t>(AgxSr::ThreadgroupInGridZ)}};
+    (void)w.emit(AgxOp::Mfsr, ops, f);
+    const AgxOperand high[] = {r32(1), r32(1), AgxOperand::imm(16)};
+    (void)w.emit(AgxOp::Shl, high);
+    if (!msaa) {
+      const AgxOperand low[] = {r32(1), r32(1), AgxOperand::imm(16)};
+      (void)w.emit(AgxOp::Shr, low);
+    }
+    highest = 1;
+  }
   for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) {
     if (!((stores >> i) & 1)) continue;
     // The tilebuffer byte offset goes in a 32-bit register; each store has its own so none waits for the previous one's read.
@@ -196,7 +259,7 @@ ShaderError agx_end_of_tile_program(const AgxEndOfTileKey& key, ByteBuffer& code
     (void)w.emit(AgxOp::Ldimm32, offset, imm);
     const uint8_t rf = key.targets[i].render_format;
     const uint32_t format = rf == static_cast<uint8_t>(AgxRenderFormat::kF16) ? static_cast<uint32_t>(AgxRenderFormat::kI16) : rf;
-    const AgxOperand ops[] = {r32(reg), AgxOperand::none(), AgxOperand::of(AgxValueKind::Ts, i), r32(0), AgxOperand::imm(0)};
+    const AgxOperand ops[] = {r32(reg), AgxOperand::none(), AgxOperand::of(AgxValueKind::Ts, i), r32(coord), AgxOperand::imm(0)};
     const AgxFieldValue fields[] = {{AgxField::ExplicitCoords, 0}, {AgxField::Dim, dim}, {AgxField::Format, format}};
     (void)w.emit(AgxOp::Imgwblk, ops, fields);
     highest = reg;
@@ -208,6 +271,26 @@ ShaderError agx_end_of_tile_program(const AgxEndOfTileKey& key, ByteBuffer& code
   return ShaderError::None;
 }
 
+ShaderError agx_partial_background_program(const AgxBackgroundKey& key, ByteBuffer& code, AgxTileProgramInfo* info, const char** message) {
+  *message = "";
+  *info = AgxTileProgramInfo{};
+  if (!key.layout) [[unlikely]] return fail(message, ShaderError::BadArgument, "the background program needs the tilebuffer layout");
+  AgxBackgroundKey partial = key;
+  for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i)
+    partial.op[i] = i < key.layout->target_count && key.layout->present[i] ? AgxBackgroundOp::Load : AgxBackgroundOp::None;
+  return agx_background_program(partial, code, info, message);
+}
+
+ShaderError agx_partial_end_of_tile_program(const AgxEndOfTileKey& key, ByteBuffer& code, AgxTileProgramInfo* info, const char** message) {
+  *message = "";
+  *info = AgxTileProgramInfo{};
+  info->end_of_tile = true;
+  if (!key.layout) [[unlikely]] return fail(message, ShaderError::BadArgument, "the end-of-tile program needs the tilebuffer layout");
+  AgxEndOfTileKey partial = key;
+  for (uint32_t i = 0; i < kAgxMaxRenderTargets; ++i) partial.store[i] = i < key.layout->target_count && key.layout->present[i];
+  return agx_end_of_tile_program(partial, code, info, message);
+}
+
 Status agx_tile_program_usc(const AgxTileProgramInfo& info, const AgxTilebufferLayout& layout, const AgxTileProgramResources& resources,
                             ByteView out, uint32_t* bytes, uint32_t* rsrc_spec) {
   *bytes = 0;
@@ -216,6 +299,11 @@ Status agx_tile_program_usc(const AgxTileProgramInfo& info, const AgxTilebufferL
       (info.uniform_halves != 0 && info.uniform_halves <= kAgxClearUniformBase)) [[unlikely]]
     return Status::Invalid;
   AgxUscBuilder b(out);
+  if (info.uses_spilled_heap) {
+    if (resources.spilled_heap == 0 || info.uniform_halves <= kAgxClearUniformBase) [[unlikely]] return Status::Invalid;
+    const Status s = b.uniform(kAgxSpillHeapUniform, 4, resources.spilled_heap);
+    if (s != Status::Ok) [[unlikely]] return s;
+  }
   // The clear colours: halves kAgxClearUniformBase.. from the buffer, in records of at most 64 halves.
   for (uint32_t first = kAgxClearUniformBase; first < info.uniform_halves; first += 64) {
     const uint32_t left = info.uniform_halves - first;

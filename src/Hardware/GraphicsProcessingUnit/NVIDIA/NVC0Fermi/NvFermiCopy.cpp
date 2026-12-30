@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiCopy.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiBlockLinear.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiClasses.hpp"
 
 namespace hardware::nv_fermi {
@@ -175,6 +176,71 @@ NvFermiStatus nvf_m2mf_upload_methods(uint64_t dst, ArrayView<const uint8_t> dat
     }
   }
   if (shift != 0) e.add(m2mf::kLoadInlineData, word);
+  return e.finish(count);
+}
+
+namespace {
+
+// A side of an M2MF copy is valid for `line_bytes` x `lines`.
+bool m2mf_side_ok(const NvFermiM2mfSurface& s, uint32_t line_bytes, uint32_t lines) {
+  if (s.address >= kAddressLimit) [[unlikely]] return false;
+  if (s.pitch) {
+    if (s.pitch_bytes < line_bytes) [[unlikely]] return false;
+    const uint64_t span = uint64_t{s.pitch_bytes} * (lines - 1) + line_bytes;
+    return span <= kAddressLimit - s.address;
+  }
+  if ((s.address & (kNvfGobBytes - 1)) != 0 || s.block_height > kNvfMaxTileLog2 || s.block_depth > kNvfMaxTileLog2 || s.width_bytes == 0 ||
+      s.height == 0 || s.depth == 0 || s.layer >= s.depth || s.x_bytes > 0xfffffu || s.y > 0xffffu) [[unlikely]]
+    return false;
+  // The copy stays inside the surface's rows and bytes.
+  return s.x_bytes <= s.width_bytes && line_bytes <= s.width_bytes - s.x_bytes && s.y <= s.height && lines <= s.height - s.y;
+}
+
+void m2mf_side(Emitter& e, const NvFermiM2mfSurface& s, bool source) {
+  if (s.pitch) {
+    e.add(source ? m2mf::kPitchIn : m2mf::kPitchOut, s.pitch_bytes);
+    return;
+  }
+  const uint32_t block = m2mf::kSetSrcBlockSize_Height.place(s.block_height) | m2mf::kSetSrcBlockSize_Depth.place(s.block_depth);
+  e.add(source ? m2mf::kSetSrcBlockSize : m2mf::kSetDstBlockSize, block);
+  e.add(source ? m2mf::kSetSrcWidth : m2mf::kSetDstWidth, s.width_bytes);
+  e.add(source ? m2mf::kSetSrcHeight : m2mf::kSetDstHeight, s.height);
+  e.add(source ? m2mf::kSetSrcDepth : m2mf::kSetDstDepth, s.depth);
+  e.add(source ? m2mf::kSetSrcLayer : m2mf::kSetDstLayer, s.layer);
+  e.add(source ? m2mf::kSetSrcOriginBytesX : m2mf::kSetDstOriginBytesX, s.x_bytes);
+  e.add(source ? m2mf::kSetSrcOriginSamplesY : m2mf::kSetDstOriginSamplesY, s.y);
+}
+
+}  // namespace
+
+NvFermiStatus nvf_m2mf_copy_methods(const NvFermiM2mfCopy& copy, ArrayView<NvFermiMethodWrite> out, uint32_t* count) {
+  if (copy.line_bytes == 0 || copy.lines == 0 || !m2mf_side_ok(copy.src, copy.line_bytes, copy.lines) ||
+      !m2mf_side_ok(copy.dst, copy.line_bytes, copy.lines)) [[unlikely]]
+    return NvFermiStatus::BadArgument;
+  if (copy.semaphore && (copy.semaphore_address >= kAddressLimit - 4 || (copy.semaphore_address & 3) != 0)) [[unlikely]]
+    return NvFermiStatus::BadArgument;
+  Emitter e(out);
+  e.add(m2mf::kOffsetInUpper, m2mf::kOffsetInUpper_Value.place(static_cast<uint32_t>(copy.src.address >> 32)));
+  e.add(m2mf::kOffsetIn, static_cast<uint32_t>(copy.src.address));
+  e.add(m2mf::kOffsetOutUpper, m2mf::kOffsetOutUpper_Value.place(static_cast<uint32_t>(copy.dst.address >> 32)));
+  e.add(m2mf::kOffsetOut, static_cast<uint32_t>(copy.dst.address));
+  m2mf_side(e, copy.src, true);
+  m2mf_side(e, copy.dst, false);
+  e.add(m2mf::kLineLengthIn, copy.line_bytes);
+  e.add(m2mf::kLineCount, copy.lines);
+  uint32_t completion = copy.flush ? m2mf::kLaunchDma_CompletionType_FLUSH_ONLY : m2mf::kLaunchDma_CompletionType_FLUSH_DISABLE;
+  uint32_t size = 0;
+  if (copy.semaphore) {
+    e.add(m2mf::kSetSemaphoreA, m2mf::kSetSemaphoreA_OffsetUpper.place(static_cast<uint32_t>(copy.semaphore_address >> 32)));
+    e.add(m2mf::kSetSemaphoreB, static_cast<uint32_t>(copy.semaphore_address));
+    e.add(m2mf::kSetSemaphoreC, copy.payload);
+    completion = m2mf::kLaunchDma_CompletionType_RELEASE_SEMAPHORE;
+    size = m2mf::kLaunchDma_SemaphoreStructSize_ONE_WORD;
+  }
+  const uint32_t src_layout = copy.src.pitch ? m2mf::kLaunchDma_SrcMemoryLayout_PITCH : m2mf::kLaunchDma_SrcMemoryLayout_BLOCKLINEAR;
+  const uint32_t dst_layout = copy.dst.pitch ? m2mf::kLaunchDma_DstMemoryLayout_PITCH : m2mf::kLaunchDma_DstMemoryLayout_BLOCKLINEAR;
+  e.add(m2mf::kLaunchDma, m2mf::kLaunchDma_SrcMemoryLayout.place(src_layout) | m2mf::kLaunchDma_DstMemoryLayout.place(dst_layout) |
+                              m2mf::kLaunchDma_CompletionType.place(completion) | m2mf::kLaunchDma_SemaphoreStructSize.place(size));
   return e.finish(count);
 }
 

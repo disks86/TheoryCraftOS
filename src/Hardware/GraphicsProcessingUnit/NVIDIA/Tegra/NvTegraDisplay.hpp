@@ -66,6 +66,9 @@ class NvTegraPanel final : public INvTegraSorPanel {
   bool powered_ = false;
 };
 
+// Whether a node is a display controller (a DC head, "nvidia,tegra<n>-dc").
+bool is_display_head_node(const driver::PlatformDevice& node);
+
 class NvTegraDisplay {
  public:
   static constexpr uint32_t kMaxHeads = 3, kMaxSors = 4, kMaxDpaux = 4;
@@ -74,6 +77,7 @@ class NvTegraDisplay {
     driver::DriverServices services;
     const NvTegraSocInfo* soc = nullptr;
     NvTegraSyncpoints* syncpoints = nullptr;   // the running host1x's
+    NvTegraIovaSpace* shared = nullptr;        // the shared domain of the host1x clients (9.1; null: no IOMMU); outlives the display
   };
 
   NvTegraDisplay() = default;
@@ -109,6 +113,7 @@ class NvTegraDisplay {
     driver::MmioRegisterSpace storage;
     NvTegraDc dc;
     Optional<uint32_t> syncpoint;
+    const driver::PlatformDevice* node = nullptr;
   };
   struct DpauxSlot {
     driver::MmioRegisterSpace storage;
@@ -155,6 +160,7 @@ class NvTegraDisplay {
   uint32_t sor_count_ = 0;
   UniquePointer<HdmiSlot> hdmi_;
   UniquePointer<NvTegraDisplayDevice> device_;
+  const driver::PlatformDevice* attached_head_ = nullptr;   // the head attached to the shared domain (detached by stop())
   uint32_t dp_names_ = 0, edp_names_ = 0, hdmi_names_ = 0;
   FixedString<160> status_;
 };

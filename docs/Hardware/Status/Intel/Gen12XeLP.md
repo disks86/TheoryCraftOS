@@ -57,6 +57,12 @@ and the PXP arbitration session of 13.3 in this unit (`IntelXeLpPxp`: `XeLpPxpSe
 `emit_pxp_termination`, the GuCHuC unit's API 4.2 message encoders and its `IUcPxpMeiClient` transport, and `XeLpGtPxpEngine` running the
 termination batch through the GT), with IntelXeLpPxpTest (K4). The whole-GPU model now keeps each run's ring and the batch it starts.
 
+Wave 2 implementation pass 1 (after review 7) wrote the 3D device (I6): `IntelXeLpGraphicsDevice` (`graphics::IGraphicsDevice`) on the
+render queue `IntelXeLpGraphicsQueue` (device memory mapped into the GT's kernel PPGTT, batches run through `IntelXeLpGt::run_kernel_batch`),
+the state encoders `IntelXeLp3d` and the EU shader back end, with the render-engine model `tests/FakeIntelXeLp3d.hpp` and
+IntelXeLpGraphicsDeviceTest; the instance offers it as `graphics_device()` on x86-64. The generator gained the 3D packets, structures,
+enumerations and the surface formats the device uses. K2 and J1 stay open with their causes outside the unit (R9; R10, R11).
+
 ## Checklist
 
 Section numbers are those of the hardware document. An item is ticked only when the document's behaviour for it is implemented in
@@ -212,8 +218,29 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       *Pass 5:* `IntelXeLpPipeline`: the three PIPE_CONTROL workarounds, CONSTANT_ALL, DEPTH_BOUNDS, PRIMITIVE_REPLICATION,
       SO_BUFFER_INDEX_0..3, VF_SGVS_2, vertex buffers with L3 bypass disable, the CS_CHICKEN1 toggles, the protected-session
       PIPE_CONTROLs around MI_SET_APPID, Wa_16011107343's rule. The shader-compiler rules of 11.5 belong to the EuIsa unit.
-- [ ] I6 The 3D device (`graphics::IGraphicsDevice`) on the EuIsa shader backend: a first triangle without compression, then compressed
+- [x] I6 The 3D device (`graphics::IGraphicsDevice`) on the EuIsa shader backend: a first triangle without compression, then compressed
       render targets.
+      *Wave 2 implementation pass 1:* `IntelXeLpGraphicsDevice` with `IntelXeLpGraphicsQueue` (`XeLpRenderQueue`: zeroed device memory
+      mapped write-back into a window of the kernel PPGTT; `XeLpGtBatchRunner` over `IntelXeLpGt::run_kernel_batch`; the aux table's
+      blocks mapped through it) and `IntelXeLp3d` (RENDER_SURFACE_STATE for 2D Y-tiled surfaces with the aux fields of 11.4, null
+      surfaces, SAMPLER_STATE, SF_CLIP/CC viewports, scissor, BLEND_STATE and PS_BLEND, vertex elements, compare functions; floats as
+      bit patterns through `emulation::softfloat`). Each batch is a fresh context: the 11.1 start-up, the 9.6 invalidation with the aux
+      TLB, the URB split of 11.2 for an 18-slot VUE, the disabled HS/TE/DS/GS/SO stages; per draw STATE_BASE_ADDRESS and the binding
+      table (render target 0, null targets 1 to 7, textures from 8) when the surfaces change, depth/HiZ/stencil with the 11.4 post-sync,
+      the push constants through CONSTANT_ALL (11.5), every 3D state packet and 3DPRIMITIVE; full batches run and the next one starts.
+      Kernels are compiled for Gen12 (VS and PS SIMD8), linked through 3DSTATE_SBE/SBE_SWIZ, with per-thread scratch when they spill.
+      Colour images (B8G8R8A8/R8G8B8A8 UNORM) and D32 depth are Y-tiled; colour attachments are CCS_E (FCV_CCS_E where Wa_1607794140
+      applies) compressed where 9.7 allows, 64 KiB aligned, their CCS mapped in the aux table; the CPU's read_pixels/write_pixels run a
+      full resolve first (RenderTargetResolveType FULL over a RECTLIST, inside Wa_1508744258's RHWO toggles). Clears are rectangle
+      draws of two internal kernels. Tested in IntelXeLpGraphicsDeviceTest on `tests/FakeIntelXeLp3d.hpp` (the real queue, PPGTT, aux
+      table and back end; the EU model runs the compiled kernels): a triangle into an uncompressed and into a compressed target (the
+      CCS non-zero and the memory unreadable until the resolve, all CCS zero after it), perspective interpolation, depth LEQUAL in both
+      orders, back-face culling, source-over blending, push constants, 16-bit indices, the scissor, a texture (surface state, sampler
+      state and binding table entry 8 checked; the model's sampler answers the coordinates), refusals, a batch the GPU does not finish,
+      batch splitting, and memory running out at every allocation with nothing left behind. **Not offered** (DeviceInfo has no feature
+      bits): lines and points, other vertex formats, instancing, more than one vertex buffer or colour target, stencil, MSAA, mipmaps,
+      compute, queries; HiZ and fast clears are not used. `present()` is refused (R11). On AArch64 the device is not built: the interface
+      header needs floating-point registers the AArch64 kernel is built without (R12), as for the Adreno units.
 
 ### J. Display (12)
 
@@ -351,6 +378,7 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 7.1, 15.4 step 5, 15.5 orders | `IntelXeLpGt.hpp/.cpp` (over `IXeLpGtSteps`) | IntelXeLpGtTest (recording steps, every step failing) | complete |
 | 7.1 steps on the hardware, 7.1 step 14 default contexts | `IntelXeLpGtHardware.hpp/.cpp` | IntelXeLpGtHardwareTest (whole-GPU model `tests/FakeIntelXeLpMachine.hpp`) | complete against the model; the GuC paths in IntelXeLpGucTest |
 | 8 GuC and HuC, 7.1 step 11 | `IntelXeLpUc.hpp/.cpp` (on GuCHuC `UcGuc`, `UcSubmission`) | IntelXeLpGtHardwareTest `test_firmware_policy`; IntelXeLpGucTest (whole-GPU model with the GuC joined, `tests/FakeIntelXeLpGuc.hpp`) | complete against the models |
+| 11 the 3D device: render queue, state encoders, draws, compression and resolves | `IntelXeLpGraphicsQueue.hpp/.cpp`, `IntelXeLp3d.hpp/.cpp`, `IntelXeLpGraphicsDevice.hpp/.cpp` | IntelXeLpGraphicsDeviceTest (render-engine model `tests/FakeIntelXeLp3d.hpp`, its assumptions in its header) | complete for the base interface on x86-64; AArch64 R12, present R11 |
 | registration, instance, probe (4.1 of the contract) | `IntelXeLpInstance.hpp/.cpp`, `IntelXeLpRegistration.cpp` | IntelXeLpRegistrationTest (through `DriverHost`, with a configuration-space model and the whole-GPU model) | runs the GT; polls (no interrupt line yet) |
 | status codes | `intel_mem::MemStatus` (wave 1) | | |
 | section 8 firmware names | `uc_platform()` in `IntelXeLpPlatform.cpp`, names from the GuCHuC unit | IntelXeLpPlatformTest | complete |
@@ -378,7 +406,7 @@ step that failed (`PCODE not initialised: probe deferred`, `forcewake timed out`
 | GLOBAL_MOCS / LNCFCMOCS read-back | The document does not say these read back; the unit verifies them like workarounds (a mismatch is Invalid). |
 | FORCE_TO_NONPRIV read-back | 16.4 does not say the slots read back; the unit reads each back and treats a difference as Invalid. |
 | `FF_THREAD_MODE` | 16.2 names `0x20a0` bit 19, but section 5's register tables do not list the register, so it is not in the generated header; the unit has one named constant for it in `IntelXeLpWorkarounds.cpp`. |
-| DG1 MOCS usage indices | 9.5 gives Mesa's indices for TGL/ADL (internal 2, displayable 61, data port 48, uncached 3) but not for DG1; the unit reports 5 (the "unused" L3 write-back entry, which 16.5 calls the display entry) for internal, displayable and data port, and 1 for uncached. |
+| DG1 MOCS usage indices | 9.5 gives DG1's internal and displayable index (5) and its uncached and blitter index (1), but no data-port index (48 on TGL/ADL). The unit reports 5 for internal and displayable as 9.5 says, 1 for uncached, and also 5 for the data port (DG1's index 48 is "HDC L1 + L3", the same L3 write-back as 5 plus the HDC L1, which 9.5 does not tell the unit to use there). |
 | 16.3 items outside the image request | `CS_DEBUG_MODE2` (Wa_18022495364) and the context timestamp fix-up (Wa_16010904313) go in the indirect-context batch (item H5); the depth stall with every depth-cache flush (Wa_1409600907) is part of the flush recipes (item H3). |
 | DG1 local memory and stolen overlap | 4 gives LMEM as [1 MiB, GSM base) and stolen as [DSM base, BAR end) but not which wins if DSM is below GSM. The unit allocates only below min(GSM, DSM) and refuses a DSM above the BAR end or a GSM below 1 MiB. |
 | DG1 stolen size | The wave 1 stolen probe does not round the DG1 stolen size down to 1 MiB (4); the unit overrides `stolen_bytes` with the rounded value. |
@@ -450,25 +478,93 @@ step that failed (`PCODE not initialised: probe deferred`, `forcewake timed out`
 | BAR 2 length | The memory probe needs BAR 2's length (aperture or LMEM); the instance sizes it the standard PCI way (all-ones written with memory decode off, then restored) because the bus interface reports only base addresses. |
 | AV1 power well | 13.1 names the MI_FORCE_WAKEUP well for MFX and HEVC codecs only; which well (if any) the AVP (AV1) pipe needs is in no source the document read, so `XeLpDecodeCodec` has no AV1 entry. |
 | AV1 dummy tile (Wa_1508208842) | 13.1 says only that a dummy AV1 tile decode is needed before real tiles on TGL/RKL/DG1/ADL. It gives neither the dummy bitstream, the frame and tile sizes, the AVP packet values nor when it must be repeated (per context, per session or per frame), and the media companion has the AVP packet layouts only. An invented dummy decode could hang the AVP pipe, so the unit emits none; the decode itself is the VideoCodec/Intel AV1 session's (request R9). Needs a document update with those facts. |
-| DG1 scan-out caching | 12 gives MOCS 61 and PAT 2 or 1 "on integrated parts". DG1's MOCS table (9.5) has no index 61, so `scanout_caching` gives DG1 its displayable index (5, gap "DG1 MOCS usage indices") and the same PAT indices as the integrated parts. |
+| DG1 scan-out caching | 12 gives MOCS 61 and PAT 2 or 1 "on integrated parts". DG1's index 61 (9.5) is "reserved by hardware", so `scanout_caching` gives DG1 its displayable index (5, which 9.5 names for DG1's displayable buffers) and the same PAT indices as the integrated parts. |
 | Two-plane media-compressed scan-out | 9.7 gives NV12/P0xx with modifier 7 four planes (Y, UV, Y CCS, UV CCS). The display unit's `PlaneState` has one `aux_distance`, and its Gen12 path programs a semi-planar plane without any AUX distance, so `scanout_plane_state` refuses these framebuffers (Unsupported) rather than scanning them out without the Y plane's CCS (R10). |
 | Rocket Lake's odd video box | The SFC rule for an odd decode box (access only when the even box before it is fused off) is implemented but cannot occur on these parts: only boxes 0 and 2 can exist (1.3). |
+| Binding table pointer format | GT_MODE bits 18:8 select how 3DSTATE_BINDING_TABLE_POINTERS_* are read, and 11.5 does not say which form the start-up leaves. The device sidesteps it: the PS binding table is always at offset 0 of the surface-state base, so the pointer is 0 in either form, and every draw whose surfaces differ re-emits STATE_BASE_ADDRESS with a fresh surface sub-heap. The model reads the pointer as (field << 5) from the surface-state base. |
+| Minus-one size fields | The Structures companion gives Width, Height and Surface Pitch of RENDER_SURFACE_STATE and 3DSTATE_DEPTH_BUFFER without saying they hold the value minus one (the Gen9 document says it for the pitch); the device writes value - 1 for all three, as the model reads them. |
+| Depth tiling | 3DSTATE_DEPTH_BUFFER has no tile-mode field on these parts; the device lays D32 depth out Y-tiled (the model reads it so). |
+| Payload placement | ExecutionUnitIsa.md 11.12 gives the payload; where the push constants of a VS land (r2, with the URB data at the Dispatch GRF Start Register) and the PS's (at Dispatch GRF Start Register for Constant/Setup Data 0, the setup data after them) is how the device programs and the model reads them. |
+| Front winding | RASTER FrontWinding CCW is taken as counter-clockwise on screen (Y down, the interface's convention); the model assumes the same. |
+| CCS block encoding | The device never interprets the CCS; the model's stand-in (one nibble per 128 bytes, low nibble first, scrambled bytes for compressed blocks) only checks that compressed targets are resolved before the CPU sees them and that the aux table maps them. |
+| Sampling in the model | The EU model's sampler answers the message parameters, not texels: texture contents through the sampler are not checked, only the surface and sampler states the message is pointed at. |
+| Render-queue unmap failure | When `IntelMemPpgtt::unmap` fails, `XeLpRenderQueue` keeps the GPU range reserved (no later object is placed there) but still frees the system memory behind it, so the stale PTEs point at freed pages. No batch the device builds addresses that range afterwards; a GPU prefetch past the end of a neighbouring object could still read the freed pages. The unmap only fails on a page-table walk the PPGTT itself made, which the tests never see. |
 
 ## Integration requests
 
-| # | Unit | Request | Why |
-|---|---|---|---|
-| R1 | MemoryAndSubmission (`IntelMemPpgtt::map`) | Allow `read_only` on graphics version 12.0 and 12.10 by clearing PTE bit 1 (9.3). | Xe-LP's PTE has the read/write bit (9.3); the wave 1 unit refuses read-only mappings from version 11, so Vulkan/i915 read-only objects cannot be honoured. The unit builds and passes without it (no read-only mapping offered). |
-| R2 | MemoryAndSubmission (`pipe_control`) | Accept `header_flags` (dword 0 bit 9, HDC pipeline flush) from 12.0 instead of 12.50. | 10.1 and 10.5 use it on 12.0. The unit has its own encoder meanwhile. |
-| R3 | MemoryAndSubmission (`IntelMemExeclistEngine::read_entry`, `IntelMemExeclist.cpp`) | For graphics versions 1200 and 1210 read the MMIO copy of CSB entry i at `base + (i < 6 ? 0x370 + 8i : 0x3c0 + 8(i - 6))` (the unit's `intel_xelp::csb_mmio_offset(i)`) instead of `base + 0x3c0 + 8i`. | Gen12XeLP.md 5.2 and 10.4 step 2; without it the Tiger Lake race fallback reads `0x3a0` (CONTEXT_STATUS_PTR) and beyond. Without it: every other CSB path works and is tested (IntelXeLpEngineTest `test_submission`). |
-| R4 | MemoryAndSubmission (`IntelMemExeclistEngine::submit_locked`) | On gen 11 and later write the submit queue as port 1 low, port 1 high, port 0 low, port 0 high, then EXECLIST_CONTROL. | Gen12XeLP.md 10.3 step 2. Without it the ports are written 0 then 1 (both before the load, which the test checks). |
-| R6 | MemoryAndSubmission (`IntelMemReset`) | For graphics versions 1200 and 1210: the stop's second idle wait 100 ms (not 10 ms), the MI_FORCE_WAKEUP wait on `PWRGT_DOMAIN_STATUS` (1 us, up to 5 ms, 1 us) instead of polling the idle-message register for 500 us, RESET_CTL before the SFC locks, the locks released before RESET_CTL, and an unacknowledged SFC lock leaving the SFC out of the mask instead of failing. | Gen12XeLP.md 15.4. Without it the unit uses its own `IntelXeLpReset` (IntelXeLpResetTest) and does not call `IntelMemReset` on these parts. |
-| R7 | MemoryAndSubmission (`IntelMemRps`) | On graphics version 12.0 / 12.10 without SLPC, program the hardware up/down events (RP_UP_EI, thresholds, RP_CONTROL, the power-mode hysteresis of 15.3) instead of the sampling timer, or document why the timer is needed. | Gen12XeLP.md 15.3 describes the hardware events for these parts. Without it the unit uses its own `IntelXeLpRps` (IntelXeLpRpsTest) with the wave 1 class only for the limits and the ring table. |
-| R8 | The MEI bus (a MEI "PXP" client driver) and `src/Hardware/Driver/` (`DriverBindContext`) | Provide the CSME's PXP component as an `intel_uc::IUcPxpMeiClient` and hand it to graphics instances through the bind context; then `IntelXeLpInstance` builds an `XeLpPxpSession` over its GT (`XeLpGtPxpEngine`) after the bring-up and forwards the KCR interrupt (class "other", instance 4) to `handle_interrupt`. Separately, for the GuCHuC unit (`IntelUcPxp.cpp`): on API 4.2 parts wait 250 ms (not 250 us) for KCR_SIP and use 13.3's batch (`intel_xelp::emit_pxp_termination`), for any other user of `UcPxp` on these parts. | Gen12XeLP.md 13.3. Without it the unit builds and passes; `XeLpPxpSession` is tested against a model of the client (IntelXeLpPxpTest), and no session can start on hardware. |
-| R9 | VideoCodec/Intel (`IntelAv1Session`, existing code) and the Gen12XeLP document | Once Gen12XeLP.md 13.1 gives the dummy tile's contents (open gap "AV1 dummy tile"), have the AV1 session on graphics 12.0/12.10 decode it before the first real tile, and issue `intel_xelp::emit_decode_force_wakeup` at the start of each MFX/HCP decode batch on these parts. | Gen12XeLP.md 13.1 (Wa_1508208842, the media driver's MI_FORCE_WAKEUP use). The decode sessions live outside this unit (contract 2.2 lists VideoCodec/Intel as reused code). Without it the unit builds and passes; AV1 decode on these parts may return corrupt first tiles. |
-| R10 | DisplaySkylakeAndLater (`PlaneState`, `plane_regs` in `IntelDisplaySklPlane.cpp`) | Add the Y plane's CCS distance for semi-planar media-compressed framebuffers (`YTiledGen12McCcs` with NV12/P01x on version 12): AUX_DIST of the UV plane from the UV surface to the UV CCS, AUX_DIST of the linked Y plane from the Y surface to the Y CCS. | Gen12XeLP.md 9.7 and 12. Without it `intel_xelp::scanout_plane_state` refuses such framebuffers (IntelXeLpScanoutTest). |
-| R11 | DisplaySkylakeAndLater (`Driver.unit` `arch:`), or the build (`driver-unit-check.sh`, contract section 5) | Build the display unit for AArch64 as well (its plane, platform and workaround files build and run on the x86-64 host in IntelXeLpScanoutTest; the AArch64 kernel build of the whole unit is not checked here), or allow a `needs` line restricted to one architecture. | J1: this unit is x86-64 and AArch64 (its GuCHuC dependency), so it cannot list the x86-64-only display unit under `needs`, and its instance cannot construct `IntelDisplaySklDisplayDevice` and hand it the planes of `scanout_plane_state`. Without it the unit uses only the display's `PlaneState` type and its test links the display's plane sources directly. |
-| R5 | MemoryAndSubmission (`IntelMemRc6::write_column`, column Gen11) | Write `0xc3e4` (GuC max idle count) = 10 after the per-engine RING_MAX_IDLE writes on graphics version 12. | Gen12XeLP.md 15.2 step 1. Without it the unit writes it itself before `IntelMemRc6::enable` (IntelXeLpPowerTest). |
+In the format of DriverArchitecture.md section 9. The unit builds, passes its tests and passes the check script without any of them.
+
+### R1: Read-only PPGTT mappings on Xe-LP
+- File: MemoryAndSubmission (`IntelMemPpgtt::map`)
+- Change: Allow `read_only` on graphics version 12.0 and 12.10 by clearing PTE bit 1 (9.3).
+- Why: Xe-LP's PTE has the read/write bit (9.3); the wave 1 unit refuses read-only mappings from version 11, so Vulkan/i915 read-only objects cannot be honoured.
+- Without it: The unit builds and passes; it offers no read-only mapping (open gap "Read-only PPGTT mappings").
+
+### R2: PIPE_CONTROL HDC pipeline flush from graphics 12.0
+- File: MemoryAndSubmission (`pipe_control`)
+- Change: Accept `header_flags` (dword 0 bit 9, HDC pipeline flush) from 12.0 instead of 12.50.
+- Why: 10.1 and 10.5 use it on 12.0.
+- Without it: The unit encodes its own 6-dword PIPE_CONTROL (`emit_pipe_control`, IntelXeLpCommandsTest); nothing is lost.
+
+### R3: Xe-LP MMIO copies of the 12 CSB entries
+- File: MemoryAndSubmission (`IntelMemExeclistEngine::read_entry`, `IntelMemExeclist.cpp`)
+- Change: For graphics versions 1200 and 1210 read the MMIO copy of CSB entry i at `base + (i < 6 ? 0x370 + 8i : 0x3c0 + 8(i - 6))` (the unit's `intel_xelp::csb_mmio_offset(i)`) instead of `base + 0x3c0 + 8i`.
+- Why: Gen12XeLP.md 5.2 and 10.4 step 2; without it the Tiger Lake race fallback reads `0x3a0` (CONTEXT_STATUS_PTR) and beyond.
+- Without it: Every other CSB path works and is tested (IntelXeLpEngineTest `test_submission`).
+
+### R4: Submit-queue write order of 10.3
+- File: MemoryAndSubmission (`IntelMemExeclistEngine::submit_locked`)
+- Change: On gen 11 and later write the submit queue as port 1 low, port 1 high, port 0 low, port 0 high, then EXECLIST_CONTROL.
+- Why: Gen12XeLP.md 10.3 step 2.
+- Without it: The ports are written 0 then 1 (both before the load, which the test checks).
+
+### R5: GuC max idle count in the RC6 enable
+- File: MemoryAndSubmission (`IntelMemRc6::write_column`, column Gen11)
+- Change: Write `0xc3e4` (GuC max idle count) = 10 after the per-engine RING_MAX_IDLE writes on graphics version 12.
+- Why: Gen12XeLP.md 15.2 step 1.
+- Without it: The unit writes it itself before `IntelMemRc6::enable` (IntelXeLpPowerTest).
+
+### R6: Xe-LP engine reset values and order of 15.4
+- File: MemoryAndSubmission (`IntelMemReset`)
+- Change: For graphics versions 1200 and 1210: the stop's second idle wait 100 ms (not 10 ms), the MI_FORCE_WAKEUP wait on `PWRGT_DOMAIN_STATUS` (1 us, up to 5 ms, 1 us) instead of polling the idle-message register for 500 us, RESET_CTL before the SFC locks, the locks released before RESET_CTL, and an unacknowledged SFC lock leaving the SFC out of the mask instead of failing.
+- Why: Gen12XeLP.md 15.4.
+- Without it: The unit uses its own `IntelXeLpReset` (IntelXeLpResetTest) and does not call `IntelMemReset` on these parts.
+
+### R7: RPS with the hardware up/down events on Xe-LP
+- File: MemoryAndSubmission (`IntelMemRps`)
+- Change: On graphics version 12.0 / 12.10 without SLPC, program the hardware up/down events (RP_UP_EI, thresholds, RP_CONTROL, the power-mode hysteresis of 15.3) instead of the sampling timer, or document why the timer is needed.
+- Why: Gen12XeLP.md 15.3 describes the hardware events for these parts.
+- Without it: The unit uses its own `IntelXeLpRps` (IntelXeLpRpsTest) with the wave 1 class only for the limits and the ring table.
+
+### R8: A MEI PXP client handed to graphics instances
+- File: The MEI bus (a MEI "PXP" client driver) and `src/Hardware/Driver/` (`DriverBindContext`)
+- Change: Provide the CSME's PXP component as an `intel_uc::IUcPxpMeiClient` and hand it to graphics instances through the bind context; then `IntelXeLpInstance` builds an `XeLpPxpSession` over its GT (`XeLpGtPxpEngine`) after the bring-up and forwards the KCR interrupt (class "other", instance 4) to `handle_interrupt`. Separately, for the GuCHuC unit (`IntelUcPxp.cpp`): on API 4.2 parts wait 250 ms (not 250 us) for KCR_SIP and use 13.3's batch (`intel_xelp::emit_pxp_termination`), for any other user of `UcPxp` on these parts.
+- Why: Gen12XeLP.md 13.3.
+- Without it: The unit builds and passes; `XeLpPxpSession` is tested against a model of the client (IntelXeLpPxpTest), and no session can start on hardware.
+
+### R9: AV1 dummy tile and MI_FORCE_WAKEUP in the Intel decode sessions
+- File: VideoCodec/Intel (`IntelAv1Session`, existing code) and the Gen12XeLP document
+- Change: Once Gen12XeLP.md 13.1 gives the dummy tile's contents (open gap "AV1 dummy tile"), have the AV1 session on graphics 12.0/12.10 decode it before the first real tile, and issue `intel_xelp::emit_decode_force_wakeup` at the start of each MFX/HCP decode batch on these parts.
+- Why: Gen12XeLP.md 13.1 (Wa_1508208842, the media driver's MI_FORCE_WAKEUP use). The decode sessions live outside this unit (contract 2.2 lists VideoCodec/Intel as reused code).
+- Without it: The unit builds and passes; AV1 decode on these parts may return corrupt first tiles.
+
+### R10: Y-plane CCS distance for two-plane media-compressed scan-out
+- File: DisplaySkylakeAndLater (`PlaneState`, `plane_regs` in `IntelDisplaySklPlane.cpp`)
+- Change: Add the Y plane's CCS distance for semi-planar media-compressed framebuffers (`YTiledGen12McCcs` with NV12/P01x on version 12): AUX_DIST of the UV plane from the UV surface to the UV CCS, AUX_DIST of the linked Y plane from the Y surface to the Y CCS.
+- Why: Gen12XeLP.md 9.7 and 12.
+- Without it: `intel_xelp::scanout_plane_state` refuses such framebuffers (IntelXeLpScanoutTest).
+
+### R11: The display unit on AArch64 (or an architecture-restricted needs line)
+- File: DisplaySkylakeAndLater (`Driver.unit` `arch:`), or the build (`driver-unit-check.sh`, contract section 5)
+- Change: Build the display unit for AArch64 as well (its plane, platform and workaround files build and run on the x86-64 host in IntelXeLpScanoutTest; the AArch64 kernel build of the whole unit is not checked here), or allow a `needs` line restricted to one architecture.
+- Why: J1: this unit is x86-64 and AArch64 (its GuCHuC dependency), so it cannot list the x86-64-only display unit under `needs`, and its instance cannot construct `IntelDisplaySklDisplayDevice` and hand it the planes of `scanout_plane_state`.
+- Without it: The unit uses only the display's `PlaneState` type and its test links the display's plane sources directly.
+
+### R12: IGraphicsDevice.hpp usable under -mgeneral-regs-only
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` (shared header) or the AArch64 kernel flags
+- Change: Make the interface header usable in AArch64 kernel code built with `-mgeneral-regs-only` (float fields of the value structs and the Vec4-returning virtuals are refused by the AAPCS without FP registers), or build graphics drivers with FP registers saved.
+- Why: I6 on AArch64: `IntelXeLp3d` and `IntelXeLpGraphicsDevice` compile to nothing there (as the Adreno units' devices do), so the instance offers no `graphics_device()` on AArch64.
+- Without it: The unit builds and passes on both architectures.
 
 ## How to check
 
@@ -481,7 +577,7 @@ One test by name: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingU
 Regenerate the tables after a change of the document: `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/generate_tables.py`
 (writes `IntelXeLpRegisters.hpp`, `IntelXeLpTables.hpp`, `IntelXeLpContextState.hpp`, `IntelXeLpPackets.hpp` and `IntelXeLpBlocks.hpp`).
 
-Tests (wave 2 pass 6 adds IntelXeLpGucTest; wave 2 pass 4 adds IntelXeLpPxpTest, with a two-thread case: the interrupt routine's events against starts and terminations;
+Tests (wave 2 implementation pass 1 adds IntelXeLpGraphicsDeviceTest, and every test now also links `TgsiParse.cpp` and `SoftFloat.cpp` for the EuIsa unit it needs; wave 2 pass 6 adds IntelXeLpGucTest; wave 2 pass 4 adds IntelXeLpPxpTest, with a two-thread case: the interrupt routine's events against starts and terminations;
 defect pass 1 adds IntelXeLpGtHardwareTest; pass 6 adds IntelXeLpOaTest, IntelXeLpGtTest, IntelXeLpSecurityTest, IntelXeLpRegistrationTest): IntelXeLpPlatformTest, IntelXeLpTopologyTest, IntelXeLpMocsTest, IntelXeLpWorkaroundsTest, IntelXeLpMemoryTest,
 IntelXeLpPcodeTest, IntelXeLpCommandsTest, IntelXeLpAuxTableTest, IntelXeLpEngineTest, IntelXeLpInterruptsTest, IntelXeLpPowerTest,
 IntelXeLpResetTest, IntelXeLpRenderTest, IntelXeLpSurfaceTest, IntelXeLpVirtualizationTest, IntelXeLpRpsTest, IntelXeLpPipelineTest,
@@ -500,11 +596,16 @@ IntelXeLpGtTest also has a two-thread case (re-initialisation against full-reset
 unit check and was run under `-fsanitize=thread` in the review after pass 6 (2026-12-23, the same command, into
 `build/hosttmp/IntelXeLp-tsan/`): clean.
 
-Last check (wave 2 review 7, 2026-12-29: the full `--clean` check, then IntelXeLpResetTest and IntelXeLpGtHardwareTest after the reset fix):
+The three threaded tests (IntelXeLpGtTest, IntelXeLpRpsTest, IntelXeLpPxpTest) were built again with `-fsanitize=thread` in the
+review after wave 2 implementation pass 1 (2026-12-29, the same command, into `build/hosttmp/IntelXeLp-tsan-review/`): all passed, no
+ThreadSanitizer report.
+
+Last check (review after wave 2 implementation pass 1, 2026-12-29, `--clean`; IntelXeLpGraphicsDeviceTest's line `submit: batch failed`
+is its expected case of a batch the GPU does not finish):
 
 ```
-compile x86_64: ok (29 sources, 0 warnings)
-compile aarch64: ok (29 sources, 0 warnings)
-test IntelXeLpPlatformTest .. IntelXeLpScanoutTest (all 28, IntelXeLpGucTest among them): passed
+compile x86_64: ok (32 sources, 0 warnings)
+compile aarch64: ok (32 sources, 0 warnings)
+test IntelXeLpPlatformTest .. IntelXeLpGraphicsDeviceTest (all 29): passed
 driver-unit-check: IntelXeLp passed
 ```

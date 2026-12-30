@@ -405,13 +405,15 @@ void test_device() {
   if (!device) return;
   const VideoCodecInfo& info = device->info();
   CHECK(info.hardware_engine && info.accelerated);
-  CHECK(info.decode_codecs == (codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1)) && info.accelerated_decode_codecs == info.decode_codecs);
-  CHECK(info.encode_codecs == 0 && info.max_width == 255 * 16 && info.max_height == 256 * 16);
-  CHECK(strcmp(device->engine_summary(), "Gen9 MFX on VCS0: MPEG-2 and VC-1 decode") == 0);
+  CHECK(info.decode_codecs == (codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1) |
+                                codec_mask(VideoCodec::Hevc) | codec_mask(VideoCodec::Mjpeg)) &&
+        info.accelerated_decode_codecs == info.decode_codecs);
+  CHECK(info.encode_codecs == 0 && info.max_width == 8192 && info.max_height == 8192);
+  CHECK(strcmp(device->engine_summary(), "Gen9 MFX and HCP on VCS0: H.264, MPEG-2, VC-1, JPEG and HEVC Main decode") == 0);
   // What the device does not serve.
-  DecoderConfig h264 = mpeg2_config();
-  h264.codec = VideoCodec::H264;
-  CHECK(!device->create_decoder(h264));
+  DecoderConfig vp8 = mpeg2_config();
+  vp8.codec = VideoCodec::Vp8;
+  CHECK(!device->create_decoder(vp8));
   EncoderConfig enc;
   enc.codec = VideoCodec::Mpeg2;
   CHECK(!device->create_encoder(enc));
@@ -481,7 +483,7 @@ void test_two_vdboxes() {
   CHECK(instance != nullptr);
   if (!instance) return;
   IntelSklVideoDevice* device = instance->video_unit();
-  CHECK(device->open() && strcmp(device->engine_summary(), "Gen9 MFX on VCS0 and VCS1: MPEG-2 and VC-1 decode") == 0);
+  CHECK(device->open() && strcmp(device->engine_summary(), "Gen9 MFX on VCS0 and VCS1, HCP on VCS0: H.264, MPEG-2, VC-1, JPEG and HEVC Main decode") == 0);
   Reference ref;
   CHECK(make_reference(board.arena(), "tests/data/mpeg2_intra.m2v", &ref));
   MediaModel model(engine, ref.observer.pictures);

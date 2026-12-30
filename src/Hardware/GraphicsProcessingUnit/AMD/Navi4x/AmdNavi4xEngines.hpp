@@ -36,8 +36,8 @@
 // interrupt line the fence waits poll memory and service_interrupts() drains the IH ring.
 //
 // On MP1 14 only the PSP loads the SMU firmware (FirmwarePspSmu 7.3 step 1), so power management on the direct and backdoor paths needs
-// a PMFW that the PSP started before this driver (kSmu with SmuStep::kNotRunning otherwise). Not done here: display and video engines
-// (other units).
+// a PMFW that the PSP started before this driver (kSmu with SmuStep::kNotRunning otherwise). The video engines (AmdNavi4xVideo) start
+// after the graphics engines (18 step 15); the display (DCN 4.0.1) is not brought up here.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -54,7 +54,9 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xRas.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSdma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSmu.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xTraining.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xUcode.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVideo.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -101,6 +103,20 @@ struct EngineInputs {
   uint64_t doorbell_bus = 0, doorbell_bar_bytes = 0;
   amd_core::GcInfo gc_info;
   const amd_core::DiscoveryTable* table = nullptr;   // THM / PWR bases for the PSP device, the UMC instances (optional)
+  uint32_t bios_scratch0 = 0;                         // dword index of BIOS_SCRATCH_0 (firmware_info); 0: no video BIOS, no BACO
+  uint32_t boot_mhz[kDpmClocks] = {};                 // the video BIOS boot clocks (SmuConfig::boot_mhz order), 0: not known
+  // The board's part of the RAS TA set-up (dynamic boot configuration, default ECC, memory type); the engines decide `enabled`, `df` and
+  // the UMC mask from the RAS configuration and the discovery table.
+  RasTaConfig ras_ta;
+  // FirmwarePspSmu 8.11 / 8.12 (plan_memory_training): GDDR6 training in step 1 of the PSP load, with the training data area, which is
+  // reserved in video memory for as long as the engines run. Used on the PSP load path only.
+  bool memory_training = false;
+  TrainingArea training_area;
+  uint16_t vcn_harvest = 0;                           // amd_core::HarvestState::vcn: bit n = VCN instance n harvested (18 step 15)
+  // The video sessions' work memory (IAmdNavi4xVideoWork): BAR 0's CPU physical address and the mapper that maps parts of it
+  // (DriverServices::registers). Without a mapper no work memory is handed out and the sessions run on the CPU.
+  IRegisterMapper* video_mapper = nullptr;
+  uint64_t aperture_physical = 0;
 };
 
 enum class EngineStep : uint8_t {
@@ -141,6 +157,9 @@ struct EngineReport {
   MemoryStatus memory = MemoryStatus::kOk;
   IhStatus ih = IhStatus::kOk;
   PspBootError psp = PspBootError::kNone;
+  amd_fw::PspLoadStep psp_load = amd_fw::PspLoadStep::None;   // kPsp with kLoad: the loader's step
+  uint32_t training_operations = 0;                           // the memory training the PSP load ran (amd_fw::kTrain* bits)
+  amd_fw::TrainingStep training_step = amd_fw::TrainingStep::None;
   SmuStep smu = SmuStep::kNone;
   amd_fw::SmuStatus smu_status = amd_fw::SmuStatus::Ok;
   amd_fw::SwsmuStartStep smu_start = amd_fw::SwsmuStartStep::None;
@@ -159,7 +178,7 @@ struct EngineEvents {
   bool reset_requested = false;  // the first fatal event asks for a mode-1 reset (15.8; the reset itself is B4)
 };
 
-class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
+class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVideoHost, private IAmdNavi4xVideoWork {
  public:
   AmdNavi4xEngines(AmdNavi4xMmio& mmio, amd_core::AmdCoreMmio& core, driver::IRegisterSpace& doorbells, driver::IRegisterSpace& aperture,
                    allocators::IAllocator& allocator, IIhBusMaster& bus);
@@ -179,6 +198,18 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   // 15.5: the S3 check of 7.1 (the chip needs a reset: kResetNeeded, engines stopped), then every block again with the normal bring-up;
   // the kernel rings resume from their saved descriptors (rings cleared). Any failure stops the engines.
   [[nodiscard]] EngineStep resume(EngineReport* report = nullptr);
+
+  // Runtime power management (15.4 BACO; FirmwarePspSmu 15.8, 15.10): true while running with an SMU whose power-play table and features
+  // allow BACO, and with the BIOS scratch registers known (the exit clears scratch 6 and 7).
+  bool runtime_pm_available() const;
+  // suspend()'s order, then BACO (or BAMACO when the table has MACO): EnterBaco, or ArmD3 with `audio` (the PMFW then enters it at the D3
+  // transition). kSmu with smu_status NotSupported and nothing touched when runtime_pm_available() is false; kSmu after the blocks went
+  // down when the SMU refused (then resume() brings them back as from S3).
+  [[nodiscard]] EngineStep runtime_suspend(bool audio, EngineReport* report = nullptr);
+  // ExitBaco and the scratch registers (or ArmD3 ULPS), then resume()'s bring-up without the S3 check and without loading the PMFW
+  // again (PspLoadOptions::runtime_pm_baco). A failure stops the engines.
+  [[nodiscard]] EngineStep runtime_resume(EngineReport* report = nullptr);
+  bool runtime_suspended() const { return runtime_suspended_; }
 
   bool running() const { return running_; }
   bool suspended() const { return suspended_; }
@@ -221,6 +252,17 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   };
   const FirmwareVersions& firmware_versions() const { return versions_; }
 
+  // 18 step 15: the video engines (AmdNavi4xVideo), brought up after the graphics engines when amdgpu/vcn_5_0_0.bin is there. A video
+  // failure does not fail the bring-up: video stays off and video_report() says why (kAbsent: no VCN 5.0.0 or no firmware file).
+  AmdNavi4xVideo* video() const { return video_ && video_->running() ? video_.get() : nullptr; }
+  const VideoReport& video_report() const { return video_report_; }
+  // The video engines object while it exists (during its own bring-up and while stopped too): the hang dump and the tests.
+  AmdNavi4xVideo* video_block() const { return video_ ? video_.get() : nullptr; }
+  // H6b: the upper interface told when video comes up and before it goes down (set before start(); it must outlive the engines).
+  void set_video_client(IAmdNavi4xVideoClient* client);
+  // What the video sessions hold of video memory now (bytes in work memory handed out).
+  uint64_t video_work_bytes() const { return __atomic_load_n(&video_work_bytes_, __ATOMIC_RELAXED); }
+
  private:
   // --- IAmdNavi4xIrqSink (14.3)
   void end_of_pipe(const IrqDecoded& irq, const amd_core::IvEntry& iv) override;
@@ -230,6 +272,19 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   void vm_fault(const VmFaultReport& report) override;
   void ras(const amd_core::IvEntry& iv) override;
   void ring_pass_done() override;
+  void video(const amd_core::IvEntry& iv) override;
+
+  // IAmdNavi4xVideoHost
+  [[nodiscard]] amd_fw::SmuStatus video_power(VideoPower which, uint32_t instance) override;
+  amd_video::AmdVideoPsp* video_psp() override;
+  [[nodiscard]] bool allocate_vcpu(uint64_t bytes, amd_fw::GpuBuffer* out) override;
+  void release_vcpu(amd_fw::GpuBuffer& buffer) override;
+  // IAmdNavi4xVideoWork
+  [[nodiscard]] bool allocate_video_work(uint64_t bytes, VideoWorkMemory* out) override;
+  void release_video_work(VideoWorkMemory& memory) override;
+  void read_video_firmware(driver::IFirmwareSource& firmware);
+  VideoInputs video_inputs();
+  void video_up(bool resume);
 
   struct Gc12Files;
   [[nodiscard]] EngineStep fail(EngineStep step, EngineReport& r);
@@ -237,7 +292,9 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   [[nodiscard]] EngineStep parse_firmware(EngineReport& r);
   [[nodiscard]] EngineStep common_up(EngineReport& r);
   void common_down();
-  [[nodiscard]] EngineStep psp_up(bool resume, EngineReport& r);
+  [[nodiscard]] EngineStep psp_up(bool resume, EngineReport& r, bool from_baco = false);
+  [[nodiscard]] EngineStep suspend_blocks(EngineReport& r);
+  [[nodiscard]] EngineStep resume_blocks(bool from_baco, EngineReport& r);
   [[nodiscard]] bool ensure_fw_device();
   [[nodiscard]] EngineStep smu_up(bool resume, EngineReport& r);
   void smu_down();
@@ -262,6 +319,7 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   driver::IRegisterSpace& doorbells_;
   driver::IRegisterSpace& aperture_;
   allocators::IAllocator& allocator_;
+  AmdNavi4xVramAccess vram_access_;   // the memory training's view of video memory (aperture, then MM_INDEX)
   HdpRemap hdp_;
   AmdNavi4xMemory memory_;
   AmdNavi4xIh ih_;
@@ -286,6 +344,11 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   UniquePointer<AmdNavi4xCpRing> gfx_;
   UniquePointer<AmdNavi4xCpRing> compute_[kMaxKernelComputeRings];
   UniquePointer<AmdNavi4xSdmaRing> sdma_[kSdmaEngines];
+  ByteBuffer video_file_;                 // amdgpu/vcn_5_0_0.bin (the video engines keep views of it)
+  UniquePointer<AmdNavi4xVideo> video_;
+  VideoReport video_report_;
+  IAmdNavi4xVideoClient* video_client_ = nullptr;
+  uint64_t video_work_bytes_ = 0;
   EngineInputs inputs_;
   EngineConfig config_;
   Topology topology_;
@@ -295,7 +358,8 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink {
   bool unified_mes_ = false;
   // What is up (for the undo in stop()).
   bool common_ = false, memory_up_ = false, ih_up_ = false, gfx_started_ = false, mes_up_ = false, rings_mapped_ = false, sdma_up_ = false,
-       gating_ = false, selfring_ = false, running_ = false, suspended_ = false;
+       gating_ = false, selfring_ = false, running_ = false, suspended_ = false,
+       runtime_suspended_ = false;
   // Counters written by the interrupt handler.
   uint64_t end_of_pipe_ = 0, unmatched_ = 0, queue_errors_ = 0, sdma_traps_ = 0, user_fences_ = 0, vm_faults_ = 0, ras_ = 0, ecc_queries_ = 0;
 };

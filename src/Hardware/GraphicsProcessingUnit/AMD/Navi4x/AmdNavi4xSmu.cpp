@@ -384,8 +384,47 @@ SmuStep AmdNavi4xSmu::start(IpVersion mp1, IpVersion thm, const SmuConfig& confi
     r.smu = SmuStatus::NotSupported;
     return fail(SmuStep::kStart, r);
   }
+  // 15.8: BACO is usable when the platform supports it and, the back end having FEATURE_BACO, that feature is enabled.
+  uint8_t baco_bit = 0;
+  const bool baco_feature = control_->feature_bit(Feature::Baco, &baco_bit);
+  baco_usable_ = facts_.baco && (!baco_feature || ((r.start.enabled_features >> baco_bit) & 1) != 0);
+  bamaco_ = facts_.baco && facts_.bamaco;
+  baco_ = BacoState::kNone;
   running_ = true;
   return SmuStep::kNone;
+}
+
+SmuStatus AmdNavi4xSmu::enter_baco(bool audio) {
+  if (running_ || baco_ != BacoState::kNone || mp1_.major == 0) [[unlikely]] return SmuStatus::InvalidArgument;
+  if (!baco_usable_) [[unlikely]] return SmuStatus::NotSupported;
+  // suspend() gave the mailbox back with the rest; only the mailbox is needed (no table, no VRAM buffer).
+  if (build(mp1_) != SmuStep::kNone) [[unlikely]] return SmuStatus::Failed;
+  const uint32_t sequence = baco_sequence();
+  const SmuStatus status = mailbox_->send(audio ? Message::ArmD3 : Message::EnterBaco, sequence);
+  if (status != SmuStatus::Ok) [[unlikely]] return status;
+  if (!audio) time_.delay_us(kBacoEnterWaitUs);
+  baco_ = audio ? BacoState::kArmed : BacoState::kEntered;
+  return SmuStatus::Ok;
+}
+
+SmuStatus AmdNavi4xSmu::exit_baco(uint32_t bios_scratch0) {
+  if (baco_ == BacoState::kNone || !mailbox_) [[unlikely]] return SmuStatus::InvalidArgument;
+  if (baco_ == BacoState::kArmed) {
+    time_.delay_us(kBacoEnterWaitUs);
+    const SmuStatus status = mailbox_->send(Message::ArmD3, kUlpsSequence);
+    if (status != SmuStatus::Ok) [[unlikely]] return status;
+    baco_ = BacoState::kNone;
+    return SmuStatus::Ok;
+  }
+  driver::IRegisterSpace& registers = device_.registers();
+  const uint64_t first = (uint64_t{bios_scratch0} + 6) * 4;   // BIOS_SCRATCH_6, then _7
+  if (bios_scratch0 == 0 || first > registers.length() || registers.length() - first < 8) [[unlikely]] return SmuStatus::InvalidArgument;
+  const SmuStatus status = mailbox_->send(Message::ExitBaco, 0);
+  if (status != SmuStatus::Ok) [[unlikely]] return status;
+  registers.write32(first, 0);
+  registers.write32(first + 4, 0);
+  baco_ = BacoState::kNone;
+  return SmuStatus::Ok;
 }
 
 SmuStatus AmdNavi4xSmu::apu_power_up(amd_fw::AmdFwSmuControl&) {
@@ -400,8 +439,16 @@ SmuStatus AmdNavi4xSmu::build_dpm_tables(amd_fw::AmdFwSmuControl& control, uint6
     uint8_t bit = 0;
     uint32_t id = 0;
     if (!control.feature_bit(entry.feature, &bit) || control.clock_id(entry.clock, &id) != SmuStatus::Ok) continue;   // not on this back end
-    // A clock whose DPM feature is off reports the video BIOS boot value (FirmwarePspSmu 15.3), which the unit does not read (status file).
-    if (((enabled_features >> bit) & 1) == 0) continue;
+    // A clock whose DPM feature is off runs at its video BIOS boot value (FirmwarePspSmu 15.3): one level, when the VBIOS gave it.
+    if (((enabled_features >> bit) & 1) == 0) {
+      const uint32_t boot = config_.boot_mhz[index - 1];
+      if (boot != 0) {
+        table.clock = entry.clock;
+        table.count = 1;
+        table.mhz[0] = boot;
+      }
+      continue;
+    }
     uint32_t count = 0;
     bool fine = false;
     SmuStatus status = control.dpm_level_count(entry.clock, &count, &fine);

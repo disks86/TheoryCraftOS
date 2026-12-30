@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSubmit.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xRlc.hpp"
 
 namespace hardware::amd_navi3x {
 namespace {
@@ -223,6 +224,14 @@ SubmitStatus ring_test(AmdNavi3xGc& gc, amd_core::AmdCoreRing& ring, driver::ITi
   const bool done = driver::IRegisterSpace::poll(time, timeout_us, 1, [&] { return gc.read(scratch) == kRingTestPattern; });
   ring.set_ready(done);
   return done ? SubmitStatus::kOk : SubmitStatus::kTimeout;
+}
+
+SubmitStatus submit_clear_state(AmdNavi3xGc& gc, amd_core::AmdCoreRing& ring, uint32_t gfx_ring, uint32_t tile_steering_override) {
+  if (ring.type() != amd_core::RingType::kGfx || gfx_ring > 1) [[unlikely]] return SubmitStatus::kBadJob;
+  // Ring 0 carries the whole buffer; ring 1 the two words of CLEAR_STATE 0.
+  const uint32_t words = gfx_ring == 0 ? clear_state_words() : 2;
+  if (gfx_ring == 0) program_gfx_context_limits(gc);
+  return submit(ring, words, [&](AmdCorePm4Writer& w) { (void)emit_clear_state(w, gfx_ring, tile_steering_override); });
 }
 
 SubmitStatus ring_test_memory(amd_core::AmdCoreRing& ring, driver::ITimeSource& time, uint64_t timeout_us) {

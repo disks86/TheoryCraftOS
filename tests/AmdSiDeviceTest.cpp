@@ -33,6 +33,7 @@
 #include <vector>
 #include "FakeAmdSiBoard.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmcLayouts.hpp"
 
 using namespace hardware;
 using namespace hardware::amd_si;
@@ -221,6 +222,10 @@ void test_probe_only() {
     CHECK(device.probe() != nullptr);
     CHECK_EQ(device.vram_bytes(), 64ull << 20);
     CHECK_EQ(board.gpu.bar.write_count(), 0);
+    WatermarkClocks wm;
+    wm.high.sclk_khz = 7;
+    CHECK(device.watermark_clocks(&wm) == BandwidthClockStatus::ZeroClock);   // a probe knows no clocks; nothing is written
+    CHECK_EQ(wm.high.sclk_khz, 7u);
     CHECK(device.suspend());
     CHECK(device.resume());
     CHECK_STATUS(device, "identified");
@@ -243,11 +248,42 @@ void test_probe_only() {
     prepare(board);
     AmdSiDevice device(board.context);
     DeviceOptions o = options_for(board);
+    // No stop from the caller: the device's own AmdSiDisplay (DCE 8.2 over the DisplayCore map) takes the display half of 7.4 step 3.
     o.display = nullptr;
     device.set_options(o);
     CHECK(device.start());
-    CHECK_STATUS(device, "identified (display stop needs DisplayCore)");
-    CHECK(device.engines() == nullptr);
+    CHECK_STATUS(device, "running");
+    CHECK(device.engines() != nullptr);
+    CHECK(device.display_engine() != nullptr);
+    CHECK(device.display_engine() && device.display_engine()->ready());
+    CHECK(device.display_engine() && device.display_engine()->version() == amd_display::AmdDisplayVersion::Dce80);
+    CHECK(device.display_engine() && !device.display_engine()->stopped());   // the MC programming resumed it
+    // 12.2: the audio endpoints come with the display engine, every one written off at start; suspend and resume clear the holders.
+    CHECK(device.audio() != nullptr);
+    CHECK(device.audio() && device.audio()->endpoint_count() == 7);
+    CHECK(!board.gpu.bar.writes_to(0x5E00).empty());
+    CHECK(device.audio() && device.audio()->attach(0) == AudioStatus::Ok);
+    CHECK(device.audio() && device.audio()->endpoint_of(0) == 0);
+    CHECK(device.suspend());
+    CHECK(device.audio() && device.audio()->endpoint_of(0) == AmdSiAudio::kNone);
+    CHECK(device.resume());
+    CHECK_STATUS(device, "running");
+    CHECK(device.audio() && device.audio()->attach(2) == AudioStatus::Ok);
+    device.stop();
+    CHECK(device.display_engine() == nullptr);
+    CHECK(device.audio() == nullptr);
+    check_released(board, __LINE__);
+  }
+  {
+    // A caller's stop: the device builds none.
+    FakeAmdSiBoard board(Chip::Bonaire, 0x6650);
+    prepare(board);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(device.start());
+    CHECK(device.display_engine() == nullptr);
+    CHECK(device.audio() == nullptr);
+    device.stop();
   }
 }
 
@@ -576,6 +612,145 @@ void test_many_entries() {
   check_released(board, __LINE__);
 }
 
+// 15.4 on an APU: DPM through the SMU from the video BIOS tables (Dpm.md 6), stopped with the device; without the tables the device runs at
+// the firmware's clocks and says why; a discrete card never starts it.
+size_t count_message(FakeAmdSiBoard& board, uint32_t message) {
+  size_t n = 0;
+  for (uint32_t m : board.gpu.messages) n += (m & 0xFFFF) == message;
+  return n;
+}
+
+void test_kv_dpm() {
+  namespace msg = smc::msg;
+  {
+    FakeAmdSiBoard board(Chip::Kaveri, 0x1304);
+    prepare(board);
+    amdsitest::VbiosSpec spec;
+    spec.memsize_mib = static_cast<uint32_t>(board.vram_bytes >> 20);
+    spec.kv_dpm = true;
+    board.gpu.rom = amdsitest::build_vbios(spec);
+    for (size_t i = 0; i < board.gpu.rom.size(); ++i) board.vram.write(i, 1, board.gpu.rom[i]);
+    board.gpu.smc_poke(0x20034, 0x30000);   // the firmware header: DpmTable and SoftRegisters
+    board.gpu.smc_poke(0x20030, 0x31000);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(device.start());
+    CHECK_STATUS(device, "running");
+    CHECK(strcmp(device.dpm_status(), "running") == 0);
+    if (strcmp(device.dpm_status(), "running") != 0) printf("  dpm: %s\n", device.dpm_status());
+    AmdSiKvDpm* dpm = device.kv_dpm();
+    CHECK(dpm != nullptr);
+    if (dpm) {
+      CHECK_EQ(dpm->dpm_table_start(), 0x30000u);
+      CHECK(dpm->graphics_level_count() >= 1);
+      // 12.1: the watermark clocks from the adjusted state's first and last level, the boot UMA clock (53300) for both, in kHz.
+      const KvAdjustedState& st = dpm->current_state();
+      WatermarkClocks wm;
+      CHECK(device.watermark_clocks(&wm) == BandwidthClockStatus::Ok);
+      CHECK(st.level_count >= 1);
+      if (st.level_count >= 1) {
+        CHECK_EQ(wm.low.sclk_khz, st.levels[0].sclk_10khz * 10u);
+        CHECK_EQ(wm.high.sclk_khz, st.levels[st.level_count - 1].sclk_10khz * 10u);
+      }
+      CHECK_EQ(wm.low.mclk_khz, 533000u);
+      CHECK_EQ(wm.high.mclk_khz, 533000u);
+    }
+    CHECK_EQ(count_message(board, msg::kDPM_Enable), 1u);
+    CHECK_EQ(count_message(board, msg::kDPM_Disable), 0u);
+    // Suspend stops DPM; resume starts it again.
+    CHECK(device.suspend());
+    CHECK(device.kv_dpm() == nullptr);
+    CHECK_EQ(count_message(board, msg::kDPM_Disable), 1u);
+    {
+      // While suspended (DPM stopped): the video BIOS's default clocks (80000 / 120000 in 10 kHz) for both watermarks.
+      WatermarkClocks wm;
+      CHECK(device.watermark_clocks(&wm) == BandwidthClockStatus::Ok);
+      CHECK_EQ(wm.high.sclk_khz, 800000u);
+      CHECK_EQ(wm.low.sclk_khz, 800000u);
+      CHECK_EQ(wm.high.mclk_khz, 1200000u);
+      CHECK_EQ(wm.low.mclk_khz, 1200000u);
+    }
+    CHECK(device.resume());
+    CHECK(strcmp(device.dpm_status(), "running") == 0);
+    CHECK_EQ(count_message(board, msg::kDPM_Enable), 2u);
+    device.stop();
+    CHECK_EQ(count_message(board, msg::kDPM_Disable), 2u);
+    CHECK(device.kv_dpm() == nullptr);
+    check_released(board, __LINE__);
+  }
+  {
+    // The SMU refuses DPM_Enable: DPM is disabled again, the device runs at the firmware's clocks.
+    FakeAmdSiBoard board(Chip::Kaveri, 0x1304);
+    prepare(board);
+    amdsitest::VbiosSpec spec;
+    spec.memsize_mib = static_cast<uint32_t>(board.vram_bytes >> 20);
+    spec.kv_dpm = true;
+    board.gpu.rom = amdsitest::build_vbios(spec);
+    for (size_t i = 0; i < board.gpu.rom.size(); ++i) board.vram.write(i, 1, board.gpu.rom[i]);
+    board.gpu.smc_poke(0x20034, 0x30000);
+    board.gpu.smc_poke(0x20030, 0x31000);
+    board.gpu.smc_reply = 0xFF;
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(device.start());
+    CHECK_STATUS(device, "running");
+    CHECK(strcmp(device.dpm_status(), kv_dpm_status_name(KvDpmStatus::SmcFailed)) == 0);
+    CHECK(device.kv_dpm() == nullptr);
+    device.stop();
+    check_released(board, __LINE__);
+  }
+  {
+    // The board's own video BIOS has no IntegratedSystemInfo: no DPM, the device runs.
+    FakeAmdSiBoard board(Chip::Kaveri, 0x1304);
+    prepare(board);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(device.start());
+    CHECK_STATUS(device, "running");
+    CHECK(strcmp(device.dpm_status(), "no IntegratedSystemInfo") == 0);
+    CHECK(device.kv_dpm() == nullptr);
+    CHECK_EQ(count_message(board, msg::kDPM_Enable), 0u);
+    device.stop();
+    check_released(board, __LINE__);
+  }
+  {
+    // A discrete card and an APU with options.dpm false: never started.
+    FakeAmdSiBoard board(Chip::Bonaire, 0x6650);
+    prepare(board);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(device.start());
+    CHECK(strcmp(device.dpm_status(), "not implemented on discrete parts (firmware clocks)") == 0);
+    {
+      // No DPM: both watermarks at the current clocks, the video BIOS's defaults.
+      const VbiosFacts facts = device.vbios() ? device.vbios()->facts() : VbiosFacts();
+      WatermarkClocks wm;
+      const BandwidthClockStatus s = device.watermark_clocks(&wm);
+      if (facts.default_sclk_10khz != 0 && facts.default_mclk_10khz != 0) {
+        CHECK(s == BandwidthClockStatus::Ok);
+        CHECK_EQ(wm.high.sclk_khz, facts.default_sclk_10khz * 10u);
+        CHECK_EQ(wm.low.sclk_khz, facts.default_sclk_10khz * 10u);
+        CHECK_EQ(wm.high.mclk_khz, facts.default_mclk_10khz * 10u);
+        CHECK_EQ(wm.low.mclk_khz, facts.default_mclk_10khz * 10u);
+      } else {
+        CHECK(s == BandwidthClockStatus::ZeroClock);
+      }
+    }
+    device.stop();
+    FakeAmdSiBoard apu(Chip::Kaveri, 0x1304);
+    prepare(apu);
+    AmdSiDevice off(apu.context);
+    DeviceOptions o = options_for(apu);
+    o.dpm = false;
+    off.set_options(o);
+    CHECK(off.start());
+    CHECK(strcmp(off.dpm_status(), "off") == 0);
+    CHECK_EQ(count_message(apu, msg::kDPM_Enable), 0u);
+    off.stop();
+    check_released(apu, __LINE__);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -593,6 +768,7 @@ int main() {
   test_suspend_resume(kBonaire);
   test_vm_fault();
   test_many_entries();
+  test_kv_dpm();
   if (g_failed) {
     printf("AmdSiDeviceTest%s: %d failed\n", kThreaded ? "" : " (pump)", g_failed);
     return 1;

@@ -388,8 +388,16 @@ void test_pmu_devinit() {
     long_scripts.boot_scripts_size = {true, 0xff00};
     in2.init = &long_scripts;
     CHECK(nvmaxwell_devinit(chip(0x124), pmu, time, NvMaxwellPostDecision::NeedsPost, in2, &report) == NvMaxwellStatus::BadFirmware);
+    // An image without BIT 'p' (the falcon table) or BIT 'I' cannot post the GPU (7.2 step 1): NoFirmware. No image at all is the
+    // caller's mistake.
     in2 = inputs;
     in2.falcons = nullptr;
+    CHECK(nvmaxwell_devinit(chip(0x124), pmu, time, NvMaxwellPostDecision::NeedsPost, in2, &report) == NvMaxwellStatus::NoFirmware);
+    in2 = inputs;
+    in2.init = nullptr;
+    CHECK(nvmaxwell_devinit(chip(0x124), pmu, time, NvMaxwellPostDecision::NeedsPost, in2, &report) == NvMaxwellStatus::NoFirmware);
+    in2 = inputs;
+    in2.rom = nullptr;
     CHECK(nvmaxwell_devinit(chip(0x124), pmu, time, NvMaxwellPostDecision::NeedsPost, in2, &report) == NvMaxwellStatus::BadArgument);
   }
   {

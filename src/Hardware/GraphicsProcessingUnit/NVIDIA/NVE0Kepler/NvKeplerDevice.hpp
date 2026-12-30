@@ -181,6 +181,18 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   // Whether poll() ends with the MSI re-arm (14.1): set once the function's MSI is programmed, cleared before it is switched off.
   void set_msi(bool msi) { config_.msi = msi; }
   bool msi() const { return config_.msi; }
+  // Called first thing whenever the device tears down (stop(), and a start or resume that fails), while the FIFO, the instance memory
+  // and PGRAPH still exist: the owner drops what it built on them (NvKeplerGraphicsDevice's channels, VM and context). One hook; null
+  // clears it.
+  void set_teardown_hook(void (*hook)(void*), void* context) {
+    teardown_hook_ = hook;
+    teardown_context_ = context;
+  }
+  // Destroys a channel of this device's FIFO (10.1). When its preempt or runlist update does not finish (an engine that hangs on it), the
+  // channel is recovered first (15.7: disabled, taken off its runlist, the engines that hold it reset, PGRAPH started again after its
+  // reset) and destroyed once more, so the owner can give back the memory the channel used. Ok once the channel is gone; otherwise the
+  // status of the last destroy (BadState while the FIFO is suspended: the channel stays with the FIFO). With the owner's lock taken.
+  [[nodiscard]] NvKeplerStatus retire_channel(NvKeplerChannel& channel);
 
   // For the boot log: "running", "running, PGRAPH without contexts: no firmware nouveau/fuc409c", "<step>: <status>".
   const char* status() const { return status_; }
@@ -332,6 +344,8 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   bool touched_ = false;      // PMC_ENABLE was written
   bool sensor_ = false;
   bool running_ = false;
+  void (*teardown_hook_)(void*) = nullptr;
+  void* teardown_context_ = nullptr;
   bool suspended_ = false;
   NvKeplerTagRam tag_ram_;
   char resume_status_[96] = "";  // status() before the suspend, given back by resume() when PGRAPH has no contexts

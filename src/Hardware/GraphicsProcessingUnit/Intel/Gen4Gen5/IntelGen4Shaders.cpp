@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen4Gen5/IntelGen4Shaders.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen4Gen5/IntelGen4SurfaceState.hpp"
 
 namespace hardware::intel_gen4 {
 
@@ -31,13 +32,19 @@ e::ShaderBackendConfig gen4_shader_config(uint8_t fragment_simd, const e::Gen4Fr
 }
 
 gpu::ShaderError compile_gen4_shader(allocators::IAllocator& allocator, Group group, const gpu::ShaderSource& source,
-                                     const e::ShaderBackendConfig& config, gpu::ShaderBinary& out) {
+                                     const e::ShaderBackendConfig& config, gpu::ShaderBinary& out, uint32_t color_targets) {
   const e::IntelEuShaderBackend backend(allocator, eu_device(group), config);
   if (!backend.supports(source.stage)) [[unlikely]] {
     out.message = "the Gen4/5 back end compiles vertex and fragment programs only";
     return gpu::ShaderError::Unsupported;
   }
-  return backend.compile(source, gpu::ShaderOptions{}, out);
+  if (color_targets == 0 || color_targets > kMaxRenderTargets) [[unlikely]] {
+    out.message = "1 to 8 colour targets";
+    return gpu::ShaderError::Unsupported;
+  }
+  gpu::ShaderOptions options;
+  options.color_targets = color_targets;
+  return backend.compile(source, options, out);
 }
 
 bool gen4_scratch_size(uint32_t bytes, uint32_t* out) {

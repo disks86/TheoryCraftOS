@@ -35,7 +35,8 @@ static_assert(uint64_t{kWindows[0].tables} * kTableSpan >= kMigrateMaxChunk, "a 
 static_assert(uint64_t{kWindows[1].tables} * kTableSpan >= kMigrateMaxChunk, "a chunk fits the destination window");
 static_assert(uint64_t{kWindows[2].tables} * kTableSpan >= kMigrateZeroBytes, "a chunk's CCS fits the CCS window");
 static_assert(kMigrateTableMapBase + kMigrateReservedTables * kPage <= kMigrateZeroBase, "the table mapping ends before the zero page");
-static_assert(kMigrateZeroBase + kMigrateZeroBytes <= kMigrateWindowBase, "the zero page ends before the window");
+static_assert(kMigrateZeroBase + kMigrateZeroBytes <= kMigrateBatchBase, "the zero page ends before the batch slots");
+static_assert(kMigrateBatchBase + kMigrateMaxBatchSlots * kMigrateBatchSlotBytes <= kMigrateWindowBase, "the slots end before the window");
 static_assert(kMigrateWindowBase + kMigrateReservedTables * kTableSpan <= kMigrateIdentityBase, "the window ends below the identity map");
 
 constexpr uint64_t pages_for(uint64_t bytes) { return (bytes + kPage - 1) / kPage; }
@@ -76,7 +77,8 @@ MigrateClearCommand migrate_clear_command(EngineMask ip_engines) {
 
 PtStatus IntelXe2Migrate::initialize(const Xe2MigrateConfig& config) {
   shutdown();
-  const bool bad = config.graphics_version < 2000 || config.mocs > 15 || config.local_pat_index > 31 || config.system_pat_index > 31 ||
+  const bool bad = config.graphics_version < 2000 || config.batch_slots > kMigrateMaxBatchSlots || config.mocs > 15 ||
+                   config.local_pat_index > 31 || config.system_pat_index > 31 ||
                    (config.local_memory_bytes % kPage) != 0 || (!config.discrete && config.local_memory_bytes != 0);
   if (bad) [[unlikely]] return PtStatus::BadRange;
   Xe2PtOptions options;
@@ -120,6 +122,18 @@ PtStatus IntelXe2Migrate::initialize(const Xe2MigrateConfig& config) {
       status = vm_.map(kMigrateZeroBase, zero_.bus(), kMigrateZeroBytes, zero, Xe2PageSize::Size4K);
     }
   }
+  if (status == PtStatus::Ok && config.batch_slots != 0) {
+    const uint64_t bytes = uint64_t{config.batch_slots} * kMigrateBatchSlotBytes;
+    if (!batches_.allocate(allocator_, bytes, kPage)) [[unlikely]] {
+      status = PtStatus::OutOfMemory;
+    } else {
+      batches_.clean();
+      Xe2PteFlags batch;
+      batch.pat_index = config.uncached_pat_index;
+      batch.writable = false;   // the engine only reads them
+      status = vm_.map(kMigrateBatchBase, batches_.bus(), bytes, batch, Xe2PageSize::Size4K);
+    }
+  }
   if (status != PtStatus::Ok) [[unlikely]] {
     shutdown();
     return status;
@@ -134,7 +148,18 @@ void IntelXe2Migrate::shutdown() {
   ready_ = false;
   vm_.shutdown();
   zero_.release();
+  batches_.release();
   for (uint64_t& t : tables_) t = 0;
+}
+
+ByteView IntelXe2Migrate::batch_slot(uint32_t index) const {
+  if (!ready_ || index >= config_.batch_slots) [[unlikely]] return ByteView();
+  return batches_.view().subview(uint64_t{index} * kMigrateBatchSlotBytes, kMigrateBatchSlotBytes);
+}
+
+void IntelXe2Migrate::batch_written(uint32_t index) const {
+  const ByteView slot = batch_slot(index);
+  if (!slot.empty()) driver::dma_clean(slot);
 }
 
 MigrateStatus IntelXe2Migrate::check_side(const Xe2MigrateMemory& side, uint64_t bytes) const {

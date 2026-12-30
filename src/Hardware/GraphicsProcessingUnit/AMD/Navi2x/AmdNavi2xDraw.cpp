@@ -53,15 +53,17 @@ void emit_primitive_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t prim
   }
 }
 
-void emit_index_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t index_type) {
+void emit_index_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t index_type, bool disable_instance_packing) {
   if (index_type > 2) [[unlikely]] {
     w.refuse();
     return;
   }
+  const uint32_t value =
+      pipe::kVgtIndexType_IndexType.place(index_type) | pipe::kVgtIndexType_DisableInstancePacking.place(disable_instance_packing);
   if (me_feature >= kUconfigRegIndexFeature) {
-    emit_set_uconfig_reg_index(w, pipe::kVgtIndexType, 2, index_type);
+    emit_set_uconfig_reg_index(w, pipe::kVgtIndexType, 2, value);
   } else {
-    set_pipe_reg(w, pipe::kVgtIndexType, index_type);
+    set_pipe_reg(w, pipe::kVgtIndexType, value);
   }
 }
 
@@ -222,6 +224,38 @@ void emit_event_write_sample(AmdCorePm4Writer& w, uint32_t event_type, uint32_t 
 uint32_t vgt_draw_payload_cntl(bool prim_payload, bool reg_rt_index, bool draw_viewport) {
   return pipe::kVgtDrawPayloadCntl_EnVrsRate.place(1) | pipe::kVgtDrawPayloadCntl_EnPrimPayload.place(prim_payload) |
          pipe::kVgtDrawPayloadCntl_EnRegRtIndex.place(reg_rt_index) | pipe::kVgtDrawPayloadCntl_EnDrawVp.place(draw_viewport);
+}
+
+// --- section 16
+
+bool primitive_restart_needs_sq_non_event(bool restart_state_changed, bool context_register_written) {
+  return restart_state_changed & !context_register_written;
+}
+
+void emit_sq_non_event(AmdCorePm4Writer& w) { emit_event_write(w, ev::kSqNonEvent); }
+
+bool is_adjacency_primitive(uint32_t primitive_type) {
+  namespace pt = pipe::en::VgtDiPrimType;
+  // LINELIST_ADJ (10) to TRISTRIP_ADJ (13) are consecutive.
+  static_assert(pt::kDiPtLinestripAdj == pt::kDiPtLinelistAdj + 1 && pt::kDiPtTrilistAdj == pt::kDiPtLinelistAdj + 2 &&
+                pt::kDiPtTristripAdj == pt::kDiPtLinelistAdj + 3);
+  return primitive_type - pt::kDiPtLinelistAdj < 4u;
+}
+
+bool draw_disables_instance_packing(bool query_active, uint32_t primitive_type, uint32_t instances, bool indirect) {
+  return query_active & is_adjacency_primitive(primitive_type) & ((instances > 1) | indirect);
+}
+
+bool legacy_gs_cut_mode_needs_vgt_flush(bool from_legacy_gs, uint32_t from_cut_mode, bool to_legacy_gs, uint32_t to_cut_mode) {
+  return from_legacy_gs & to_legacy_gs & (from_cut_mode != to_cut_mode);
+}
+
+Optional<uint64_t> cmask_image_allocation_bytes(uint64_t bytes, bool has_cmask, uint32_t cp_microcode_version, uint64_t fragment_bytes) {
+  if (fragment_bytes == 0 || (fragment_bytes & (fragment_bytes - 1)) != 0) [[unlikely]] return {};
+  if (!has_cmask || cp_microcode_version >= kCmaskImageSyncMicrocode) return bytes;
+  const uint64_t mask = fragment_bytes - 1;
+  if (bytes > UINT64_MAX - mask) [[unlikely]] return {};
+  return (bytes + mask) & ~mask;
 }
 
 }  // namespace hardware::amd_navi2x

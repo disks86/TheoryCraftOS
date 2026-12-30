@@ -38,6 +38,7 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Clock.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50ClockGt215.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Therm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.hpp"
@@ -109,6 +110,10 @@ class Nv50Vbios {
   // fall-back limits when the image has none (also when no image was read). False when neither knows the register. `ref_khz` gets the
   // table's reference frequency (0: the PLL's reference is read from the clock tree).
   [[nodiscard]] bool pll_limits(uint32_t reg, Nv50PllLimits* out, uint32_t* ref_khz = nullptr) const;
+  // The same for the GT215 family's core (0x4200) and shader (0x4220) PLLs in the form the 15.3 search takes: the table's reference (the
+  // frequency the PLL's input source is set to), VCO maximum, input range and M, N, P ranges. False without a table entry with a
+  // reference, or with ranges that are empty.
+  [[nodiscard]] bool gt215_pll_limits(uint32_t reg, Nv50Gt215PllLimits* out) const;
   // I5: the sensor calibration and thresholds of the VBIOS thermal table (the VideoBios defaults without one), and the fan: the GPIO of
   // function 0x09 (no fan when it is an input on a line other than 16), its inversion, the PWM frequency of the thermal and fan tables,
   // and the tachometer GPIO (function 0x3d) on chips with the counter.

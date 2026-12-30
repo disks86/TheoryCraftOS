@@ -51,6 +51,7 @@ const char* gc_host_status_name(GcHostStatus status) {
     case GcHostStatus::kLoad: return "register step failed";
     case GcHostStatus::kMap: return "queue mapping failed";
     case GcHostStatus::kRingTest: return "ring test failed";
+    case GcHostStatus::kClearState: return "clear state not submitted";
     case GcHostStatus::kNoSmu: return "no SMU firmware loader";
     case GcHostStatus::kSmu: return "SMU firmware load failed";
   }
@@ -211,7 +212,22 @@ bool AmdNavi3xGcHost::map_kernel_queues() {
     return fail(GcHostStatus::kMap);
   }
   mapped_ = count;
+  if (!start_gfx_rings()) [[unlikely]] {
+    unmap_kernel_queues();
+    return false;
+  }
   status_ = GcHostStatus::kOk;
+  return true;
+}
+
+bool AmdNavi3xGcHost::start_gfx_rings() {
+  // 11.2: gfx ring 0 gets the context limits and the whole clear-state buffer, gfx ring 1 only CLEAR_STATE (rings in config order).
+  uint32_t gfx = 0;
+  for (const GcHostRing& r : config_.rings) {
+    if (r.slot.type != amd_core::MesQueueType::kGfx) continue;
+    submit_status_ = submit_clear_state(gc_, *r.ring, gfx++);
+    if (submit_status_ != SubmitStatus::kOk) [[unlikely]] return fail(GcHostStatus::kClearState);
+  }
   return true;
 }
 

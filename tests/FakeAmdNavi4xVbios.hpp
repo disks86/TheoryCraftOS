@@ -85,4 +85,43 @@ inline bool arm_navi4x_mode1(FakeNavi4xGpu& gpu) {
   return true;
 }
 
+// The board tables read_vbios_board_facts() takes (AtomBios.md 9.2, 9.3, 15.1): firmware_info 3.1 with `capability`, smu_info 4.0 with
+// boot clocks (SOCCLK 1200 MHz, FCLK 1800, VCLK0 1100, DCLK0 1000, DCEFCLK 900, in 10 kHz units), and umc_info 4.0 (GDDR6, 16 channels of
+// 16 bits) whose umc_config / umc_config1 give the ECC bits.
+inline constexpr uint32_t kNavi4xFwCapSramEcc = 1u << 9, kNavi4xFwCapDynamicBootCfg = 1u << 17;
+inline std::vector<uint8_t> make_navi4x_board_vbios(uint32_t capability, bool ecc_capable, bool ecc_default_on, bool with_smu_info = true,
+                                                     bool with_umc_info = true) {
+  using namespace amdatomtest;
+  namespace atom = hardware::amd_atom;
+  ImageBuilder b;
+  b.bytes()[ImageBuilder::kRomHeader + 2] = 2;
+  b.data(atom::data::kFirmwareInfo, [&] {
+    std::vector<uint8_t> body = navi4x_le_words({0x00010203, 250000, 125000, capability, 0, kNavi4xScratchBase});
+    body.resize(72 - 4, 0);
+    return body;
+  }(), 3, 1);
+  auto put32 = [](std::vector<uint8_t>& body, uint32_t offset, uint32_t value) {
+    for (uint32_t i = 0; i < 4; ++i) body[offset - 4 + i] = uint8_t(value >> (8 * i));
+  };
+  if (with_smu_info) {
+    std::vector<uint8_t> smu(288 - 4, 0);
+    put32(smu, 0x28, 120000);   // bootup_socclk_10khz
+    put32(smu, 0x38, 90000);    // bootup_dcefclk_10khz
+    put32(smu, 0x48, 180000);   // bootup_fclk_10khz
+    put32(smu, 0xC4, 100000);   // bootup_dclk0_10khz
+    put32(smu, 0xC8, 110000);   // bootup_vclk0_10khz
+    b.data(atom::data::ksmu_info, smu, 4, 0);
+  }
+  if (with_umc_info) {
+    std::vector<uint8_t> umc(84 - 4, 0);
+    umc[0x1A - 4] = 0x70;                                   // GDDR6
+    umc[0x1B - 4] = ecc_default_on ? 0x2 : 0;               // UMC_CONFIG__DEFAULT_MEM_ECC_ENABLE
+    put32(umc, 0x34, ecc_capable ? 0x10000u : 0u);          // UMC_CONFIG1__ENABLE_ECC_CAPABLE
+    umc[0x40 - 4] = 16;
+    umc[0x41 - 4] = 4;
+    b.data(atom::data::kumc_info, umc, 4, 0);
+  }
+  return b.build();
+}
+
 }  // namespace drivertest

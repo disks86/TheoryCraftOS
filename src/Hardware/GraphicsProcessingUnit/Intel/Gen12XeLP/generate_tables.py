@@ -626,8 +626,27 @@ PACKETS = [
     '3DSTATE_SO_BUFFER_INDEX_3', '3DSTATE_VF_SGVS_2', '3DSTATE_VERTEX_BUFFERS', '3DSTATE_DEPTH_BUFFER', '3DSTATE_STENCIL_BUFFER',
     '3DSTATE_HIER_DEPTH_BUFFER', '3DSTATE_PUSH_CONSTANT_ALLOC_VS', '3DSTATE_PUSH_CONSTANT_ALLOC_HS', '3DSTATE_PUSH_CONSTANT_ALLOC_DS',
     '3DSTATE_PUSH_CONSTANT_ALLOC_GS', '3DSTATE_PUSH_CONSTANT_ALLOC_PS', 'XY_BLOCK_COPY_BLT', 'XY_FAST_COLOR_BLT',
+    # The 3D device (IntelXeLpGraphicsDevice): the draw-time state of 11 and the Gen11/Gen9 pipeline it inherits.
+    '3DPRIMITIVE', '3DSTATE_VS', '3DSTATE_HS', '3DSTATE_DS', '3DSTATE_GS', '3DSTATE_TE', '3DSTATE_STREAMOUT', '3DSTATE_CLIP',
+    '3DSTATE_SF', '3DSTATE_RASTER', '3DSTATE_SBE', '3DSTATE_SBE_SWIZ', '3DSTATE_WM', '3DSTATE_PS', '3DSTATE_PS_EXTRA', '3DSTATE_PS_BLEND',
+    '3DSTATE_WM_DEPTH_STENCIL', '3DSTATE_MULTISAMPLE', '3DSTATE_SAMPLE_MASK', '3DSTATE_VF', '3DSTATE_VF_TOPOLOGY', '3DSTATE_VF_STATISTICS',
+    '3DSTATE_VF_SGVS', '3DSTATE_VF_INSTANCING', '3DSTATE_VERTEX_ELEMENTS', '3DSTATE_INDEX_BUFFER', '3DSTATE_VIEWPORT_STATE_POINTERS_CC',
+    '3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP', '3DSTATE_SCISSOR_STATE_POINTERS', '3DSTATE_BLEND_STATE_POINTERS', '3DSTATE_CC_STATE_POINTERS',
+    '3DSTATE_BINDING_TABLE_POINTERS_VS', '3DSTATE_BINDING_TABLE_POINTERS_PS', '3DSTATE_SAMPLER_STATE_POINTERS_VS',
+    '3DSTATE_SAMPLER_STATE_POINTERS_PS', '3DSTATE_CONSTANT_VS', '3DSTATE_CONSTANT_PS', '3DSTATE_CLEAR_PARAMS', '3DSTATE_URB_ALLOC_VS',
+    'MI_BATCH_BUFFER_END',
 ]
-STRUCTURES = ['RENDER_SURFACE_STATE', 'CLEAR_COLOR', '3DSTATE_CONSTANT_ALL_DATA', '3DSTATE_SO_BUFFER_INDEX_BODY', 'VERTEX_BUFFER_STATE']
+STRUCTURES = ['RENDER_SURFACE_STATE', 'CLEAR_COLOR', '3DSTATE_CONSTANT_ALL_DATA', '3DSTATE_SO_BUFFER_INDEX_BODY', 'VERTEX_BUFFER_STATE',
+              'VERTEX_ELEMENT_STATE', 'SF_OUTPUT_ATTRIBUTE_DETAIL', 'SF_CLIP_VIEWPORT', 'CC_VIEWPORT', 'SCISSOR_RECT', 'BLEND_STATE',
+              'BLEND_STATE_ENTRY', 'COLOR_CALC_STATE', 'SAMPLER_STATE', 'BINDING_TABLE_STATE', '3DSTATE_CONSTANT_BODY']
+# Enumerations of the Structures companion used by those layouts.
+ENUMERATIONS = ['3D_Color_Buffer_Blend_Factor', '3D_Color_Buffer_Blend_Function', '3D_Compare_Function', '3D_Prim_Topo_Type',
+                '3D_Stencil_Operation', '3D_Vertex_Component_Control', 'Texture Coordinate Mode', 'Shader Channel Select']
+# Surface formats (the Surface Format field of RENDER_SURFACE_STATE and VERTEX_ELEMENT_STATE): section 11 inherits them from Gen11, which
+# inherits Gen9's table (docs/Hardware/Intel/Gen9Skylake.Formats.md); only those the 3D device uses.
+# (render targets and textures: the 8-bit colour formats; vertex elements: the four float formats every device reads)
+SURFACE_FORMATS = ['B8G8R8A8_UNORM', 'R8G8B8A8_UNORM', 'B8G8R8A8_UNORM_SRGB', 'R8G8B8A8_UNORM_SRGB',
+                   'R32_FLOAT', 'R32G32_FLOAT', 'R32G32B32_FLOAT', 'R32G32B32A32_FLOAT']
 REGISTER_FIELDS = ['CS_DEBUG_MODE2', 'CS_CHICKEN1', 'FF_MODE2', 'GT_MODE', 'COMMON_SLICE_CHICKEN1', 'HIZ_CHICKEN', 'L3ALLOC']
 
 
@@ -644,6 +663,8 @@ def namespace_name(name):
     n = name.lower()
     if n.startswith('3dstate_'):
         n = 'state3d_' + n[len('3dstate_'):]
+    elif n.startswith('3d'):
+        n = 'cmd3d_' + n[len('3d'):]
     if not re.match(r'^[a-z_][a-z0-9_]*$', n):
         fail('cannot name "%s"' % name)
     return n
@@ -756,6 +777,36 @@ def write_packets():
             fail('%s: bad summary "%s"' % (name, summary))
         emit_layout(out, namespace_name(name), summary, fields, arrays, dwords=int(m.group(1)))
         count += 1
+    for name in ENUMERATIONS:
+        text = companion_section('Gen12XeLP.Structures.md', name)
+        ns = 'enum_' + re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
+        out.append('// %s (Structures companion, enumeration).' % name)
+        out.append('namespace %s {' % ns)
+        seen = set()
+        for cells in rows(text):
+            if len(cells) < 2 or not re.match(r'^\d+$', cells[0]):
+                continue
+            n = field_name(cells[1])
+            if n in seen:
+                continue
+            seen.add(n)
+            out.append('inline constexpr uint32_t %s = %s;' % (n, cells[0]))
+        if len(seen) < 4:
+            fail('%s: too few values' % name)
+        out.append('}  // namespace %s' % ns)
+        out.append('')
+        count += 1
+    formats = open(os.path.join(COMPANION, 'Gen9Skylake.Formats.md'), encoding='utf-8').read()
+    out.append('// Surface formats (docs/Hardware/Intel/Gen9Skylake.Formats.md, the table section 11 inherits through Gen11).')
+    out.append('namespace surface_format {')
+    for name in SURFACE_FORMATS:
+        m = re.search(r'^\| (0x[0-9a-fA-F]+) \| %s \|' % re.escape(name), formats, re.M)
+        if not m:
+            fail('surface format %s not found' % name)
+        out.append('inline constexpr uint32_t %s = %s;' % (field_name(name), m.group(1)))
+    out.append('}  // namespace surface_format')
+    out.append('')
+    count += 1
     for name in REGISTER_FIELDS:
         summary, fields, arrays = parse_layout('Gen12XeLP.Registers.md', name)
         m = re.match(r'^MMIO offset `(0x[0-9A-Fa-f]+)`, 32 bits', summary)

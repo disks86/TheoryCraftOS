@@ -178,10 +178,34 @@ bool Nv50Vbios::pll_limits(uint32_t reg, Nv50PllLimits* out, uint32_t* ref_khz) 
   l.n_max = limits.n1_max;
   l.p_min = limits.p_min;
   l.p_max = limits.p_max_usable != 0 ? limits.p_max_usable : limits.p_max;
+  l.p_bias = limits.p_bias;
   if (l.p_max > 7) l.p_max = 7;   // the 3-bit P fields of 0x4020 / 0x4028
   if (l.vco_max == 0 || l.m_max < l.m_min || l.n_max == 0) [[unlikely]] return false;
   *out = l;
   if (ref_khz != nullptr) *ref_khz = limits.ref_khz;
+  return true;
+}
+
+bool Nv50Vbios::gt215_pll_limits(uint32_t reg, Nv50Gt215PllLimits* out) const {
+  if (out == nullptr || !loaded_) [[unlikely]] return false;
+  vb::NvVbiosPllLimits limits;
+  if (vb::find_pll_limits(rom_, pll_limits_pointer(), pll_, false, reg, &limits) != vb::NvVbiosTableStatus::Ok) [[unlikely]] return false;
+  Nv50Gt215PllLimits l;
+  l.ref_khz = limits.ref_khz;
+  l.vco_max = limits.vco1_max;
+  l.in_min = limits.vco1_in_min;
+  l.in_max = limits.vco1_in_max;
+  l.m_min = limits.m1_min != 0 ? limits.m1_min : 1;
+  l.m_max = limits.m1_max;
+  l.n_min = limits.n1_min != 0 ? limits.n1_min : 1;
+  l.n_max = limits.n1_max;
+  l.p_min = limits.p_min != 0 ? limits.p_min : 1;
+  l.p_max = limits.p_max != 0 ? limits.p_max : 63;
+  if (l.ref_khz == 0 || l.vco_max == 0 || l.in_min == 0 || l.in_max < l.in_min || l.m_max < l.m_min || l.n_max < l.n_min ||
+      l.p_max < l.p_min) [[unlikely]] {
+    return false;
+  }
+  *out = l;
   return true;
 }
 

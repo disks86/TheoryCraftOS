@@ -93,6 +93,8 @@ void test_vertex_buffers() {
   }
 }
 
+constexpr GenIndex kGens[3] = {GenIndex::Gen4, GenIndex::G4x, GenIndex::Ironlake};
+
 void test_vertex_elements() {
   namespace vc = enums::VertexComponentControl3d;
   {
@@ -125,6 +127,34 @@ void test_vertex_elements() {
     CHECK(b[5] == ((16u << 27) | (1u << 26) | (0x087u << 16)) && b[6] == (controls(vc::kStoreSrc, vc::kStoreSrc, vc::kStoreVid, vc::kStoreIid) | 8u));
     // The edge flag last: component 0 only.
     CHECK(b[7] == ((2u << 27) | (1u << 26) | (format::kR32Float << 16) | 4u) && b[8] == (controls(vc::kStoreSrc, 0, 0, 0) | 12u));
+  }
+  {
+    // The kernels' form: the vertex ID as R32_UINT from the identity buffer into component 0, the instance ID (control 6) into 1, 0 in
+    // the rest; on every generation the same dwords.
+    for (const GenIndex gen : kGens) {
+      VertexElementsRequest r;
+      r.system_values = true;
+      r.system_from_buffer = true;
+      r.system_buffer = 3;
+      r.vertex_id_component = 0;
+      r.instance_id_component = 1;
+      Buffer b;
+      CHECK(emit_vertex_elements(gen, r, b.w) == MemStatus::Ok && b.w.count() == 3 && b[0] == 0x78090001u);
+      CHECK(b[1] == ((3u << 27) | (1u << 26) | (uint32_t(format::kR32Uint) << 16)) && b[2] == controls(vc::kStoreSrc, vc::kStoreIid, vc::kStore0, vc::kStore0));
+      // The instance ID alone, in component 3.
+      r.vertex_id_component = kNoComponent;
+      r.instance_id_component = 3;
+      Buffer c;
+      CHECK(emit_vertex_elements(gen, r, c.w) == MemStatus::Ok && c[2] == controls(vc::kStore0, vc::kStore0, vc::kStore0, vc::kStoreIid));
+      // Refused: the vertex ID outside component 0, both in one component, neither, an instance component past 3.
+      const uint8_t bad[4][2] = {{1, kNoComponent}, {0, 0}, {kNoComponent, kNoComponent}, {kNoComponent, 4}};
+      for (const auto& v : bad) {
+        r.vertex_id_component = v[0];
+        r.instance_id_component = v[1];
+        Buffer e;
+        CHECK(emit_vertex_elements(gen, r, e.w) == MemStatus::BadArgument && e.w.count() == 0);
+      }
+    }
   }
   auto refused = [](GenIndex gen, VertexAttribute a) {
     Buffer b;
@@ -159,14 +189,21 @@ void test_fetch_formats() {
   CHECK(vertex_fetch_format(GenIndex::Gen4, VertexBase::Unorm, 8, 4, false, false, &c) == MemStatus::Ok && c.format == format::kR8g8b8a8Unorm);
   // Three-component 8- and 16-bit integers: the four-component form.
   CHECK(vertex_fetch_format(GenIndex::Ironlake, VertexBase::Uint, 8, 3, false, false, &c) == MemStatus::Ok);
-  CHECK(c.format == 0x0CB && c.components == 3 && c.integer && c.fixup == VertexFixup::Integer3To4);
+  CHECK(c.format == 0x0CB && c.components == 3 && c.integer && c.fixup == VertexFixup::Widen3To4);
   CHECK(vertex_fetch_format(GenIndex::Ironlake, VertexBase::Uint, 16, 3, false, false, &c) == MemStatus::Ok && c.format == 0x083);
   // 10-10-10-2: one raw dword.
   CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Snorm, 10, 4, true, true, &c) == MemStatus::Ok);
   CHECK(c.format == format::kR32Uint && c.components == 1 && c.fixup == VertexFixup::Unpack1010102);
   // What cannot be fetched at all.
   CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Float, 8, 4, false, false, &c) == MemStatus::Unsupported);
-  CHECK(vertex_fetch_format(GenIndex::Ironlake, VertexBase::Float, 16, 3, false, false, &c) == MemStatus::Unsupported);   // VB "-"
+  // R16G16B16_FLOAT has no VB form ("-"): R16G16B16A16_FLOAT, three components stored, on every generation.
+  for (GenIndex gen : {GenIndex::Gen4, GenIndex::G4x, GenIndex::Ironlake}) {
+    CHECK(vertex_fetch_format(gen, VertexBase::Float, 16, 3, false, false, &c) == MemStatus::Ok);
+    CHECK(c.format == 0x084 && c.components == 3 && !c.integer && c.fixup == VertexFixup::Widen3To4);
+  }
+  CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Float, 16, 2, false, false, &c) == MemStatus::Ok && c.fixup == VertexFixup::None);
+  // A three-component 32-bit integer has its own form; 32-bit floats of three components too.
+  CHECK(vertex_fetch_format(GenIndex::Gen4, VertexBase::Uint, 32, 3, false, false, &c) == MemStatus::Ok && c.fixup == VertexFixup::None);
   CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Float, 32, 5, false, false, &c) == MemStatus::BadArgument);
   CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Float, 24, 2, false, false, &c) == MemStatus::BadArgument);
   CHECK(vertex_fetch_format(GenIndex::G4x, VertexBase::Float, 0, 4, true, false, &c) == MemStatus::Unsupported);

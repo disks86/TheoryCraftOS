@@ -33,6 +33,11 @@ uint64_t load(const uint64_t& word) { return __atomic_load_n(&word, __ATOMIC_ACQ
 void store(uint64_t& word, uint64_t value) { __atomic_store_n(&word, value, __ATOMIC_RELEASE); }
 void bump(uint64_t& counter) { __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED); }
 
+constexpr uint32_t kIdentValid = 1u << 31;
+uint32_t ident_of(uint32_t runlist, uint32_t tsg, uint32_t channel) {
+  return kIdentValid | ((runlist & 0xf) << 24) | ((tsg & 0xfff) << 12) | (channel & 0xfff);
+}
+
 }  // namespace
 
 uint64_t NvTuringRecovery::tag_of(uint64_t instance, uint8_t aperture, uint32_t generation) {
@@ -49,6 +54,7 @@ NvTuringFifoStatus NvTuringRecovery::init(ArrayView<NvTuringRunlist* const> runl
   for (NvTuringChannelSlot& slot : slots) {
     store(slot.tag, 0);
     store(slot.pending, 0);
+    __atomic_store_n(&slot.ident, 0u, __ATOMIC_RELEASE);
     slot.channel = nullptr;
     slot.runlist = 0;
     slot.causes = 0;
@@ -88,6 +94,7 @@ NvTuringFifoStatus NvTuringRecovery::add(NvTuringChannel& channel) {
   free_slot->causes = 0;
   // A pending mark left from the slot's last channel stays: run_pending sees its tag differ and drops it (counted as stale).
   store(free_slot->tag, tag_of(channel.instance_address(), 0, free_slot->generation));
+  __atomic_store_n(&free_slot->ident, ident_of(index, channel.tsg(), channel.id()), __ATOMIC_RELEASE);
   ++used_;
   return S::Ok;
 }
@@ -97,6 +104,7 @@ bool NvTuringRecovery::remove(NvTuringChannel& channel) {
     if (slot.channel != &channel) continue;
     // The tag first: a sink that reads it from now on finds nothing; one that matched before stores a tag that no longer matches.
     store(slot.tag, 0);
+    __atomic_store_n(&slot.ident, 0u, __ATOMIC_RELEASE);
     slot.channel = nullptr;
     slot.causes = 0;
     --used_;
@@ -260,6 +268,79 @@ void NvTuringRecovery::runlist_fault(const NvTuringRunlistInfo& runlist, const N
     }
   }
   if (marked) (void)recover_marked(index);
+}
+
+Optional<uint32_t> NvTuringRecovery::tsg_of(uint32_t runlist, uint32_t channel) const {
+  for (const NvTuringChannelSlot& slot : slots_) {
+    const uint32_t ident = __atomic_load_n(&slot.ident, __ATOMIC_ACQUIRE);
+    if ((ident & kIdentValid) == 0 || (ident & 0xfff) != channel) continue;
+    if (runlist != kNvTuringFifoNone && ((ident >> 24) & 0xf) != runlist) continue;
+    return (ident >> 12) & 0xfff;
+  }
+  return {};
+}
+
+uint32_t NvTuringRecovery::mark_runlist(uint32_t index, uint32_t causes) {
+  uint32_t marked = 0;
+  for (NvTuringChannelSlot& slot : slots_) {
+    if (slot.channel == nullptr || slot.runlist != index || slot.channel->killed() || !slot.channel->live()) continue;
+    slot.causes |= causes;
+    ++marked;
+  }
+  return marked;
+}
+
+uint32_t NvTuringRecovery::runlist_of_engine(uint32_t engine) const {
+  for (uint32_t i = 0; i < runlist_count_; ++i) {
+    if (runlists_[i] == nullptr) continue;
+    const NvTuringRunlistInfo& info = runlists_[i]->info();
+    for (uint32_t k = 0; k < info.engine_count && k < kNvTuringMaxRunlistEngines; ++k) {
+      if (info.engines[k] == engine) return i;
+    }
+  }
+  return kNvTuringMaxRunlists;
+}
+
+void NvTuringRecovery::fifo_fault(const NvTuringFifoFault& fault) {
+  if (events_ == nullptr || !fault.needs_recovery()) return;
+  kernel::ScopedMutex hold(lock_);
+  bool marked[kNvTuringMaxRunlists] = {};
+  // CTXSW timeouts: the TSG on the runlist of the engine that timed out (14.2).
+  for (uint32_t e = 0; e < kNvTuringFifoEngines; ++e) {
+    const uint32_t tsg = fault.ctxsw_tsg[e];
+    const bool lost = ((fault.ctxsw_lost >> e) & 1u) != 0;
+    if (tsg == kNvTuringFifoNone && !lost) continue;
+    const uint32_t index = runlist_of_engine(e);
+    for (uint32_t i = 0; i < runlist_count_; ++i) {
+      // An engine no runlist of the table serves: its TSG is looked for on every runlist (TSG IDs are global on Turing).
+      if (index != kNvTuringMaxRunlists && i != index) continue;
+      if (tsg != kNvTuringFifoNone) marked[i] |= mark_tsg(i, tsg, kNvTuringKillCtxswTimeout, nullptr) != 0;
+      if (lost) marked[i] |= mark_runlist(i, kNvTuringKillRunlist) != 0;
+    }
+  }
+  // Killing PBDMA errors: the TSG of the channel (channel IDs are global on Turing: any runlist of the table).
+  for (uint32_t p = 0; p < kNvTuringFifoPbdmas; ++p) {
+    const uint32_t id = fault.kill_channel[p];
+    if (id != kNvTuringFifoNone) {
+      const uint32_t cause = ((fault.ctxnotvalid >> p) & 1u) != 0 ? kNvTuringKillCtxNotValid : kNvTuringKillFatalPbdma;
+      for (NvTuringChannelSlot& slot : slots_) {
+        NvTuringChannel* channel = slot.channel;
+        if (channel == nullptr || channel->id() != id || !channel->live() || channel->killed()) continue;
+        marked[slot.runlist] |= mark_tsg(slot.runlist, channel->tsg(), cause, channel) != 0;
+        break;
+      }
+    }
+    if (((fault.kill_lost >> p) & 1u) == 0) continue;
+    // A lost record: every runlist that PBDMA serves.
+    for (uint32_t i = 0; i < runlist_count_; ++i) {
+      if (runlists_[i] != nullptr && ((runlists_[i]->info().pbdma_mask >> p) & 1u) != 0) {
+        marked[i] |= mark_runlist(i, kNvTuringKillRunlist) != 0;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < runlist_count_; ++i) {
+    if (marked[i]) (void)recover_marked(i);
+  }
 }
 
 NvTuringRecoveryCounts NvTuringRecovery::counts() const {

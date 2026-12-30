@@ -1,9 +1,9 @@
 # NVIDIA Tegra graphics (host1x, engines, display, integrated GPUs): state of the driver unit
 
-The unit `src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra` (manifest `Driver.unit`, name `NvTegra`, registered as `nv-tegra-host1x`,
+The unit `src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra` (manifest `Driver.unit`, name `NvTegra`, registered as `nv-tegra-host1x`, `nv-tegra-gpu` and `nv-tegra-display`,
 namespace `hardware::nv_tegra`, built into the AArch64 kernel only: every Tegra SoC this unit covers is an Arm SoC and is described by a
 devicetree) is written from [docs/Hardware/Nvidia/Tegra.md](../../Nvidia/Tegra.md) and its companions. **It has never run on hardware.**
-It is in progress (wave 2, implementation pass 6 of at most 6; the first run had 6 passes): what exists today is the host1x core (identification, bring-up, syncpoints and
+It is in progress (wave 2, second series, implementation pass 6 of at most 6 and the review after it; the first series had 6 passes): what exists today is the host1x core (identification, bring-up, syncpoints and
 their interrupts, channels, push buffer, CDMA, both submit sequences, job tracking with timeout recovery, relocations and both software
 firewalls, MLOCKs and hang dumps), the Tegra DRM user interface on top of it (GEM objects, the legacy and the new channel and syncpoint
 ioctls, format modifiers), and the engines on host1x as its clients (gr2d, gr3d, VIC, NVDEC, NVJPG, NVENC, OFA and NVJPG1: power, the
@@ -15,13 +15,31 @@ on the HDMI block and the Tegra210 SOR (KFUSE keys, key load, DDC and AUX authen
 Tegra124/132 SOR, and (wave 2, pass 2) the platform display instance of D15: the host1x instance builds the heads, the hub, the DPAUX blocks,
 the SORs and the HDMI block from their devicetree nodes and offers one display (`FramebufferGpu` with `IMonitorSource`) through
 `IDriverInstance::display()`, with the EDID read over DPAUX (I2C over AUX) and the modes it lists. RGB, DSI, MIPI, LVDS and HDCP are not built
-by it (open gaps below, with their causes). Wave 2 pass 4 added the platform side of the Tegra K1/X1/X2 integrated GPUs (`NvTegraGpu`,
+by it (open gaps below, with their causes). The second series' pass 2 added the IOMMU side (H23): the shared domain with its carveout and
+the Tegra186+ per-process memory contexts, on an IOMMU service that is integration request R5. Wave 2 pass 4 added the platform side of the Tegra K1/X1/X2 integrated GPUs (`NvTegraGpu`,
 `NvTegraGpuClock`): the 7.7 power sequence with the PMC clamp or the power domain, the PMC_BOOT_0 identification, the GK20A and GM20B GPCPLL
 (coefficient search, sliding, direct programming, the GM20B noise-aware mode), the GP10B clock, the voltage model and the on-demand scaling
 from the PMU idle counters (G1-G3). Wave 2 pass 5 added its mc, privring and ltc units (`NvTegraGpuUnits`, G5), and pass 6 its instance memory and MMU set-up (`NvTegraGpuMemory`, G4,
-on the wave 1 MemoryAndFifo unit, which the manifest `needs`). It is not registered as a driver yet: the GPU's units behind it (G6, G7) do not exist, and an instance
-that only powers a GPU nothing can use would offer nothing. The engines' method sets behind `IVideoCodecDevice`, the Tegra234/264 display
-(D16) and the integrated GPUs' remaining units (G6-G8) are not written yet (checklist below). The DRM device (`NvTegraDrmDevice`, found with `nv_tegra_drm_device(instance)`) is
+on the wave 1 MemoryAndFifo unit, which the manifest `needs`). Wave 2 (second series) pass 1 added the graphics engine (G6): the gr netlist
+files (`NvTegraGrNetlist`), the GR arithmetic (`NvTegraGrMath`), GR init, the ZBC tables, the FECS/GPCCS start and the golden context
+(`NvTegraGr`), and the GM20B/GP10B secure boot through the Falcon unit with the PMU's ACR protocol (`NvTegraAcrBoot`; the manifest now also
+`needs` Falcon). The second series' pass 3 added the GPU device that combines these parts (G7, `NvTegraGpuDevice`, registered as
+`nv-tegra-gpu` for `nvidia,gk20a`, `nvidia,gm20b` and `nvidia,gp10b`): the bring-up in the order of 7.7 step 6, the stall interrupt, the
+scaling period, suspend and resume, and the shader compiler of each chip's generation (`NvIsaPreVoltaBackend` of the wave 1 ShaderIsa unit,
+which the manifest now also `needs`) through `IDriverInstance::shader_backend()`. It offers no 3D device: `IGraphicsDevice.hpp` takes
+`float` parameters, which the AArch64 kernel's `-mgeneral-regs-only` cannot compile (open gap and R17). The second series' pass 4 added the Tegra234/264
+display through the DCE (D16, `nv-tegra-display` for `nvidia,tegra234-display` and `nvidia,tegra264-display`): the IVC queues
+(`NvTegraIvc`), the DCE's HSP mailboxes, boot commands, admin channel and RM RPCs (`NvTegraDce`), and the display instance on top
+(`NvTegraDceDisplay`: chip table, power, ICC bandwidth policy, DCE_RM_INIT, the build check, its own RM client, device and subdevice, the CPU's
+nvdisplay interrupts, suspend and resume, resets, the refresh-limit request). It offers the DCE's RM to a layer above (`rm_alloc`,
+`rm_control`, `rm_free`, events) and no frame buffer of its own (open gap). The second series' pass 5 added the first part of the engines' method sets
+behind `IVideoCodecDevice` (E10a): NVDEC MPEG-1/2 decoding (`NvTegraNvdec`: the C5B0 methods, the NVDEC structures and error codes generated
+from Tegra.VideoEngines.md, the program on host1x, a session's channel, syncpoint and buffers; `NvTegraVideo`: the decoder on the software
+MPEG-2 parser's offload hook and the video codec device the host1x instance offers through `IDriverInstance::video_codec()`). The second series'
+pass 6 added VIC composition (E10d, `NvTegraVic`: the VIC 3.0-5.x configuration structures and the CEB6 methods generated from
+Tegra.VideoEngines.md, clears, copies, scaled blits, RGB conversion, flips and up to eight layers on every VIC version the document describes,
+found with `nv_tegra_vic(instance)`). The other codecs, NVJPG and NVENC (E10b, E10c, E10e, E10f) and the Tegra194/234/264 GPUs (G8) are not
+written yet (checklist below). The DRM device (`NvTegraDrmDevice`, found with `nv_tegra_drm_device(instance)`) is
 not yet reachable from a process: wiring it to the render node is an integration request below.
 
 ## Checklist
@@ -61,8 +79,18 @@ recorded under "Open gaps" with its cause.
 - [x] H21 Registration (`nvidia,tegra{20,30,114,124,132,210,186,194,234,264}-host1x`), instance start/stop/suspend/resume, status text.
 - [x] H22 Channel and syncpoint user interface: CHANNEL_OPEN/CLOSE/MAP/UNMAP/SUBMIT, SYNCPOINT_ALLOCATE/FREE/WAIT and the legacy ioctls
       with their exact structure layouts parsed from untrusted bytes (17.1, 17.2), engine versions per SoC (1.1).
-- [ ] H23 IOMMU domain shared by the clients; top 64 MiB carveout with an IOVA allocator; per-process memory contexts (context devices,
-      stream IDs from `iommu-map`) on Tegra186+ (9.1).
+- [x] H23 IOMMU domain shared by the clients; top 64 MiB carveout with an IOVA allocator; per-process memory contexts (context devices,
+      stream IDs from `iommu-map`) on Tegra186+ (9.1). Wave 2 (second series) pass 2: `NvTegraIommu` on the IOMMU service of R5
+      (`INvTegraIommu`/`INvTegraIommuDomain`, set with `set_nv_tegra_iommu`): IOVA ranges at the domain's page size (rounding, alignment, a
+      refused map undone), the usable range (aperture cut to the host1x DMA mask), the shared domain with the top 64 MiB as carveout and counted
+      attaches by `iommus` master, the `iommu-map` parser, the context-device pool (one context per process, shared by its files; a fresh domain
+      per owner; EBUSY when every device is held by another process). Wired: GEM objects mapped into the shared domain for their lifetime;
+      clients attached to it (engines by their `iommus`, the display head) see buffers there, others bus addresses; the engines' firmware and
+      the output LUT in the carveout, the scanout buffer with the GEM objects; on Tegra186+ CHANNEL_OPEN of an engine that isolates (VIC with
+      stream IDs and suitable firmware, 7.5) takes the process's context, CHANNEL_MAP maps into its domain with the flags' access, and the job's
+      SETSTRMID carries its stream ID (10.6); mappings and contexts are held by jobs in flight. The host1x instance builds all of it from the
+      bus (provider: host1x's `iommus`, else the first client's) and names it in its status (`, IOMMU with 3 memory contexts`). Test:
+      NvTegraIommuTest (with `tests/FakeNvTegraSmmu.hpp`).
 - [x] H24 MLOCK timeout programming on Tegra186 (channel INTRMASK 0x80, MLOCK_TIMEOUT 0x88) and the HW01-04 MLOCK/MLOCK_OWNER
       registers (5.2).
 - [x] H25 FIFO peek debug registers (CFPEEK / CMDFIFO_PEEK) for hang dumps (5.2).
@@ -81,8 +109,34 @@ recorded under "Open gaps" with its cause.
 - [x] E8 Engine power and clock gating, activity monitor registers; NVDEC Tegra234 PG/CG list; OFA safety RAM init (5.8). The activity
       monitor WEIGHT is an open gap (below).
 - [x] E9 NVENC, OFA and NVJPG1 Falcon boot as nv-oot does (13).
-- [ ] E10 Video engine method sets and structures (Tegra.VideoEngines.md, Tegra.Nvenc.md) behind `IVideoCodecDevice` (decoders for
-      what the method tables cover).
+- [x] E10a NVDEC MPEG-1/2 decoding behind `IVideoCodecDevice` (Tegra.VideoEngines.md 2.1, 2.4, 3, 5): the method, structure and error tables
+      generated by `generate_video_tables.py` (75 methods, 49 structures, 192 error codes), the three-word method program ending in EXECUTE
+      with AWAKEN and an OP_DONE increment, `nvdec_mpeg2_pic_s` from the parsed sequence and picture, pitch-linear NV12 surfaces kept per
+      reference slot, the slice buffer with its offsets and termination, `nvdec_status_s`, timeouts through the channel's recovery (the locked
+      syncpoint is replaced), sessions (at most 8) that give their hardware back when the device is shut down under them. The decoder is the
+      software `Mpeg2Decoder` with an `mpeg2::IOffload` (its parser and frame order; the pictures from NVDEC); a sequence the engine cannot take
+      (4:2:2/4:4:4, above 4096x4096) is decoded on the CPU and counted. The host1x instance starts it for its first NVDEC engine and offers it
+      through `video_codec()` and `nv_tegra_video_device(instance)`. Facts the document leaves open are gaps below ("NVDEC MPEG-2 details").
+- [ ] E10b NVDEC H.264, VP8 and MPEG-4 (`nvdec_h264_pic_s` with the MB history and co-located buffers, `nvdec_vp8_pic_s`, `nvdec_mpeg4_pic_s`):
+      the software H.264, VP8 and MPEG-4 decoders have no offload hook to hang them on (integration request R21); the picture structures
+      are generated, the per-codec buffers and the glue are not written.
+- [ ] E10c NVDEC HEVC, VP9, VC-1 and AV1: the software decoders do have offload hooks (`h265::IOffload`, `vp9::IOffload`, `vc1::IOffload`,
+      `av1::IOffload`, as the Intel and AMD units use them) and the picture structures are generated; the per-codec buffers and the glue are
+      not written. Implementable in the unit: not a gap.
+- [x] E10d VIC composition (Tegra.VideoEngines.md 2.3, the CEB6 table, 4): `generate_vic_tables.py` writes `NvTegraVicTables.hpp` (48 CEB6
+      methods with their fields, 17 enumerations, the 84 structures of VIC 3.0, 4.0, 4.1, 4.2 and 5.x); `NvTegraVic` picks the version by SoC
+      (Tegra124/132 3.0, Tegra210 4.0, Tegra186 4.1, Tegra194/234 4.2, Tegra264 5.x), shapes images (stride rounded to 256 pixels, block-linear
+      rows to 8 << h), checks a job (images against their memory, rectangles, layer count, formats), writes the configuration of each version
+      (4.x OutputConfig/OutputSurfaceConfig and the slots' SlotConfig/SlotSurfaceConfig with the 8- or 10-bit alpha widths; 3.0's
+      SurfaceList0, Blending0, FetchControl0, surface 0, identity colour conversion and opaque blending; 5.x OutConfig with 0.16 colours), and
+      sends the 2.3 program (APPLICATION_ID, CONTROL_PARAMS, CONFIG_STRUCT, OUTPUT_SURFACE, the slots' surface methods at 0x400 or
+      0x1200 + 0x60 s, EXECUTE with AWAKEN, OP_DONE; on 5.x SET_STATUS_OFFSET and vic_status_s read back) on a session of its own (the NVDEC
+      session generalized: setup size and status method per engine). Single-plane formats (A8, L8, R8, the eight 32-bit RGB orders), pitch and
+      block linear (16Bx2, h 0-5), opaque layers in slot order (1 on 3.0/4.0, 8 on 4.1/4.2, none on 5.x: Unsupported), clears, copies, scaled
+      blits, RGB order conversion, both flips. The host1x instance starts it for its VIC engine (`nv_tegra_vic(instance)`, the status names
+      the version). Colour matrices, alpha blending, YUV surfaces, de-interlacing and the filter structure are open gaps ("VIC composition").
+- [ ] E10f NVJPG decode and encode (Tegra.VideoEngines.md 2.5, the E7D0 table and section 6).
+- [ ] E10e NVENC H.264/HEVC/AV1 encoding (Tegra.Nvenc.md) behind `IVideoCodecDevice::create_encoder`.
 
 ### Display (sections 4.2, 5.4-5.7, 6.1-6.3, 6.6, 7.2, 7.3, 7.6, 9.2, 9.3, 12, 14.2, 15.6)
 
@@ -138,7 +192,29 @@ recorded under "Open gaps" with its cause.
       HDMI-1, showing DP-1` (`nv_tegra_display(instance)` for the object). Tests: NvTegraEdidTest, NvTegraDisplayDeviceTest,
       NvTegraDisplayThreadsTest, NvTegraDisplayTest. Not built by it, each an open gap below with its cause: RGB panels, DSI and the MIPI
       calibration (panel timings), LVDS (panel timings), HDCP (no upper interface asks for it), HDMI hot plug and DDC (no I2C or GPIO service).
-- [ ] D16 Tegra234/264 display through the DCE (Tegra.Display234.md section 12).
+- [x] D16 Tegra234/264 display through the DCE (Tegra.Display234.md section 12). Second series, pass 4. `NvTegraIvc` (5.8): queue
+      shapes, the three-way handshake (SYNC/ACK/EST), counters and positions, frames with a 4-byte length, cache maintenance per line,
+      every corrupt counter, length and state refused. `NvTegraDce` (5.1-5.8, 6.1-6.3): the Tegra234 and Tegra264 HSP layouts (generated
+      offsets checked against the document's rows), receive interrupts on mailboxes 0, 2, 4, 7 through IE(1) (the routine only disarms
+      and signals; everything else runs in thread context), the SS0 boot wait with the READY interrupt, one 64 KiB queue region (admin
+      4 x 2048, RM 1 x 4096, notify 4 x 4096), the boot commands VERSION, SET_SID, AST_LENGTH, AST_IOVA, SET_ADDR read and write,
+      GET_FSIZE, SET_NFRAMES, SET_FSIZE, CHANNEL_INIT, LOCK (values over 20 bits high part first), the admin channel handshake, admin
+      VERSION, IPC_CREATE and handshake of the RM and notify channels, the 512 KiB log buffer with SET_LOGGING, RM_BOOTSTRAP; the 10 s
+      limit on every wait; each buffer mapped 1:1 in the DCE's IOMMU domain when there is one. RM RPCs with the v03_00 header (sequence
+      numbers, stray replies skipped and counted, rpc_result, a channel reset by the firmware answered and the next call working):
+      DCE_RM_INIT, GSP_RM_ALLOC, GSP_RM_CONTROL, FREE; the events POST_EVENT, RG_LINE_INTR and DISPLAY_MODESET (every truncation counted,
+      never delivered short); interrupt words (log overflow, SC7, crash and abort). `NvTegraDceDisplay` (3, 6.2, 7, 8.4, 8.5, 9, 12):
+      the chip table from `nvidia,disp-sw-soc-chip-id` (T234D v04_02, T238D v04_03, T264D v05_01 with their class numbers), the power
+      domain, the boot bandwidth on "read-1", the DCE, DCE_RM_INIT with the clock limits, GET_BUILD_VERSION_V2 compared with 620.85.02
+      (a warning only), the instance's own client/device/subdevice; stop frees them, sends DCE_RM_INIT(shutdown), drops the bandwidth
+      and powers off; suspend sends LOW_POWER_MODE_ENTER (level 3, 7 for hibernation) and powers off; resume powers on and sends
+      DCE_RM_INIT(fromResume), or bootstraps the DCE again when it lost its state; the bandwidth policy of 8.4 (raise at once, lower
+      30 s after the last flip, the RM's own DISPLAY_MODESET request as a floor, Unsupported turning control off); the CPU's nvdisplay
+      interrupts (RG_LINE_A/B, RG semaphores, window semaphores) acknowledged W1C for the CPU's bits only, with or without the line;
+      `device_reset` (nvdisplay, dpaux0, dsi_core resets pulsed if present) and `mipi_calibration_reset`, skipped with
+      `nvidia,skip-clk-rsts`; the refresh-limit mode through `INvTegraBpmp` (R18). Registration reads the node's properties, finds the
+      DCE node, its mailbox line and stream id. Tests: NvTegraIvcTest, NvTegraDceTest, NvTegraDceThreadsTest, NvTegraDceDisplayTest.
+      Gaps (firmware load, SC7 of the DCE itself, no frame buffer, facts taken from reference trees) under "Open gaps".
 
 ### Integrated GPUs (sections 3.5, 4.4, 5.9, 7.7, 7.8, 8.5, 9.4, 11.4, 14.3, 15.2-15.5, Tegra.IntegratedGpus.md)
 
@@ -152,7 +228,7 @@ recorded under "Open gaps" with its cause.
       and fused calibration), detection words, safe slide, fini.
 - [x] G3 Voltage model and frequency scaling with the PMU idle counters (15.4, 15.5). Wave 2 pass 4: voltage tables by chip and speedo id
       (states above 1.2 V dropped), raise-before/lower-after, counters 0 and 4, load in 1/1000, the on-demand rule (`scaling_step`, every
-      `kGpuScalingIntervalMs`; the caller's timer is the integrated GPU instance of G7).
+      `kGpuScalingIntervalMs`; the caller's timer is the GPU device of G7, `NvTegraGpuDevice`).
 - [x] G4 Instance memory in system memory with the IOMMU address bit; MMU layouts by chip through MemoryAndFifo (9.4). Wave 2 pass 6:
       `NvTegraGpuMemory`: without an IOMMU domain contiguous device memory below the DMA mask (GPU address = bus address); with one
       (`INvTegraGpuIommu`, R5) the pages mapped one by one at an IOVA from [0, 1 << iommu_bit) and the GPU address with bit 34 (GK20A, GM20B)
@@ -168,8 +244,35 @@ recorded under "Open gaps" with its cause.
       words of the enumerated stations, restart when the ring is down on GK20A/GM20B, acknowledge with its 2 s timeout); LTC and slice counts by
       chip with bad values refused, the init writes of gk104/gm200/gp10b (GP10B's 8-bit stream ID at 0x160000), slice interrupts (spurious LTC bits
       counted), L2 flush and invalidate, ZBC colour/depth (and GP10B stencil). Compression stays off (no tag RAM, open gap).
-- [ ] G6 GR init: netlist files (GK20A) or ACR secure boot through the Falcon unit (GM20B, GP10B), PMU message protocol (8.5, 11.4).
-- [ ] G7 Graphics device and shader backend on the shared Kepler/Maxwell/Pascal code (11.4).
+- [x] G6 GR init: netlist files (GK20A) or ACR secure boot through the Falcon unit (GM20B, GP10B), PMU message protocol (8.5, 11.4). Wave 2
+      (second series) pass 1: `NvTegraGrNetlist` reads the four lists and the falcon images a boot mode needs from nvidia/gk20a/ or
+      nvidia/<chip>/gr/, parsed in place with every entry checked (register lists BAR0-aligned, at most 16 method classes, method index below
+      0x1000); `NvTegraGrMath` the counts and their limits, the tile map (GM200 fixed tables or the error-term algorithm) and row offset, TPC-major
+      SM numbering, zcull map and ratio, ROP mapping, alpha/beta, skip table, TPC mask, SM ID words and the global buffer sizes per chip;
+      `NvTegraGr` the unit discovery, GR init (the "gk20a scheme" of 11.4 for GK20A and GM20B, with GM20B's GPC MMU and its WPR opening without
+      the ACR; the GP100-style init for GP10B), the default ZBC tables of both schemes on the GR and the L2 side, the FECS/GPCCS start per boot
+      mode (GK20A all four images by PIO, GM20B GPCCS only, GP10B none) with the size checks, the golden context on a temporary channel (front-end
+      power, falcon reset, the instance block's context pointer set and cleared on every path, the header words, the buffers, attribute set-up,
+      floorsweeping, bundles and methods in each chip's order, the FECS save, the image copied out), the channel patch list and context header;
+      `NvTegraAcrBoot` the firmware files of 8.5 (acr bl/ucode_load, pmu desc/image/sig, fecs and on GP10B gpccs bl/inst/data/sig) parsed, the
+      WPR blob (PMU LS image, FECS and GPCCS split images) checked against the carve-out and written for its start, the HS ACR on the PMU through
+      the ACR instance block, the carve-out bounds compared afterwards, the PMU RTOS (secure-mode args, INIT, INIT_WPR_REGION, BOOTSTRAP_FALCON
+      for FECS on GM20B, BOOTSTRAP_MULTIPLE_FALCONS FECS|GPCCS on GP10B, each reply waited for), a failure leaving the PMU disabled.
+- [x] G7 Graphics device and shader backend on the shared Kepler/Maxwell/Pascal code (11.4). Second series pass 3: `NvTegraGpuDevice`
+      brings a GK20A, GM20B or GP10B up in the order of 7.7 step 6 (firmware read once: the gr netlist files of the boot mode and, with secure
+      boot, the ACR files; power, clocks, scaling, the mc/privring/ltc units, instance memory with an identity kernel address space over
+      [0, 2 << iommu_bit) and a TLB invalidate after every map, the ACR's blob, HS copy and instance block lent through `INvTegraAcrMemory`,
+      the HS ACR and the PMU RTOS, GR discovery, init and the FECS/GPCCS start, the golden context in temporary mapped buffers), each step's
+      failure undoing every earlier one and named in the status. GK20A always loads its falcons by PIO; GM20B boots secure or not
+      (`secure_boot`); GP10B refuses a non-secure boot (EINVAL). The stall line ("stall", else the first) gets a fast routine that reads
+      PMC_INTR_0, disarms the MC (GK20A/GM20B 0x140 = 0, GP10B 0x180 = ~0) and signals deferred work, which services PRIVRING and LTC through
+      the units, the PMU's bit through the ACR's RTOS, masks every other source (counted) and re-arms; with no line, `poll()` services it. The
+      15.5 scaling runs every 50 ms on a thread of its own or from `poll()`. Suspend powers everything down and frees all GPU memory (the
+      firmware and the shader compiler stay); resume repeats the bring-up with a new golden context, and a failed resume leaves it suspended.
+      `shader_backend()` returns `NvIsaPreVoltaBackend` for SM 3.2 (GK20A), 5.3 (GM20B) or 6.2 (GP10B). The driver instance (`nv-tegra-gpu`)
+      maps BAR0 (the first `reg` range) through `register_spaces`, takes the SMMU domain of R5 for the node's `iommus` provider (stream ID from
+      its first cell), and the fuses, PMC and CPU mapper of R14/R15/R16 from `set_nv_tegra_gpu_platform`. No 3D device and no channels: open
+      gaps "GPU: no 3D device on AArch64" and "GPU: no channels".
 - [ ] G8 Tegra194/234 integrated GPU checklist (Tegra.IntegratedGpus.md section 15); Tegra264 GPU through the GSP.
 
 ### User interface (section 17)
@@ -190,11 +293,22 @@ recorded under "Open gaps" with its cause.
 | 10.3-10.6 CDMA, submit sequences, job tracking, timeout recovery | `NvTegraChannel.hpp/.cpp` | NvTegraSubmitTest, NvTegraHost1xTest | complete against the host1x model |
 | 10.7, 10.8 relocations, limits, both firewalls | `NvTegraFirewall.hpp/.cpp` | NvTegraFirewallTest (every truncated prefix and every bit flip) | complete |
 | 7.1, 15.1 bring-up, suspend, resume | `NvTegraHost1x.hpp/.cpp` | NvTegraHost1xTest, NvTegraHost1xPumpTest | complete against the host1x model |
-| registration | `NvTegraRegistration.cpp` | NvTegraHost1xTest | complete for host1x |
+| registration | `NvTegraRegistration.cpp` | NvTegraHost1xTest, NvTegraGpuDeviceTest, NvTegraDceDisplayTest | complete for host1x, the GPU and the DCE display |
+| 5.8 IVC queues | `NvTegraIvc.hpp/.cpp` | NvTegraIvcTest (every bit flip of the header words and the length) | complete |
+| 5.1-5.7, 6.1, 6.3 the DCE: HSP mailboxes, boot, admin channel, RM RPCs, events | `NvTegraDce.hpp/.cpp` | NvTegraDceTest, NvTegraDceThreadsTest | complete against the DCE firmware model; firmware load and DCE SC7 are open gaps |
+| 3, 6.2, 7, 8.4, 8.5, 9, 12 the Tegra234/264 display instance | `NvTegraDceDisplay.hpp/.cpp` | NvTegraDceDisplayTest | complete against the DCE and nvdisplay models; no frame buffer (open gap) |
+| Tegra.VideoEngines.md 3, 5 NVDEC methods, structures, error codes | `generate_video_tables.py` -> `NvTegraVideoTables.hpp` (generated, not edited; `python3 -I generate_video_tables.py` rewrites it) | NvTegraVideoTest (literal offsets, bit fields) | complete |
+| Tegra.VideoEngines.md 2.1, 2.4 NVDEC program, MPEG-2 picture setup, sessions (the session is also VIC's: setup size and status method per engine) | `NvTegraNvdec.hpp/.cpp` | NvTegraVideoTest, NvTegraVideoThreadsTest, NvTegraVicTest | MPEG-1/2 complete against the NVDEC model; other codecs E10b/E10c |
+| NVDEC MPEG-1/2 decoder and the video codec device | `NvTegraVideo.hpp/.cpp` | NvTegraVideoTest, NvTegraVideoThreadsTest, NvTegraEngineRegistrationTest | complete against the NVDEC model |
+| Tegra.VideoEngines.md 3, 4 VIC CEB6 methods, enumerations, VIC 3.0-5.x structures | `generate_vic_tables.py` -> `NvTegraVicTables.hpp` (generated, not edited) | NvTegraVicTest (literal offsets, bit fields across words) | complete |
+| Tegra.VideoEngines.md 2.3 VIC composition | `NvTegraVic.hpp/.cpp` | NvTegraVicTest, NvTegraVicThreadsTest, NvTegraEngineRegistrationTest | complete against the VIC model for what the document describes; gaps "VIC composition" |
+| the DCE firmware model | `tests/FakeNvTegraDce.hpp` | NvTegraDceTest, NvTegraDceThreadsTest, NvTegraDceDisplayTest | - |
 | 5.1, 5.2 MLOCK, MLOCK_OWNER, MLOCK timeout, CF_SETUP/CBREAD/CBSTAT/CFPEEK, HW06 CMDP registers, hang dumps | `NvTegraHost1xRegisters.hpp`, `NvTegraChannel.hpp/.cpp` (dump, last_hang, MLOCK release on recovery), `NvTegraHost1x.hpp/.cpp` (CPU MLOCKs, MLOCK_TIMEOUT) | NvTegraDebugTest | complete against the host1x model |
 | 17.4 format modifiers and tiling modes | `NvTegraModifiers.hpp/.cpp` | NvTegraDrmTest (every bit flip of every valid modifier) | complete |
 | 17.1, 17.2 ioctl numbers, structure layouts, DRM core argument sizing | `NvTegraUapi.hpp/.cpp` | NvTegraDrmTest | complete |
-| 9.1 GEM objects (no IOMMU) | `NvTegraGem.hpp/.cpp` | NvTegraDrmTest | complete for the no-IOMMU path |
+| 9.1 GEM objects (contiguous; mapped into the shared domain when there is one) | `NvTegraGem.hpp/.cpp` | NvTegraDrmTest, NvTegraIommuTest | complete |
+| 9.1 IOVA ranges, the shared domain and carveout, `iommu-map`, memory contexts | `NvTegraIommu.hpp/.cpp` (on R5's `INvTegraIommu`) | NvTegraIommuTest (truncation and bit flips of `iommu-map`) | complete against the SMMU model; the IOMMU service is R5 |
+| the SMMU model (domains, mappings, masters, translation) | `tests/FakeNvTegraSmmu.hpp` | NvTegraIommuTest | - |
 | 10.7, 10.8, 17.1, 17.2 the DRM device and files: GEM, legacy channels and SUBMIT, syncpoint ioctls, CHANNEL_*, SYNCPOINT_*, in/out fences, engine power | `NvTegraDrm.hpp/.cpp` | NvTegraDrmTest | complete against the host1x model; not reachable from a process yet (integration request) |
 | 8.2 Falcon images, VIC FCE words, RISC-V descriptor | `NvTegraFalconImage.hpp/.cpp` | NvTegraFalconImageTest (every truncated prefix and every bit flip) | complete |
 | 5.8, 6.5, 8.3, 8.4 Falcon boot, methods, idle wait, RISC-V direct start, boot ROM | `NvTegraEngineRegisters.hpp` (header only, from 5.8), `NvTegraFalcon.hpp/.cpp` | NvTegraEngineTest | complete against the engine model |
@@ -226,10 +340,17 @@ recorded under "Open gaps" with its cause.
 | the KFUSE, HDCP transmitter and HDCP receiver models | `tests/FakeNvTegraHdcp.hpp` | NvTegraHdcpTest, NvTegraHdcpThreadsTest | - |
 | 5.9, 15.2-15.5 GPCPLL registers, PMU idle counters, PL dividers, limits, step constants, performance states, voltage coefficients | `generate_gpu_tables.py` -> `NvTegraGpuTables.hpp` (generated, not edited; `python3 -I generate_gpu_tables.py` rewrites it) | NvTegraGpuClockTest (literal offsets and values) | complete |
 | 1.2, 3.5, 4.4, 15.2-15.5 GPU ids, coefficient search, N_lo, ramp steps, NA arithmetic and fuse decode, voltage model, performance states, load and on-demand rule | `NvTegraGpuClock.hpp/.cpp` | NvTegraGpuClockTest (search against an exhaustive search; every bit flip of the fuse word) | complete |
-| 7.7, 15.2-15.5 GPU power, identification, GPCPLL, NA DVFS, GP10B clock, voltage order, scaling | `NvTegraGpu.hpp/.cpp` | NvTegraGpuTest, NvTegraGpuThreadsTest | complete against the GPU model; not registered (G6, G7 missing) |
-| 4.4, 7.7 step 4, 9.4 instance memory (contiguous or IOMMU pages, the IOMMU bit, CPU mappings recycled past 1 MiB, L2 and cache maintenance), page-table memory for MemoryAndFifo's address spaces, the instance block PDB, the fb MMU set-up with the flush page | `NvTegraGpuMemory.hpp/.cpp` (on `MemoryAndFifo/NvMemFifoAddressSpace`, `NvMemFifoFbSetup`, `NvMemFifoMmu`) | NvTegraGpuMemoryTest, NvTegraGpuMemoryThreadsTest | complete against the IOMMU, mapper and L2 models; the IOMMU and the mapper are integration requests (R5, R16); used by the GPU instance of G7 (not written) |
+| 7.7, 15.2-15.5 GPU power, identification, GPCPLL, NA DVFS, GP10B clock, voltage order, scaling | `NvTegraGpu.hpp/.cpp` | NvTegraGpuTest, NvTegraGpuThreadsTest | complete against the GPU model; used by the GPU device of G7 (`NvTegraGpuDevice`) |
+| 4.4, 7.7 step 4, 9.4 instance memory (contiguous or IOMMU pages, the IOMMU bit, CPU mappings recycled past 1 MiB, L2 and cache maintenance), page-table memory for MemoryAndFifo's address spaces, the instance block PDB, the fb MMU set-up with the flush page | `NvTegraGpuMemory.hpp/.cpp` (on `MemoryAndFifo/NvMemFifoAddressSpace`, `NvMemFifoFbSetup`, `NvMemFifoMmu`) | NvTegraGpuMemoryTest, NvTegraGpuMemoryThreadsTest | complete against the IOMMU, mapper and L2 models; the IOMMU and the mapper are integration requests (R5, R16); used by the GPU device of G7 (`NvTegraGpuDevice`) |
+| 8.1, 8.5 gr netlist files: av/aiv/method lists, file names per chip, falcon images per boot mode | `NvTegraGrNetlist.hpp/.cpp` | NvTegraGrNetlistTest (every truncation and every bit flip of each list kind) | complete |
+| 11.4 with MaxwellPascal.md 7.8, 7.9, 11.2 and NVE0Kepler.md 11.2, 11.6: counts, tiles, row offset, SM order, zcull, ROP mapping, alpha/beta, skip table, TPC mask, SM ID words, buffer sizes | `NvTegraGrMath.hpp/.cpp` | NvTegraGrMathTest (values worked out by hand) | complete |
+| 11.4, 8.5 GR init, ZBC, FECS/GPCCS start, golden context, patch list, channel context header (MaxwellPascal.md 7.3, 7.9, 7.10, 11.1-11.5; NVE0Kepler.md 11.3, 11.5, 11.6, 11.8) | `NvTegraGr.hpp/.cpp` (on `Falcon/NvFalconGr`) | NvTegraGrTest (with a threaded case) | complete against the GR model; used by the GPU device of G7 (`NvTegraGpuDevice`) |
+| 8.5 GM20B/GP10B secure boot: firmware, WPR blob, carve-out, HS ACR, PMU RTOS and its ACR commands | `NvTegraAcr.hpp/.cpp` (on `Falcon/NvFalconAcr`, `NvFalconRtos`, `NvFalconFirmware`) | NvTegraAcrTest (every truncation and every bit flip of the first 256 bytes of each parsed file, a threaded case) | complete against the PMU, RTOS and carve-out models; its memory lender (`INvTegraAcrMemory`) is the GPU device of G7 |
+| 7.7 step 6, 7.8, 8.5, 9.4, 11.4, 14.3, 15.5 the GPU device (G7): bring-up, ACR memory, golden context, stall interrupt, scaling, suspend and resume, shader backend; the `nv-tegra-gpu` instance and its SMMU domain adapter | `NvTegraGpuDevice.hpp/.cpp`, `NvTegraRegistration.cpp` (on ShaderIsa's `NvIsaPreVoltaBackend`) | NvTegraGpuDeviceTest, NvTegraGpuDevicePumpTest | complete against the board model; no 3D device (R17) and no channels |
+| the whole-GPU board: BAR0 routed over the clock and the GR/PMU models, the ACR files | `tests/FakeNvTegraGpuDevice.hpp` | NvTegraGpuDeviceTest, NvTegraGpuDevicePumpTest | - |
+| the GR register model over the FECS/GPCCS firmware model | `tests/FakeNvTegraGr.hpp` | NvTegraGrTest | - |
 | the IOMMU domain, CPU mapper and L2 models | `tests/FakeNvTegraGpuMemory.hpp` | NvTegraGpuMemoryTest, NvTegraGpuMemoryThreadsTest | - |
-| 7.8 mc, privring and ltc (with NVE0Kepler.md 5.7, 7.3, 7.4, 14.1, 14.2 and MaxwellPascal.md 5.1, 5.4, 5.6, 6, 7.1, 7.3, 7.5, 14.1) | `NvTegraGpuUnits.hpp/.cpp` | NvTegraGpuUnitsTest, NvTegraGpuUnitsThreadsTest | complete against the units model; used by the GPU instance of G7 (not written) |
+| 7.8 mc, privring and ltc (with NVE0Kepler.md 5.7, 7.3, 7.4, 14.1, 14.2 and MaxwellPascal.md 5.1, 5.4, 5.6, 6, 7.1, 7.3, 7.5, 14.1) | `NvTegraGpuUnits.hpp/.cpp` | NvTegraGpuUnitsTest, NvTegraGpuUnitsThreadsTest | complete against the units model; used by the GPU device of G7 (`NvTegraGpuDevice`) |
 | the mc, privring and ltc register model | `tests/FakeNvTegraGpuUnits.hpp` | NvTegraGpuUnitsTest, NvTegraGpuUnitsThreadsTest | - |
 | the integrated GPU's BAR0 model and board (PMC, fuses) | `tests/FakeNvTegraGpu.hpp`, `tests/FakeNvTegraGpuBoard.hpp` | NvTegraGpuTest, NvTegraGpuThreadsTest | - |
 | the SOR model, a training DP sink, an SCDC sink, the clock-parent switch, an eDP panel | `tests/FakeNvTegraSor.hpp` | NvTegraSorTest | - |
@@ -266,12 +387,33 @@ against the SOR model; no LVDS panel was ever lit. The integrated GPU's power, P
 range); no GK20A, GM20B or GP10B was ever powered, and the expected coefficients and voltages were worked out from 15.2-15.4 with a separate
 Python reading of the formulas. The mc, privring and ltc units were run only against `tests/FakeNvTegraGpuUnits.hpp` (a ring command that
 completes after a few reads, L2 operations that finish after a few reads, write-back-to-clear slice status); no ring was ever started on a GPU.
+GR init and the golden context were run only against `tests/FakeNvTegraGr.hpp` (bundles that are busy for one read, a front end that powers at
+once, a "saved" context image that is a pattern written by the model) with NVIDIA's FECS/GPCCS firmware played by the Falcon unit's
+`tests/FakeNvFalconGr.hpp`, and made-up netlist lists; no real sw_*.bin file was parsed and no GR engine was initialised. Secure boot was run
+only against the Falcon unit's PMU and RTOS models with the HS ACR played by NvTegraAcrTest (it checks the descriptor and the blob's WPR
+headers, then halts); no NVIDIA ACR, PMU or GR firmware was ever loaded. The IOMMU side (H23) was run only against `tests/FakeNvTegraSmmu.hpp` (domains with a
+mapping table and attached masters, written from 9.1 by the same agent); no SMMU was ever programmed through it, and no context device of a real
+`iommu-map` was ever attached. The DCE (D16) was run only against `tests/FakeNvTegraDce.hpp`, a model of the DCE firmware written from
+Tegra.Display234.md by the same agent as the driver (its assumptions are listed at the top of the file): no DCE was ever booted, no real
+RM answered a DCE_RM_INIT, and the RM objects, the build string and the LOW_POWER call were never tried against NVIDIA's firmware.
+NVDEC decoding (E10a) was run only against `tests/FakeNvTegraNvdec.hpp`, a firmware stand-in on the host1x model that checks each picture
+setup, slice buffer and reference surface against the software decoder's view of the same stream and then writes that decoder's picture
+(NV12) into the output surface: it proves the methods, the structure and the buffers the driver hands NVDEC, not NVDEC's own decoding, and
+the facts of "NVDEC MPEG-2 details" below were never checked against NVIDIA's firmware. No NVDEC ever decoded a picture for this unit.
+VIC composition (E10d) was run only against `tests/FakeNvTegraVic.hpp`, a compositor stand-in on the host1x model written from
+Tegra.VideoEngines.md by the same agent as the driver: it reads the configuration through the same generated tables (whose offsets the test
+checks against literal values of the document), draws with nearest-neighbour sampling and converts the RGB orders by the convention named in
+"VIC composition" below. It proves the configuration, the methods and the buffers, not VIC's own output. No VIC ever ran a job for this unit.
 
 ## Open gaps
 
 | Gap | Cause |
 |---|---|
-| Everything under "Checklist" that is not ticked (H23, E10, D16, G6, G7, G8) | not written yet: the passes ended (wave 2 pass 6 of 6) before them; wave 2 pass 1 wrote D13, wave 2c pass 1 D14, wave 2 pass 2 D15, wave 2 pass 4 G1-G3, wave 2 pass 5 G5, wave 2 pass 6 G4. H23 also needs R5. These are implementable parts of the document, not hardware gaps: the unit is incomplete until they exist |
+| NVDEC MPEG-2 details | Tegra.VideoEngines.md names the methods and the structure fields, not how MPEG-2 fills them. Taken from the read-only reference trees (cyndis vaapi-tegra-driver and uapi-test) and never tried on hardware: the slice buffer ends with `00 00 01 B7 00 00 00 00` twice and `stream_len` includes it; SET_SLICE_OFFSETS_BUF holds `slice_count + 1` 32-bit offsets, the last one that of the termination, and `slice_count` is the real number of slices (uapi-test wrote 2 for one slice); surfaces are pitch-linear NV12 with the pitch aligned to 256 and the height to 16 MBs' lines, chroma at pitch times the padded height, `output_memory_layout` 0 and the plane offsets 0; surface 0 is the output, 1 the forward reference (else the backward, else the output itself), 2 the backward reference (else the output); CONTROL_PARAMS is the codec with GPTIMER_ON and ERR_CONCEAL_ON (0x51 for MPEG-2); the quantiser matrices are given in raster order (vaapi passes VA's zigzag order for loaded matrices, a conflict). The engine's MPEG-2 size limit is not documented: 4096x4096 is offered and larger sequences go to the CPU. A wrong guess shows as `damaged` pictures (the status word) or wrong pictures; `NvTegraMpeg2Decoder::last_status()` keeps the last status. |
+| NVDEC firmware load path | The video device opens sessions through `INvTegraEngine::get()`, which boots NVDEC's Falcon firmware (`nvidia/<soc>/nvdec.bin`); on AArch64 that needs R9. The Tegra234 boot-ROM path needs the carveout of R6. |
+| VIC composition | What Tegra.VideoEngines.md gives is the structures and the clear, blit and flip programs of 2.3; these facts were taken where it is silent and never tried on hardware: image strides are in pixels (`LumaWidth = stride - 1`, libdrm's VIC images: stride = width rounded to 256 pixels); the 32-bit RGB format names list the components from bit 31 down of a little-endian word (A8R8G8B8 is B, G, R, A in memory) and X is written as 0xff by the model only (the engine's value is not documented); on VIC 3.0 the flips are in Blending0Struct (SurfaceList0Struct and FetchControl0Struct have flip bits too) and a layer needs the identity matrix (c00 = c11 = c22 = 1023), the clamp 0-1023 and opaque blending (AlphaK1 1023, source factors K1, destination factors NEG_K1_TIMES_SRC) — from the read-only libdrm `vic30.c`, not the document; layers are drawn in slot order with the later slot on top (the document says only that VIC "blends them"); the 5.x clear takes no input slots and the document gives no 5.x input-surface methods, so layers on 5.x are refused (Unsupported); the background of an 8-bit output is its R component. Not offered because the document gives the fields but not their meaning: the colour matrices (YUV to RGB and the gamut matrices: coefficient format and r_shift), alpha blending other than opaque (the factor semantics), YUV and semi-planar surfaces (the chroma plane sizes and methods), de-interlacing, the filter structure (FilterStruct coefficients) and the histogram; the sampling filter the engine uses when scaling is not modelled (the model's nearest-neighbour output is what the tests compare); the inner layout of a block-linear GOB is not in the document, so block-linear images are described and sized (rows to 8 << h) but their pixels are not compared. |
+| NVDEC: the video device and the system's codec list | The instance offers its `NvTegraVideoDevice` through `IDriverInstance::video_codec()`; whether the integrator adds it to the system's codec list (`SystemVideoCodecs`) is R19. |
+| Everything under "Checklist" that is not ticked (E10b, E10c, E10e, E10f, G8) | not written yet: wave 2 pass 1 wrote D13, wave 2c pass 1 D14, wave 2 pass 2 D15, wave 2 pass 4 G1-G3, wave 2 pass 5 G5, wave 2 pass 6 G4, the second series' pass 1 G6, its pass 2 H23, its pass 3 G7, its pass 4 D16. These are implementable parts of the document, not hardware gaps: the unit is incomplete until they exist |
 | SOR clock parents | `IResourceControl` has no parent selection (R7). The SOR takes an `INvTegraClockParents` (sor <- safe/pad, out <- parent); without one the parent switches are skipped and the clocks stay as the firmware left them. NvTegraSorTest checks every switch through a fake. |
 | SOR I/O pad names | The PMC pad is powered through `power_on`/`power_off` of the SOR's device with the domain name `hdmi-dp<index>` (Tegra186/194), `hdmi` (Tegra210 SOR1) or `lvds` (Tegra124/132, Tegra210 SOR); the document names the pads, not how the platform exposes them. |
 | SCDC offsets | TMDS_CONFIG 0x20 (bit 1 clock ratio 1/40, bit 0 scrambling enable), SCRAMBLER_STATUS 0x21 bit 0, DDC address 0x54: from the HDMI 2.0 specification (12.11 names the steps, not the offsets). A mode from 340 MHz on a sink without SCDC, or with no DDC bus, is refused (EINVAL). |
@@ -309,7 +451,11 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 | MLOCKs held by a hung channel | On HW01-05 the timeout recovery (and stop with jobs queued) writes 0 to every MLOCK whose MLOCK_OWNER says the channel holds it. The document does not describe this; it is the unit's decision, so a hung gather cannot keep an engine locked. |
 | Modifiers decoded | LINEAR, TEGRA_TILED and 16BX2_BLOCK(0..5) (BLOCK_LINEAR_2D with kind 0, generation 0, no compression); the sector-layout bit only on Tegra194 and only with block-linear. Other BLOCK_LINEAR_2D values are refused, as the display can scan out no other. |
 | DP TU approximation with polarity 1 | 12.11 step 3 writes the polarity-1 approximation as "active_count + (active_frac x (f - 1)) x f / (active_frac x f)", which can be read with the division applying to the sum or to the second term only. The unit divides the whole sum, as the reference driver does (resolved against it). Read that way the approximation is far below active_sym, the error is positive and a polarity-1 candidate is never accepted, so only polarity-0 TU sizes are chosen. Whether that is what the hardware expects needs a DP link test on hardware. |
-| Memory without an IOMMU | H23 is not written: a GEM object is one block of device memory (below 4 GiB unless the host1x DMA mask is wider), and a channel mapping's IOVA is its bus address; CHANNEL_MAP refuses (ENOMEM) a buffer outside the DMA mask. |
+| Memory without an IOMMU | Until R5 gives the unit an IOMMU service (`set_nv_tegra_iommu`), a GEM object is one block of device memory (below 4 GiB unless the host1x DMA mask is wider), and a channel mapping's IOVA is its bus address; CHANNEL_MAP refuses (ENOMEM) a buffer outside the DMA mask. The IOMMU path is tested against `tests/FakeNvTegraSmmu.hpp` only. |
+| IOMMU: contiguous buffers | GEM objects, firmware images and the framebuffer stay physically contiguous even with an IOMMU (DmaBuffer has no scattered allocation; R16 would be needed for a CPU view of scattered pages): the IOMMU then adds isolation and a common address space, not relief from fragmentation. A buffer is aligned to the shared domain's page; a context domain whose page is larger than the shared one's refuses (ENOMEM) the map of a buffer not aligned to it. |
+| IOMMU: host1x's own fetches | The push buffers and the copied gathers are fetched by host1x with its own stream ID; the unit gives them bus addresses and does not attach host1x to the shared domain (its `iommus` only names the IOMMU the shared domain is built on). The IOMMU layer must therefore leave host1x's stream ID in bypass (or identity-mapped), as it is without R5. |
+| IOMMU: context-device policy | 9.1 says each context device has its own stream ID from `iommu-map` and that a process's buffers are mapped in a separate context; it does not say how many ids an entry covers or what happens when every device is taken. The unit makes one context device per id of every entry (one per entry for the usual length 1), keys contexts by process only (all its channels share one, whichever engine), and refuses CHANNEL_OPEN with EBUSY when every device is held by another process (no silent fallback to the shared stream ID). `#iommu-cells` is taken as 1 (the Tegra186+ ARM SMMU's). Context devices behind a different IOMMU from the engine are not refused by the unit; the IOMMU layer's attach decides. |
+| IOMMU: shared domain on one IOMMU | The shared domain is built on host1x's `iommus` provider, else the first engine's or head's; a client behind another IOMMU (or with no `iommus`, or whose attach is refused) stays outside and sees bus addresses, which keeps it working but not translated. Only the head the display shows on is attached; the other heads fetch nothing. Tegra20's GART is never used (9.1). |
 | CHANNEL_SUBMIT target offsets | The reference leaves it as a TODO; the unit refuses (EINVAL) a buffer relocation whose target offset lies outside the mapping. |
 | SYNCPT_INCR scope | The reference increments any syncpoint; the unit allows only the syncpoints of the file's legacy contexts and its SYNCPOINT_ALLOCATE ones (EINVAL otherwise), so one process cannot complete another's work. SYNCPT_READ and SYNCPT_WAIT accept any syncpoint of this OS's range. |
 | Legacy SUBMIT syncpoint | A syncpoint that is not allocated is ENOENT; an allocated one that is not the context's own is EINVAL. A cmdbuf of 0 words is refused (EINVAL). Relocations patch the firewall's copy of the gathers, never the user's buffer. |
@@ -331,9 +477,8 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 | A freed syncpoint's max | The document does not say what happens to the max of a locked syncpoint whose cancelled jobs never increment it. `free()` sets the max back to the hardware value, so the next owner's first job does not wait for increments that will never come. |
 | Clocks and resets the platform cannot switch | A clock or reset call that answers Unsupported (firmware-owned, BPMP) is taken as already in the wanted state; the status text then ends in ", power left to the firmware". Any other failure stops start() and undoes what was done. |
 | poll() during power changes | `NvTegraHost1x::poll()` does nothing while start, stop, suspend or resume holds the device, so no register is read while the clock may be off; the waits and the housekeeping thread poll again. |
-
-| HDMI infoframe helper on AArch64 | `cmake/aarch64.cmake` (owned elsewhere) | `NvTegraInfoframe.cpp` calls `Hdmi::avi_infoframe` from `src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp`, which is not in the AArch64 kernel's source list; without it the AArch64 image does not link once this unit is listed. The host tests list it in `Driver.unit`. (Vc4Display and QcomDisplay filed the same request.) |
-| MIPI and DPAUX nodes | the platform display instance (D15, this unit) | `NvTegraMipi` and `NvTegraDpaux` exist but are built from the devicetree only with D15, which claims the `nvidia,tegra*-mipi` and `nvidia,tegra*-dpaux` nodes and hands the calibration block to DSI and the AUX channel to SOR. |
+| HDMI infoframe helper on AArch64 | `NvTegraInfoframe.cpp` calls `Hdmi::avi_infoframe` from `src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp`, which is not in the AArch64 kernel's source list (`cmake/aarch64.cmake`, owned elsewhere): without it the AArch64 image does not link once this unit is listed. Integration request R10. The host tests list it in `Driver.unit`. (Vc4Display and QcomDisplay filed the same request.) |
+| MIPI and DPAUX nodes | The platform display instance (D15) builds the `nvidia,tegra*-dpaux` nodes (started on demand through a SOR's `nvidia,dpaux` phandle). The `nvidia,tegra*-mipi` calibration block is needed only by DSI, which is not built (see "Display: DSI, RGB, LVDS and MIPI not built"), so `NvTegraMipi` is not built from the devicetree. |
 | Firmware on AArch64 | `services.firmware` is null on the AArch64 image (contract section 12): VIC, NVDEC (Tegra210-194), NVJPG, NVENC and OFA cannot boot there, and CHANNEL_OPEN of their class returns ENOENT with the image's name in the engine's status. gr2d, gr3d and the Tegra234 NVDEC need no file. |
 | Tegra264 VIC image load | 8.4 gives only the RISC-V start. The unit runs 8.3 steps 1 to 7 with the code and data of the `.desc` file and DMATRFBASE = the image's address (offset 0), writes DEBUGINFO = 0xabcd1234 before the load, and waits for RISCV_CPUCTL.ACTIVE_STAT before polling DEBUGINFO (taken from mainline's falcon_boot to settle what the document leaves open); needs a hardware test. |
 | Unaligned image addresses | DMATRFBASE, VIC_SET_FCE_UCODE_OFFSET and the boot-ROM address pairs take an address >> 8. An image whose OS data offset or FCE data offset is not 256-byte aligned, or a carveout address that is not, is refused (EINVAL) instead of being cut off; the reference shifts without a check. |
@@ -345,7 +490,6 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 | VIC context isolation | `NvTegraEngine::context_isolation()` implements the rule of 7.5 (stream IDs and RISC-V or new Falcon firmware); nothing uses it until the per-process memory contexts of H23 exist. |
 | Engines and system sleep | A DRM call that needs an engine's power between suspend() and resume() is refused with EBUSY. A used engine whose boot fails on resume stays off (the instance's status says "an engine did not boot"); its next CHANNEL_OPEN tries again. |
 | The engine model | `tests/FakeNvTegraEngine.hpp` was written by the same agent as the driver, from the same sections; its assumptions are listed at the top of the file. It checks the DMA source against the arena, the core memory contents, the start conditions and the boot-ROM register state. |
-
 | The display model | `tests/FakeNvTegraDisplay.hpp` was written by the same agent as the display code, from the same sections: what the tests prove is that the driver agrees with the document as that agent read it. It keeps assembly and active copies, latches only the groups that got UPDATE then ACT_REQ, serves READ_MUX reads from the active copy, decodes window apertures (0x200/0x300 per window), refuses logical window offsets on the head aperture, a write by a head that does not own an nvdisplay window or to a group in reset, and any access to a head without clock or out of reset. NvTegraDcTest checks the generated offsets against literal values so the two cannot drift together. |
 | DC power partition | 7.2 describes the DIS/DISB partition sequence of Tegra114-210 in terms of the PMC. The unit expresses it through IResourceControl: clock "dc", reset "dc" asserted, `power_on` of the node's power domain, reset "dc" released (off: reset, `power_off`, clock). A node that names no power domain (the Tegra114-210 devicetrees) powers the device's only domain; NotFound there is taken as "left to the platform". |
 | Clock parents | 12.6 chooses the DC clock's parent (PLL_D/PLL_D2 for HDMI and DSI, PLL_P for RGB panels). IResourceControl has no set_parent and cannot say which parent a clock has: the head sets the "parent" clock's rate and then the "dc" rate; `rgb_clock()` takes whether the parent is PLL_D from the caller. Integration request below. |
@@ -374,17 +518,37 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 | GPU: "gpu" clock maximum | Step 3 asks `clock_set_rate(gpu, UINT64_MAX)` and relies on the platform rounding down to the clock's maximum: `IResourceControl` has no "maximum rate" query. |
 | GPU: GPCPLL details the document leaves open | VCODIV "= 1" after programming is taken as the /1 encoding (field value 0, 5.9 gives 0 = /1, 2 = /2). The GM20B M and N ranges are those of GK20A (15.2 gives GM20B only VCO, U and PL). SDM_DIN_NEW receives the 8-bit sdm_din in its low bits (bits 15:8). In the safe slide, "the minimum N" is the larger of the N limit and N_lo (the lowest N inside the VCO range): with the plain N limit a 691.2 MHz state slid to N 32, below the VCO minimum (found by NvTegraGpuThreadsTest). The NA fixed M uses the document's formula ceil(max U / parent); when no candidate exists at that M the plain search is used. The glitchless PL change writes the intermediate PL with no wait. GPCPLL_CFG read-modify-writes never write back the read-only LOCK bit. |
 | GPU: NA current voltage | The regulator's present voltage cannot be read (`IResourceControl` has no getter): the NA init sets the first state's voltage and calibrates at it. |
-| GPU: scaling policy | 15.5 describes two policies; the unit runs the "devfreq" on-demand one (up 45 %, down differential 5 %), with the standard on-demand rule for the middle band (frequency x load / (up - differential / 2)). nouveau's PMU 70 % target policy is not written. Only the host's counters 0 and 4 are programmed: counters 1, 2, 3 and 6 feed PMU firmware that is not run (G6). The GPU's power-down does not assert the reset (7.7 lists only the clocks and the supply). |
+| GPU: scaling policy | 15.5 describes two policies; the unit runs the "devfreq" on-demand one (up 45 %, down differential 5 %), with the standard on-demand rule for the middle band (frequency x load / (up - differential / 2)). nouveau's PMU 70 % target policy is not written. Only the host's counters 0 and 4 are programmed: counters 1, 2, 3 and 6 feed the PMU firmware's own load tasks, which the unit does not use (G6 runs the PMU RTOS only for the ACR). The GPU's power-down does not assert the reset (7.7 lists only the clocks and the supply). |
 | GPU memory: write-combined CPU mappings | 9.4 says nouveau maps instance objects write-combined. The kernel maps RAM 1:1 and cacheable and has no write-combined mapping, so `NvTegraGpuMemory` uses cacheable memory with explicit maintenance instead: every acquire drops the CPU's lines of the object, every release after a write cleans them (`dma_clean`, which ends with `dsb sy`, the write barrier). The GPU sees the same bytes; the cost is the cache maintenance. With R16 the mapper is asked for a write-combined mapping and the maintenance stays (it is harmless there). |
 | GPU memory: scattered pages need R16 | With an IOMMU but no CPU mapper (R16 not applied), an object is one contiguous block whose pages are still mapped one by one into the IOMMU: the 1:1 kernel mapping is the only CPU view of memory, so scattered pages could not be seen as one object. The LRU of 9.4 then has nothing to recycle (every object is permanently visible). |
 | GPU memory: GK20A flush page | 9.4 names the system-memory flush page only for GM20B and GP10B (the GM200 fb sequence); GK20A's `fb_init` writes only the 128 KiB big-page select (0x100c80 bit 0) and no flush page. Needs a hardware check. |
 | GPU memory: big-page choice | GM20B: 9.4 allows 64 or 128 KiB; the unit selects big pages per instance (0x100c80 bits 12:11) and gives its address spaces 64 KiB, which MemoryAndFifo's PDB then marks (bit 11). GP10B uses the same per-instance setting with the GP100 layout's 64 KiB big pages. The "big pages off without an IOMMU when the CPU page is below 64 KiB" rule (Tegra.IntegratedGpus.md 8.1) is GV11B/GA10B's (G8). |
 | GPU memory: table cleaning | `tables_written` (called once per MemoryAndFifo map/unmap) cleans every live page table, since the walker does not say which it wrote; correct but proportional to the tables in use. |
 | GPU units: compression | No compression tag RAM is allocated on GK20A, GM20B or GP10B, so the tag base registers get 0 and compression stays off (kinds with compression must not be offered by G4/G7). The document and its family documents allocate the tag RAM in VRAM, which these GPUs do not have; nouveau allocates none without VRAM (`ltc/gf100.c`, consulted for this fact). nvgpu's GP10B sizing (MaxwellPascal.md 7.5) would need a system-memory backing store and the carveout of H23. |
+| GR: GK20A rules | 11.4 says GK20A follows GK104; the unit takes from NVE0Kepler.md the GK104 floorsweeping (0x419f78 bits 0 and 3 cleared, one PPC per GPC, alpha/beta tables, a zero skip table) and adds GK20A's 0x5044b0 bit 27. The zcull map covers the TPC total rounded up to 32 tiles (GP10B: gpc_max x tpc_max rounded to 8); tiles past the TPC total contribute 0. Needs a hardware test. |
+| GR: GP10B 0x419a3c | MaxwellPascal.md lists a 0x419a3c fix-up for "GM200..GP108" in one place and not in GP10B's own step list; the unit does not write it on GP10B (the document is ambiguous; needs a hardware test). |
+| GR: ENGINE_STATUS index | Idle waits read the FIFO engine status of engine 0 (0x002640) as GR's, which is the device-info order of every Kepler/Maxwell/Pascal Tegra; the unit does not read the device-info table (that is MemoryAndFifo's and the GPU instance's, G7). |
+| GR: GM20B GPCCS | 8.5 lists GPCCS among the ACR-managed falcons; MaxwellPascal.md 7.10 step 1 and the Falcon unit's firmware table say GM20B's ACR manages only FECS and the host loads GPCCS by PIO. The unit follows the latter (the one NVIDIA's GM20B firmware files support: there is no gm20b/gr/gpccs_bl.bin or gpccs_sig.bin). |
+| GR: ZBC defaults | Colour 1..4 (zero, unorm one, float 0, float 1) and depth 1..2 (0.0, 1.0); the other entries are written with the invalid format and zero data. GP10B's GR-side stencil table is not written (the stencil ZBC is listed for GP102+; the L2 side of G5 has it). |
+| GR: context buffer reserve | The golden image starts 0x80000 into the context buffer on all three chips (NVE0Kepler.md 11.5; MaxwellPascal.md gives no other value). |
+| ACR: PMU descriptor version | pmu/desc.bin is parsed as descriptor version 0 (the GM20B/GP10B files carry no version field; 8.5 names the v0 layout). |
+| ACR: bounds after the HS run | The carve-out bounds are read before the blob is written (the blob's descriptors are for its start) and compared again after the HS ACR: other bounds fail the boot (EIO), stricter than the Falcon unit's Tegra path, which only reports them. |
+| GR and ACR memory | The golden context's instance block and buffers and the ACR's blob, HS copy and instance block are lent by `NvTegraGpuDevice` (G7) from `NvTegraGpuMemory`, mapped 1:1 (GPU VA = GPU address) in one kernel address space over [0, 2 << iommu_bit) (the IOMMU bit doubles the space so both the bus and the IOMMU aperture fit). The document gives no kernel VA layout for these GPUs; an identity layout keeps the ACR's physical descriptors and the GPU VAs equal. |
+| GPU: no 3D device on AArch64 | `hardware::gpu::IGraphicsDevice` (`src/Hardware/GraphicsProcessingUnit/IGraphicsDevice.hpp`) takes `float` parameters (sampler LOD, depth range, clear values); the AArch64 kernel is built with `-mgeneral-regs-only`, under which a declaration with a `float` parameter does not compile ("'min_lod' requires 'float' type support, but ABI 'aapcs' does not support it"). This unit is built for AArch64 only, so `NvTegraGpuDevice` offers the shader compiler (`shader_backend()`) and no `graphics_device()` (it returns nullptr). Integration request R17. |
+| GPU: no channels | No FIFO channel, runlist or GPFIFO is set up (that belongs to the 3D device, which cannot exist yet), so GR and FIFO interrupts stay masked in the MC and any other pending source is masked when it is first seen (`interrupts_unhandled`). The golden context is generated on the temporary channel of G6 without the FIFO. |
+| GPU: shader compiler cost in the host tests | Every `@unit` test links the ShaderIsa unit's sources (`needs`), about a minute more per test build. |
+| GPU: firmware reads that cannot allocate | `IFirmwareSource::read` returns only a `bool`, so a read that fails for lack of memory is reported as a missing file (ENOENT, "no firmware: <name>"); NvTegraGpuDeviceTest's allocation walk accepts that. |
 | GPU units: ring start waited for | Tegra.md 7.8 acknowledges a restarted ring with "0x12004c \|= 2" straight after the restart's command 4. The unit waits (2 s) until bits 5:0 read 0 (no command pending, MaxwellPascal.md 5.4) after every start, in privring_init too, so the OR cannot form command 6 and ENUM_LTC is read after the enumeration. Needs a hardware test. |
 | GPU units: GK20A/GM20B start-up waits | The 20 us after setting the PRIV_RING bit again and the read-backs of PMC_ENABLE are MaxwellPascal.md 6 and 7.3 step 2 (nvgpu); Tegra.md 7.8 gives only the first wait. GM20B's ring master SLCG write (0x1200a8 = 0, nvgpu only) is not done on GM20B, as nouveau does not. |
 | GPU units: ring interrupt on GK20A/GM20B | The station error words are read and logged on every chip (MaxwellPascal.md 14.1); nouveau's gk20a handler reads none. Station errors are kept (the last 8, `privring_error`), not printed. |
 | GPU units: GP10B ZBC stencil | 0x17e204 (with the index in 0x17e338) is given for GP102+ in MaxwellPascal.md 5.6; nouveau's GP10B LTC uses the same stencil write (`ltc/gp10b.c`, consulted), so the unit offers it on GP10B. |
+| DCE: firmware load | 5.6: the DCE firmware is loaded and started by the boot loader (MB1/MB2) on production boards; the unit only waits for SS0 boot complete or READY. Loading it from the CPU (Tegra234 platform data, EVP reset vector) needs the firmware file and an untrusted boot, neither of which exists here; Tegra264 cannot be loaded from the CPU at all. A DCE that never boots fails with `DCE: DCE boot: boot timed out`. |
+| DCE: its own SC7 | The admin commands PREPARE_SC7/ENTER_SC7 are named in 5.7, but the document gives no sequence or argument layout, so the unit keeps the DCE running across a system suspend (LOW_POWER_MODE_ENTER only) and, if it finds the DCE's channels gone on resume, bootstraps it again and initialises a fresh RM (DCE_RM_INIT with bInit, the build check and its objects). Needs a hardware test. |
+| DCE display: no frame buffer | Mode setting, windows and flips on this display are RM objects (classes 0xC670-0xC67E / 0xC970-0xC97E) driven by an NVKMS-like layer over `rm_alloc`/`rm_control`; DisplayEvo's channel methods are not part of Tegra.Display234.md, so the instance offers no `display()` and no `FramebufferGpu`. The layer above uses `nv_tegra_dce_display(instance)`. |
+| DCE: facts taken from reference trees | Consulted, not copied, to settle what the document leaves open: boot commands are sent on mailbox 6 and their replies (type 1) arrive on 7, and a high part is the value >> 20 (nv-oot dce-bootstrap.c, dce-mailbox.c); the admin message is {u32 cmd; pad; args at 8} and the reply {u32 error; pad; results at 8}, IPC_CREATE's argument offsets, SET_LOGGING's (flags 2\|4, 512 KiB, level 0xFFFFFFFF, the stream id) and the 10-50 us after an admin reset (nv-oot dce-admin.c, dce-logging.c, interface headers); the IVC header (tx.count at 0, tx.state at 4, rx.count at 64) and handshake table (Linux drivers/firmware/tegra/ivc.c); DCE_RM_INIT sending the clock limits only on init, GET_BUILD_VERSION_V2 (0x13E, 1032 bytes) compared with NV_VERSION_STRING 620.85.02 with only a warning, LOW_POWER_MODE_ENTER {bInPMTransition, newPMLevel 3 or 7}, the resets pulsed by nv_soc_device_reset (OpenRM dce_client.c, dce_client_rpc.c, nv-platform.c, ctrl0000system.h, ctrl2080internal.h). Each needs a hardware test. |
+| DCE: the instance's own RM objects | OpenRM sends LOW_POWER_MODE_ENTER on its internal client/subdevice handles, which the DCE's RM does not report to the CPU. The unit allocates its own client 0xC1D00000 (NV01_ROOT, NV0000_ALLOC_PARAMETERS in the 570 layout, 120 bytes), device 0xDE1D0000 (NV01_DEVICE_0, 56 bytes) and subdevice 0x5D1D0000 (NV20_SUBDEVICE_0) per GspRm.md 17.2 and sends it there. An assumption that needs a hardware test. |
+| DCE: DUP_OBJECT | RPC 21 is listed in 6.1, but neither Tegra.Display234.md nor the GspRm documents give its parameters; the unit does not send it. |
+| DCE: the mailbox-full IE bits | The document gives the per-mailbox full-interrupt enable (+4) and IE(1) bits 8+i; the unit sets both. Whether a board's HSP needs only one of them is not known. |
 | DPAUX interrupt routine | AUX_DONE is taken from the fast routine (registers and atomics only); without a line, the transfer polls DPAUX_INTR_AUX every 50 us. |
 
 ## Integration requests
@@ -392,7 +556,7 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 ### R1: Wire the Tegra DRM device into the Linux render node
 - File: `src/Process/LinuxRenderNode.cpp` (owned elsewhere)
 - Change: for a `tegra` DRM device (`nv_tegra_drm_device(instance)` of `NvTegraRegistration.hpp` on the host1x instance), create one
-  `NvTegraDrmFile` per open; for each ioctl run `ioctl_plan`/`ioctl_prepare_argument`, call the file and copy `ioctl_result_bytes`
+  `NvTegraDrmFile` per open, passing the opening process's thread-group ID as `owner` (its memory context, H23); for each ioctl run `ioctl_plan`/`ioctl_prepare_argument`, call the file and copy `ioctl_result_bytes`
   back; send DRM_IOCTL_GEM_CLOSE to `gem_close`; map `mmap_buffer()` objects on mmap.
 - Why: no process can reach the Tegra DRM ioctls without it.
 - Without it: every ioctl works and is tested through `NvTegraDrmFile` (NvTegraDrmTest); no process can open the device.
@@ -421,8 +585,14 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 - Change: an interface to create an IOMMU domain shared by several platform devices (attach by stream ID from `iommus`/`iommu-map`),
   map and unmap ranges in it, and create per-process context domains on Tegra186+.
 - Why: H23 (section 9.1): the host1x clients share one domain with a 64 MiB carveout, and Tegra186+ isolates processes by context device.
+- Interface (in the unit, `NvTegraIommu.hpp`): implement `nv_tegra::INvTegraIommu` (`create_domain(provider phandle)`, `destroy_domain`)
+  and `INvTegraIommuDomain` (`page_bytes`, `aperture_start`/`aperture_last`, `map(iova, physical, bytes, access)`, `unmap` with its TLB flush,
+  `attach`/`detach` of a master named by an `iommus`-style `PlatformReference`: stream ID on Tegra186+, swgroup on Tegra30-210) over the SMMU
+  driver, and call `nv_tegra::set_nv_tegra_iommu(&service)` at boot before the driver host starts platform devices. Leave host1x's own stream
+  ID in bypass (its push buffers and gathers use bus addresses).
 - Without it: GEM objects are contiguous device memory inside the host1x DMA mask and a channel mapping's IOVA is the bus address;
-  CHANNEL_MAP refuses (ENOMEM) a buffer outside the mask; no per-process isolation.
+  CHANNEL_MAP refuses (ENOMEM) a buffer outside the mask; no per-process isolation. Everything on the unit's side is written and tested
+  (NvTegraIommuTest).
 - Also for G4: the integrated GPU's paging domain (7.7 step 4) behind `nv_tegra::INvTegraGpuIommu` (page size, map, unmap). Without it the
   GPU runs with no IOMMU domain: instance memory is contiguous below the `iommu_bit` DMA mask and GPU addresses are physical.
 
@@ -451,8 +621,10 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 ### R9: Firmware on AArch64
 - File: the AArch64 image (`arch::driver_units_bringup`)
 - Change: a firmware source (`services.firmware`) once that image has a file system.
-- Why: the Falcon engines read their images (`nvidia/tegra210/vic04_ucode.bin`, ...) at the first CHANNEL_OPEN.
-- Without it: each engine reports "no firmware ..." at CHANNEL_OPEN; the boot is tested with made-up images (NvTegraEngineTest).
+- Why: the Falcon engines read their images (`nvidia/tegra210/vic04_ucode.bin`, ...) at the first CHANNEL_OPEN, and the GPU (`nv-tegra-gpu`)
+  reads its gr netlist and ACR files (`nvidia/gk20a/*.bin`, `nvidia/gm20b/{acr,pmu,gr}/*.bin`, `nvidia/gp10b/...`) when it starts.
+- Without it: each engine reports "no firmware ..." at CHANNEL_OPEN, and the GPU instance does not start ("no firmware source (R9)"); both are
+  tested with made-up images (NvTegraEngineTest, NvTegraGpuDeviceTest).
 
 ### R10: EDID, ELD and DPCD helpers on AArch64
 - File: `cmake/aarch64.cmake` (owned elsewhere)
@@ -479,34 +651,115 @@ completes after a few reads, L2 operations that finish after a few reads, write-
 - Without it: the display runs (the status names the shown connector) but nothing draws on it.
 
 ### R14: SoC fuses for the GPU
-- File: the Tegra fuse driver (not present); the GPU instance of G7 passes it as `NvTegraGpu::Config::fuses`
+- File: the Tegra fuse driver (not present); the AArch64 platform set-up hands it to `nv_tegra::set_nv_tegra_gpu_platform(fuses, pmc, cpu)`
+  (`NvTegraRegistration.hpp`) before the driver host starts, and `nv-tegra-gpu` passes it as `NvTegraGpu::Config::fuses`
 - Change: implement `INvTegraSocFuses` (`NvTegraGpu.hpp`): the GPU speedo value and speedo id of `tegra_sku_info`, and fuse words by offset
   (FUSE_RESERVED_CALIB0 at 0x204).
 - Why: the GK20A and GM20B voltage tables are selected and evaluated with the speedo (15.4); the GM20B NA mode uses the fused calibration (15.3).
 - Without it: `clocks_init` returns ENODEV on GK20A and GM20B; GM20B NA mode calibrates by measurement when the fuse cannot be read.
 
 ### R15: PMC power-partition clamps
-- File: the Tegra PMC driver (not present); passed as `NvTegraGpu::Config::pmc`
+- File: the Tegra PMC driver (not present); handed to `set_nv_tegra_gpu_platform` (the `pmc` argument), passed as `NvTegraGpu::Config::pmc`
 - Change: implement `INvTegraPmc::remove_clamping(NvTegraPmcPartition::Gpu3d)` (POWERGATE_3D).
 - Why: 7.7 step 2 without a power domain (Tegra124/132/210 devicetrees name none for the GPU).
 - Without it: power-up of a GK20A or GM20B node fails with ENODEV ("no power domain and no PMC ..."); tested with a fake PMC.
 
 ### R16: Kernel mappings of scattered pages
 - File: the kernel's virtual memory layer (`src/Memory/` or the allocator) and an adapter implementing `nv_tegra::INvTegraCpuMapper`
-- Change: map a list of physical pages contiguously into kernel virtual address space, write-combined, and unmap them again.
+- Change: map a list of physical pages contiguously into kernel virtual address space, write-combined, and unmap them again; hand the
+  adapter to `set_nv_tegra_gpu_platform` (the `cpu` argument).
 - Why: G4 (9.4): with an IOMMU, instance memory is built from individual pages and the CPU sees an object through such a mapping, recycled
   least recently used past 1 MiB.
 - Without it: with an IOMMU, objects are contiguous blocks whose pages are mapped one by one into the IOMMU (open gap "scattered pages need
   R16"); without an IOMMU nothing changes.
+
+### R17: A graphics device interface the AArch64 kernel can compile
+- File: `src/Hardware/GraphicsProcessingUnit/IGraphicsDevice.hpp` (owned elsewhere) or the AArch64 build flags (`cmake/aarch64.cmake`)
+- Change: either pass the `float` values of `IGraphicsDevice` as their bit patterns (`uint32_t`) or in a struct the AArch64 build can
+  declare, or build the graphics units for AArch64 with the FP/SIMD registers enabled and saved on kernel entry.
+- Why: `NvTegraGpuDevice` (G7) cannot implement `IGraphicsDevice` while the header does not compile under `-mgeneral-regs-only`.
+- Without it: the Tegra GPU offers only its shader compiler (`shader_backend()`); `graphics_device()` returns nullptr.
+
+### R18: BPMP message requests
+- File: a BPMP (Tegra186+ boot and power management processor) IPC service (owned elsewhere; none exists in the tree)
+- Change: an object implementing `hardware::nv_tegra::INvTegraBpmp` (`transfer(mrq, request, response)`, the BPMP's return code), handed to
+  the unit with `set_nv_tegra_bpmp()` before the display instance starts.
+- Why: the refresh-limit mode of 8.5 is MRQ_EMC_DISP_RFL (79) to the BPMP.
+- Without it: `NvTegraDceDisplay::set_refresh_limit()` returns NoBpmp; everything else works.
+
+### R19: The Tegra video codec device in the system's codec list
+- File: the AArch64 driver bring-up (`arch::driver_units_bringup`) or whatever collects the video codec devices of driver instances there
+  (the x86 build does this for PCI devices in `SystemVideoCodecs`), and `cmake/aarch64.cmake` (owned elsewhere)
+- Change: register `IDriverInstance::video_codec()` of a running `nv-tegra-host1x` instance (null when the board has no NVDEC node or its
+  memory ran out) with the system's codec list, so that the media layer picks it for MPEG-2 before the software decoder; and add the software
+  MPEG-2 sources (`src/Hardware/VideoCodec/Software/Mpeg2Syntax.cpp`, `Mpeg2Slice.cpp`, `Mpeg2Recon.cpp`, `src/Hardware/VideoCodec/VideoTypes.cpp`,
+  `VideoFrameBuffer.cpp`, `ColorConvert.cpp`) to the AArch64 kernel's source list next to this unit's.
+- Why: NVDEC MPEG-1/2 decoding (E10a) is offered only through the instance; the decoder runs on the software MPEG-2 parser's offload hook.
+- Without it: no program on Tegra decodes on NVDEC, and the AArch64 link of `NvTegraVideo.cpp` fails on the MPEG-2 symbols once the unit is
+  listed; the unit's tests build those sources with every test line of `Driver.unit` (NvTegraVideoTest, NvTegraVideoThreadsTest,
+  NvTegraEngineRegistrationTest).
+
+### R20: A consumer of the Tegra VIC compositor
+- File: the media layer or the desktop compositor (owned elsewhere), e.g. `src/Hardware/VideoCodec/VideoProcess.cpp`'s caller on AArch64
+- Change: take `nv_tegra_vic(instance)` of a running host1x instance and run scaling, format conversion and fills of RGB images through
+  `NvTegraVicSession::compose` before falling back to the CPU's `VideoProcess`.
+- Why: VIC composition (E10d) is written and tested but nothing outside the unit calls it.
+- Without it: every composition on Tegra stays on the CPU; the unit works as before.
+
+### R21: Offload hooks in the software H.264, VP8 and MPEG-4 decoders
+- File: `src/Hardware/VideoCodec/Software/H264*.hpp/.cpp`, `Vp8*`, `Mpeg4*` (owned elsewhere)
+- Change: an `IOffload` interface per decoder, as `mpeg2::IOffload` (`Mpeg2Core.hpp`) and `h265::IOffload` (`H265Core.hpp`) are: the parser calls
+  it per picture with the parsed sequence, picture and slice headers, the slice data, the reference list with each reference's frame buffer
+  and the output frame buffer, and takes the picture from it instead of reconstructing it on the CPU (falling back to the CPU when it says no).
+- Why: E10b: NVDEC is given the parsed headers (`nvdec_h264_pic_s`, `nvdec_vp8_pic_s`, `nvdec_mpeg4_pic_s`) and the slice data and decodes the
+  slices; the unit has no parser of its own for these codecs and must not copy one.
+- Without it: NVDEC offers MPEG-1/2 only (`info().decode_codecs`); H.264, VP8 and MPEG-4 stay with the software decoders.
 
 ## How to check
 
 ```
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --clean
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraSubmitTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraGpuDeviceTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraDceTest --test NvTegraDceDisplayTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVideoTest --test NvTegraVideoThreadsTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVicTest --test NvTegraVicThreadsTest
 ```
 
-Tests: NvTegraGpuClockTest (the generated GPU tables, ids, dividers, the search against an exhaustive search, NA arithmetic, fuse bit flips,
+Tests of E10d: NvTegraVicTest (the generated VIC tables against literal offsets of Tegra.VideoEngines.md; versions by SoC, image shapes and
+their refusals; every outcome of the job check; configuration words read back at the document's offsets on 3.0, 4.0, 4.1, 4.2 and 5.x; the
+method lists and their refusals; clears, scaled and flipped blits, RGB conversion, eight layers, 8-bit layers and block-linear descriptions on
+Tegra124, Tegra210, Tegra186, Tegra194, Tegra234 and Tegra264, each output equal to a CPU composition of the job; engine power, no channel, no
+syncpoint, too many sessions, memory running out at every allocation, a hung engine and the session going on, a 5.x error status, the engine
+shut down under a session and started again; no threads), NvTegraVicThreadsTest (threads: four sessions composing at once, each output its own;
+the engine shut down while three threads compose, three rounds).
+
+Tests of E10a: NvTegraVideoTest (the generated tables against literal offsets of Tegra.VideoEngines.md, error names; the field writer with
+bit fields across bytes and every refusal; the status with truncation; the program words on HW05 and HW06; surface layout and addresses;
+the MPEG-2 picture setup field by field; fifteen MPEG-1/2 streams of `tests/data` (I/P/B, intra, matrices, interlaced frames, field pictures
+top and bottom first, odd sizes, alternate scan, DC precision 10, MPEG-1) on Tegra210 and one each on Tegra186/194/234, every frame equal to
+the software decoder's; BGRA output; the device's codecs and refusals, engine power, no channel, too many sessions; memory running out at
+every allocation of opening and while decoding with nothing leaked; a hung engine through the channel's timeout recovery and the session
+going on; error statuses; bit-flipped and truncated streams; the device shut down under a live decoder and started again; no threads),
+NvTegraVideoThreadsTest (threads: four decoders sharing NVDEC, each giving the software decoder's frames; the device shut down while three
+threads decode, three rounds). NvTegraEngineRegistrationTest also opens a session through the instance's `video_codec()`.
+
+Tests of D16: NvTegraIvcTest (queue shapes, the handshake, traffic across the wrap, a full ring, sizes, corrupt counters, lengths and states,
+every bit flip of the header words and the length; no threads), NvTegraDceTest (the exact bootstrap on both register layouts, polled and
+with the line; the boot wait and its 10 s limit; an abort; each boot command refused; the boot mailbox never taken; each admin command
+refused or unanswered; each allocation and each mapping failing; every failure leaving nothing; the firmware's lock; the RPC layouts,
+results, stray replies, sizes, the 10 s limit and a channel reset; the events with every truncation, a full notify ring and a corrupt
+queue; interrupt words), NvTegraDceThreadsTest (threads: four callers of RPCs, a firmware sending events and interrupt words, the event
+work on its own thread), NvTegraDceDisplayTest (the chip table and aperture translation; start and stop on Tegra234 and Tegra264 with
+their exact RPCs and order; refusals; a failure at every start step undone; another RM build; the bandwidth policy; DCE events; the CPU's
+display interrupts with and without the line; suspend, hibernation, resume, a DCE that lost its state, failed suspend and resume; resets;
+the refresh limit; registration through the driver host).
+
+On hardware the display instance's line is `T234D display v04_02 through the DCE, RM build 620.85.02` (with `, no bandwidth control` or
+`(not the build this driver follows)` where that applies), or the failing step: `DCE: DCE boot: boot timed out`, `DCE: DCE boot commands:
+boot command refused`, `DCE_RM_INIT: timed out`, `the RM client could not be created`, `no nvidia,disp-sw-soc-chip-id`, `no DCE node`.
+
+Tests: NvTegraGpuDeviceTest and NvTegraGpuDevicePumpTest (the GPU device of G7 on the board of `tests/FakeNvTegraGpuDevice.hpp`: the bring-up of GK20A, GM20B with and without secure boot and GP10B with the status, the golden context and a shader compiled by the backend of each generation; a failure at every step (missing and bad files, no speedo, PLL lock, PMC, ring, HS ACR, WPR size, front end) and memory running out at every allocation, each leaving nothing powered, attached or allocated; the stall interrupt with re-arm and masking; polling; the scaling period and thread; suspend, resume and a failed resume; the instance through the registry and the driver host; threaded and pumped), NvTegraIommuTest (IOVA ranges, the shared domain and carveout, `iommu-map` truncation and bit flips, memory contexts, Tegra DRM and an engine through the SMMU model, the instance building it; no threads), NvTegraGpuClockTest (the generated GPU tables, ids, dividers, the search against an exhaustive search, NA arithmetic, fuse bit flips,
 voltages, the on-demand rule), NvTegraGpuTest (power, identification, PLL, NA, GP10B, scaling, every failure; no threads),
 NvTegraGpuThreadsTest (threads: two state changers and the scaling on GK20A and GM20B NA), NvTegraGpuUnitsTest (mc, privring, ltc of
 the three chips, every failure; no threads), NvTegraGpuUnitsThreadsTest (threads: ZBC writers, L2 operations, interrupts, source changes), NvTegraSyncpointTest, NvTegraSubmitTest, NvTegraFirewallTest (single-threaded, `tests/KernelStubs.cpp`), NvTegraHost1xTest
@@ -563,7 +816,22 @@ interrupts` (or `polled`), or the step that failed (`clock host1x: timed out`, `
 it claimed; an engine's own state (`running`, `off`, or `vic: no firmware nvidia/tegra210/vic04_ucode.bin`, `vic: boot did not become
 idle`, `nvdec: carveout 1 unknown (memory controller)`) is `NvTegraEngine::status()`.
 
-Last result of the unit check (wave 2, review after pass 6, `--clean`): `compile aarch64: ok (35 sources, 0 warnings)`, 33 of 33 tests
+Thread sanitizer (second series, review after pass 6): all 15 threaded tests of `Driver.unit` (NvTegraHost1xTest, NvTegraEngineThreadsTest,
+NvTegraDcThreadsTest, NvTegraHdcpThreadsTest, NvTegraDisplayThreadsTest, NvTegraGpuThreadsTest, NvTegraGpuUnitsThreadsTest,
+NvTegraGpuMemoryThreadsTest, NvTegraGrTest, NvTegraAcrTest, NvTegraIommuThreadsTest, NvTegraGpuDeviceTest, NvTegraDceThreadsTest,
+NvTegraVideoThreadsTest, NvTegraVicThreadsTest) were built from their test lines with `-fsanitize=thread` in place of ASan/UBSan (output in
+`build/hosttmp/NvTegra/tsan/`). It found three races, now fixed: `NvTegraDce::running_` was a plain flag written by start()/release() and
+read by the deferred event work (now acquire/release, `running()`/`set_running()`); the statistics accessors of `NvTegraGpuUnits`
+(`mc_allowed`, `privring_interrupts`, `ltc_*`, `privring_error*`) read fields the service thread writes (they now take the units' lock, and
+`privring_error` returns a copy); and `tests/FakeNvTegraDce.hpp` touched the IVC header words with plain accesses (now acquire/release, as the
+driver's `NvTegraIvc`). After the fixes every one of the 15 runs reports no race.
+
+Last result of the unit check (second series, review after pass 6, `--clean`, `build/hosttmp/nvtegra-review7b.log`): `compile aarch64: ok
+(47 sources, 0 warnings)`, 49 of 49 tests passed in one run under ASan and UBSan: `driver-unit-check: NvTegra passed`.
+
+Earlier result of the unit check (second series, pass 4, `--clean`): `compile aarch64: ok (44 sources, 0 warnings)`, 45 of 45 tests passed
+under ASan and UBSan, NvTegraIvcTest, NvTegraDceTest, NvTegraDceThreadsTest and NvTegraDceDisplayTest among them: `driver-unit-check: NvTegra
+passed`. Earlier result (wave 2, review after pass 6, `--clean`): `compile aarch64: ok (35 sources, 0 warnings)`, 33 of 33 tests
 passed under ASan and UBSan, among them NvTegraGpuClockTest, NvTegraGpuTest, NvTegraGpuThreadsTest, NvTegraGpuUnitsTest,
 NvTegraGpuUnitsThreadsTest, NvTegraGpuMemoryTest and NvTegraGpuMemoryThreadsTest. Earlier result (wave 2, pass 2): NvTegraSyncpointTest,
 NvTegraSubmitTest, NvTegraFirewallTest, NvTegraHost1xTest, NvTegraHost1xPumpTest, NvTegraDebugTest, NvTegraDrmTest, NvTegraFalconImageTest,

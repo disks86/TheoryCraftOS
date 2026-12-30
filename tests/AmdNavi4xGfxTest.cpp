@@ -189,6 +189,27 @@ void test_sh_mem() {
   CHECK(all.regs.writes_to(all.at(reg::kSpiGdbgPerVmidCntl)).size() == 15);
 }
 
+// 7.3 step 7 constants: READ_TIMEOUT = 0xFF (field write, other bits kept), COUNTER_CONTROL = 1 only with one graphics pipe, no
+// GRBM_CNTL write on a virtual function.
+void test_gfx_constants() {
+  FakeNavi4xGpu gpu;
+  const uint64_t grbm = gpu.at(kGrbmCntl), db = gpu.at(kDbRingControl);
+  gpu.regs.poke(grbm, 0x80000F18u);
+  gpu.regs.poke(db, 0x00000102u);
+  program_gfx_constants(gpu.mmio, false, true);
+  CHECK(gpu.regs.peek(grbm) == 0x800000FFu);
+  CHECK(gpu.regs.peek(db) == 0x00000101u);
+  CHECK(gpu.regs.writes_to(grbm).size() == 1 && gpu.regs.writes_to(db).size() == 1);
+
+  FakeNavi4xGpu two;
+  program_gfx_constants(two.mmio, false, false);
+  CHECK(two.regs.writes_to(two.at(kGrbmCntl)).size() == 1 && two.regs.writes_to(two.at(kDbRingControl)).empty());
+
+  FakeNavi4xGpu vf;
+  program_gfx_constants(vf.mmio, true, true);
+  CHECK(vf.regs.writes_to(vf.at(kGrbmCntl)).empty() && vf.regs.peek(vf.at(kDbRingControl)) == 1);
+}
+
 void test_rlc() {
   FakeNavi4xGpu gpu;
   const uint64_t cntl = gpu.at(reg::kRlcCntl), pg = gpu.at(reg::kRlcPgCntl), cg = gpu.at(reg::kRlcCgcgCglsCtrl);
@@ -315,6 +336,7 @@ int main() {
   test_topology();
   test_start_addresses();
   test_sh_mem();
+  test_gfx_constants();
   test_rlc();
   test_cp();
   if (g_failed) {

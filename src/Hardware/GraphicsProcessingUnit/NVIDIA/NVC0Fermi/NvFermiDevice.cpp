@@ -26,8 +26,8 @@ namespace {
 
 constexpr uint32_t kStraps = 0x101000;
 // The PMC units the deferred work services (14.1): PFIFO (14.3), PTIMER (14.10), GPIO/AUX (14.7), LTC (14.6), PBUS (14.9), PRIVRING
-// (14.8), PGRAPH (14.4) and the PMU (14.2) while they are up. The engines that are not brought up (the copy and video engines, the
-// display) stay masked: an unhandled bit re-fires at once.
+// (14.8), PGRAPH (14.4), the PMU and the copy and video engines (14.2) and the display (PDISP, section 12) while they are up. What is
+// not brought up (an engine without firmware, a display that is not there) stays masked: an unhandled bit re-fires at once.
 constexpr uint32_t kServicedUnits =
     reg::kIntrPfifo | reg::kIntrPtimer | reg::kIntrGpioI2c | reg::kIntrLtc | reg::kIntrPbus | reg::kIntrPrivring;
 // A fence wait polls this often while nothing interrupts.
@@ -110,6 +110,8 @@ NvFermiStatus NvFermiDevice::start(const NvFermiDeviceConfig& config) {
     gr_status_ = NvFermiStatus::Ok;
     gr_missing_.clear();
     pmu_status_ = NvFermiStatus::NoFirmware;
+    display_status_ = NvFermiStatus::Unsupported;
+    display_step_ = NvFermiDisplayStep::None;
   }
   __atomic_store_n(&fast_claimed_, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&fast_ignored_, 0u, __ATOMIC_RELAXED);
@@ -188,8 +190,12 @@ NvFermiStatus NvFermiDevice::start_driving(const NvFermiDeviceConfig& config) {
   if (status != NvFermiStatus::Ok) [[unlikely]] return fail(NvFermiStartStep::Pfifo, status, "PFIFO could not be started");
   // Step 8 continued: PGRAPH (not fatal).
   start_graph(config);
+  // Step 8 continued: the copy and video engines (not fatal).
+  start_engines(config);
   // 7.1 step 7 / 15.5: the PMU (not fatal).
   start_pmu(config);
+  // Step 8 continued: the display (not fatal).
+  start_display(config);
 
   // The interrupts: the deferred work (a thread, or pumped), the line (or polling), then the PMC trees (14.1).
   (void)work_.start("nv-fermi", &NvFermiDevice::on_work, this);
@@ -197,8 +203,9 @@ NvFermiStatus NvFermiDevice::start_driving(const NvFermiDeviceConfig& config) {
   line_ = config.line;
   msi_ = config.msi;
   set_tier(NvFermiTier::Driving);   // the deferred work may run from here
-  const uint32_t serviced = kServicedUnits | (engines_up_.gr ? reg::kIntrPgraph : 0u) | (pmu_ ? reg::kIntrPmu : 0u);
-  const uint32_t armed = nvf_pmc_handled_mask(chip_, copy_engines_, false, false) & serviced;
+  const uint32_t serviced = kServicedUnits | (engines_up_.gr ? reg::kIntrPgraph : 0u) | (pmu_ ? reg::kIntrPmu : 0u) |
+                            (engines_ ? engines_->interrupt_mask() : 0u) | (display_ ? reg::kIntrPdisp : 0u);
+  const uint32_t armed = nvf_pmc_handled_mask(chip_, copy_engines_, display_ != nullptr, true) & serviced;
   __atomic_store_n(&armed_, armed, __ATOMIC_RELEASE);
   if (lines_ != nullptr) {
     line_attached_ = lines_->attach(line_, config.line_level, true, &NvFermiDevice::on_interrupt, this, "nv-fermi");
@@ -206,13 +213,14 @@ NvFermiStatus NvFermiDevice::start_driving(const NvFermiDeviceConfig& config) {
   nvf_pmc_interrupt_arm(bar0_, armed);
   if (msi_) nvf_msi_rearm(chip_, bar0_);
   failed_ = NvFermiStartStep::Done;
-  // [line attached][PGRAPH: up, not installed, no firmware source, failed]
+  // [line attached][PGRAPH: up, not installed, no firmware source, failed]. Which copy and video engines are up: engines_up() and
+  // engine_status(); the display: display_status().
   static constexpr const char* kRunning[2][4] = {
-      {"running: PFIFO and channels (polled), PGRAPH up; copy, video and display not brought up",
+      {"running: PFIFO and channels (polled), PGRAPH up",
        "running: PFIFO and channels (polled); PGRAPH not up: NVIDIA's context-switch firmware is not installed (gr_missing_firmware)",
        "running: PFIFO and channels (polled); PGRAPH not up: no firmware source",
        "running: PFIFO and channels (polled); PGRAPH bring-up failed (gr_step, gr_status)"},
-      {"running: PFIFO and channels (interrupt line), PGRAPH up; copy, video and display not brought up",
+      {"running: PFIFO and channels (interrupt line), PGRAPH up",
        "running: PFIFO and channels (interrupt line); PGRAPH not up: NVIDIA's context-switch firmware is not installed (gr_missing_firmware)",
        "running: PFIFO and channels (interrupt line); PGRAPH not up: no firmware source",
        "running: PFIFO and channels (interrupt line); PGRAPH bring-up failed (gr_step, gr_status)"}};
@@ -257,6 +265,16 @@ void NvFermiDevice::start_graph(const NvFermiDeviceConfig& config) {
   engines_up_.gr = true;
 }
 
+void NvFermiDevice::start_engines(const NvFermiDeviceConfig& config) {
+  kernel::ScopedMutex guard(lock_);
+  engines_ = UniquePointer<NvFermiEngineSet>::make(allocator_, allocator_, chip_, fuses_, bar0_, time_, *memory_, *fifo_);
+  if (!engines_) [[unlikely]] return;   // engine_status() reports NoSpace for every engine
+  NvFermiEngineSetConfig set;
+  set.copy = config.copy;
+  set.firmware = config.firmware;
+  engines_->start(set);
+}
+
 void NvFermiDevice::start_pmu(const NvFermiDeviceConfig& config) {
   kernel::ScopedMutex guard(lock_);
   if (!nvf_pmu_present(chip_)) {
@@ -277,6 +295,85 @@ void NvFermiDevice::start_pmu(const NvFermiDeviceConfig& config) {
   pmu_ = util::move(pmu);
 }
 
+void NvFermiDevice::start_display(const NvFermiDeviceConfig& config) {
+  kernel::ScopedMutex guard(lock_);
+  display_step_ = NvFermiDisplayStep::None;
+  if (!config.display || config.bar1_scanout.empty()) {
+    display_status_ = NvFermiStatus::Unsupported;   // switched off, or no CPU view of BAR1 for the picture
+    return;
+  }
+  // The display tables (VideoBios.md section 6 and 12): the image again (DEVINIT gave it back after its run).
+  NvFermiStatus status = vbios_.load(bar0_, chip_, crystal_khz_, config.vbios);
+  if (status != NvFermiStatus::Ok) {
+    display_status_ = status;   // NoFirmware: no image (the ordinary reason a board runs without its display), NoDevice, NoSpace
+    display_step_ = NvFermiDisplayStep::Identify;
+    return;
+  }
+  display_bios_ = UniquePointer<NvFermiDisplayBios>::make(allocator_, chip_, bar0_, time_, vbios_);
+  display_memory_ = UniquePointer<NvFermiMemoryDisplayMemory>::make(allocator_, *memory_, bar0_, time_, kNvfBar1Window, config.bar1_scanout);
+  if (!display_bios_ || !display_memory_) [[unlikely]] {
+    stop_display();
+    display_status_ = NvFermiStatus::NoSpace;
+    display_step_ = NvFermiDisplayStep::Memory;
+    return;
+  }
+  NvFermiDisplayEngineConfig display;
+  display.allocator = &allocator_;
+  display.bar0 = &bar0_;
+  display.time = &time_;
+  display.memory = display_memory_.get();
+  display.bios = display_bios_.get();
+  display.chip = chip_;
+  display.vram_bytes = fb_.vram.size;
+  display.name = chip_.code_name;
+  display.edid = config.display_edid;
+  display.links = config.display_links;
+  display_ = UniquePointer<NvFermiDisplayEngine>::make(allocator_, display);
+  if (!display_) [[unlikely]] {
+    stop_display();
+    display_status_ = NvFermiStatus::NoSpace;
+    display_step_ = NvFermiDisplayStep::Memory;
+    return;
+  }
+  status = display_->start();
+  if (status != NvFermiStatus::Ok) {
+    // The engine undid its own steps; the board runs without a display (a fused-off or headless one is an ordinary case).
+    display_step_ = display_->step();
+    stop_display();
+    display_status_ = status;
+    return;
+  }
+  display_status_ = NvFermiStatus::Ok;
+}
+
+void NvFermiDevice::stop_display() {
+  if (display_) display_->stop();   // the display device first, the scanout area unmapped, the objects given back
+  display_.reset();
+  display_memory_.reset();
+  display_bios_.reset();
+  vbios_.clear();
+}
+
+nv_evo::NvEvoDisplayDevice* NvFermiDevice::display_device() {
+  kernel::ScopedMutex guard(lock_);
+  return display_ && display_->running() ? display_->display() : nullptr;
+}
+
+NvFermiStatus NvFermiDevice::display_status() {
+  kernel::ScopedMutex guard(lock_);
+  return display_status_;
+}
+
+NvFermiDisplayStep NvFermiDevice::display_step() {
+  kernel::ScopedMutex guard(lock_);
+  return display_step_;
+}
+
+bool NvFermiDevice::display_lit() {
+  kernel::ScopedMutex guard(lock_);
+  return display_ && display_->lit();
+}
+
 void NvFermiDevice::stop_driving() {
   // Nothing may enter the fast routine or the deferred work once the objects below go.
   __atomic_store_n(&armed_, 0u, __ATOMIC_RELEASE);
@@ -287,10 +384,14 @@ void NvFermiDevice::stop_driving() {
   if (!memory_ && !fifo_) return;
   nvf_pmc_interrupt_disarm(bar0_);
   kernel::ScopedMutex guard(lock_);
+  // The display first (7.1 in reverse): its scanout mapping and objects live in the memory stopped last.
+  stop_display();
   if (fifo_) fifo_->stop();
   // After PFIFO: the channels (and their address spaces) are gone, so the contexts only give their memory back.
   if (graph_) graph_->stop();
   graph_.reset();
+  if (engines_) engines_->stop();   // the falcons shut down (8.1), the contexts and kept images given back
+  engines_.reset();
   if (pmu_) pmu_->stop();
   pmu_.reset();
   engines_up_ = NvFermiEnginesUp{};
@@ -348,7 +449,23 @@ NvFermiStatus NvFermiDevice::gr_topology(NvFermiGrTopology* out) {
 
 NvFermiEnginesUp NvFermiDevice::engines_up() {
   kernel::ScopedMutex guard(lock_);
-  return tier_ == NvFermiTier::Driving ? engines_up_ : NvFermiEnginesUp{};
+  if (tier_ != NvFermiTier::Driving) return NvFermiEnginesUp{};
+  NvFermiEnginesUp up = engines_up_;
+  // nvf_falcon_bit of CE0/CE1 is kNvfCopyEngine0/1; the video bits are MSVLD, MSPDEC, MSPPP from bit 0.
+  up.copy = engines_ ? engines_->copy_up() : 0;
+  up.video = engines_ ? engines_->video_up() : 0;
+  return up;
+}
+
+NvFermiStatus NvFermiDevice::engine_status(NvFermiFalconId id) {
+  kernel::ScopedMutex guard(lock_);
+  if (!driving()) return NvFermiStatus::NoFirmware;
+  return engines_ ? engines_->status(id) : NvFermiStatus::NoSpace;
+}
+
+FixedString<64> NvFermiDevice::engine_missing_firmware(NvFermiFalconId id) {
+  kernel::ScopedMutex guard(lock_);
+  return driving() && engines_ ? engines_->missing(id) : FixedString<64>();
 }
 
 NvFermiGraphStep NvFermiDevice::gr_step() {
@@ -421,6 +538,7 @@ NvFermiStatus NvFermiDevice::create_channel(const NvFermiChannelConfig& config, 
   kernel::ScopedMutex guard(lock_);
   if (!driving()) [[unlikely]] return NvFermiStatus::BadArgument;
   if (config.graph && (!engines_up_.gr || !graph_)) [[unlikely]] return NvFermiStatus::Unsupported;
+  if (config.engines != 0 && (!engines_ || (config.engines & ~engines_->up()) != 0)) [[unlikely]] return NvFermiStatus::Unsupported;
   uint32_t created = kNvfChannels;
   NvFermiStatus status = fifo_->create_channel(config, &created);
   if (status != NvFermiStatus::Ok) [[unlikely]] return status;
@@ -428,6 +546,14 @@ NvFermiStatus NvFermiDevice::create_channel(const NvFermiChannelConfig& config, 
     status = graph_->attach(created);
     if (status != NvFermiStatus::Ok) [[unlikely]] {
       (void)fifo_->destroy_channel(created);
+      return status;
+    }
+  }
+  if (config.engines != 0) {
+    status = engines_->attach(created, config.engines);
+    if (status != NvFermiStatus::Ok) [[unlikely]] {
+      (void)fifo_->destroy_channel(created);
+      if (config.graph) graph_->forget(created);
       return status;
     }
   }
@@ -440,7 +566,10 @@ NvFermiStatus NvFermiDevice::destroy_channel(uint32_t id) {
   if (!driving()) [[unlikely]] return NvFermiStatus::BadArgument;
   // PFIFO first (disable, preempt, off the runlist, unbind): the context is no longer in use when its memory goes back.
   const NvFermiStatus status = fifo_->destroy_channel(id);
-  if (graph_ && fifo_->channel_state(id) == NvFermiChannelState::Free) graph_->forget(id);
+  if (fifo_->channel_state(id) == NvFermiChannelState::Free) {
+    if (graph_) graph_->forget(id);
+    if (engines_) engines_->forget(id);
+  }
   return status;
 }
 
@@ -516,6 +645,40 @@ bool NvFermiDevice::release_vram(uint64_t address) {
   return memory_->release_vram(address);
 }
 
+NvFermiStatus NvFermiDevice::map_bar1(const NvFermiMapping& mapping, NvFermiMapped* out) {
+  kernel::ScopedMutex guard(lock_);
+  if (!driving() || out == nullptr) [[unlikely]] return NvFermiStatus::BadArgument;
+  // Only VRAM, only above the USERD array, never over the display's scanout mapping (kNvfBar1Window up), never past BAR1.
+  if (mapping.aperture != nv_memfifo::NvMemFifoAperture::Vram || mapping.bytes == 0 || mapping.va < kNvfBar1Window ||
+      mapping.va > bar1_bytes_ || mapping.bytes > bar1_bytes_ - mapping.va) [[unlikely]]
+    return NvFermiStatus::BadArgument;
+  if (display_memory_ && display_memory_->mapped()) {
+    const uint64_t first = kNvfBar1Window, end = kNvfBar1Window + display_memory_->scanout_bytes();
+    if (mapping.va < end && first < mapping.va + mapping.bytes) [[unlikely]] return NvFermiStatus::BadArgument;
+  }
+  return memory_->map(memory_->bar1(), mapping, out);
+}
+
+NvFermiStatus NvFermiDevice::unmap_bar1(uint64_t va, uint64_t bytes, const NvFermiMapped& mapped) {
+  kernel::ScopedMutex guard(lock_);
+  if (!driving() || va < kNvfBar1Window || bytes == 0) [[unlikely]] return NvFermiStatus::BadArgument;
+  return memory_->unmap(memory_->bar1(), va, bytes, mapped);
+}
+
+NvFermiStatus NvFermiDevice::bar_flush() {
+  kernel::ScopedMutex guard(lock_);
+  if (!driving()) [[unlikely]] return NvFermiStatus::BadArgument;
+  return nvf_bar_write_flush(bar0_, time_);
+}
+
+bool NvFermiDevice::display_scanout(uint64_t* vram, uint64_t* bytes) {
+  kernel::ScopedMutex guard(lock_);
+  if (!display_ || !display_->running() || !display_memory_ || !display_memory_->mapped()) return false;
+  *vram = display_memory_->scanout_vram();
+  *bytes = display_memory_->scanout_bytes();
+  return true;
+}
+
 // ---- Interrupts ----
 
 bool NvFermiDevice::on_interrupt(void* context) { return static_cast<NvFermiDevice*>(context)->claim(); }
@@ -560,6 +723,14 @@ void NvFermiDevice::service() {
     __atomic_store_n(&armed_, now, __ATOMIC_RELEASE);
     nvf_pmc_interrupt_arm(bar0_, now);
   }
+  // An engine whose firmware halted was taken down in its pass: its bit leaves the armed set.
+  constexpr uint32_t kEngineBits = reg::kIntrCe0 | reg::kIntrCe1 | reg::kIntrMsvld | reg::kIntrMspdec | reg::kIntrMsppp;
+  const uint32_t engines_lost = armed & kEngineBits & ~(engines_ ? engines_->interrupt_mask() : 0u);
+  if (engines_lost != 0) [[unlikely]] {
+    const uint32_t now = __atomic_load_n(&armed_, __ATOMIC_ACQUIRE) & ~engines_lost;
+    __atomic_store_n(&armed_, now, __ATOMIC_RELEASE);
+    nvf_pmc_interrupt_arm(bar0_, now);
+  }
   // 10.11: the channels the PFIFO pass queued.
   if (fifo_->recovery_pending()) {
     const NvFermiRecoveryReport recovery = fifo_->recover();
@@ -593,7 +764,15 @@ void NvFermiDevice::on_unit_interrupt(uint32_t bit) {
     case reg::kIntrGpioI2c: {
       ++stats_.gpio;
       NvFermiGpioReport report;
-      (void)nvf_gpio_interrupt(bar0_, &report);
+      if (nvf_gpio_interrupt(bar0_, &report) && display_) {
+        // DisplayEvo.md 12.13.2: the edges of the hot-plug lines the display watches.
+        stats_.hotplug_changes += display_->gpio_edges(report.rising, report.falling) != 0 ? 1u : 0u;
+      }
+      break;
+    }
+    case reg::kIntrPdisp: {
+      ++stats_.display;
+      if (display_) (void)display_->interrupt();   // (not armed without the display)
       break;
     }
     case reg::kIntrPgraph: {
@@ -624,6 +803,11 @@ void NvFermiDevice::on_unit_interrupt(uint32_t bit) {
       }
       break;
     }
+    case reg::kIntrCe0: engine_interrupt(NvFermiFalconId::Ce0); break;
+    case reg::kIntrCe1: engine_interrupt(NvFermiFalconId::Ce1); break;
+    case reg::kIntrMsvld: engine_interrupt(NvFermiFalconId::Msvld); break;
+    case reg::kIntrMspdec: engine_interrupt(NvFermiFalconId::Mspdec); break;
+    case reg::kIntrMsppp: engine_interrupt(NvFermiFalconId::Msppp); break;
     case reg::kIntrLtc: {
       ++stats_.ltc;
       NvFermiLtcReport report;
@@ -633,6 +817,19 @@ void NvFermiDevice::on_unit_interrupt(uint32_t bit) {
     default:
       break;   // not armed (kServicedUnits): nvf_pmc_interrupt never dispatches it
   }
+}
+
+void NvFermiDevice::engine_interrupt(NvFermiFalconId id) {
+  if (nvf_falcon_is_video(id)) {
+    ++stats_.video;
+  } else {
+    ++stats_.copy;
+  }
+  if (!engines_) return;   // (not armed without the set)
+  const NvFermiEngineInterrupt report = engines_->interrupt(id);
+  stats_.engine_channel_errors += report.channel_queued ? 1u : 0u;
+  stats_.engines_halted += report.halted ? 1u : 0u;
+  stats_.last_engine = report;
 }
 
 void NvFermiDevice::pump_interrupts() {
@@ -667,8 +864,19 @@ bool NvFermiDevice::reinit_engine(NvFermiEngine engine) {
     nvf_pmc_interrupt_arm(bar0_, armed);   // (the routine re-armed the trees with the old mask before the recovery ran)
     return false;
   }
-  // The copy and video engines are not brought up by this device yet, so a pulsed one stays unusable (NvFermiRecoveryReport).
-  return false;
+  // A copy or video engine: its firmware again (an engine that was never up, or whose restart fails, stays unusable).
+  const Optional<NvFermiFalconId> falcon = nvf_falcon_of_fifo_engine(engine);
+  if (!falcon.has_value() || !engines_) return false;
+  const uint32_t restarts = engines_->restarts();
+  const bool ok = engines_->reinit(falcon.value());
+  stats_.engine_restarts += engines_->restarts() - restarts;
+  if (!ok) {
+    // Its interrupt leaves the armed set at once (the routine re-armed the trees with the old mask before the recovery ran).
+    const uint32_t armed = __atomic_load_n(&armed_, __ATOMIC_ACQUIRE) & ~nvf_falcon_info(falcon.value()).pmc_interrupt;
+    __atomic_store_n(&armed_, armed, __ATOMIC_RELEASE);
+    nvf_pmc_interrupt_arm(bar0_, armed);
+  }
+  return ok;
 }
 
 }  // namespace hardware::nv_fermi

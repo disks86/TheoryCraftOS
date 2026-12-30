@@ -38,6 +38,7 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellPci.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPreVoltaBackend.hpp"
 #include "Kernel/Sync.hpp"
@@ -76,8 +77,33 @@ class NvMaxwellPciMsi final : public INvMaxwellMessageTarget {
 #endif
 };
 
+// BAR1 ranges mapped for the CPU through the register mapper (DriverServices::registers), each mapped once and kept for the kernel's
+// life, as the mapper does (a resume asks for the same windows again and gets the cached views). Without a mapper nothing is mapped.
+class NvMaxwellBar1Mapper final : public INvMaxwellAperture {
+ public:
+  static constexpr uint32_t kMaxMappings = 4;
+  NvMaxwellBar1Mapper() = default;
+  void set(IRegisterMapper* mapper, uint64_t base, uint64_t bytes) {
+    mapper_ = mapper;
+    base_ = base;
+    bytes_ = bytes;
+  }
+  [[nodiscard]] ByteView map(uint64_t offset, uint64_t bytes) override;
+
+ private:
+  struct Mapping {
+    uint64_t offset = 0, bytes = 0;
+    ByteView view;
+  };
+  IRegisterMapper* mapper_ = nullptr;
+  uint64_t base_ = 0, bytes_ = 0;
+  Mapping mappings_[kMaxMappings];
+};
+
 struct NvMaxwellInstanceOptions {
   INvMaxwellMessageTarget* messages = nullptr;   // null: the function's own MSI capability
+  INvMaxwellAperture* bar1 = nullptr;            // null: BAR1 through the register mapper (no mapper: no display)
+  bool display = true;                           // 12: the display brought up and offered through display()
 };
 
 class NvMaxwellInstance final : public driver::IDriverInstance, public IGpuProbe {
@@ -93,11 +119,19 @@ class NvMaxwellInstance final : public driver::IDriverInstance, public IGpuProbe
   bool start() override;
   void stop() override;
   // 15: everything is stopped (the interrupt first); resume() starts again with the devinit forced, since 0x02240c bit 1 and the devinit
-  // state do not survive the power loss. A board that comes back unposted without a usable VBIOS image is refused: resume() false.
+  // state do not survive the power loss. The golden context image and the ZBC entries are kept in system memory over the suspend; the
+  // resumed start reloads the ZBC tables and uses the kept image. A board that comes back unposted without a usable VBIOS image is refused: resume() false.
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override;
+  // 12: the display device while the device runs and its display came up (null otherwise: switched off, no VBIOS display tables, no
+  // BAR1 view, a failed display start; the device's display_missing() says which).
+  IGraphicsProcessingUnit* display() override;
   gpu::IShaderBackend* shader_backend() override;
+  // Q6: the 3D device over the command submission, made at the first call while the device runs with PGRAPH and its channels attached;
+  // dropped when the device stops or suspends (every resource made through it must have been destroyed by then). Null otherwise, and
+  // always on AArch64 (the interface needs floating-point registers the kernel is built without; status file, integration requests).
+  graphics::IGraphicsDevice* graphics_device() override;
 
   uint64_t vram_bytes() const override;
   // Degrees Celsius x 1000, -1 without a usable sensor. Services a polled device first.
@@ -109,6 +143,9 @@ class NvMaxwellInstance final : public driver::IDriverInstance, public IGpuProbe
   bool device_lost() const { return __atomic_load_n(&lost_, __ATOMIC_ACQUIRE); }
   NvMaxwellDeviceCounters counters() const;   // a copy, taken under the lock
   NvMaxwellStage stage() const;
+  // Golden generations done over the instance's life (a resume that kept the image adds none); for the tests.
+  uint32_t golden_runs() const;
+  bool pgraph_running() const;
   const NvMaxwellPciBars& bars() const { return bars_; }
 
  private:
@@ -130,10 +167,19 @@ class NvMaxwellInstance final : public driver::IDriverInstance, public IGpuProbe
   bool command_saved_ = false;
   driver::MmioRegisterSpace bar0_storage_;
   driver::IRegisterSpace* bar0_ = nullptr;
+  NvMaxwellBar1Mapper bar1_mapper_;
+  // The command submission (17): its channels live in system memory it owns and survive a suspend (15); dropped with kept_. Declared
+  // before the device, which detaches it when it stops.
+  Optional<NvMaxwellSubmission> submission_;
   UniquePointer<NvMaxwellDevice> device_;
+  // The golden image and the ZBC tables (15): kept over suspend / resume, dropped by stop() and by a failed first start.
+  Optional<NvMaxwellPgraphKept> kept_;
   NvMaxwellDevice* fast_device_ = nullptr;   // what the fast routine sees: set before attach, cleared after detach
   Optional<nv_isa::Generation> generation_;
   Optional<nv_isa::NvIsaPreVoltaBackend> backend_;
+#if defined(NV_MAXWELL_GRAPHICS_DEVICE)
+  Optional<NvMaxwellGraphicsDevice> graphics_;   // over submission_, released before the device stops
+#endif
   Optional<NvMaxwellPciMsi> msi_;
   INvMaxwellMessageTarget* messages_ = nullptr;   // programmed: cleared on stop
   driver::DeferredWork work_;

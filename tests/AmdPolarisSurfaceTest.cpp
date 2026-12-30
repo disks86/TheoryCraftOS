@@ -21,6 +21,7 @@
 // row clamp, FMASK, PRT), DCC sizing with the MSAA split, the MSAA DCC padding, Fiji's pipe workaround, the metadata alignment and the
 // texture-compatible nibble address, all worked out by hand from the document's steps; every refusal of an out-of-range input.
 #include <stdio.h>
+#include <vector>
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisSurface.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisTables.hpp"
 
@@ -282,7 +283,70 @@ void test_nibble() {
 
 }  // namespace
 
+// 1D thin tiling (SouthernSeaIslands.md 9.8, 9.9): the pitch growth to a 256-byte slice, the micro-tile element order of each thin
+// type, the byte offset, and the refusals.
+void test_tiled_1d() {
+  const Optional<Tiled1dLayout> a = tiled_1d_thin_layout(100, 50, 32);
+  CHECK(a.has_value());
+  if (a.has_value()) {
+    CHECK_EQ(a.value().pitch, 104);
+    CHECK_EQ(a.value().height, 56);
+    CHECK_EQ(a.value().slice_bytes, 104ull * 56 * 4);
+    // (9, 17): micro tile 2 * 13 + 1, element x0 y0 = 3 of the depth order.
+    const Optional<uint64_t> o = tiled_1d_thin_offset(a.value(), MicroTileMode::Depth, 9, 17);
+    CHECK(o.has_value() && o.value() == 27ull * 256 + 3 * 4);
+    CHECK(!tiled_1d_thin_offset(a.value(), MicroTileMode::Depth, 104, 0).has_value());
+    CHECK(!tiled_1d_thin_offset(a.value(), MicroTileMode::Depth, 0, 56).has_value());
+    CHECK(!tiled_1d_thin_offset(a.value(), MicroTileMode::Thick, 0, 0).has_value());
+    // Every element of the surface has its own offset inside the slice.
+    std::vector<uint8_t> seen(a.value().slice_bytes / 4, 0);
+    bool unique = true;
+    for (uint32_t y = 0; y < 56; ++y) {
+      for (uint32_t x = 0; x < 104; ++x) {
+        const Optional<uint64_t> e = tiled_1d_thin_offset(a.value(), MicroTileMode::Depth, x, y);
+        unique = unique && e.has_value() && e.value() % 4 == 0 && e.value() < a.value().slice_bytes && seen[e.value() / 4]++ == 0;
+      }
+    }
+    CHECK(unique);
+  }
+  // The pitch grows by 8 until a slice is a multiple of 256 bytes: 8 x 8 of one byte needs 32, of two bytes 16, of four 8.
+  CHECK(tiled_1d_thin_layout(8, 8, 8).has_value() && tiled_1d_thin_layout(8, 8, 8).value().pitch == 32);
+  CHECK(tiled_1d_thin_layout(8, 8, 16).has_value() && tiled_1d_thin_layout(8, 8, 16).value().pitch == 16);
+  CHECK(tiled_1d_thin_layout(1, 1, 32).has_value() && tiled_1d_thin_layout(1, 1, 32).value().pitch == 8);
+  CHECK(tiled_1d_thin_layout(3, 9, 128).has_value() && tiled_1d_thin_layout(3, 9, 128).value().height == 16);
+  CHECK(!tiled_1d_thin_layout(0, 8, 32).has_value());
+  CHECK(!tiled_1d_thin_layout(8, 0, 32).has_value());
+  CHECK(!tiled_1d_thin_layout(16385, 8, 32).has_value());
+  CHECK(!tiled_1d_thin_layout(8, 8, 24).has_value());
+  CHECK(!tiled_1d_thin_layout(8, 8, 4).has_value());
+  CHECK(!tiled_1d_thin_layout(8, 8, 256).has_value());
+  // Element order: depth / thin x0 y0 x1 y1 x2 y2; display 32 x0 x1 y0 x2 y1 y2; rotated 16 y0 y1 y2 x0 x1 x2.
+  struct Case {
+    MicroTileMode mode;
+    uint32_t bpp, x, y, index;
+  };
+  const Case cases[] = {
+      {MicroTileMode::Depth, 32, 1, 0, 1},   {MicroTileMode::Depth, 32, 0, 1, 2},  {MicroTileMode::Depth, 32, 2, 0, 4},
+      {MicroTileMode::Depth, 32, 0, 2, 8},   {MicroTileMode::Depth, 32, 4, 0, 16}, {MicroTileMode::Depth, 32, 0, 4, 32},
+      {MicroTileMode::Depth, 32, 3, 5, 39},  {MicroTileMode::Thin, 8, 7, 7, 63},   {MicroTileMode::Depth, 16, 15, 9, 0x17},
+      {MicroTileMode::Display, 32, 0, 1, 4}, {MicroTileMode::Display, 32, 4, 0, 8}, {MicroTileMode::Display, 32, 2, 0, 2},
+      {MicroTileMode::Display, 8, 0, 1, 16}, {MicroTileMode::Display, 128, 0, 1, 1}, {MicroTileMode::Display, 64, 1, 1, 3},
+      {MicroTileMode::Rotated, 16, 1, 0, 8}, {MicroTileMode::Rotated, 16, 0, 4, 4},  {MicroTileMode::Rotated, 8, 1, 0, 16},
+  };
+  for (const Case& c : cases) {
+    const Optional<uint32_t> index = micro_tile_thin_index(c.mode, c.bpp, c.x, c.y);
+    if (!index.has_value() || index.value() != c.index) {
+      printf("FAILED: micro index mode %u bpp %u (%u, %u)\n", static_cast<unsigned>(c.mode), c.bpp, c.x, c.y);
+      ++g_failed;
+    }
+  }
+  CHECK(!micro_tile_thin_index(MicroTileMode::Rotated, 128, 0, 0).has_value());
+  CHECK(!micro_tile_thin_index(MicroTileMode::Thick, 32, 0, 0).has_value());
+  CHECK(!micro_tile_thin_index(MicroTileMode::Depth, 12, 0, 0).has_value());
+}
+
 int main() {
+  test_tiled_1d();
   test_decode();
   test_macro_index();
   test_dcc();

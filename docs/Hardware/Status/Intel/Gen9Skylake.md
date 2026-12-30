@@ -5,10 +5,10 @@ is the wave 2 family unit for the render, media and compute half of Skylake, Bro
 (with Whiskey Lake and Amber Lake) and Comet Lake. It is written from [docs/Hardware/Intel/Gen9Skylake.md](../../Intel/Gen9Skylake.md)
 and its companions, on top of the wave 1 units MemoryAndSubmission (`hardware::intel_mem`: forcewake, GGTT, PPGTT, PAT, execlists,
 context images, interrupts, RC6, RPS, reset, the uAPI), DisplaySkylakeAndLater, ExecutionUnitIsa and GuCHuC. It registers `intel-skl` (`register_intel_skl`: the 97 IDs of 1.1, display
-class) and offers `probe()`, the i915 device facts, the display (`display()`, `panel()`: K1), MPEG-2 and progressive VC-1 decoding on the
-video engines (`video_codec()`: the first part of K2) and the EU shader compiler (`shader_backend()`: half of J11); no rendering
-interface yet (`graphics_device()`, J11), and the other codecs, encoding and the video-enhancement
-engine are still open (K2). **It has never run on
+class) and offers `probe()`, the i915 device facts, the display (`display()`, `panel()`: K1), H.264 (4:2:0 and monochrome, progressive, field and MBAFF, on the engine), MPEG-2, progressive VC-1, JPEG, HEVC (Main,
+and Main 10 on every part but Skylake) and VP9 (profile 0 on every part but Skylake, profile 2 on Kaby Lake, Coffee Lake, Comet Lake and
+Gemini Lake) decoding on the video engines (`video_codec()`: the first part of K2), the EU shader compiler (`shader_backend()`) and the 3D device
+(`graphics_device()`: J11, without compute, R6); the other codecs, encoding and the video-enhancement engine are still open (K2). **It has never run on
 hardware**; everything is checked against register models written from the document.
 
 Pass 1 did the generated tables (A1), identification, steppings and features (A2 to A4), the gap list against the existing driver
@@ -51,8 +51,21 @@ x86_64 only, so the manifest is `arch: x86_64`. Wave 2 pass 5 (implementation pa
 and K2 both run their batches through; J11 and K2 themselves are still open. Wave 2 pass 6 (implementation pass 4) started K2 with the
 video device and its first codec: `IntelSklVideoDevice` (`video_codec()`) and `IntelSklMpeg2Decoder` on client contexts of VCS0 and VCS1.
 Implementation pass 5 added VC-1 decode (`IntelSklVc1Decoder`) for progressive Simple, Main and Advanced profile sequences.
+Wave 2 driver round 2, implementation pass 2 added HEVC decode on HCP (`IntelSklHevcDecoder`, VCS0 only).
 Implementation pass 6 added the shader half of J11: `shader_backend()` is the ExecutionUnitIsa unit's EU compiler for the device
 (`IntelSklShaders`); `graphics_device()` is still open.
+Wave 2c implementation pass 1 added the 3D device (J11: `IntelSklGraphicsDevice` on `graphics::IGraphicsDevice`): buffers, images, the
+job memory and the instruction heap as client buffers in the GT's kernel address space, TGSI programs compiled by `shader_backend()`
+into the heap, render passes as RCS0 batches through a client context (the render context setup of J4, the draw-time rules of J6, the
+URB of J1, surface states of J2/J9, every draw with its whole state), clears as draws, copies on BCS0 with the J10 blitter, present()
+to the display; checked by a model of the 3D pipeline that runs the compiled kernels on the EU model (`tests/FakeIntelSklRender.hpp`).
+Compute is not offered: the EU back end compiles no compute stage (R6).
+Wave 2 driver round 2, implementation pass 3 added VP9 decode on HCP (`IntelSklVp9Decoder`, VCS0 only).
+Implementation pass 4 added JPEG decode on MFX (`IntelSklJpegDecoder`, VCS0 and VCS1, with the H.264 workaround of Media 2.2).
+Implementation pass 5 added H.264 decode on MFX (`IntelSklAvcDecoder`, VCS0 and VCS1) on the shared H.264 stream parser and decoded
+picture buffer, which makes R7 unnecessary (withdrawn).
+Implementation pass 6 moved interlaced and monochrome H.264 onto the engine: the unit's own batch builder (`avc_build_batch`) with
+field pictures, MBAFF frames and chroma format 0; only pictures wider or taller than 4096 stay on the CPU.
 
 ## Checklist
 
@@ -194,8 +207,8 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
 - [x] J9 Surface formats (Formats companion; generated).
 - [x] J10 Blitter commands (Blitter companion; generated `IntelSklBlitter.hpp`, the walker finds them; `IntelSklBlit` emits fills,
       copies, fast copies and the immediate forms; IntelSklBlitTest).
-- [ ] J11 `graphics_device()` backend and the shader backend through ExecutionUnitIsa.
-      Done (implementation pass 6): the shader backend. `shader_backend()` of the instance, while the GT runs, is the EuIsa unit's
+- [x] J11 `graphics_device()` backend and the shader backend through ExecutionUnitIsa.
+      The shader backend (implementation pass 6): `shader_backend()` of the instance, while the GT runs, is the EuIsa unit's
       `IntelEuShaderBackend` (manifest `needs: .../Intel/EuIsa`) for the traits `eu_device_traits()` (`IntelSklShaders`) makes from the
       identity: Gen9 for all six platforms; Broxton and Gemini Lake named, so the EU unit applies 11.6 (no 32x32 multiply in one
       instruction, the 64-bit operand restrictions); the big-core parts the Gen9 defaults (the EU unit has no platform of their own); the
@@ -204,9 +217,42 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
       and APL boards (nothing before start or after stop; vertex, textured fragment and integer-multiply programs give exactly the EU
       unit's kernels with the same traits, generation word Gen9, SIMD8; APL's multiply kernel longer than the big core's; the refusals:
       no program, a parse error with its line, a compute stage, a program of the other stage), and through `DriverHost`.
-      Remaining: `graphics_device()` (an `IntelSklGraphicsDevice` on `graphics::IGraphicsDevice`: buffers and images in the PPGTT of a
-      client context, pipelines from J4 to J6 and J9 with the kernels above, command buffers as render batches on RCS0 through
-      `IntelSklClientContext`, the blitter of J10 for copies, compute through J7), with a render model in the tests to verify it.
+      The 3D device (wave 2c implementation pass 1): `graphics_device()` while the GT runs is `IntelSklGraphicsDevice`
+      (contract 4.3/4.4). Every buffer, image, the job memory (64 KiB surface state, 1 MiB dynamic state, 1 MiB of commands), the 2 MiB
+      instruction heap and the scratch space are `IntelSklClientBuffer`s (GGTT = kernel PPGTT address, CPU access in place). Modules are
+      TGSI programs compiled by the instance's `shader_backend()` (SIMD8 vertex and fragment kernels, 64-byte aligned, the prefetch
+      padding zeroed), compiled again for a pipeline's colour-target count. A pipeline maps the attributes to the kernel's vertex
+      elements (the non-system-value inputs in order, the VertexID/InstanceID element last for 3DSTATE_VF_SGVS, step rate 0 as a pitch-0
+      buffer at the first instance), the fragment inputs to VUE slots through SBE_SWIZ (constant 0 when no output feeds one, flat inputs
+      by 3DSTATE_SBE), the rasteriser, depth and blend state, and a scratch buffer of the per-thread size (a power of two from 1 KiB) for
+      every thread ID (the compute thread count of a subslice times the subslices) when the back end spills. A render pass is one batch:
+      the 11.4 setup (`emit_render_context_setup`: PIPELINE_SELECT, L3, STATE_BASE_ADDRESS over the job memory and the heap, absolute
+      constant addresses, the push-constant split), the VF invalidation with its PIPE_CONTROL rules and the texture/constant/state cache
+      invalidation, multisample/sample mask, the stages it never uses disabled, 3DSTATE_DEPTH_BUFFER (D32 Y-tiled, or null) with the HiZ,
+      stencil and clear-parameter packets, the target surface states; the clear as a draw (one triangle over the targets, CONST[0] to
+      every target, colour writes masked when only depth is cleared, depth Always); every draw with its whole state (the URB of J1
+      when the entry size changes, 3DSTATE_VS/CLIP/SF/RASTER/SBE/SBE_SWIZ/WM/PS/PS_EXTRA/PS_BLEND, SF_CLIP and CC viewports, the scissor,
+      BLEND_STATE per target and COLOR_CALC_STATE with the constant colour, WM_DEPTH_STENCIL, the push constants committed by the
+      binding table pointers (J6), the binding table: targets 0..7 then the textures from 8 with RENDER_SURFACE_STATE, SAMPLER_STATE and
+      the border colour; the VF cache tracker of J6; vertex buffers, elements, instancing, SGVs, topology, index buffer, 3DPRIMITIVE);
+      the end flushes (render target, depth, DC, CS stall). The batch runs through the device's RCS0 client context and is waited for.
+      `copy_image` between two colour images of one format is an XY_SRC_COPY_BLT batch on the device's BCS0 client context (J10).
+      `present()` copies a presentable image to the instance's display. Suspend refuses submits and presents (one in progress ends
+      first) until resume; stop shuts the device down before the GT. Offered: blend state with the constant colour and independent
+      blend, instancing, lines and points, eight colour targets (B8G8R8A8/R8G8B8A8 unorm, linear), D32 depth, address modes, every
+      vertex format, 16 textures (2D, one level), 1024 bytes of push constants. Refused (feature bits clear): compute (R6), geometry and
+      tessellation, stream output, queries, multisampling, stencil, mip levels, layers, float and sRGB targets, resolves, storage.
+      IntelSklGraphicsTest, on the board, ring and render models (`tests/FakeIntelSklRender.hpp`: the batch decoded command by command
+      from the generated field tables, the VS and PS kernels run on the EU model with the payloads of ExecutionUnitIsa.md 11.12, setup,
+      rasterisation, early depth on the Y-tiled buffer, blending, the blitter copy): clears of both target formats, a flat and an
+      interpolated triangle, push constants, the depth test and write across passes, culling and winding, scissor and viewport,
+      alpha/constant blending and write masks, two targets, instancing with step rates 1 and 0, 16- and 32-bit indexed draws with a base
+      vertex, an 8-bit vertex format, a texture (binding table index 8, its surface state and SAMPLER_STATE), a spilling fragment program
+      (its scratch buffer in 3DSTATE_PS), copies, present() to a display, suspend/resume, stop, every vertex format resolved in the
+      Formats table, the refusals (formats, mip levels, stencil, sizes, buffer usages, compute and textless modules, a parse error, unsupported
+      pipeline state, a stage in the wrong slot, an input no attribute feeds, strides, draws outside a pass, without a pipeline or vertex
+      buffer, mixed target sizes, an unended pass, unsupported topologies, indices past the buffer, an unbound texture, copies of other
+      formats or past the edge), out of memory at every allocation of `initialize()`, and every allocation back after stop.
 
 ### K. Display (12), video (13)
 
@@ -254,9 +300,135 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
       direct motion vectors, the loop filter, skipped pictures, range mapping applied by the CPU decoder; 10 interlaced or range-reduced
       ones left to the CPU) against a media model and a separate CPU decoder, VCS1, the error flag, a hang and the GT reset, suspend and
       resume, stop under a live session, allocation failure at each of the first 24 allocations, bit-flipped and truncated streams.
+      Done (round 2, implementation pass 2): HEVC decode on HCP, long format (no HuC). `IntelSklHevcDecoder` (`IntelSklHevc`): the CPU
+      decoder's offload interface (`h265::IOffload`, asked at every picture); Main on every part, Main 10 (P010 surfaces, equal 10-bit
+      luma and chroma) on Broxton, Kaby Lake, Gemini Lake, Coffee Lake and Comet Lake (13), up to 4096 x 4096, 4:2:0 without the range
+      extension tools, on VCS0 alone (HCP is in VDBox 0 only: `SklEngineChoice::Vcs0Only`, a batch with HCP on VCS1 is refused). The
+      2.3 sequence from the generated packets (`IntelSklPackets.hpp`, PacketBuilder): MI_FLUSH_DW with the video pipeline cache
+      invalidate, HCP_PIPE_MODE_SELECT, HCP_SURFACE_STATE, HCP_PIPE_BUF_ADDR_STATE (the nine line and column stores sized as 2.3 says,
+      `hevc_buffer_bytes`; the frame store of up to eight references with their collocated motion vector buffers, `hevc_frame_store`),
+      HCP_IND_OBJ_BASE_ADDR_STATE, the 20 HCP_QM_STATEs (flat 16 without scaling lists), HCP_PIC_STATE, HCP_TILE_STATE with tiles, and
+      per slice segment HCP_SLICE_STATE, HCP_REF_IDX_STATE per list (`hevc_ref_list_entry`), HCP_WEIGHTOFFSET_STATE per list with
+      weighted prediction, HCP_BSD_OBJECT; every slice NAL unit of the picture in one bitstream buffer, the header length in stored
+      bytes past the emulation prevention bytes (`hevc_stored_offset`). The command lengths per part (`hcp_layout`). The status from
+      HCP_CABAC_STATUS and HCP_DEC_STATUS (Media 5); a nonzero CABAC status counts the picture as flagged. A reference the engine does not
+      hold (the CPU decoder generated it for a missing picture) is given grey with zero motion vectors, as the CPU decoder makes it. Read
+      back by detiling (`detile_p010_to_planes` for P010). info() announces MPEG-2, VC-1 and HEVC decode (and the summary names Main 10
+      where the part has it). IntelSklHevcTest: the helpers (layouts per part, buffer sizes, stored offsets, reference entries, the
+      frame store, P010 read-back with too-small planes), the device (VCS0 only on GT3, sizes up to 4096 accepted and beyond refused, a
+      bad hvcC refused), 37 streams (27 Main on SKL, KBL, CFL, BXT, GLK and SKL GT3 with B pictures, weighted prediction, slices, WPP,
+      scaling lists, 64-sample blocks, odd sizes, lossless, PCM; 12 Main 10 ones on the parts that have it; Main 10 on Skylake and four
+      range extension streams left to the CPU) against an HCP media model (order, per-part lengths, VCS0, surface, every buffer mapped
+      and large enough, picture state, slice chain, slice bytes, reference and collocated buffers) and a separate CPU decoder, with every
+      stream picture hash checked on the planes read back from the engine; the CABAC status, a hang and the GT reset, suspend and resume,
+      stop under a live session, allocation failure at each of the first 30 allocations, bit-flipped and truncated streams (8 and 10 bit).
+      Done (round 2, implementation pass 3): VP9 decode on HCP. `IntelSklVp9Decoder` (`IntelSklVp9`): the CPU decoder's offload
+      interface (`vp9::IOffload`: the CPU decoder splits superframes, reads the uncompressed headers, keeps the slots and answers
+      show_existing_frame); profile 0 on Broxton, Kaby Lake, Gemini Lake, Coffee Lake and Comet Lake, profile 2 (P010) on Kaby Lake,
+      Gemini Lake, Coffee Lake and Comet Lake (13, Media 1: `vp9_support`), 4:2:0 up to 4096 x 4096, VCS0 only; Skylake announces no VP9
+      (the hybrid EU decoder of the old driver is not part of the document). The 2.4 sequence from the generated packets: MI_FLUSH_DW,
+      HCP_PIPE_MODE_SELECT (VP9, decode), HCP_SURFACE_STATE four times (destination, LAST, GOLDEN, ALTREF, each reference with the pitch
+      of its own frame's surface so a reference of another size is scaled; key and intra-only frames repeat the destination),
+      HCP_PIPE_BUF_ADDR_STATE (the deblocking, metadata and HVD buffers of 2.4 with the 10-bit doubling, `vp9_scratch_bytes`; the
+      current and the previous frame's motion vector buffers, swapped after every frame; the 2048-byte probability buffer; the segment ID
+      buffer), HCP_IND_OBJ_BASE_ADDR_STATE, HCP_VP9_SEGMENT_STATE for the eight segments (once without segmentation: reference and skip
+      features, no reference on intra frames, the filter levels per reference and mode, the four quantizer steps), HCP_VP9_PIC_STATE
+      (every field of the frame, the "use previous frame MVs" rule of 2.4 and the segment-ID stream-in/out and temporal-update rules,
+      `vp9_frame_flags`; the scale factors in 2.14 with VP9's range check, `vp9_scale_factor`, and the reference sizes), one
+      HCP_BSD_OBJECT for the compressed header and the tiles. The probabilities through the existing driver's
+      `intel_vp9::ProbabilityContexts` (2.4 rules 1 to 4: four saved contexts, the engine's adapted buffer saved into the context
+      `refresh_frame_context` names before the next frame, only bytes 0-1666 after key and intra-only frames, the key defaults in
+      1667-2009 for those frames, the segment probabilities of the header); the segment IDs cleared on key, intra-only and
+      error-resilient frames and on a size change. One Y-tiled surface per frame, of the frame's own size, held by the eight reference
+      slots as the refresh flags say; a slot whose frame failed holds its greyed surface (as the CPU decoder's picture is grey), a slot
+      with none gets a grey stand-in. A frame that times out is left alone until the GT's recovery ended it. Read back into the CPU
+      decoder's 16-bit planes (`vp9_detile_to_samples`, NV12 and P010). info() announces VP9 decode where the part has it. IntelSklVp9Test:
+      the helpers (support per part, buffer sizes against the table, scale factors and their range, the frame flags of 2.4 case by case,
+      read-back of NV12 and P010 with too-small planes, narrow strides, short surfaces, unequal chroma); the device (no VP9 on Skylake,
+      profile 0 on Broxton, both profiles and VCS0 only on Kaby Lake GT3, sizes up to 4096 accepted and beyond refused); 16 streams (8
+      profile 0 ones on KBL, BXT, GLK, CFL and KBL GT3 with inter frames, tiles, lossless, segmentation, hidden alt-ref frames and the
+      180-frame resizing stream with scaled references; 3 profile 2 ones on KBL, GLK and CFL; profile 2 on Broxton and the 4:4:4, 4:2:2,
+      4:4:0 and 12-bit streams left to the CPU) against an HCP media model (order, per-part lengths, VCS0, the four surface states, every
+      buffer mapped, distinct and as large as 2.4 says, the references the surfaces of the frames in the named slots, the previous motion
+      vectors the last job's, every picture state field, the segment states, the bitstream object, the probability buffer's context
+      protocol with the model's marks, the key and inter defaults and the segment probabilities, the segment ID clearing) and a separate
+      CPU decoder whose frame observer gives every frame's picture; a hang and the GT reset, suspend and resume with grey references, stop
+      under a live session, allocation failure at each of the first 30 allocations, bit-flipped and truncated streams (8 and 10 bit,
+      the resizing stream).
+      Done (round 2, implementation pass 4): JPEG decode on MFX. `IntelSklJpegDecoder` (`IntelSklJpeg`): codec `Mjpeg`, one file per
+      packet, on VCS0 or VCS1, up to 8192 x 8192 (Media 1). The unit's own T.81 marker parser (`jpeg_parse`: SOI, DQT with 8- and
+      16-bit entries, SOF0/SOF1, DHT with the Kraft check, DRI, SOS, APPn/COM/fill bytes, the entropy-coded data up to the first marker
+      that is not RST; three verdicts: the engine's, the CPU decoder's, invalid). The engine takes baseline and extended Huffman files
+      with 8-bit samples, one or three components each in exactly one scan, the eight chroma types of MFX_JPEG_PIC_STATE (grey, 4:2:0,
+      4:2:2 horizontal and vertical with two or four luma blocks, 4:4:4, 4:1:1), Cb and Cr sharing their tables, DC tables of at most 12
+      bits and 12 symbols, AC tables of at most 162 symbols and quantizers up to 255; progressive, arithmetic, lossless, 12-bit, DNL, two
+      or four components and other sampling go to the CPU `JpegDecoder`, which also decodes a file whose engine picture fails (hang,
+      suspend, allocation failure, a stopped instance). The 2.2 job: MI_FLUSH_DW; the JPEG workaround of Media 2.2 (a whole H.264 decode
+      of one 16 x 16 intra macroblock into a scratch NV12 surface: pipe mode, surface, buffers, indirect object, BSP, AVC_IMG_STATE, the
+      four flat matrices, directmode, slice state, BSD object, with the unit's own CAVLC IDR slice `kJpegWorkaroundSlice`); MI_FLUSH_DW;
+      MFX_PIPE_MODE_SELECT (JPEG), MFX_SURFACE_STATE (planar, Y-tiled, the Cb and Cr plane offsets, Y8 for grey), MFX_PIPE_BUF_ADDR_STATE,
+      MFX_IND_OBJ_BASE_ADDR_STATE (the file), MFX_BSP_BUF_BASE_ADDR_STATE, MFX_JPEG_PIC_STATE, one MFX_QM_STATE per component (raster
+      order), MFX_JPEG_HUFF_TABLE_STATE per table slot, MFD_JPEG_BSD_OBJECT per scan (offset, length, MCU count, component mask,
+      interleaving, restart interval). The planes are laid out padded to whole MCUs and to the engine's block counts (`jpeg_layout`) and
+      read back into I420 (`jpeg_to_i420`: chroma brought to 4:2:0 by the mean of the native samples under each 2 x 2 pixels, grey's chroma
+      128), then converted to the configured output (NV12, BGRA, ...). MFX_ERROR_FLAG counts the picture as flagged. info() announces
+      JPEG decode. IntelSklJpegTest: the parser on 25 files (`tests/data/IntelSkl/make_jpeg.py`: libjpeg's through Pillow and the
+      unit's own extended-mode writer with every chroma type, several scans, mixed scans, restart intervals, other component IDs and table
+      selectors, 16-bit quantizer tables, 8192 x 16, and five files for the CPU) and on hand-made segments for every refusal, every
+      truncated prefix and 9000 bit flips; the layout and the read-back of every chroma type (too-small surface, wrong format, wrong size);
+      the workaround slice decoded by the CPU H.264 decoder (a grey 16 x 16 picture); a JPEG media model that checks the command order
+      and fields, every address mapped and large enough and the workaround's bytes, rebuilds a JPEG file from the commands alone and
+      decodes it with the CPU decoder to the same components as the original, and writes the native planes; 20 files on the engine
+      (SKL, KBL, CFL, APL) and 5 on the CPU, NV12 and BGRA output, a stream of eight mixed files in one session, VCS1 on SKL GT3, the
+      error flag, a hang with the CPU fallback and the GT reset, suspend and resume, stop under a live session, allocation failure at each
+      of the first 12 allocations, and bit-flipped and truncated files.
+      Done (round 2, implementation pass 5): H.264 decode on MFX. `IntelSklAvcDecoder` (`IntelSklAvc`): codec `H264`, Annex B or an
+      avcC record, on VCS0 or VCS1 (13: MFX work on either VDBox). No offload interface is needed (R7 withdrawn): the stream's syntax is
+      read by the shared `H264StreamParser` and the pictures ordered, marked (sliding window, MMCO, long-term) and given their reference
+      lists by the shared `h264::Dpb`, the same code the CPU decoder runs; the batch is the unit's `avc_build_batch` (Media 2.1 steps 1
+      to 10, the phantom slice included, on the existing MFX emitters; for frames exactly what the existing `build_avc_decode_batch`
+      writes, without its MI_BATCH_BUFFER_END, so the session's closing flush and the Media 5 status stores follow). Every DPB slot has a Y-tiled NV12 surface and a direct motion vector buffer of wmb x hmb x 128 bytes, the row stores
+      the sizes of 2.1, the MOCS the page table's (9.4); the packet is the bitstream. A frame_num gap (8.2.5.2) gets "non-existing"
+      frames with the samples and motion vectors of the reference before them, as the CPU decoder makes them; a reference without memory
+      (it failed while the engine was unusable) is given a grey surface. The engine path takes 8-bit 4:2:0 and monochrome sequences,
+      progressive or interlaced, without lossless macroblocks, up to 4096 x 4096 (Media 1): field pictures (implementation pass 6:
+      MFX_AVC_IMG_STATE structure 1/3 with the field bit, the frame's size and surface; field reference entries, bit 5 clear and the
+      parity in bit 0, with each field's own long-term marking; the second field of a pair with its own frame among the frame stores
+      when the first field is a reference, both fields in one surface and one direct motion vector buffer, Media 2.1; a failing second
+      field greys only its own lines, `grey_field`), MBAFF frames (the MBAFF bit, slice positions in pairs, frame lists) and PAFF/MBAFF
+      mixes, and chroma format 0 (the engine writes no chroma; the unit hands out mid-grey chroma). Pictures larger than 4096 go to the
+      CPU `H264Decoder` whole sequences at a time: the path is chosen at the first picture and at every IDR picture, after all
+      output of the other path is received (Full until then), the CPU decoder kept in step with the parameter sets of engine sequences
+      (`avc_parameter_set_units`). A sequence that starts while the device is not open goes to the CPU; `reset()` chooses again. A
+      failing picture (timeout, a reset, suspend, memory, a stopped instance) is grey in its place; MFX_ERROR_FLAG counts it flagged.
+      info() announces H.264 decode. IntelSklAvcTest: the helpers (what the engine takes, the picture parameters of frames, fields,
+      MBAFF and monochrome with the refusals, the reference entry encodings, the batch bound, the parameter-set filter in both framings
+      with every truncation); the builder (for the frames of two streams exactly the existing builder's commands, the field forms for a
+      field stream, every refusal, NoRoom at every too-small buffer with nothing written past it); an MFX media model that checks the Media 2 frame, the command order of 2.1, the Commands
+      companion opcodes, every buffer mapped and as large as 2.1 says, the frame stores, the post-deblocking output, every slice's
+      reference lists resolved through the frame stores to the order counts against a separate CPU decoder's lists, the non-existing
+      frames as copies of the reference before the gap, then decodes the picture itself with the CPU decoder's DXVA mode
+      (`decode_external`) from the bitstream buffer and the references the frame stores name, into the output surface; 13 streams on
+      SKL, KBL, CFL, BXT and GLK (intra, CAVLC, B pictures, scaling matrices, noise, PCM in CAVLC and CABAC, long-term references, POC
+      types 1 and 2, a B pyramid, two streams with frame_num gaps) and two as avcC with length-prefixed packets, every picture equal to
+      the CPU decoder's; nine interlaced and monochrome streams on the engine (pass 6: field pairs in CAVLC with weighted prediction,
+      field pictures with MMCO on fields, MBAFF in CAVLC, CABAC and with constrained intra prediction, picture-adaptive frame/field,
+      PAFF with MBAFF, monochrome CAVLC and CABAC) on all five platforms, SKL GT3 and as avcC, the model checking the picture structure,
+      field, MBAFF, frame-only and chroma format bits against the stream, field entries resolved to their field's order count, the
+      second field's own frame as the only frame store with the current surface, giving its decoder the fields decoded into each surface
+      and marked for reference (its own marking DPB), writing no chroma for chroma format 0, and every picture equal to the CPU
+      decoder's; a 4112-wide stream from the CPU encoder on the CPU with no batch; switching engine to CPU and CPU to engine at an IDR
+      (and progressive to fields, both on the engine); GT3 with the second VDBox; the error flag; a hang with the GT reset (grey pictures, then equal from the next IDR); suspend and
+      resume; a sequence started while suspended, then `reset()`; stop under a live session; allocation failure at each of the first 24
+      allocations; 24 bit-flipped and truncated streams (progressive, field, PAFF/MBAFF and monochrome).
       Remaining: interlaced VC-1 (field and frame interlace pictures: the field forms of MFD_VC1_LONG_PIC_STATE, the reference field
-      polarity and distances, MFD_VC1_BSD_OBJECT per field); H.264, JPEG and VP8 decode on MFX; HEVC and VP9 decode on HCP (VCS0 only, 13); the encoders (VME/VDEnc with
-      HuC, Media 3 and 4); the VEBOX engine (Media 6) and SFC (Media 7).
+      polarity and distances, MFD_VC1_BSD_OBJECT per field; the CPU decoder's offload reads an interlaced picture header only as far as
+      UVSAMP, so the unit needs its own parser for the rest and the interlaced bit planes); VP8 decode on MFX (needs an offload interface in the software VP8 decoder, R8); the
+      encoders: `create_encoder()` returns nothing and info() announces no encode. H.264 VDEnc with constant QP (Media 3.1 without
+      BRC: no HuC workload; the VDENC_* and MFX_PAK_INSERT_OBJECT packets are generated in `IntelSklPackets.hpp`) is implementable
+      from the document against `IVideoEncoder`; VDEnc with BRC needs the HuC workloads of Media 4 (GuCHuC loads the HuC, I7);
+      VME encoders (Media 3.2, 3.3) need EU kernels the document says are unpublished binaries; JPEG encode has the MFC_JPEG_*
+      packets but no sequence in the document. The VEBOX engine (Media 6) and SFC (Media 7) need an upper interface (R9).
 
 ### M. Upper interface and registration (17)
 
@@ -319,11 +491,16 @@ they are and includes nothing of them yet; what each lacks against the document:
 | 12 display (GT side), 14 shared master | `IntelSklDisplay.hpp/.cpp` (on the DisplaySkylakeAndLater unit); the display link of `IntelSklInterrupts`; `set_display`, `defer_interrupts`, `request_display_service`, `stolen_allocatable_range` of `IntelSklGt`; the display paths of `IntelSklInstance` | IntelSklDisplayTest (HDMI monitor lit at 1920x1080 with and without MSI, version 9 and the SPT PCH, OpRegion mailbox 4 VBT, the scan-out's alignment, aperture window, write-combining and GGTT entries, drawing seen in memory, a hot-plug and a GT event together, deferred GT bits, a service request alone, not ours without the link, suspend/resume with the plane restored, a GT reset that writes no display register, the DMC file, Broxton (9) and Gemini Lake (10) identified, no monitor, headless, aperture refused, no mapper, a scan-out larger than the aperture, write-combining refused, switched off, no OpRegion, a broken VBT, allocation failure at every index); IntelSklInterruptsTest `test_display_link` (routine with the master off, routine that did not run, defer, request alone, link across reinstall, set_display(nullptr) waiting; TSan clean) | complete against the board model |
 | 15.8 GVT-g guest mode | `IntelSklVgpu.hpp/.cpp`; guest paths in `IntelSklGt`, `IntelSklInstance`, `IntelSklAddressSpace` | IntelSklVgpuTest (every PVINFO field, major 0, all-ones, a short space, all 64 bit flips of the magic, both capability refusals, every range refusal and the edges, the spans by hand, the ballooning of a real `IntelMemGgtt` behind the window with every allocation inside until full, a span taken before the ballooning, fences, policy, facts, the well handshake with the device's wells refusing, the notifications in exact order, four threads notifying at once); IntelSklInstanceTest (a guest start and stop with and without huge pages, suspend/resume, three refusals, allocation failure at every index) | complete against the board model (Open gaps) |
 | device instance, probe, registration | `IntelSklInstance.hpp/.cpp`, `IntelSklRegistration.cpp` | IntelSklInstanceTest (registry match, factory refusals, cold start through `DriverHost`, MSI, suspend/resume, GT reset, nine failure cases, allocation failure at every index, Broxton) | complete against the board model |
-| 4.4 shader compiler (J11, half) | `IntelSklShaders.hpp/.cpp` (traits for the EuIsa back end); `IntelSklInstance::shader_backend()` | IntelSklShaderTest | complete; `graphics_device()` open |
+| 4.4 shader compiler (J11) | `IntelSklShaders.hpp/.cpp` (traits for the EuIsa back end); `IntelSklInstance::shader_backend()` | IntelSklShaderTest | complete |
+| 4.3, 4.4 3D device (J11) | `IntelSklGraphicsDevice.hpp/.cpp`; `IntelSklInstance::graphics_device()` | IntelSklGraphicsTest (with `tests/FakeIntelSklRender.hpp`) | complete without compute (R6, Open gaps) |
+| 3D pipeline and blitter model | `tests/FakeIntelSklRender.hpp` (the render batch decoded with the generated field tables, VS/PS kernels on the EU model, setup, rasterisation, depth, blending, sampler messages recorded, XY_SRC_COPY_BLT) | (used by IntelSklGraphicsTest) | assumptions listed in its header |
 | board model | `tests/FakeIntelSklBoard.hpp` (configuration space with BARs and MSI, a command streamer per engine answering ELSP through the status buffer, an executor hook, clocks, frequency caps, pcode) | (used by IntelSklInstanceTest) | assumptions listed in its header |
-| ring model | `tests/FakeIntelSklRing.hpp` (executes a submitted context's ring from HEAD to TAIL: stores, flush and PIPE_CONTROL post-syncs, the batch's stores; saves HEAD) | (used by IntelSklClientTest) | assumptions listed in its header |
+| ring model | `tests/FakeIntelSklRing.hpp` (executes a submitted context's ring from HEAD to TAIL: stores, flush and PIPE_CONTROL post-syncs, the batch's stores; saves HEAD; a batch hook for the render model; PIPELINE_SELECT and 3DSTATE_VF_STATISTICS one dword) | (used by IntelSklClientTest, IntelSklGraphicsTest) | assumptions listed in its header |
+| 13, Media 2.1 H.264 decode | `IntelSklAvc.hpp/.cpp` (on the shared `H264StreamParser`, `h264::Dpb`, the MFX emitters of `VideoCodec/Intel/IntelMfxCommands` and `make_avc_slice`, `IntelTiling`, the CPU `H264Decoder` for pictures beyond 4096) | IntelSklAvcTest (an MFX AVC media model on `tests/FakeIntelSklMedia.hpp` decoding with `decode_external`) | progressive, field, MBAFF and monochrome decode on the engine complete against the model |
 | 13, Media 2, 2.2, 5 video device, MPEG-2 decode | `IntelSklVideo.hpp/.cpp` (device, shared state, sessions on client contexts, the status stores), `IntelSklMpeg2.hpp/.cpp` (on `VideoCodec/Intel/IntelMfxCommands`, `IntelTiling` and the CPU decoder's offload interface) | IntelSklVideoTest (with `tests/FakeIntelSklMedia.hpp`, the video command streamer: MI stores, MI_STORE_REGISTER_MEM from a register map, MFX commands to a media model) | MPEG-2 decode complete against the model; the rest of K2 open |
+| 13, Media 2.3 HEVC decode | `IntelSklHevc.hpp/.cpp` (on the generated HCP packets and the H.265 CPU decoder's offload interface) | IntelSklHevcTest (an HCP media model on `tests/FakeIntelSklMedia.hpp`) | HEVC Main and Main 10 decode complete against the model; tiles covered at the packet level only |
 | 13, Media 2.2 VC-1 decode | `IntelSklVc1.hpp/.cpp` (on the same builders and the VC-1 CPU decoder's offload interface); `tests/data/IntelSkl/make_vc1_slices.py` and its two streams | IntelSklVc1Test (a VC-1 media model on `tests/FakeIntelSklMedia.hpp`) | progressive VC-1 complete against the model; interlaced VC-1 open (K2) |
+| 13, Media 2.2 JPEG decode | `IntelSklJpeg.hpp/.cpp` (the unit's T.81 parser, the H.264 workaround on the existing builders, the JPEG commands from the generated packets, the CPU `JpegDecoder` as fallback); `tests/data/IntelSkl/make_jpeg.py` and its 25 files | IntelSklJpegTest (a JPEG media model on `tests/FakeIntelSklMedia.hpp` that rebuilds the file from the commands) | complete against the model (Open gaps) |
 | display board model | `tests/FakeIntelSklDisplayBoard.hpp` (the GT board and the display unit's display model behind one BAR 0, the shared master with the display levels, Skylake DPLL lock, the aperture mapper, the OpRegion, the SPT ISA bridge, DMC images) | (used by IntelSklDisplayTest) | assumptions listed in its header |
 | GT register model | `tests/FakeIntelSklGt.hpp` (wells, masked registers, fuses, steered registers per instance, the pcode firmware, 64-bit GGTT entries, the interrupt tree, the reset handshakes) | (used by the tests) | assumptions listed in its header |
 
@@ -349,9 +526,24 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | Pcode 0x1A argument | 6.4 gives no request data for the read; the unit sends DATA0 = 0 and DATA1 = 0. |
 | Broxton with VT-d | 6.5 and 9.1: entry writes stop the other CPUs and end with a posting read. `IntelMemGgtt` serialises against its aperture lock and makes the posting read; whether the device instance sees VT-d active (`IntelMemDevice::vtd_active`) is decided when the instance exists (M3). Not covered by this unit's tests (the memory-and-submission unit's are). |
 | MFX command lengths against the Commands companion | The MPEG-2 job uses the existing `IntelMfxCommands` builders (the row's reuse). Two differ from the companion's genxml rows: `MFX_PIPE_BUF_ADDR_STATE` is sent in its 61-dword form (the companion lists 65 dwords for Gen9; the length field tells the engine which form it gets), and `MFX_MPEG2_PIC_STATE` as 13 dwords with the frame size minus one in dword 3 (the companion says "length 2 dwords" while listing fields up to dword 10, and names the size fields without the minus one). Media 2.2 gives only the order. Neither has run on hardware. |
+| JPEG chroma type values and block counts | The Commands companion names the MFX_JPEG_PIC_STATE fields but does not say which value is which sampling, nor how the frame width and height in blocks are counted. The unit takes both from the reference driver (intel-vaapi-driver, consulted for this fact only): chroma type 0 grey, 1 4:2:0, 2 4:2:2 horizontal with two luma blocks, 3 4:4:4, 4 4:1:1, 5 4:2:2 vertical with two luma blocks, 6 and 7 the four-luma-block forms; the blocks minus one, counted in 8 pixels for grey, 4:4:4 and type 5, in 32 pixels times 4 for 4:1:1, and in 16 pixels times 2 for the others. Also from there: MFX_QM_STATE takes the matrices in raster order (not zig-zag), Huffman slot 0 holds the luma's tables and slot 1 the chroma's, MFX_SURFACE_STATE's sizes and pitch are minus one, and MFD_JPEG_BSD_OBJECT's component mask is bit 0 Y, 1 Cb, 2 Cr. None of it has run on hardware. |
+| MFX_JPEG_HUFF_TABLE_STATE length | The Commands companion lists the command as 831 dwords and gives AC_BITS as 16-bit fields, which cannot be right for 16 code-length counts and 162 symbols in bytes (generator artefacts). The unit sends 53 dwords: the slot, 12 DC length counts in 3 dwords, 12 DC symbols in 3, 16 AC length counts in 4, 162 AC symbols in 41 (with two bytes of padding), as the reference driver does. |
+| JPEG workaround of Media 2.2 | The document says the H.264 workaround decode comes before every JPEG job; the reference driver has the code for it but never compiles it in. The unit follows the document. The workaround's slice is the unit's own (a CAVLC IDR I slice of one I_16x16 DC macroblock with no coefficients, QP 26, the deblocking filter off; checked against the CPU H.264 decoder), not the reference driver's CABAC slice; the parameters the engine is given for it (one macroblock, frame, CAVLC, flat matrices) are those of that slice. |
+| JPEG output in RGB and 4:1:1 without a CPU fallback | The engine writes the file's native planes; the unit hands out I420 made from them (chroma averaged to 4:2:0) and converts that to RGB formats, so an RGB picture from the engine carries 4:2:0 chroma even for a 4:4:4 file, where the CPU decoder upsamples the native chroma. The CPU `JpegDecoder` refuses horizontal factors of 4 in its normal mode, so a 4:1:1 file whose engine picture fails (hang, suspend, stopped instance) is refused (`SubmitResult::Invalid`, counted as an error) instead of decoded on the CPU. |
 | MPEG-2 row store and picture timeout | Media 2.2 gives no BSD/MPC row-store size for MPEG-2; the unit uses the AVC size of Media 2.1 (width in macroblocks x 128 bytes), which is larger than what the reference drivers allocate. 13 gives no time limit for a picture; the unit waits 1 s (`SklVideoSession::kPictureTimeoutUs`). |
 | VC-1 commands against the Commands companion | The VC-1 job uses the existing builders. `MFD_VC1_LONG_PIC_STATE` goes out with the picture size and the bit plane pitch minus one (the companion names "Picture Width In MBs", "Picture Height In MBs" and "Bitplane Buffer Pitch" without saying whether they are minus one) and the picture type as I 0, P 1, B 2, BI 3 (the companion gives no values); `MFD_VC1_BSD_OBJECT` puts the start in its data offset and dword 4 bits 2:0 and leaves "Emulation Prevention Byte Present" (bit 4) and the "First MB Byte Offset" (bits 31:16) at 0, the engine removing prevention bytes from where it starts. Neither form has run on hardware. |
 | VC-1 scratch sizes | The Media companion gives row-store and direct-MV sizes for H.264 only (2.1). The unit takes the larger of those and the reference driver's VC-1 sizes: intra row store wmb x 64, deblocking row store wmb x 448, BSD/MPC row store wmb x 128, direct motion vectors max(wmb, 64) x hmb x 128 bytes per P picture's surface (`vc1_buffer_bytes`). No MPR row store is given. |
+| VP9 picture state sizes and length | The Commands companion names "Frame Width"/"Frame Height" and the reference sizes without saying whether they are minus one, and gives HCP_VP9_PIC_STATE a length of 12 dwords while listing fields up to dword 18 (the encoder's). The unit sends 12 dwords with the frame size rounded up to 8 minus one and the reference sizes minus one, and sets "Motion Comp Scaling Enable" always, as the reference driver (gen9_mfd.c) does; dwords 12-18 are not sent. Not run on hardware. |
+| VP9 frame store in HCP_PIPE_BUF_ADDR_STATE | Media 2.4 says the command carries the references and the collocated buffers without placing them. The unit puts LAST, GOLDEN and ALTREF in the first three entries of the reference group and the previous frame's motion vectors in the first entry of the collocated group (the reference driver's places), with no SAO buffers. |
+| VP9 decode status | Media 5 names HCP_DEC_STATUS for HEVC and VP9 without its bits, and HCP_CABAC_STATUS for HEVC alone. The unit stores both after a VP9 frame (`last_status()`) but counts no frame as damaged from them: there is no documented error bit to test. |
+| VP9 reference outside the scaling range | A reference more than twice as large or more than sixteen times smaller than the frame cannot be scaled (VP9). The document does not say what the engine does with one. The unit gives it as a missing reference (the destination's surface state and address, no scale factors or size); the CPU decoder marks blocks that predict from it corrupt, so such a stream is damaged anyway. A frame with no usable reference fails (grey). |
+| VP9 intra-only frames and rule 4 | Media 2.4 rule 4 loads the key-frame defaults into bytes 1667-2009 for intra-only frames as well as key frames; VP9 itself uses the context's UV mode probabilities on intra-only frames. The unit follows the document (through `ProbabilityContexts`). |
+| VP9 on Skylake | Media 1: Skylake decodes VP9 only with the old hybrid EU decoder, which the document does not describe; Skylake announces no VP9 and the CPU decoder keeps such streams. |
+| HCP command lengths per part | The Commands companion gives the HCP commands in their Kaby Lake form only (HCP_PIPE_MODE_SELECT 6, HCP_PIPE_BUF_ADDR_STATE 104, HCP_PIC_STATE 32, HCP_SLICE_STATE 11 dwords). The shorter forms of Skylake and Broxton (4, 95, 19, 9) and of Gemini Lake (6, 95, 19, 11) were taken from the reference media driver's per-platform command headers (`hcp_layout`); the extra dwords of the longer forms stay 0. The companion should give the forms per part. |
+| HEVC fields the companions leave open | HCP_PIC_STATE: a frame is sent with Field Pic 0 and Top Field 1; bit 15 carries loop_filter_across_tiles (1 without tiles); without PCM the PCM sizes are 0 and min(log2 CTB - 3, 2) and the PCM depths minus one 7. HCP_REF_LIST_ENTRY: the two weighted prediction flags (bits 11, 12) are left 0 and the top field bit set. HCP_SLICE_STATE: the collocated picture of the first inter slice with the temporal predictor is kept for later segments without it; low delay is "no reference after the picture in output order". These follow the reference driver; none has run on hardware. |
+| HEVC metadata tile column size | Media 2.3 gives 256 bytes per 16 rows plus 9 per CTB row for 16-sample blocks; the reference driver uses that factor only on another part and a smaller one otherwise. The unit keeps the document's (larger, so safe) size. |
+| HCP status bits | Media 5 names HCP_DEC_STATUS (0x1E900) and HCP_CABAC_STATUS (0x1E904) without their bits; the unit counts a picture with any CABAC status bit set as flagged (concealed, kept) and keeps DEC_STATUS for the caller. |
+| HEVC limits of the unit | A picture with more than `IntelSklHevcDecoder::kMaxSlices` slice segments (one batch per picture) fails on the engine and the CPU decoder greys it; luma and chroma of different depths, or 9-bit content, stay on the CPU (the P010 behaviour for them is not given). HCP_TILE_STATE is built (start positions, 20 column and 24 row bytes) but no test stream has tiles (no HEVC encoder with tiles on this host), so only the packet path, not a tiled picture, is covered. |
 | MFX_ERROR_FLAG bits | Media 5 names the register ("MFX decode error flags") without its bits; the unit counts a picture with any bit set as an error in the statistics and keeps the engine's (concealed) picture. |
 | Media engine fuse on GT1/GT2/LP | 1.3 gives the FUSE2 bits 19:18 meaning (which VDBox/VEBox pairs are on) for the two-pair parts only; on single-pair parts the unit ignores the field. A field value of 3 (neither pair) is reported as invalid. |
 
@@ -423,7 +615,16 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | MI_UPDATE_GTT on the blitter (10.7) | 10.7 lists it as rejected; the shared CommandParser companion (and the reference it was taken from) lets it through, since the hardware drops it in a non-secure batch. The unit follows 10.7 and refuses it (EACCES) after the shared parse. R4 asks the companion to match. |
 | Video TIMESTAMP on the blitter whitelist (10.7) | 10.7 allows "the 64-bit TIMESTAMP of RCS, VCS0 and BCS"; the shared whitelist has it at the legacy BSD base (0x4358/0x435C), not at VCS0's 0x12358 (3.1). The unit keeps the shared (stricter) list: an SRM/LRM of 0x12358 from a blitter batch is refused. R4. |
 | Client breadcrumb slot and address space (G5) | The document fixes only byte 0xD0 of the per-process status page (the workaround scratch); the unit puts the client breadcrumb at byte 0x100 of the same page, which no section gives a meaning to. Every client context shares the GT's kernel address space (the kernel's own clients: video sessions, the 3D device); per-process address spaces come with the i915/xe uAPI path. A lost request is reported conservatively: one that completes between the reset's announcement and the reset itself counts as lost, and lost ranges of successive resets merge. |
-| J11, K2 | Not done yet: the graphics backend (`graphics_device()` returns null; `shader_backend()` is offered since implementation pass 6), and of the video engines everything but MPEG-2 and progressive VC-1 decode (`video_codec()` announces those two alone, so no caller is offered a codec the device does not run). These are implementable parts still missing, not hardware-bound gaps. |
+| K2 | Not done yet: interlaced VC-1 and H.264 VDEnc constant-QP encode (implementable from the document, still missing), VP8 (R8), VEBOX and SFC (R9), VDEnc with BRC (HuC workloads of Media 4), the VME encoders (unpublished EU kernels, document section 19), JPEG encode (no sequence in the document). `video_codec()` announces only what runs, so no caller is offered a codec the device does not run. |
+| H.264 field and monochrome forms | The Commands companion gives MFX_AVC_IMG_STATE's image structure (1 top, 3 bottom), field, MBAFF and chroma format fields but not the reference list entry layout, nor whether the frame size is the frame's or the field's for a field picture. The unit takes from the reference driver (intel-vaapi-driver, consulted for these facts only): an entry is bit 6 long-term, bit 5 "frame" (clear for a field), bits 4:1 the frame store, bit 0 the bottom field; the picture state carries the frame's width and height in macroblocks also for a field; a slice's vertical positions in an MBAFF frame are pair rows doubled; the POC list carries each frame store's top and bottom counts and the current picture's two; monochrome goes into an NV12 surface with chroma format 0 in the picture state. Whether the engine leaves the chroma of a monochrome surface alone and the other field's lines of a field surface untouched is not documented: the unit hands out mid-grey chroma itself, and its media model assumes both. Never checked on hardware. |
+| H.264 command lengths | The Commands companion lists MFX_PIPE_BUF_ADDR_STATE with 65 dwords (fields to DW67, the Gen11 form), MFX_AVC_IMG_STATE with 21 (DW13-20 the encoder's and short-format fields) and MFX_AVC_SLICE_STATE with 10 (fields to DW10). The unit sends the forms the existing builder writes and the reference VA-API driver sends for long-format VLD decode on Gen9: 61, 17 (DW5-16 zero) and 11 dwords, as the MPEG-2, VC-1 and JPEG sessions already do. Never checked on hardware. |
+| Two H.264 streams joined | Given two streams one after the other, the shared CPU `H264Decoder` hands out two pictures fewer than it does for the two alone (the last ones of the first stream are lost at the second IDR picture; 8.2.5.1 outputs them when no_output_of_prior_pics_flag is 0). The unit outputs every picture: IntelSklAvcTest compares the joined run with the two streams decoded alone. A defect of the shared decoder, not this unit's file. |
+| Compute on the 3D device (J11) | The EuIsa unit's `IntelEuShaderBackend` compiles vertex and fragment programs only (its header: "Vertex/fragment"; a compute source is refused), and this unit encodes no instruction (A5). Without a compute kernel the GPGPU dispatch of J7 has nothing to run, so `kFeatureCompute` stays clear and compute modules are refused (`Unsupported`), as contract 4.4 says for a feature a device does not offer. R6 asks the EuIsa unit for the compute stage; the dispatch side (J7) is ready. |
+| Lines and points on the 3D device | Line and point lists are programmed (3DSTATE_SF one-pixel line and point widths, the topologies) but the render model rasterises triangles only, so they are checked at the packet level, not by their pixels. |
+| Texels in the 3D tests | The EU model's sampler answers with the message parameters (the coordinates), not texels; the tests check what is sampled (binding table index 8 + unit, the RENDER_SURFACE_STATE of the image, SAMPLER_STATE filters, address modes and border colour) and that the coordinates reach the sampler, not filtered colours. |
+| Scratch size of the 3D device | Gen8 11.6 asks for the per-thread size for "every thread the stage may run"; the unit allocates it for every thread ID of the device (the compute thread count of a subslice times the design slices and subslices), the largest per-thread size any pipeline needs, and grows the buffer (keeping the old one on failure) when a later pipeline needs more. |
+| 3D device address space and copies | The device's buffers live in the GT's kernel address space (G5: no per-process spaces yet); every submit waits for its batch (no overlap of CPU and GPU work between submits). Copies use XY_SRC_COPY_BLT rather than the fast copy, which needs 16-byte aligned start pixels on linear surfaces; the images are LLC-coherent, not snooped, so the blitter's snooped-surface rule does not apply. |
+| Page tables kept by the kernel address space | Unmapping a client buffer keeps the PPGTT page-table pages made for it until the GT stops; a device made and destroyed while the GT runs therefore leaves those pages (the instance's stop gives them back, checked in IntelSklGraphicsTest). |
 | OA stream consumer | `IntelSklOaStream` needs an `IIntelSklOaHost` (RC6 off and on, context values into every image, a render batch). No layer offers the i915 perf ioctls yet (`IntelMemUapiI915.hpp` has only the structures), so the device instance does not create a stream; the unit's part is complete and tested on the GT model. |
 | OA `PERFCNT` counters | 68 counter variants of the OaCounters companion read `PERFCNT 0/1 READ`, a source the companion's token table does not define. They evaluate to `Unsupported` (the rest, 5980 variants, evaluate). |
 | OA small report formats | 15.7 gives the counter positions of format 5 only ("the 64- and 128-byte formats keep the first four dwords and the listed counter groups"); reports of formats 0, 2 and 7 are parsed for their header only, and the accumulator refuses them. |
@@ -483,6 +684,50 @@ No longer needed by this unit: since K1 it needs the DisplaySkylakeAndLater unit
   `x86_64 aarch64`.
 - Without it: (was) this unit compiled for x86_64 and aarch64 only.
 
+### R6: a compute stage in the EuIsa shader back end
+- File: src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.hpp/.cpp (and `gpu::ShaderBackendStage` in
+  src/Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp, the TGSI parser's `COMP` header)
+- Change: compile TGSI compute programs (`COMP`, `PROPERTY CS_FIXED_BLOCK_*`, the thread payload of ExecutionUnitIsa.md 11.12 for
+  GPGPU threads, shared local memory, barriers, the buffer and image messages) and report the dispatch facts in target words (SIMD width,
+  the cross-thread and per-thread constant sizes, SLM size, barrier use), as it does for the vertex and fragment stages.
+- Why: J11's compute path (GPGPU_WALKER and MEDIA_INTERFACE_DESCRIPTOR_LOAD through J7) needs kernels; this unit encodes no instruction.
+- Without it: the 3D device offers no compute (`kFeatureCompute` clear, compute modules refused, Open gaps).
+
+### R7: an offload interface in the software H.264 decoder (withdrawn, round 2 implementation pass 5)
+- Withdrawn: the unit decodes H.264 on the shared `H264StreamParser` and `h264::Dpb` directly (`IntelSklAvc`); no change to the CPU decoder is needed.
+- File: src/Hardware/VideoCodec/Software/H264.hpp/.cpp (with the Core and Dpb in H264Syntax/H264Dpb)
+- Change: an `h264::IOffload` like `h265::IOffload` (accepts(sps, pps) asked at every picture; decode_picture with the SPS, PPS,
+  the slices as NAL views with their parsed headers and per-slice reference lists, the DPB slots and POCs of the references, field or
+  frame, and the output planes), and `H264Decoder::set_offload`, with the CPU decoder greying a picture the offload fails.
+- Why: H.264 decode on MFX (K2, Media 2.1) needs the parsed headers and the reference picture management that only the CPU decoder
+  has; the H.265, VP9, MPEG-2 and VC-1 decoders already offer this interface.
+- Without it: H.264 stays on the CPU decoder; `video_codec()` does not announce it.
+
+### R8: an offload interface in the software VP8 decoder
+- File: src/Hardware/VideoCodec/Software/Vp8.hpp/.cpp (and its `vp8::Core`)
+- Change: a `vp8::IOffload` like `vp9::IOffload`: accepts(frame header) asked at every key frame; decode_frame with what the frame
+  header and the first partition say (key or inter, version, size and the scaling bits, colour space and clamping, segmentation with
+  its map probabilities and per-segment quantizer and filter values, filter type, level and sharpness with the reference and mode
+  deltas, the token partition count and sizes, the quantizer indices and deltas, refresh flags for golden, alt-ref and last with the
+  sign biases and copy flags, refresh_entropy_probs, the coefficient, mode and motion vector probabilities after the frame's updates,
+  the skip probability, the bool decoder's state at the end of the first partition (offset, value, count, range) for the engine to go
+  on from), the reference slots, the frame's bytes and the planes to fill; `Vp8Decoder::set_offload`, the CPU decoder greying a frame
+  the offload fails.
+- Why: VP8 decode on MFX (K2, Media 2.2: MFX_VP8_PIC_STATE carries the probabilities and the segmentation, MFD_VP8_BSD_OBJECT the
+  partitions) needs the first partition parsed, which only the CPU decoder does; this unit may not edit it.
+- Without it: VP8 stays on the CPU decoder; `video_codec()` does not announce it.
+
+### R9: a hardware video-processor interface for VEBOX and SFC
+- File: src/Hardware/VideoCodec/IVideoCodecDevice.hpp (a `create_processor()` beside `create_decoder()`/`create_encoder()`) and
+  src/Hardware/VideoCodec/VideoProcess.hpp (an `IVideoProcessor` taking the `VpStream`/`VpOutput` description it already has), with
+  the Dxgkrnl VideoProcess command choosing a device's processor before the CPU path.
+- Change: an interface through which a video device offers deinterlacing, denoise, colour conversion, scaling and composition of the
+  pictures it decoded (format, colour space, source and destination rectangles, the reference fields a deinterlacer needs), and
+  reports what it supports; the CPU `VideoProcess` stays the fallback.
+- Why: VEBOX (Media 6) and SFC (Media 7) are video processors; `VideoProcess.hpp` "runs on the CPU" and no upper interface takes a
+  hardware one, so the unit has nothing to implement them against (contract 4).
+- Without it: VEBOX and SFC are not driven; VECS0 is brought up (E7) and gets its MOCS table, but no work is submitted to it.
+
 ## How to check
 
 ```
@@ -494,17 +739,16 @@ Tests: `IntelSklPlatformTest`, `IntelSklTopologyTest`, `IntelSklWorkaroundsTest`
 `IntelSklMemoryTest`, `IntelSklEnginesTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklSubmissionTest`, `IntelSklSchedulingTest`,
 `IntelSklAddressSpaceTest`, `IntelSklCommandParserTest`, `IntelSklInterruptsTest`, `IntelSklPowerTest`, `IntelSklResetTest`, `IntelSklL3UrbTest`, `IntelSklSurfaceTest`,
 `IntelSklRenderStateTest`, `IntelSklI915Test`, `IntelSklInstanceTest`, `IntelSklBlitTest`, `IntelSklOaTest`, `IntelSklVgpuTest`, `IntelSklUcTest`, `IntelSklDisplayTest`,
-`IntelSklClientTest`, `IntelSklVideoTest`, `IntelSklVc1Test`, `IntelSklShaderTest`. `IntelSklPlatformTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklCommandParserTest`, `IntelSklSurfaceTest` and `IntelSklBlitTest` link `tests/KernelStubs.cpp`, the others `tests/HostThreads.cpp`; `IntelSklGtAccessTest` runs four threads
+`IntelSklClientTest`, `IntelSklVideoTest`, `IntelSklAvcTest`, `IntelSklVc1Test`, `IntelSklJpegTest`, `IntelSklHevcTest`, `IntelSklVp9Test`, `IntelSklShaderTest`, `IntelSklGraphicsTest`. `IntelSklPlatformTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklCommandParserTest`, `IntelSklSurfaceTest` and `IntelSklBlitTest` link `tests/KernelStubs.cpp`, the others `tests/HostThreads.cpp`; `IntelSklGtAccessTest` runs four threads
 through the steering lock and was also built and run with `-fsanitize=thread` (clean, pass 2); `IntelSklInterruptsTest` runs the thread
 half in `DeferredWork`'s thread with interrupts raised from two threads, and was also built and run with `-fsanitize=thread` (clean,
 pass 4: `g++ -std=c++20 -O1 -g -fsanitize=thread -I src -I tests` with the sources of its `test:` line; again in wave 2 pass 4 with
 `test_display_link`, and `IntelSklDisplayTest` the same way: both clean).
 
-Last check (reviewer after implementation pass 6, 2026-12-29, `--clean`; IntelSklVideoTest run again alone after its damaged-stream
-cases were added, passed):
+Last check (wave 2 driver round 2, reviewer after implementation pass 6, `--clean`, 2026-12-29):
 
 ```
-compile x86_64: ok (40 sources, 0 warnings)
+compile x86_64: ok (45 sources, 0 warnings)
 test IntelSklPlatformTest: passed
 test IntelSklTopologyTest: passed
 test IntelSklWorkaroundsTest: passed
@@ -533,8 +777,13 @@ test IntelSklUcTest: passed
 test IntelSklDisplayTest: passed
 test IntelSklClientTest: passed
 test IntelSklVideoTest: passed
+test IntelSklAvcTest: passed
 test IntelSklVc1Test: passed
+test IntelSklJpegTest: passed
+test IntelSklHevcTest: passed
+test IntelSklVp9Test: passed
 test IntelSklShaderTest: passed
+test IntelSklGraphicsTest: passed
 driver-unit-check: IntelSkl passed
 ```
 

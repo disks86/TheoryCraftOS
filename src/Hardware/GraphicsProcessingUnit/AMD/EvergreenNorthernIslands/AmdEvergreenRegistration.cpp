@@ -165,6 +165,11 @@ bool AmdEvergreenInstance::fail(const char* status) {
 }
 
 void AmdEvergreenInstance::release() {
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  drop_graphics();   // its buffers are unbound while the GART is still there (and it lets go of the screen)
+#endif
+  display_.stop();   // the CRTCs off while the registers are still mapped
+  shader_backend_.reset();
   device_.reset();   // stopped: the line is detached, bus mastering off
 #if defined(__x86_64__)
   msi_.reset();      // MSI off, the legacy pin back
@@ -269,12 +274,52 @@ bool AmdEvergreenInstance::start() {
     release();
     return false;
   }
+  // The compiler is not needed for the device to run: without memory for it, shader_backend() stays null.
+  shader_backend_ = UniquePointer<AmdEvergreenShaderBackend>::make(allocator, allocator, chip_);
+  start_display(vram, offset);   // never fatal: the device runs without a display
   started_ = true;
   status_ = "running";
   return true;
 }
 
+void AmdEvergreenInstance::start_display(const PciBarInfo& vram, uint64_t window_offset) {
+  const driver::DriverServices& services = context_.services;
+  amd_radeon::IAmdRadeonAtomRunner* runner = platform_->atom_runner();
+  if (runner == nullptr || !services.registers) {
+    display_status_ = DisplayStatus::NoRunner;
+    return;
+  }
+  const uint64_t bytes = window_offset < kScreenAreaBytes ? window_offset : kScreenAreaBytes;
+  MmioRegion area;
+  if (!services.registers->map_registers(vram.base, bytes, &area)) [[unlikely]] {
+    display_status_ = DisplayStatus::NoMemory;
+    return;
+  }
+  (void)services.registers->combine_writes(vram.base, bytes);   // only speed depends on it
+  AmdEvergreenDisplayInputs in;
+  in.device = device_.get();
+  in.runner = runner;
+  in.bios = platform_->bios_image();
+  in.atom = platform_->atom_bios();
+  in.atom_host = platform_->atom_host();
+  in.board.device = context_.pci_device.device_id;
+  // PCI 3.0 6.2.4: the subsystem vendor and device ids (config offset 0x2C), for the connector quirks of AtomBios.md 12.15.
+  const uint32_t subsystem = services.pci ? services.pci->read32(context_.pci_device.address, 0x2C) : 0;
+  in.board.subsystem_vendor = static_cast<uint16_t>(subsystem & 0xFFFF);
+  in.board.subsystem_device = static_cast<uint16_t>(subsystem >> 16);
+  in.memory.cpu = mapped_bytes(area);
+  in.memory.mc_address = device_->layout().address.vram_start;
+  in.memory.bus_address = vram.base;
+  in.memory.vram_bytes = device_->vram_bytes();
+  in.name = name_.c_str();
+  display_status_ = display_.start(in);
+}
+
 void AmdEvergreenInstance::stop() {
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  drop_graphics();
+#endif
+  display_.stop();
   if (device_) device_->stop();
   started_ = false;
   release();
@@ -282,17 +327,46 @@ void AmdEvergreenInstance::stop() {
 
 bool AmdEvergreenInstance::suspend() {
   if (!started_) return true;
+  display_.suspend();   // 15.8: the display off before the engines stop
   return device_->suspend();
 }
 
 bool AmdEvergreenInstance::resume() {
   if (!started_) return true;
-  if (device_->resume()) return true;
+  if (device_->resume()) {
+    (void)display_.resume();   // a monitor that left meanwhile is not an error of the device
+    return true;
+  }
   status_ = device_->status();
   started_ = false;
   release();
   return false;
 }
+
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+void AmdEvergreenInstance::drop_graphics() {
+  graphics_.reset();     // gives its blocks back to the backend
+  gd_backend_.reset();   // unbinds what is left
+  graphics_failed_ = false;
+}
+
+graphics::IGraphicsDevice* AmdEvergreenInstance::graphics_device() {
+  if (!started_ || !device_ || !device_->running() || device_->suspended()) return nullptr;
+  if (!graphics_ && !graphics_failed_) {
+    allocators::IAllocator& allocator = device_->allocator();
+    gd_backend_ = UniquePointer<AmdEvergreenGraphicsBackend>::make(allocator, *device_);
+    if (gd_backend_) gd_backend_->set_display(display_.screen());   // present() copies to the screen (null: no display, refused)
+    if (gd_backend_ && gd_backend_->initialize()) graphics_ = UniquePointer<AmdEvergreenGraphicsDevice>::make(allocator, allocator, *gd_backend_);
+    if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+      graphics_.reset();
+      gd_backend_.reset();
+      graphics_failed_ = true;
+      return nullptr;
+    }
+  }
+  return graphics_.get();
+}
+#endif
 
 int32_t AmdEvergreenInstance::temperature_millicelsius() {
   if (!started_) return -1;

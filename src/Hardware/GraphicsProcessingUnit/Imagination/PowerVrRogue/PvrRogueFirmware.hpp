@@ -129,8 +129,21 @@ struct FirmwareObjects {
   ByteView of(SectionType type) const;
 };
 
+// Where a loader puts a range [address, address + bytes) of the firmware processor's address space: the bytes of the object that holds it,
+// AddressOutside when no layout entry holds the whole range, ObjectTooSmall when the object is shorter than the layout says. The Rogue file
+// below and the Volcanic one (PvrRogueVolcanicFirmware.hpp) implement it over their own layout tables.
+class FirmwareImageTarget {
+ public:
+  [[nodiscard]] virtual FirmwareError resolve(uint32_t address, uint64_t bytes, ByteView* out) const = 0;
+
+ protected:
+  FirmwareImageTarget() = default;
+  ~FirmwareImageTarget() = default;
+};
+
 // MIPS, RISC-V: the processor image is an ELF32 file (little-endian); each PT_LOAD header is placed at p_vaddr through the layout.
 [[nodiscard]] FirmwareError load_elf_image(const PvrRogueFirmwareFile& file, const FirmwareObjects& objects);
+[[nodiscard]] FirmwareError load_elf_stream(ConstByteView image, const FirmwareImageTarget& target);
 
 // One (register, value) pair of the META boot-configuration list.
 struct MetaRegisterWrite {
@@ -151,6 +164,12 @@ inline constexpr uint32_t kMetaMaxConfigWrites = 256;      // CONFIG WRITE entri
 // `config_write_count`, when given, receives the number of CONFIG WRITE pairs the stream added to the list (for tests and the boot log).
 [[nodiscard]] FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareObjects& objects, const MetaBootInputs& inputs,
                                             uint32_t* config_write_count = nullptr);
+// The two halves of load_meta_image for any layout: the LDR stream through `target` (CONFIG WRITE pairs collected into `config`, at most its
+// size; `*config_count` how many), then the boot-configuration list in the code object (segment 1 over `data_entry`, the pairs, the cache set-up).
+[[nodiscard]] FirmwareError run_meta_ldr(ConstByteView image, uint32_t coremem_bytes, const FirmwareImageTarget& target, ArrayView<MetaRegisterWrite> config,
+                                         uint32_t* config_count);
+[[nodiscard]] FirmwareError write_meta_boot_config(ByteView code, const LayoutEntry& data_entry, const MetaBootInputs& inputs,
+                                                   ArrayView<const MetaRegisterWrite> config);
 
 // RISC-V boot data at the start of the RISC-V private data (section 8, "RISC-V boot data").
 struct RiscvBootInputs {

@@ -113,7 +113,7 @@ class NvTegraGpuUnits final : public INvTegraGpuL2 {
   void mc_arm();
   // PMC_INTR(leaf) (0x100 + 4 leaf); 0 for leaf >= 2.
   [[nodiscard]] uint32_t mc_pending(uint32_t leaf);
-  uint32_t mc_allowed(uint32_t leaf) const { return leaf < kGpuMcLeaves ? allowed_[leaf] : 0; }
+  uint32_t mc_allowed(uint32_t leaf) const;   // (the statistics below are read under the lock: the service thread writes them)
 
   // --- privring
   // The start-up of the chip, then a wait (2 s) until the ring command has completed: -ETIMEDOUT.
@@ -144,14 +144,14 @@ class NvTegraGpuUnits final : public INvTegraGpuL2 {
   uint32_t ltc_count() const { return ltc_count_; }
   uint32_t slices_per_ltc() const { return slices_; }
   uint32_t tag_base() const { return 0; }   // compression off: no tag RAM on these GPUs
-  uint32_t ring_restarts() const { return ring_restarts_; }
-  uint32_t privring_interrupts() const { return privring_interrupts_; }
-  uint32_t ltc_interrupts() const { return ltc_interrupts_; }
-  uint32_t ltc_spurious() const { return ltc_spurious_; }
-  uint32_t ltc_causes() const { return ltc_causes_; }     // every cause seen since initialize
-  // The last privring station errors, oldest first (at most kGpuPrivringErrorLog).
-  uint32_t privring_error_count() const { return error_count_; }
-  const NvTegraPrivringError& privring_error(uint32_t i) const { return errors_[(error_next_ + kGpuPrivringErrorLog - error_count_ + i) % kGpuPrivringErrorLog]; }
+  uint32_t ring_restarts() const;
+  uint32_t privring_interrupts() const;
+  uint32_t ltc_interrupts() const;
+  uint32_t ltc_spurious() const;
+  uint32_t ltc_causes() const;     // every cause seen since initialize
+  // The last privring station errors, oldest first (at most kGpuPrivringErrorLog); a copy taken under the lock.
+  uint32_t privring_error_count() const;
+  NvTegraPrivringError privring_error(uint32_t i) const;
 
  private:
   uint32_t read(uint32_t offset) { return config_.bar0->read32(offset); }
@@ -171,7 +171,7 @@ class NvTegraGpuUnits final : public INvTegraGpuL2 {
   Config config_;
   bool initialized_ = false;
   bool ltc_ready_ = false;
-  kernel::Mutex mutex_;
+  mutable kernel::Mutex mutex_;   // every register sequence and every field below; the statistics accessors take it too
   uint32_t allowed_[kGpuMcLeaves] = {};
   bool armed_ = false;
   uint32_t ltc_count_ = 0, slices_ = 0;

@@ -596,6 +596,7 @@ NvKeplerStatus NvKeplerDevice::resume() {
 }
 
 void NvKeplerDevice::teardown() {
+  if (teardown_hook_ != nullptr) teardown_hook_(teardown_context_);
   driver::IRegisterSpace& bar0 = *config_.bar0;
   display_off();
   auxiliary_off();
@@ -875,6 +876,16 @@ void NvKeplerDevice::pbdma_error(uint32_t, uint32_t channel, uint32_t, uint32_t,
 void NvKeplerDevice::ctxsw_timeout() {
   ++counters_.ctxsw_timeouts;
   pending_ctxsw_ = true;
+}
+
+NvKeplerStatus NvKeplerDevice::retire_channel(NvKeplerChannel& channel) {
+  const S status = channel.destroy();
+  if (status == S::Ok) return S::Ok;
+  // Only a wait that ran out (preempt, runlist update, unbind) is a hang recovery can end; anything else is passed up as it is.
+  if (status != S::Timeout || !running_ || !fifo_ || fifo_->suspended() || !channel.live()) [[unlikely]] return status;
+  queue_recovery(channel.id());
+  run_recoveries();
+  return channel.destroy();
 }
 
 void NvKeplerDevice::queue_recovery(uint32_t channel) {

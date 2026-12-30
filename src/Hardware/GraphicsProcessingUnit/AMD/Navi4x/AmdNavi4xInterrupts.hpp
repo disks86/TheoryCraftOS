@@ -56,6 +56,9 @@ inline constexpr uint8_t kMmhubFault = 0;      // client VMC
 inline constexpr uint8_t kEcc = 0;             // client DF
 inline constexpr uint8_t kAthubRas = 0x61;     // client BIF
 inline constexpr uint8_t kSelf = 0;            // client IH
+// Clients VCN and VCN1 (VideoCodecs.md 4.3, VCN 5.0 / JPEG 5.0): the UVD trap (raised, unused), the unified ring, JPEG ring 0, poison.
+inline constexpr uint8_t kVcnUvdTrap = 114, kVcnUnified = 119, kVcnJpeg = 153;
+inline constexpr uint8_t kVcnPoison = 160, kVcnPoisonJpegDecode = 161, kVcnPoisonJpegEncode = 162;
 }  // namespace ih_source
 // The names of 14.3 (nullptr for an id the document does not name). Source names are those of the GFX and GRBM_CP clients.
 const char* ih_client_name(uint8_t client);
@@ -103,6 +106,8 @@ class IAmdNavi4xIrqSink {
   virtual void ras(const amd_core::IvEntry& iv) = 0;   // ECC (DF) and the ATHUB fatal-error event (BIF 0x61)
   // After every pass over the IH rings (15.8: the ATHUB fatal-error status is checked here, not in its handler).
   virtual void ring_pass_done() {}
+  // Clients VCN and VCN1 (the sources of ih_source::kVcn*): the video engines (AmdNavi4xVideo::handle_interrupt).
+  virtual void video(const amd_core::IvEntry& iv) { (void)iv; }
 
  protected:
   constexpr IAmdNavi4xIrqSink() = default;
@@ -178,6 +183,7 @@ class AmdNavi4xIh final : private amd_core::IIhPlatform {
   static void on_fault(void* context, const amd_core::IvEntry& iv);
   static void on_ras(void* context, const amd_core::IvEntry& iv);
   static void on_self(void* context, const amd_core::IvEntry& iv);
+  static void on_video(void* context, const amd_core::IvEntry& iv);
 
   AmdNavi4xMmio& mmio_;
   allocators::IAllocator& allocator_;

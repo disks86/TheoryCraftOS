@@ -104,6 +104,8 @@ class AmdPolarisBios {
   amd_atom::AmdAtomInterpreter* interpreter() { return ready() ? &interpreter_.value() : nullptr; }
   const amd_atom::AtomScratchPlan& plan() const { return plan_; }
   const amd_atom::AtomRun& last_run() const { return last_run_; }
+  // The register path the tables use: for the scratch-register updates of the display side (AtomBios.md 12.10 connection bits).
+  amd_atom::IAmdAtomHost& host() { return host_; }
 
  private:
   [[nodiscard]] BiosStatus open();

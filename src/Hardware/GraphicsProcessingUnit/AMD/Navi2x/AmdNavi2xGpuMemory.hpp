@@ -58,6 +58,7 @@ enum class GpuMemoryStatus : uint8_t {
   kNotAnswering,     // a location register read all-ones
   kNotPosted,        // the FB window programmed by the firmware is smaller than the video memory
   kNoWindows,        // AmdgpuCore's placement refused (no room for the GART in the MC space)
+  kNoBusWindow,      // the bus window was asked for and cannot be placed (a VF, or less than kBusWindowMinimum below VRAM)
   kNoVisibleVram,    // the CPU view is too small for the GART table and the scratch page above the reserved bottom
   kOutOfMemory,
   kBadArgument,
@@ -77,6 +78,17 @@ struct McLocation {
 // the discrete chips) plus `extra_gart_bytes` (the SMU's private buffer), placed high as on GC 10 (AmdgpuCore.md 9.2), no AGP.
 [[nodiscard]] GpuMemoryStatus place_windows(const ChipInfo& chip, const McLocation& location, uint64_t vram_bytes, uint64_t extra_gart_bytes,
                                             bool virtual_function, amd_core::McLayout* out);
+
+// The bus window: the AGP aperture of AmdgpuCore.md 9.1 placed at MC address 0 with AGP_BASE 0, so that in VMID 0 an MC address below
+// agp_end is the bus address itself. The video engines' rings (VideoCodecs' AmdVideoRing) live in DMA memory and are given to the engine
+// by their bus address; without this window context 0 would send those accesses to the default page. AmdgpuCore.md 9.2 step 3 places
+// the aperture in the larger gap; here it takes the gap below VRAM, and the GART moves to the "high" position (gart_start = max_mc -
+// size + 1, rounded down to 4 GiB) when the best-fit placement had put it below VRAM. The window ends at the 16 MiB granule (the AGP
+// registers hold address >> 24) below the lower of VRAM and the GART. Refused (kNoBusWindow, `layout` unchanged) on a virtual function
+// (the host owns the apertures, Navi1x.md 9.3 step 2) and when less than kBusWindowMinimum fits below VRAM.
+inline constexpr uint64_t kBusWindowGranule = uint64_t{1} << 24;
+inline constexpr uint64_t kBusWindowMinimum = uint64_t{4} << 30;   // every Below4G DMA buffer must be inside
+[[nodiscard]] GpuMemoryStatus place_bus_window(bool virtual_function, amd_core::McLayout* layout);
 
 // Flushes the VMID 0 TLB of both hubs after a GART change (MMHUB first, then GFXHUB, as the enable order of 9.3).
 class IGartTlb {

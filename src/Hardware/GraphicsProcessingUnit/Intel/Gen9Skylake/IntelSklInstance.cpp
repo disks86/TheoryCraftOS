@@ -102,6 +102,7 @@ const char* IntelSklInstance::name() const {
 
 bool IntelSklInstance::fail(const char* status) {
   status_ = status;
+  graphics_.reset();
   shader_.reset();
   video_.reset();
   display_.reset();   // unlinked from the GT first
@@ -216,12 +217,20 @@ bool IntelSklInstance::start() {
   const Optional<intel_eu::DeviceTraits> traits = eu_device_traits(identity_);
   if (!traits.has_value()) [[unlikely]] return fail("not a Gen9 device");
   shader_.emplace(*services.allocator, traits.value());
+  // Contract 4.3: the 3D device on the running GT with that compiler. One that cannot be made (memory, a context) leaves the GT running
+  // without it: graphics_device() is then null.
+  graphics_ = UniquePointer<IntelSklGraphicsDevice>::make(*services.allocator, *services.allocator, *gt_, *shader_);
+  if (graphics_) {
+    graphics_->set_display_source([](void* self) { return static_cast<IntelSklInstance*>(self)->display(); }, this);
+    if (!graphics_->initialize()) [[unlikely]] graphics_.reset();
+  }
   status_ = running_text();
   return true;
 }
 
 void IntelSklInstance::stop() {
   if (!gt_ && !function_.has_value()) return;
+  graphics_.reset();   // (its contexts and memory back while the GT is there)
   shader_.reset();
   video_.reset();   // (shutdown: every session's memory back while the GT is there)
   display_.reset();
@@ -235,6 +244,7 @@ void IntelSklInstance::stop() {
 bool IntelSklInstance::suspend() {
   if (!gt_) return true;
   if (video_) video_->suspend();   // the picture in progress ends; later ones are refused until resume
+  if (graphics_) graphics_->suspend();   // the same for a render pass or a present
   // The display first (its interrupts run through the GT's), then the GT.
   if (display_ && !display_->suspend()) [[unlikely]] {
     display_.reset();   // a display that cannot suspend is dropped; the GT goes on without it
@@ -253,6 +263,7 @@ bool IntelSklInstance::resume() {
   }
   if (facts_) facts_->huc_status = gt_->huc_status();   // the GuC (and the HuC with it) was loaded again
   if (video_) video_->resume();
+  if (graphics_) graphics_->resume();
   // The display after the GT. One that does not come back is dropped: the GT keeps running.
   if (display_ && !display_->resume()) [[unlikely]] {
     display_.reset();

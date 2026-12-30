@@ -30,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <algorithm>
 #include <vector>
 #include <memory>
 #include "DmaArena.hpp"
@@ -39,6 +40,10 @@
 #include "FakeAmdNavi1xFirmwareFiles.hpp"
 #include "FakeAmdNavi1xPsp.hpp"
 #include "FakeAmdNavi1xSdma.hpp"
+#include "FakeAmdNavi1xSmu11.hpp"
+#include "FakeAmdAtomImage.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFetch.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDoorbells.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGating.hpp"
@@ -221,9 +226,15 @@ struct Board {
 
   AmdNavi1xDevice* device = nullptr;
   std::unique_ptr<FakeAmdNavi1xSdma> sdma[2];
+  std::unique_ptr<navi1xtest::FakeAmdNavi1xSmu11> smu;   // the MP1 firmware (15.6; Cyan Skillfish's version query)
 
   explicit Board(uint16_t device = 0x13F9) : device_id(device) {
     d.enable_smn();
+    const ChipInfo* chip = chip_for_device(device);
+    const bool cyan = chip == nullptr || chip->apu;
+    smu = std::make_unique<navi1xtest::FakeAmdNavi1xSmu11>(d, true, cyan ? hardware::amd_fw::swsmu::Backend::CyanSkillfish
+                                                                         : hardware::amd_fw::swsmu::Backend::Navi10);
+    smu->if_version = cyan ? 8 : 0x37;
     // Both SDMA engines (10.8) behind their doorbells (4.1: 0x100 and 0x10A), halted out of reset.
     for (uint32_t i = 0; i < 2; ++i) {
       sdma[i] = std::make_unique<FakeAmdNavi1xSdma>(i, d.bar, [this](uint64_t address) -> uint32_t* { return host_word(address); });
@@ -772,7 +783,7 @@ void test_start_cyan_skillfish() {
   CHECK(device.probe() == nullptr && status_is(device, "not started"));
   CHECK(device.start());
   printf("  status: %s\n", device.status());
-  CHECK(status_is(device, kStatusNoGcLayout));
+  CHECK(status_is(device, kStatusSmuNoGcLayout) && device.facts().power_running);
   // 15.3: Cyan Skillfish has no clock-gating feature: the late step writes none of the gating registers.
   CHECK(device.facts().clock_gating);
   for (const uint64_t r : {uint64_t{g::kSdma0ClkCtrl}, uint64_t{g::kRlcCgcgCglsCtrl}, uint64_t{g::kRlcCgttMgcgOverride},
@@ -1094,6 +1105,69 @@ void test_navi10_clock_gating() {
 
 }  // namespace
 
+// 7.1 step 7 on Navi 10 (15.6): the video BIOS from the VRAM copy, the power-play table built from it, the SMU 11 bring-up, the power
+// interrupt sources, GFXOFF allowed at the end (PCI revision 0xC2), the temperature from the metrics table, and the reverse on stop().
+void test_navi10_power() {
+  namespace ppt = smu::powerplay;
+  Navi10Board b;
+  b.pci.revision = 0xC2;
+  // The image: powerplayinfo (format 12, BACO) and smc_dpm_info 4.5, in the VRAM copy at offset 0.
+  amdatomtest::ImageBuilder image;
+  std::vector<uint8_t> pp(ppt::kBytes - 4, 0);
+  pp[ppt::kPlatformCaps.offset - 4] = static_cast<uint8_t>(ppt::kPpPlatformCapBaco);
+  pp[ppt::kSoftwareShutdownTemp.offset - 4] = 100;
+  pp[ppt::kSmcPptable.offset - 4 + smu::pptable::kPcieLaneCount.offset] = 6;
+  pp[ppt::kSmcPptable.offset - 4 + smu::pptable::kPcieLaneCount.offset + 1] = 6;
+  image.data(hardware::amd_atom::data::kpowerplayinfo, pp, 12, 0);
+  image.data(hardware::amd_atom::data::ksmc_dpm_info, std::vector<uint8_t>(smu::smc_dpm_info_v4_5::kBytes - 4, 0x11), 4, 5);
+  const std::vector<uint8_t> rom = image.build();
+  std::copy(rom.begin(), rom.end(), b.mapper.vram.begin());
+  b.smu->memory = [&b](uint64_t gpu) { return b.resolve(gpu, 0x1000); };
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Gfxclk)] = {500, 1900};
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Uclk)] = {100, 875};
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Socclk)] = {300};
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Dcefclk)] = {400};
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Vclk)] = {200};
+  b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Dclk)] = {150};
+  b.smu->umc_reply = kUmcWaNewMcFirmware;
+  AmdNavi1xDevice device(b.context());
+  b.device = &device;
+  CHECK(device.start());
+  printf("  navi10 power status: %s\n", device.status());
+  CHECK(status_is(device, kStatusGraphicsAndSmuRunning));
+  // 13: the PSP model answers no address for the VCN image, so the video engines stay off and the rest runs; no PowerUpVcn was sent.
+  CHECK(!device.facts().video_running && device.facts().video.step == VideoStep::kNoFirmware);
+  CHECK(b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::PowerUpVcn) == 0);
+  CHECK(device.facts().vbios_found && device.facts().vbios_source == static_cast<uint8_t>(hardware::amd_atom::AtomSource::VramBar));
+  CHECK(device.facts().power_running && device.power() != nullptr && device.facts().power.failed_step == PowerStep::kNone);
+  // The firmware got the table and the features; GFXOFF was allowed last.
+  CHECK(b.smu->uploaded.count(0) == 1 && b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::EnableAllSmuFeatures) == 1);
+  CHECK(device.facts().gfxoff_allowed && b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::AllowGfxOff) == 1);
+  CHECK(b.smu->first(navi1xtest::FakeAmdNavi1xSmu11::Message::AllowGfxOff) > b.smu->first(navi1xtest::FakeAmdNavi1xSmu11::Message::EnableAllSmuFeatures));
+  // The graphics core kept the RLC-SMU handshake (RLC_PG_CNTL bit 23 clear) for GFXOFF.
+  CHECK((b.d.bar.peek(g::kRlcPgCntl) & (1u << 23)) == 0);
+  // The temperature through the probe.
+  b.smu->metrics.assign(smu::metrics::kBytes, 0);
+  b.smu->metrics[smu::metrics::kTemperatureEdge.offset] = 52;
+  CHECK(device.probe() != nullptr && device.probe()->temperature_millicelsius() == 52000);
+  // stop(): GFXOFF disallowed before the engines halt, the MP1 interrupt masked.
+  device.stop();
+  CHECK(b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::DisallowGfxOff) >= 1);
+  CHECK((b.d.bar.peek(reg::mp::kMp1SmnIhSwIntCtrl) & 1) == 1);
+  CHECK(b.arena.live_device_allocations() == 0);
+}
+
+// The same chip without a readable video BIOS (the VRAM copy and the ROM port hold no image): the SMU keeps its boot state, the status
+// says so, and the rest of section 7 runs.
+void test_navi10_no_vbios() {
+  Navi10Board b;
+  AmdNavi1xDevice device(b.context());
+  b.device = &device;
+  CHECK(device.start());
+  CHECK(status_is(device, kStatusGraphicsRunning) && !device.facts().vbios_found && !device.facts().power_running);
+  CHECK(device.probe()->temperature_millicelsius() == -1 && b.smu->sent.empty());
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_registration();
@@ -1105,6 +1179,8 @@ int main() {
   test_navi10_running_chip();
   test_navi10_psp_failures();
   test_navi10_clock_gating();
+  test_navi10_power();
+  test_navi10_no_vbios();
   if (g_failed != 0) {
     printf("AmdNavi1xDeviceTest: %d failed\n", g_failed);
     return 1;

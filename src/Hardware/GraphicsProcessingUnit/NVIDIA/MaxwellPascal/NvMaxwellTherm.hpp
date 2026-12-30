@@ -37,6 +37,16 @@ namespace hardware::nv_maxwell {
 
 inline constexpr uint64_t kThermSettleUs = 20'000;   // 15: wait 20 ms for the reading to settle
 
+// Section 15 "Thermal thresholds": the g84 alarm registers (NV50Tesla.md). The document says nouveau programs none of them on GM107..GP108
+// (it polls the temperature and reacts in software), nvgpu programs none on GP106, and whether they still work on these chips is a
+// hardware test of 19. The driver therefore programs no threshold: it polls the sensor like nouveau (probe()), and only the interrupt
+// enables (0x020000) and their acknowledge (0x020100) are written, at shutdown. Named here so that the open gap of the status file has
+// its registers; nothing writes the four alarm registers.
+inline constexpr uint32_t kThermAlarmShutdown = 0x020480;     // shutdown temperature (unverified on GM107..GP108, 19)
+inline constexpr uint32_t kThermAlarmHysteresis = 0x020484;   // shutdown hysteresis (unverified, 19)
+inline constexpr uint32_t kThermAlarmCritical = 0x0204c0;     // critical temperature (unverified, 19)
+inline constexpr uint32_t kThermAlarmFanBoost = 0x0204c4;     // fan boost temperature (unverified, 19)
+
 // A reading of the sensor.
 struct NvMaxwellTemperature {
   int32_t millicelsius = 0;

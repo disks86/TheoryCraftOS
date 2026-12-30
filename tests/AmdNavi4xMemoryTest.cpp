@@ -381,7 +381,18 @@ void test_plan() {
   MemoryPlan p;
   CHECK(plan_memory(v, IpVersion{12, 0, 1}, 0xC0, kApertureBytes, 0x10000, &p) == MemoryStatus::kOk);
   CHECK(p.mc.vram_start == kVramStart && p.mc.vram_end == kVramStart + (16ull << 30) - 1);
-  CHECK(p.mc.gart_start == 0 && p.mc.gart_bytes == (512ull << 20) && p.gart_pages() == 131072);   // 512 MiB, placed low on GC 12
+  // 512 MiB above the identity AGP window [0, 4 GiB) (video memory starts far above both).
+  CHECK(p.mc.gart_start == (4ull << 30) && p.mc.gart_end == (4ull << 30) + (512ull << 20) - 1);
+  CHECK(p.mc.gart_bytes == (512ull << 20) && p.gart_pages() == 131072);
+  CHECK(p.agp_identity() && p.mc.agp_start == 0 && p.mc.agp_end == (4ull << 30) - 1 && p.mc.agp_bytes == (4ull << 30));
+  {
+    // Video memory too low for both windows: the aperture stays closed and amd_core places the GART low.
+    VramLocation low = v;
+    low.fb_base = 4ull << 30;
+    MemoryPlan q;
+    CHECK(plan_memory(low, IpVersion{12, 0, 1}, 0xC0, kApertureBytes, 0x10000, &q) == MemoryStatus::kOk);
+    CHECK(!q.agp_identity() && !q.mc.agp_enabled() && q.mc.gart_start == 0);
+  }
   CHECK(p.gart_table_bytes == (1ull << 20) && p.gart_table_offset == kApertureBytes - (1ull << 20));
   CHECK(p.geometry.levels == 4 && p.geometry.page_table_depth == 3 && p.geometry.page_table_block_size == 0);
   CHECK(p.geometry.bank_select == 9 && p.geometry.bigk_fragment_size == 6 && p.geometry.max_pfn == (1ull << 36));

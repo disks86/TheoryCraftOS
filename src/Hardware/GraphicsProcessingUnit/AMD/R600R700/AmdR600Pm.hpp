@@ -81,7 +81,7 @@ struct AmdR600PmConfig {
   AmdR600Rv770Config rv770;
 };
 
-class AmdR600PowerManager final : public IAmdR600PowerManagement, private IAmdR600DpmHost {
+class AmdR600PowerManager final : public IAmdR600PowerManagement, public IAmdR600ClockReadout, private IAmdR600DpmHost {
  public:
   AmdR600PowerManager(AmdR600Mmio& mmio, const AmdR600PmConfig& config) : mmio_(mmio), smc_(mmio), config_(config) {}
   ~AmdR600PowerManager();
@@ -104,7 +104,7 @@ class AmdR600PowerManager final : public IAmdR600PowerManagement, private IAmdR6
   void display_configuration(uint32_t active_crtcs, uint32_t refresh_hz);
   // The engine and memory clocks (10 kHz) the chip runs now: R7xx from the SMC's current level, RV6xx from the current level of the
   // sequencer's state, RS780 the engine clock read back (memory 0: the IGP's memory clock is the system's). False when DPM does not run.
-  [[nodiscard]] bool current_clocks(uint32_t* sclk, uint32_t* mclk);
+  [[nodiscard]] bool current_clocks(uint32_t* sclk, uint32_t* mclk) override;
 
   AmdR600PmState state() const;
   AmdR600DpmStatus dpm_status() const;

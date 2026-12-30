@@ -193,7 +193,8 @@ NvTuringMemStatus nv_turing_map(const NvTuringChip& chip, const NvTuringMemoryCo
 
 NvTuringMemStatus nv_turing_tlb_invalidate(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, A aperture,
                                            uint64_t pdb, NvTuringTlbReason reason) {
-  if (chip.gsp_only()) [[unlikely]] return S::Unsupported;
+  // GSP-RM or not, the host invalidates after changing tables it owns (9.5; GspRm.md 9.1 host-owned VA spaces). MemoryAndFifo refuses
+  // the chips 9.5 gives no register form for (VER3: Hopper and Blackwell).
   if (aperture == A::Peer || (pdb & 0xfffu) != 0) [[unlikely]] return S::BadArgument;
   const Optional<mf::NvMemFifoChip> mchip = memfifo_chip(chip);
   if (!mchip.has_value()) [[unlikely]] return S::Unsupported;
@@ -227,6 +228,14 @@ NvTuringMemStatus nv_turing_bar_bind(const NvTuringChip& chip, driver::IRegister
   binding.space.big_page_64k = true;
   binding.bar_bytes = bar.bar_bytes;
   binding.halve = false;   // DEBUG_CYA = 0: nouveau's default (9.6, 19)
+  if (bar.sync != nullptr) {
+    // The block is a shadow of VRAM: fill it as the bind below will (MemoryAndFifo joins the block to the space with the limit of the
+    // whole BAR), write it out, and only then let the bind write the binding register. The bind writes the same words into the shadow again.
+    mf::NvMemFifoPdb joined = binding.space;
+    joined.limit = bar.bar_bytes - 1;
+    if (bar.bar_bytes < 0x1000 || !mf::nvmf_bind_instance_pdb(mchip.value(), bar.block, joined)) [[unlikely]] return S::BadArgument;
+    if (!bar.sync->vram_written(bar.block_address, ConstByteView(bar.block.data(), 0x1000))) [[unlikely]] return S::Dead;
+  }
   if (const S s = from_wait(mf::nvmf_gf100_bar_bind(mchip.value(), bar0, time, binding)); s != S::Ok) [[unlikely]] return s;
   return nv_turing_bar_tlb_flush(chip, bar0, time);
 }

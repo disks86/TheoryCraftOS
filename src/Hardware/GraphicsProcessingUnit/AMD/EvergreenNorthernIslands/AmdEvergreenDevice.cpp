@@ -120,7 +120,7 @@ bool AmdEvergreenDevice::start() {
   if (!one_time_setup()) [[unlikely]] return false;
   if (!startup()) [[unlikely]] return false;
   if (!ring_tests()) [[unlikely]] return false;
-  (void)pm_apply();   // the profile of 15.7 once the rings run (a failure leaves the clocks where they are)
+  pm_after_rings();   // 15.7 once the rings run (a failure leaves the clocks where they are)
   if (!info_) {
     info_ = UniquePointer<amd_radeon::AmdRadeonInfo>::make(*setup_.allocator, radeon_chip_, info_facts(), *this);
     if (!info_) [[unlikely]] return fail(StartStep::Memory);
@@ -224,6 +224,41 @@ bool AmdEvergreenDevice::map_gtt(const driver::DmaBuffer& buffer, uint64_t gtt_o
   for (uint64_t i = 0; i < pages; ++i) bus[i] = buffer.bus() + i * amd_radeon::kGpuPageBytes;
   return gart_common_->bind(gtt_offset, bus.view(), static_cast<uint32_t>(amd_radeon::kGpuPageBytes), kDriverPageFlags) ==
          amd_radeon::GartStatus::Ok;
+}
+
+bool AmdEvergreenDevice::bind_client_gtt(const driver::DmaBuffer& buffer, uint64_t gtt_offset) {
+  constexpr uint64_t kPage = amd_radeon::kGpuPageBytes;
+  if (!gart_common_ || !reachable(buffer) || buffer.size() == 0 || buffer.size() % kPage != 0 || buffer.bus() % kPage != 0) [[unlikely]] {
+    return false;
+  }
+  const uint64_t total = gtt_bytes();
+  if (gtt_offset < kGttDriverBytes || gtt_offset % kPage != 0 || gtt_offset > total || buffer.size() > total - gtt_offset) [[unlikely]] {
+    return false;
+  }
+  return map_gtt(buffer, gtt_offset);
+}
+
+void AmdEvergreenDevice::unbind_client_gtt(uint64_t gtt_offset, uint64_t bytes) {
+  constexpr uint64_t kPage = amd_radeon::kGpuPageBytes;
+  const uint64_t total = gtt_bytes();
+  if (!gart_common_ || gtt_offset < kGttDriverBytes || gtt_offset % kPage != 0 || bytes % kPage != 0 || gtt_offset > total ||
+      bytes > total - gtt_offset) [[unlikely]] {
+    return;
+  }
+  (void)gart_common_->unbind(gtt_offset, bytes / kPage, static_cast<uint32_t>(kPage));
+}
+
+bool AmdEvergreenDevice::run_gfx_ib(uint64_t gpu_address, uint32_t words, uint64_t timeout_us) {
+  amd_radeon::AmdRadeonScheduler* scheduler = this->scheduler();
+  if (scheduler == nullptr || suspended_ || words == 0) [[unlikely]] return false;
+  amd_radeon::IbSubmission submission;
+  submission.ring = RingIndex::Gfx;
+  submission.address = gpu_address;
+  submission.words = words;
+  amd_radeon::AmdRadeonSync sync;
+  amd_radeon::RingFence fence;
+  if (scheduler->schedule(submission, sync, &fence) != amd_radeon::ScheduleStatus::Ok) [[unlikely]] return false;
+  return scheduler->wait(fence, timeout_us) == amd_radeon::ScheduleStatus::Ok;
 }
 
 bool AmdEvergreenDevice::create_ring(Ring& ring, RingIndex index, uint64_t gtt_offset, uint32_t bytes) {
@@ -701,7 +736,9 @@ void AmdEvergreenDevice::wait_idle() {
 void AmdEvergreenDevice::halt_engines() {
   if (!hw_) return;
   AmdEvergreenHardware& hw = *hw_;
-  // 15.8 step 1: audio teardown (the pin disabled; no power management in this bring-up).
+  // 15.8 step 1: power-management suspend (DPM disabled; the profile method keeps no chip state), audio teardown (the pin disabled).
+  if (cy_pm_) cy_pm_->disable();
+  if (sumo_pm_) sumo_pm_->disable();
   if (audio_) (void)audio_->init();
   // 15.8 step 2 (the common UVD suspend saves nothing: the kernel holds no decode sessions).
   halt_uvd();
@@ -787,8 +824,8 @@ void AmdEvergreenDevice::release() {
 bool AmdEvergreenDevice::suspend() {
   if (!running_ || suspended_) [[unlikely]] return false;
   wait_idle();
-  // 15.8 step 1: the profile method keeps no state on the chip to save (resume programs it again); audio (step 1), UVD (step 2) and
-  // steps 3-7.
+  // 15.8 step 1: DPM disabled (the profile method keeps no state on the chip to save; resume programs it again); audio (step 1),
+  // UVD (step 2) and steps 3-7.
   halt_engines();
   suspended_ = true;
   return true;
@@ -808,14 +845,31 @@ bool AmdEvergreenDevice::resume() {
     if (report.soft_reset || report.pci_reset) ++resets_;
     if (!ok) [[unlikely]] return fail(StartStep::Reset);
   }
-  // ASIC_Init unconditionally, then the golden registers; the profile method's resume (the Barts .. Cayman defaults, then the profile)
-  // once the rings run again.
+  // ASIC_Init unconditionally, then the golden registers, then DPM resumed (enabled again with the boot state) before the start-up; the
+  // profile method's resume (the Barts .. Cayman defaults, then the profile) and the DPM late enable once the rings run again.
   if (!setup_.platform->asic_init()) [[unlikely]] return fail(StartStep::Post);
   (void)apply_golden_registers(hw.mmio, chip_);
+  if (cy_pm_) {
+    cy_pm_status_ = cy_pm_->resume(firmware_);
+    if (cy_pm_status_ != CyPmStatus::Ok) [[unlikely]] {
+      // As at start: a DPM that does not come back leaves the profile method in charge.
+      if (const PowerStateTable* table = cy_pm_->table()) setup_profile(*table);
+      cy_pm_.reset();
+    }
+  }
+  if (sumo_pm_) {
+    sumo_pm_status_ = sumo_pm_->resume();
+    if (sumo_pm_status_ != SumoPmStatus::Ok) [[unlikely]] {
+      if (const PowerStateTable* table = sumo_pm_->table()) setup_profile(*table);
+      sumo_pm_.reset();
+    }
+  }
   if (!startup()) [[unlikely]] return false;
   if (!ring_tests()) [[unlikely]] return false;
-  if (pm_ && pm_->ready()) {
-    if (enabled_crtcs() == 0) {
+  if (cy_pm_ || sumo_pm_) {
+    pm_after_rings();
+  } else if (pm_ && pm_->ready()) {
+    if ((enabled_crtcs() & ~active_crtc_mask()) == 0) {
       pm_last_ = pm_->resume();
       pm_deferred_ = false;
     } else {
@@ -826,11 +880,18 @@ bool AmdEvergreenDevice::resume() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// 15.7 power management: the profile method. DPM (Cypress, Sumo, BTC, NI, Trinity) is selected per the rules but not implemented yet
-// (status file, K8 .. K12), so the profile method runs in its place, as the reference driver does when DPM fails.
+// 15.7 power management: the Cypress DPM on Cedar .. Hemlock and the Sumo DPM on Palm, Sumo and Sumo2 when it is selected and starts,
+// the profile method otherwise. The DPM of BTC, NI and Trinity is not wired yet (status file, K9, K10, K12): the profile method runs in
+// its place, as the reference driver does when DPM fails.
 
 void AmdEvergreenDevice::setup_pm() {
   pm_.reset();
+  cy_pm_.reset();
+  cy_pm_status_ = CyPmStatus::NotEnabled;
+  dpm_last_ = CyPmStatus::Unchanged;
+  sumo_pm_.reset();
+  sumo_pm_status_ = SumoPmStatus::NotEnabled;
+  sumo_last_ = SumoPmStatus::Unchanged;
   pm_deferred_ = false;
   pm_init_ = PmInitStatus::NoProfiles;
   amd_radeon::IAmdRadeonAtomRunner* runner = setup_.platform->atom_runner();
@@ -838,11 +899,9 @@ void AmdEvergreenDevice::setup_pm() {
   if (!runner || image_bytes.size() == 0) return;   // no interpreter on this architecture (R1): the VBIOS clocks stay
   amd_atom::AmdAtomImage image;
   if (image.open(image_bytes) != amd_atom::AtomError::None) [[unlikely]] return;
-  // The table is large (32 states of 8 modes): it is read into the heap, not onto the kernel stack, and the controller keeps a copy.
+  // The table is large (32 states of 8 modes): it is read into the heap, not onto the kernel stack, and the controllers keep a copy.
   UniquePointer<PowerStateTable> table = UniquePointer<PowerStateTable>::make(*setup_.allocator);
   if (!table) [[unlikely]] return;
-  pm_ = UniquePointer<AmdEvergreenPm>::make(*setup_.allocator, *hw_, *runner, static_cast<IAmdEvergreenPmEnvironment&>(*this));
-  if (!pm_) [[unlikely]] return;
   PowerDefaults defaults;
   defaults.sclk_10khz = clocks_.default_sclk_10khz;
   defaults.mclk_10khz = clocks_.default_mclk_10khz;
@@ -852,10 +911,53 @@ void AmdEvergreenDevice::setup_pm() {
   input.subsystem_vendor = setup_.subsystem_vendor;
   input.subsystem_device = setup_.subsystem_device;
   input.option = setup_.dpm_option;
-  const PmSelection selection = select_pm_method(chip_, input);
+  pm_selection_ = select_pm_method(chip_, input);
   power_source_ = read_power_states(image, chip_, defaults, table.get());
-  pm_init_ = pm_->init(selection, *table, firmware_.has(FirmwareImage::Mc));
+  if (pm_selection_.dpm_selected && pm_selection_.dpm == DpmImplementation::Cypress) {
+    cy_pm_ = UniquePointer<AmdEvergreenCypressPm>::make(*setup_.allocator, *setup_.allocator, *hw_, *runner,
+                                                       static_cast<IAmdEvergreenCypressPmEnvironment&>(*this));
+    cy_pm_status_ = cy_pm_ ? cy_pm_->init(image_bytes, *table, firmware_) : CyPmStatus::NoMemory;
+    if (cy_pm_status_ == CyPmStatus::Ok) return;
+    cy_pm_.reset();   // RadeonKmsCore.md 15.2: a DPM that does not start leaves the profile method in charge
+  }
+  if (pm_selection_.dpm_selected && pm_selection_.dpm == DpmImplementation::Sumo) {
+    IAmdEvergreenEnginePll* pll = setup_.platform->engine_pll();
+    if (pll) {
+      sumo_pm_ = UniquePointer<AmdEvergreenSumoPm>::make(*setup_.allocator, *setup_.allocator, *hw_, *pll,
+                                                         static_cast<IAmdEvergreenCypressPmEnvironment&>(*this));
+      sumo_pm_status_ = sumo_pm_ ? sumo_pm_->init(image_bytes, *table, clocks_.reference_10khz) : SumoPmStatus::NoMemory;
+      if (sumo_pm_status_ == SumoPmStatus::Ok) return;
+      sumo_pm_.reset();
+    } else {
+      sumo_pm_status_ = SumoPmStatus::SetupFailed;   // no engine PLL on this platform: no dividers for the levels
+    }
+  }
+  setup_profile(*table);
+}
+
+void AmdEvergreenDevice::setup_profile(const PowerStateTable& table) {
+  pm_.reset();
+  pm_init_ = PmInitStatus::NoProfiles;
+  amd_radeon::IAmdRadeonAtomRunner* runner = setup_.platform->atom_runner();
+  if (!runner) [[unlikely]] return;
+  pm_ = UniquePointer<AmdEvergreenPm>::make(*setup_.allocator, *hw_, *runner, static_cast<IAmdEvergreenPmEnvironment&>(*this));
+  if (!pm_) [[unlikely]] return;
+  pm_init_ = pm_->init(pm_selection_, table, firmware_.has(FirmwareImage::Mc));
   if (!pm_->ready()) [[unlikely]] pm_.reset();
+}
+
+void AmdEvergreenDevice::pm_after_rings() {
+  if (sumo_pm_) {
+    sumo_pm_status_ = sumo_pm_->late_enable();
+    (void)sumo_apply();
+    return;
+  }
+  if (!cy_pm_) {
+    (void)pm_apply();
+    return;
+  }
+  cy_pm_status_ = cy_pm_->late_enable();
+  (void)dpm_apply();   // the thermal interrupt is optional; the state choice runs either way
 }
 
 uint32_t AmdEvergreenDevice::enabled_crtcs() {
@@ -869,16 +971,60 @@ uint32_t AmdEvergreenDevice::enabled_crtcs() {
 
 amd_radeon::PmChangeStatus AmdEvergreenDevice::pm_apply() {
   if (!running_ && failed_ != StartStep::None) [[unlikely]] return amd_radeon::PmChangeStatus::Unchanged;
+  if (cy_pm_) {
+    (void)dpm_apply();
+    return amd_radeon::PmChangeStatus::Unchanged;
+  }
+  if (sumo_pm_) {
+    (void)sumo_apply();
+    return amd_radeon::PmChangeStatus::Unchanged;
+  }
   if (!pm_ || suspended_) return amd_radeon::PmChangeStatus::Unchanged;
-  // A CRTC the firmware lit (the boot console) runs a mode whose watermarks this driver cannot compute before it sets modes itself
-  // (H5): a clock change under it could starve the scan-out, so the change waits.
-  if (enabled_crtcs() != 0) {
+  // A CRTC the firmware lit (the boot console) and the display layer does not drive runs a mode whose watermarks this driver cannot
+  // compute: a clock change under it could starve the scan-out, so the change waits.
+  if ((enabled_crtcs() & ~active_crtc_mask()) != 0) {
     pm_deferred_ = true;
     return amd_radeon::PmChangeStatus::Unchanged;
   }
   pm_deferred_ = false;
   pm_last_ = pm_->apply();
   return pm_last_;
+}
+
+CyPmStatus AmdEvergreenDevice::dpm_apply() {
+  if (!running_ && failed_ != StartStep::None) [[unlikely]] return CyPmStatus::NotEnabled;
+  if (!cy_pm_ || suspended_) return CyPmStatus::NotEnabled;
+  // As the profile change: a state change under a CRTC the firmware lit and this driver does not drive could starve its scan-out.
+  if ((enabled_crtcs() & ~active_crtc_mask()) != 0) {
+    pm_deferred_ = true;
+    return CyPmStatus::Unchanged;
+  }
+  pm_deferred_ = false;
+  dpm_last_ = cy_pm_->apply();
+  return dpm_last_;
+}
+
+SumoPmStatus AmdEvergreenDevice::sumo_apply() {
+  if (!running_ && failed_ != StartStep::None) [[unlikely]] return SumoPmStatus::NotEnabled;
+  if (!sumo_pm_ || suspended_) return SumoPmStatus::NotEnabled;
+  if ((enabled_crtcs() & ~active_crtc_mask()) != 0) {
+    pm_deferred_ = true;
+    return SumoPmStatus::Unchanged;
+  }
+  pm_deferred_ = false;
+  sumo_last_ = sumo_pm_->apply();
+  return sumo_last_;
+}
+
+void AmdEvergreenDevice::dpm_bandwidth_update(const WatermarkClocks& high, const WatermarkClocks& low) {
+  if (display_) {
+    display_->set_clocks(high, low);
+    return;
+  }
+  // No display layer: no CRTC is enabled (dpm_apply waits otherwise), so every CRTC gets the disabled watermarks of 12.5.
+  WatermarkMode modes[BandwidthReport::kMaxCrtcs];
+  BandwidthReport report;
+  (void)amd_evergreen::bandwidth_update(*hw_, ArrayView<const WatermarkMode>(modes, chip_.crtc_count()), high, low, false, &report);
 }
 
 bool AmdEvergreenDevice::wait_rings_idle() {
@@ -893,18 +1039,52 @@ bool AmdEvergreenDevice::wait_rings_idle() {
   return idle;
 }
 
+void AmdEvergreenDevice::set_display(AmdEvergreenKms* kms) { display_ = kms; }
+
+void AmdEvergreenDevice::display_clocks(WatermarkClocks* high, WatermarkClocks* low) {
+  if (cy_pm_) {
+    cy_pm_->watermark_clocks(high, low);   // the running state's high and low levels
+    return;
+  }
+  if (sumo_pm_) {
+    sumo_pm_->watermark_clocks(high, low);
+    return;
+  }
+  WatermarkClocks now;
+  now.sclk_khz = current_sclk_10khz() * 10;
+  now.mclk_khz = current_mclk_10khz() * 10;
+  *high = now;
+  *low = now;
+}
+
 void AmdEvergreenDevice::bandwidth_update(const WatermarkClocks& clocks) {
-  // No CRTC is enabled here (pm_apply waits otherwise): every CRTC gets the disabled watermarks of 12.5.
+  // The display layer's CRTCs get the watermarks of their modes at the new clocks.
+  if (display_) {
+    display_->set_clocks(clocks, clocks);
+    return;
+  }
+  // Without one no CRTC is enabled here (pm_apply waits otherwise): every CRTC gets the disabled watermarks of 12.5.
   WatermarkMode modes[BandwidthReport::kMaxCrtcs];
   BandwidthReport report;
   (void)amd_evergreen::bandwidth_update(*hw_, ArrayView<const WatermarkMode>(modes, chip_.crtc_count()), clocks, clocks, false, &report);
 }
 
 uint32_t AmdEvergreenDevice::current_sclk_10khz() {
+  if (cy_pm_) {
+    uint32_t sclk = 0, mclk = 0;
+    cy_pm_->current_clocks(&sclk, &mclk);
+    return sclk;
+  }
+  if (sumo_pm_) return sumo_pm_->current_sclk();
   return pm_ ? pm_->current().engine : clocks_.default_sclk_10khz;
 }
 
 uint32_t AmdEvergreenDevice::current_mclk_10khz() {
+  if (cy_pm_) {
+    uint32_t sclk = 0, mclk = 0;
+    cy_pm_->current_clocks(&sclk, &mclk);
+    return mclk;
+  }
   return pm_ ? pm_->current().memory : clocks_.default_mclk_10khz;
 }
 

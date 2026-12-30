@@ -359,15 +359,16 @@ void test_memsize_and_reset_check() {
   // MP0_SMN_C2PMSG_81 at MP0 segment 0 + 0x91.
   constexpr uint32_t kMp0 = 0x16000;
   const uint64_t at = uint64_t{kMp0 + AmdNavi3xNbio::kMp0C2pmsg81} * 4;
-  CHECK(!AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, false, rig.time));
+  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, false, rig.time).value_or(true) == false);
   rig.fake.bar.poke(at, 0x8000);
-  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, false, rig.time));
+  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, false, rig.time).value_or(false));
   // S3: unchanged over 100 ms, then one that changes after 50 ms.
   const uint64_t t0 = rig.time.now_us();
-  CHECK(!AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, true, rig.time) && rig.time.now_us() - t0 == 100'000);
+  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, true, rig.time).value_or(true) == false && rig.time.now_us() - t0 == 100'000);
   rig.time.at(50'000, [&] { rig.fake.bar.poke(at, 0x8001); });
-  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, true, rig.time));
-  CHECK(!AmdNavi3xNbio::needs_reset_before_init(rig.mmio, 0xFFFFFFF0, false, rig.time));
+  CHECK(AmdNavi3xNbio::needs_reset_before_init(rig.mmio, kMp0, true, rig.time).value_or(false));
+  // An impossible segment base: no answer (not "no reset needed").
+  CHECK(!AmdNavi3xNbio::needs_reset_before_init(rig.mmio, 0xFFFFFFF0, false, rig.time).has_value());
 }
 
 void test_kernel_rings() {

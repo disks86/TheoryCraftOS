@@ -461,8 +461,15 @@ void AmdSiEngines::on_event(void* context, const IhEvent& event) {
       self->vm_.acknowledge_fault();
       break;
     }
+    case IhSource::VerticalBlank:
+    case IhSource::VerticalLine:
+    case IhSource::PageFlip:
+    case IhSource::Hotplug:
+    case IhSource::HotplugRx:
+      if (self->context_.display_engine) (void)self->context_.display_engine->handle_interrupt(event);
+      break;
     default:
-      break;   // fence sources are collected above; the display, UVD / VCE and thermal sources belong to I1, I2 and J5
+      break;   // fence sources are collected above; the UVD / VCE and thermal sources belong to I2b and J5
   }
 }
 

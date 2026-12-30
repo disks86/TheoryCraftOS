@@ -416,17 +416,36 @@ amd_fw::PspLoadOptions navi4x_psp_load_options(const PspStartConfig& config) {
   o.apu = false;
   o.in_reset = config.in_reset;
   o.resume = config.resume;
-  o.runtime_pm_baco = false;
+  o.runtime_pm_baco = config.runtime_pm_baco;
   o.ras_enabled = false;
   o.display_hardware = config.display_hardware;
   o.xgmi_hive = false;
-  o.memory_training = false;   // the long-training request comes from the video BIOS (status file)
+  o.memory_training = config.training.enabled && config.training.vram != nullptr;   // 8.11, 8.12 (plan_memory_training)
   o.tas = navi4x_psp_tas(config.display_hardware);
   return o;
 }
 
+// Step 1 of the load (FirmwarePspSmu 8.11): asked only when navi4x_psp_load_options() set memory_training, after AmdFwPsp::init.
 amd_fw::PspStatus AmdNavi4xPsp::train_memory() {
-  return amd_fw::PspStatus::NotSupported;   // never asked: memory_training is off
+  if (!training_.vram || !psp_ || training_cache_.size() < amd_fw::kGddr6TrainingDataBytes) [[unlikely]] {
+    training_status_ = amd_fw::PspStatus::BadArgument;
+    training_step_ = amd_fw::TrainingStep::Arguments;
+    return training_status_;
+  }
+  // The cache's signature is the driver's own knowledge here (a save that succeeded); the PSP-to-host header is never taken as valid.
+  amd_fw::TrainingCacheState state;
+  state.cache_signature_valid = cache_valid_;
+  const uint32_t requested = training_resume_ ? amd_fw::kTrainShort : amd_fw::kTrainLong;
+  training_ops_ = amd_fw::memory_training_operations(requested, state);
+  amd_fw::AmdFwMemoryTraining training(*psp_, device_, *training_.vram);
+  training_status_ = training.run(training_.area_offset, training_ops_, training_cache_.writable_view());
+  training_step_ = training.failed_step();
+  if (training_status_ != amd_fw::PspStatus::Ok) [[unlikely]] {
+    cache_valid_ = false;   // the next training starts again from a long one
+    return training_status_;
+  }
+  if (training_ops_ & amd_fw::kTrainSave) cache_valid_ = true;
+  return amd_fw::PspStatus::Ok;
 }
 
 bool AmdNavi4xPsp::prepare_mp1_for_unload() {
@@ -485,6 +504,15 @@ PspBootError AmdNavi4xPsp::start(const PspFiles& files, const PspStartConfig& co
   gc.smu = smc.payload;
   versions_ = psp_versions(sos, has_ta ? &ta : nullptr);
 
+  // The training cache (8.11) is made once and kept across suspend and resume.
+  training_ = config.training;
+  training_resume_ = config.resume;
+  training_ops_ = 0;
+  training_step_ = amd_fw::TrainingStep::None;
+  training_status_ = amd_fw::PspStatus::Ok;
+  if (config.training.enabled && training_cache_.size() == 0 && !training_cache_.put_zeros(amd_fw::kGddr6TrainingDataBytes)) [[unlikely]]
+    return finish(PspBootError::kNoMemory);
+
   PspPlan plan;
   r.plan = plan_psp_images(gc, config.extra, &plan);
   if (r.plan != PspPlanError::kNone) [[unlikely]] return finish(PspBootError::kPlan);
@@ -531,6 +559,9 @@ PspBootError AmdNavi4xPsp::start(const PspFiles& files, const PspStartConfig& co
   inputs.ucodes = ArrayView<const amd_fw::PspUcode>(ucodes, plan.count);
   r.status = loader_->load(mp0, false, inputs, navi4x_psp_load_options(config), &r.load);
   last_load_ = r.load;
+  r.training_operations = training_ops_;
+  r.training_step = training_step_;
+  r.training_status = training_status_;
   if (r.status != amd_fw::PspStatus::Ok) [[unlikely]] {
     release_firmware();   // the loader destroyed the ring; the TMR stays with the loader for a retry
     running_ = false;
@@ -538,18 +569,130 @@ PspBootError AmdNavi4xPsp::start(const PspFiles& files, const PspStartConfig& co
   }
   // The firmware buffer is kept until stop() (the PSP copied the images into the TMR; a later start refills it).
   running_ = true;
+  start_ras_ta(has_ta ? &ta : nullptr, config.ras, r);
   return finish(PspBootError::kNone);
+}
+
+const char* ras_ta_state_name(RasTaState state) {
+  switch (state) {
+    case RasTaState::kOff: return "off";
+    case RasTaState::kNoImage: return "no RAS TA image";
+    case RasTaState::kLoadFailed: return "RAS TA load failed";
+    case RasTaState::kRunning: return "running";
+  }
+  return "unknown";
+}
+
+void AmdNavi4xPsp::start_ras_ta(const amd_fw::TaContainer* ta, const RasTaConfig& config, PspBootReport& r) {
+  stop_ras_ta();
+  r.ras = RasTaState::kOff;
+  if (!config.enabled) return;
+  const ConstByteView image = ta ? ta->image(amd_fw::TaImage::Ras).bytes : ConstByteView();
+  if (image.empty()) {
+    r.ras = RasTaState::kNoImage;
+    return;
+  }
+  ras_ta_ = UniquePointer<amd_fw::AmdFwRasTa>::make(allocator_, *psp_, device_, false);
+  if (!ras_ta_) [[unlikely]] {
+    r.ras = RasTaState::kLoadFailed;
+    r.ras_outcome.result = amd_fw::RasResult::PspFailed;
+    r.ras_outcome.psp = amd_fw::PspStatus::NoMemory;
+    return;
+  }
+  // FirmwarePspSmu 8.9: the GECC boot configuration first (Get, then Set as the policy decides; a refused Get changes nothing).
+  amd_fw::GeccPolicy policy;
+  policy.default_ecc_enabled = config.default_ecc_enabled;
+  policy.ras_forced_on = false;
+  policy.umc_ras_supported = true;   // only asked for with memory ECC (RasTaConfig::enabled)
+  amd_fw::GeccAction action = amd_fw::GeccAction::None;
+  if (ras_ta_->apply_gecc_policy(config.dynamic_boot_config, policy, &action) == amd_fw::PspStatus::Ok) r.gecc = action;
+  // The init flags of a discrete GPU (ta_ras_init_flags): no poison mode, one partition (NPS unknown), the active UMCs, the memory type.
+  amd_fw::RasInitFlags flags;
+  flags.poison_mode = false;
+  flags.dgpu_mode = true;
+  flags.active_umc_mask = config.active_umc_mask;
+  flags.vram_type = config.vram_type;
+  amd_fw::RasOutcome outcome = ras_ta_->initialize(image, flags);
+  if (outcome.result != amd_fw::RasResult::Ok) [[unlikely]] {
+    ras_ta_ = UniquePointer<amd_fw::AmdFwRasTa>();
+    r.ras = RasTaState::kLoadFailed;
+    r.ras_outcome = outcome;
+    return;
+  }
+  // The uncorrectable-error features of the covered blocks (the RAS core enables them block by block). A block the TA refuses stays off
+  // and is not reported.
+  uint32_t features = 0;
+  outcome = ras_ta_->enable_features(amd_fw::RasTaBlock::Umc, amd_fw::RasTaErrorType::MultiUncorrectable, true);
+  if (outcome.result == amd_fw::RasResult::Ok) features |= kRasFeatureUmc;
+  else r.ras_outcome = outcome;
+  if (config.df) {
+    outcome = ras_ta_->enable_features(amd_fw::RasTaBlock::Df, amd_fw::RasTaErrorType::MultiUncorrectable, true);
+    if (outcome.result == amd_fw::RasResult::Ok) features |= kRasFeatureDf;
+    else r.ras_outcome = outcome;
+  }
+  ras_features_ = features;
+  r.ras_features = features;
+  r.ras = RasTaState::kRunning;
+}
+
+void AmdNavi4xPsp::stop_ras_ta() {
+  if (ras_ta_ && ras_ta_->initialized() && running_) (void)ras_ta_->terminate();   // UNLOAD_TA; a refusal changes nothing here
+  ras_ta_ = UniquePointer<amd_fw::AmdFwRasTa>();
+  ras_features_ = 0;
 }
 
 PspBootError AmdNavi4xPsp::suspend(amd_fw::PspStatus* status) {
   if (!running_ || !loader_) [[unlikely]] return PspBootError::kNotReady;
+  stop_ras_ta();   // the loader unloads only the TAs it started
   const amd_fw::PspStatus s = loader_->suspend();
   if (status) *status = s;
   running_ = false;
   return s == amd_fw::PspStatus::Ok ? PspBootError::kNone : PspBootError::kLoad;
 }
 
+// --- the video engines' loads ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+// GFX_FW_TYPE of the DPG SRAM image of VCN instance `instance` (FirmwarePspSmu.Enums.md: VCN0_RAM 0x31, VCN1_RAM 0x32).
+constexpr amd_fw::PspFwType kVcnRam[2] = {amd_fw::PspFwType::Vcn0Ram, amd_fw::PspFwType::Vcn1Ram};
+}  // namespace
+
+bool AmdNavi4xPsp::load_dpg_sram(uint32_t instance, uint64_t address, uint32_t bytes) {
+  if (instance >= 2 || bytes == 0 || address == 0) [[unlikely]] {
+    video_status_ = amd_fw::PspStatus::BadArgument;
+    return false;
+  }
+  if (!running_ || !psp_) [[unlikely]] {
+    video_status_ = amd_fw::PspStatus::NoRing;
+    return false;
+  }
+  video_status_ = psp_->load_ip_fw(address, bytes, static_cast<uint32_t>(kVcnRam[instance]));
+  return video_status_ == amd_fw::PspStatus::Ok;
+}
+
+bool AmdNavi4xPsp::load_jpeg_dpg_sram(uint32_t instance, uint64_t address, uint32_t bytes) {
+  // JPEG 5.0.0 is one block (Navi4x.md 13.1): only instance 0 has an image type (JPEG_RAM 0x80).
+  if (instance != 0 || bytes == 0 || address == 0) [[unlikely]] {
+    video_status_ = amd_fw::PspStatus::BadArgument;
+    return false;
+  }
+  if (!running_ || !psp_) [[unlikely]] {
+    video_status_ = amd_fw::PspStatus::NoRing;
+    return false;
+  }
+  video_status_ = psp_->load_ip_fw(address, bytes, static_cast<uint32_t>(amd_fw::PspFwType::JpegRam));
+  return video_status_ == amd_fw::PspStatus::Ok;
+}
+
+bool AmdNavi4xPsp::set_mmhub_eco_security_level() {
+  video_status_ = amd_fw::PspStatus::NotSupported;
+  return false;
+}
+
 void AmdNavi4xPsp::stop() {
+  stop_ras_ta();
+  cache_valid_ = false;   // a start after a stop trains from the beginning
+  training_ = PspStartConfig::Training();
   if (running_ && psp_) (void)psp_->ring_destroy();
   running_ = false;
   loader_ = UniquePointer<amd_fw::AmdFwPspLoader>();

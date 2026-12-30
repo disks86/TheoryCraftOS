@@ -25,6 +25,11 @@
 // status and answers whether it knew the vector; `work` (optional) runs afterwards in the deferred thread, once per batch of interrupts
 // of that vector. A vector nobody registered is disabled by the walk.
 //
+// Turing without GSP-RM has a second tree (14.1): the PMC stall tree (0x000100, enables 0x000160 / 0x000180), which reports unit-level
+// sources by bit (the FIFO at bit 8, 5.1). use_pmc() switches its walk on; add_pmc() registers a routine for one bit, which then runs
+// exactly like a vector's (the fast routine clears the unit's own status, the PMC bit reflects it; `vector` is the bit number). A
+// pending PMC bit nobody registered is disabled in the PMC tree.
+//
 // Threading: add() and remove() come from threads (not from a routine) and are serialized by the caller. The fast routine takes no lock:
 // the slots are published with atomics, and remove() waits until no fast routine and no work run is still inside, so the context may be
 // destroyed after it returns. Two walks of the tree never run at once (a flag; the second one leaves the work to the first).
@@ -54,7 +59,7 @@ using NvTuringVectorWork = void (*)(void* context, uint32_t vector);      // the
 
 enum class NvTuringDelivery : uint8_t { Stopped, Message, Polled };
 
-class NvTuringIrq final : private INvTuringVectorHandler {
+class NvTuringIrq final : private INvTuringVectorHandler, private INvTuringPmcHandler {
  public:
   explicit NvTuringIrq(driver::IRegisterSpace& bar0) : bar0_(bar0) {}
   ~NvTuringIrq() { stop(); }
@@ -76,6 +81,18 @@ class NvTuringIrq final : private INvTuringVectorHandler {
   // Disables the vector and returns once no routine of it is running. Must not be called from a routine.
   void remove(uint32_t vector);
 
+  // 14.1: walk the PMC stall tree of `chip` too (TU10x and TU11x without GSP-RM). False on another chip or a stopped path. Stays on
+  // until stop().
+  [[nodiscard]] bool use_pmc(const NvTuringChip& chip);
+  bool pmc_used() const { return __atomic_load_n(&pmc_, __ATOMIC_ACQUIRE) != 0; }
+  // Registers PMC stall bit `bit` (0 to 31) and enables it in the PMC tree (0x000160). False without use_pmc(), for a bit above 31, one
+  // already registered or a missing `fast`.
+  [[nodiscard]] bool add_pmc(uint32_t bit, NvTuringVectorRoutine fast, NvTuringVectorWork work, void* context);
+  // Disables the bit (0x000180) and returns once no routine of it is running. Must not be called from a routine.
+  void remove_pmc(uint32_t bit);
+  bool pmc_registered(uint32_t bit) const;
+  uint64_t unknown_pmc_bits() const { return __atomic_load_n(&unknown_pmc_, __ATOMIC_RELAXED); }   // PMC bits disabled for want of a handler
+
   // The fast routine of the line (IInterruptLines): one walk of the tree. False when nothing in the tree was pending.
   static bool interrupt_entry(void* self) { return static_cast<NvTuringIrq*>(self)->service(); }
   bool service();
@@ -95,6 +112,8 @@ class NvTuringIrq final : private INvTuringVectorHandler {
     void* context = nullptr;
   };
   bool handle(uint32_t vector) override;
+  bool handle(NvTuringPmcTree tree, uint32_t bit) override;
+  bool run_slot(Slot& slot, uint32_t* pending, uint32_t index);
   static void work_entry(void* self) { static_cast<NvTuringIrq*>(self)->run_work(); }
   void run_work();
   void wait_quiet() const;
@@ -110,9 +129,13 @@ class NvTuringIrq final : private INvTuringVectorHandler {
   uint32_t walking_ = 0;        // a walk is in progress
   uint32_t fast_running_ = 0;   // fast routines inside handle()
   uint32_t work_running_ = 0;   // work runs inside run_work()
-  uint64_t interrupts_ = 0, unknown_ = 0;
+  uint32_t pmc_pending_ = 0;   // bit b: PMC bit b has work due
+  uint64_t interrupts_ = 0, unknown_ = 0, unknown_pmc_ = 0;
   bool device_gone_ = false;
   alignas(kCacheLineBytes) Slot slots_[kNvTuringIntrVectors];
+  Slot pmc_slots_[32];
+  NvTuringChip pmc_chip_{};    // written by use_pmc() before pmc_ is published
+  uint8_t pmc_ = 0;
 };
 
 }  // namespace hardware::nv_turing

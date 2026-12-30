@@ -72,9 +72,27 @@ constexpr uint32_t pc_entry(uint64_t directory) { return static_cast<uint32_t>((
 constexpr uint64_t pc_entry_directory(uint32_t entry) { return uint64_t{entry >> 4} << 12; }
 constexpr uint64_t pd_entry(uint64_t table, PageSize size = PageSize::Size4K) { return (table & kPhysicalPageMask) | (uint64_t{static_cast<uint8_t>(size)} << 1) | kPdValid; }
 constexpr uint64_t pd_entry_table(uint64_t entry) { return entry & kPhysicalPageMask; }
-// The flags a leaf takes from the caller: read-only, cache-coherent, SLC bypass, PM/META protect.
-inline constexpr uint64_t kPteCallerFlags = kPteReadOnly | kPteCacheCoherent | kPteSlcBypass | kPtePmMetaProtect;
+// Volcanic (PowerVrRogue.Volcanic.md section 9): bit 3 (SLC bypass) is gone; bits 61:58 hold the AXI cache attribute and, on MH_PARITY cores, bit 63
+// the parity of the entry.
+inline constexpr uint32_t kPteAxCacheShift = 58;
+inline constexpr uint64_t kPteAxCacheMask = uint64_t{0xF} << kPteAxCacheShift, kPteParity = uint64_t{1} << 63;
+constexpr uint64_t pte_axcache(uint32_t code) { return (uint64_t{code} << kPteAxCacheShift) & kPteAxCacheMask; }
+// The flags a leaf takes from the caller: read-only, cache-coherent, SLC bypass (Rogue), AXCACHE (Volcanic), PM/META protect.
+inline constexpr uint64_t kPteCallerFlags = kPteReadOnly | kPteCacheCoherent | kPteSlcBypass | kPtePmMetaProtect | kPteAxCacheMask;
 constexpr uint64_t pt_entry(uint64_t physical, uint64_t flags) { return (physical & kPhysicalPageMask) | (flags & kPteCallerFlags) | kPteValid; }
+// The PT_PARITY bit of a Volcanic MH_PARITY core for the page at GPU virtual `address` mapped to `physical`: the parity of address ^ physical. The
+// document names the bit but not what it covers; this is the DDK's rule (services/server/common/mmu_common.c, _SetupPTE; status file, open gaps).
+// (Folded by hand: __builtin_parityll becomes a libgcc call on targets without a popcount instruction, which the kernel does not link.)
+constexpr uint64_t pte_parity(uint64_t address, uint64_t physical) {
+  uint64_t x = address ^ physical;
+  x ^= x >> 32;
+  x ^= x >> 16;
+  x ^= x >> 8;
+  x ^= x >> 4;
+  x ^= x >> 2;
+  x ^= x >> 1;
+  return (x & 1) << 63;
+}
 
 // --- MMUCACHE flags (section 9, "MMU cache maintenance").
 inline constexpr uint32_t kMmuCachePt = 0x1, kMmuCachePd = 0x2, kMmuCachePc = 0x4, kMmuCachePmTlb = 0x10, kMmuCacheTlb = 0x18, kMmuCacheContextAll = 0x800,
@@ -89,8 +107,9 @@ class PvrRogueAddressSpace {
   PvrRogueAddressSpace(const PvrRogueAddressSpace&) = delete;
   PvrRogueAddressSpace& operator=(const PvrRogueAddressSpace&) = delete;
 
-  // Allocates the page catalogue. `below_4g`: tables in memory below 4 GiB (a core whose phys_bus_width is 32).
-  [[nodiscard]] bool initialize(bool below_4g);
+  // Allocates the page catalogue. `below_4g`: tables in memory below 4 GiB (a core whose phys_bus_width is 32). `entry_parity`: every leaf carries
+  // PT_PARITY (Volcanic MH_PARITY cores, pte_parity()).
+  [[nodiscard]] bool initialize(bool below_4g, bool entry_parity = false);
   void shutdown();
   bool ready() const { return catalogue_.valid(); }
   uint64_t catalogue_physical() const { return catalogue_.bus(); }
@@ -120,6 +139,7 @@ class PvrRogueAddressSpace {
   driver::DmaBuffer catalogue_;
   List<driver::DmaBuffer> tables_;   // directories and page tables
   bool below_4g_ = false;
+  bool entry_parity_ = false;
   uint32_t changed_ = 0;             // kMmuCachePt / Pd / Pc bits
 };
 
@@ -131,12 +151,15 @@ struct FirmwareHeapLayout {
   uint64_t reserved = 0;           // MIPS: 1 MiB at the top (taken as the part above the general area; it holds the config area)
   uint64_t config_area = 0;        // heap offset of the 192 KiB config area at the top
   uint64_t general_end = 0;        // objects are allocated from [0, general_end)
+  bool volcanic = false;           // a Volcanic core (PowerVrRogue.Volcanic.md): its RISC-V firmware addresses differ
 };
 inline constexpr uint64_t kConfigAreaBytes = 192 * 1024;
 inline constexpr uint64_t kConfigConnectionOffset = 0, kConfigOsInitOffset = 64 * 1024, kConfigSysInitOffset = 128 * 1024;
-[[nodiscard]] bool firmware_heap_layout(FirmwareProcessor processor, FirmwareHeapLayout* out);
+// `volcanic`: the heap of a Volcanic core (Volcanic section 8, "Firmware memory": the same 32 MiB and config area; no Volcanic core has MIPS).
+[[nodiscard]] bool firmware_heap_layout(FirmwareProcessor processor, FirmwareHeapLayout* out, bool volcanic = false);
 
-// The firmware address of heap offset `offset` (section 6, "Firmware addresses").
+// The firmware address of heap offset `offset` (section 6, "Firmware addresses"). Volcanic RISC-V: `off | (4 << 28)` for an uncached object (region
+// SHARED_UNCACHED_DATA0), `off | (12 << 28)` for a cached one (SHARED_CACHED_DATA0) (Volcanic section 8, "RISC-V address regions").
 uint32_t firmware_address(const FirmwareHeapLayout& heap, uint64_t offset, bool cached);
 inline uint64_t firmware_gpu_address(uint64_t offset) { return kFirmwareHeapBase + offset; }
 

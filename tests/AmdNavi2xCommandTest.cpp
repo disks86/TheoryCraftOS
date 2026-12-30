@@ -528,6 +528,65 @@ void test_perfmon() {
 
 }  // namespace
 
+// Section 16: the draw-time workarounds (SQ_NON_EVENT, instance packing, legacy-GS cut mode, CMASK image padding).
+void test_draw_workarounds() {
+  namespace pt = en::VgtDiPrimType;
+  CHECK(primitive_restart_needs_sq_non_event(true, false));
+  CHECK(!primitive_restart_needs_sq_non_event(true, true));
+  CHECK(!primitive_restart_needs_sq_non_event(false, false));
+  Stream s;
+  emit_sq_non_event(s.w);
+  CHECK(s.w.ok());
+  const std::vector<Packet> p = s.packets();
+  CHECK_EQ(p.size(), 1);
+  if (p.size() == 1) {
+    CHECK_EQ(p[0].opcode, op::kEventWrite);
+    CHECK_EQ(p[0].body.size(), 1);
+    if (p[0].body.size() == 1) CHECK_EQ(p[0].body[0], en::VgtEventType::kSqNonEvent);   // event index 0
+  }
+
+  for (uint32_t t = 0; t < 32; ++t) {
+    const bool adj = t == pt::kDiPtLinelistAdj || t == pt::kDiPtLinestripAdj || t == pt::kDiPtTrilistAdj || t == pt::kDiPtTristripAdj;
+    CHECK(is_adjacency_primitive(t) == adj);
+  }
+  CHECK(!is_adjacency_primitive(0xFFFFFFFFu));
+  CHECK(draw_disables_instance_packing(true, pt::kDiPtTrilistAdj, 2, false));
+  CHECK(draw_disables_instance_packing(true, pt::kDiPtLinestripAdj, 1, true));
+  CHECK(!draw_disables_instance_packing(true, pt::kDiPtTrilistAdj, 1, false));   // one instance, direct
+  CHECK(!draw_disables_instance_packing(false, pt::kDiPtTrilistAdj, 4, true));   // no query
+  CHECK(!draw_disables_instance_packing(true, pt::kDiPtTrilist, 4, true));       // not adjacency
+  // The bit lands in VGT_INDEX_TYPE [14] on both register paths.
+  Stream ix;
+  emit_index_type(ix.w, kUconfigRegIndexFeature, 1, true);
+  emit_index_type(ix.w, kUconfigRegIndexFeature - 1, 2, true);
+  CHECK(ix.w.ok());
+  const std::vector<Packet> ip = ix.packets();
+  CHECK_EQ(ip.size(), 2);
+  if (ip.size() == 2 && ip[0].body.size() == 2 && ip[1].body.size() == 2) {
+    CHECK_EQ(ip[0].body[1], 1u | 1u << 14);
+    CHECK_EQ(ip[1].opcode, op::kSetUconfigReg);
+    CHECK_EQ(ip[1].body[1], 2u | 1u << 14);
+  }
+
+  CHECK(legacy_gs_cut_mode_needs_vgt_flush(true, 0, true, 2));
+  CHECK(!legacy_gs_cut_mode_needs_vgt_flush(true, 1, true, 1));
+  CHECK(!legacy_gs_cut_mode_needs_vgt_flush(false, 0, true, 2));   // from NGG / no GS
+  CHECK(!legacy_gs_cut_mode_needs_vgt_flush(true, 0, false, 2));
+
+  constexpr uint64_t kFrag = 2ull << 20;
+  Optional<uint64_t> b = cmask_image_allocation_bytes(0x100001, true, 27, kFrag);
+  CHECK(b.has_value() && *b == kFrag);
+  b = cmask_image_allocation_bytes(kFrag * 3, true, 27, kFrag);
+  CHECK(b.has_value() && *b == kFrag * 3);
+  b = cmask_image_allocation_bytes(0x100001, true, kCmaskImageSyncMicrocode, kFrag);   // new microcode: unchanged
+  CHECK(b.has_value() && *b == 0x100001);
+  b = cmask_image_allocation_bytes(0x100001, false, 0, kFrag);                         // no CMASK: unchanged
+  CHECK(b.has_value() && *b == 0x100001);
+  CHECK(!cmask_image_allocation_bytes(UINT64_MAX - 5, true, 0, kFrag).has_value());    // overflow refused
+  CHECK(!cmask_image_allocation_bytes(0x1000, true, 0, 3 << 20).has_value());          // not a power of two
+  CHECK(!cmask_image_allocation_bytes(0x1000, true, 0, 0).has_value());
+}
+
 int main() {
   test_buffer_descriptor();
   test_image_descriptor();
@@ -540,6 +599,7 @@ int main() {
   test_sqtt_start();
   test_sqtt_stop();
   test_perfmon();
+  test_draw_workarounds();
   if (g_failed) {
     printf("AmdNavi2xCommandTest: %d failed\n", g_failed);
     return 1;

@@ -15,7 +15,41 @@ media pipeline in VLD mode) is handed out through `video_codec()`; the display i
 this device) is written and tested on the board model, but no DRM node reaches it yet (R8). **It has never run on hardware**; everything is checked against register models written from
 the document.
 
-State: wave 2 third round, implementation pass 6, ended with items open (see the checklist and "Remaining work"). This pass did I1c:
+State: wave 2 fourth round, implementation pass 6 (the last) and the independent review. The review re-ran the check (clean, 0 warnings),
+the threaded tests under TSan and the table generator (output identical), spot-checked the register, field and command-header values of
+sections 4, 5, 10.4, 15 and the Commands companion, added `[[nodiscard]]` to the 26 `MemStatus` functions of `IntelGen4Core`, `IntelGen4Engine`,
+`IntelGen4Drps` and `IntelGen4Energy` that lacked it (no call site ignored a result), and found that the three remaining 3D features
+wait on the shared TGSI front end (R11). Items still open are in the checklist and "Remaining work". Pass 6 added the rasterizer state (`kFeature2RasterizerState`: wireframe triangles drawn as their edges by the clip kernel, which also
+culls them; the depth bias of triangles, constant, slope and clamp, applied by the clip kernel to the clipped polygon; drawing without
+depth clipping, the depth then clamped by the viewport; a separate back-face stencil state through COLOR_CALC_STATE's double-sided
+fields; point fill stays refused, `kFeature3PolygonModes`). The pipeline model gained culling, the double-sided stencil test, back-facing
+lines, the depth clamp and the clip kernel's line outputs; `IntelGen4ClipKernelTest` checks every option against a flagged
+Sutherland-Hodgman reference and `test_rasterizer_state` draws them on three generations. Pass 5 added
+every vertex format (`kFeatureVertexFormats`: Half3, the last one, is fetched as R16G16B16A16_FLOAT with W stored by the element's
+control, like the three-component 8- and 16-bit integers, `VertexFixup::Widen3To4`; the pipeline model fetches every plain format of one
+channel size from the Formats table's names, `test_vertex_formats_all` draws all 48 plain formats on three generations) and the texture
+kinds (`kFeatureTextureKinds`: volumes, arrays and cubes of one level, sampled only, in 9.3's layouts; `write_layer_pixels`,
+`read_layer_pixels`, the `_float` forms and `write_compressed` per layer; the surface type, depth and cube face enables; each shader
+module's SVIEW targets kept by the pipeline and an image of another kind refused at the draw; the sampler's third mode clamped and a
+cube's three modes "clamp", so no filtering across faces; `test_texture_kinds`). Pass 4 added
+image formats to the 3D device: sRGB (`kFeatureSrgbFormats`: B8G8R8A8_UNORM_SRGB and R8G8B8A8_UNORM_SRGB targets and textures, a
+B8G8R8A8 sRGB image presentable), the wide formats (`kFeatureFloatFormats` on Ironlake: R16G16B16A16_FLOAT and R32G32B32A32_FLOAT;
+`kFeatureUnorm16Formats` on G4X and Ironlake: R16G16B16A16_UNORM; targets and textures of one level, `read_pixels_float` and
+`write_pixels_float`) and block-compressed textures (`kFeatureCompressedFormats`: BC1 to BC3, UNORM and sRGB, with levels,
+`write_compressed`). The pipeline model writes every one of these target formats (sRGB decode before blending and encode after, float
+targets neither clamped nor converted, logic operations on the 16-bit UNORM channels). Pass 2 added to
+the 3D device the stencil test (D32Float images with a stencil plane are D32_FLOAT_S8X24_UINT; CC_STATE's stencil fields from the
+pipeline, one state for both faces; stencil clears; pixel kernels compiled for the stencil state; the WM dispatches stencil-only draws),
+up to eight colour targets (`kFeatureMultipleTargets`: binding table entries 0 to 7, the kernel's render-target writes per target,
+FS_COLOR0_WRITES_ALL_CBUFS, clears of every target), and the remaining vertex formats (Rgb10A2Unorm/Uint, Rg11B10Float, Bgrx8Unorm
+fetched directly, three-component 8- and 16-bit integers as their four-component form with slack after every buffer); the pipeline model
+gained the stencil test, render-target writes through any entry and the new fetch formats. Pass 1 worked the
+reviewer's defects: `IntelGen4Core::unmap_release` (the pages of a range whose GGTT entries quirk 23's idle wait could not remove are kept
+with the range and freed once the rings are idle, at stop, or after pointing the entries at scratch when the list cannot grow), used by
+the 3D device and the MPEG-2 decoder for every release; `[[nodiscard]]` on `IntelGen4Mpeg2Decoder::fail`, `IntelGen4I915Memory::snooped`,
+`IntelGen4I915Scheduler::may_start_locked` and the 3D device's `fail`; and on the 3D device instancing with per-instance buffers (step
+rates, the first instance), VERTEXID and INSTANCEID (`kFeatureInstancing`), and occlusion, occlusion-predicate and timestamp queries in
+command buffers (`kFeatureOcclusionQueries`, `kFeatureTimestampQueries` on G4X and Ironlake). Wave 2 third round pass 6 did I1c:
 `IntelGen4Mpeg2Decoder` (an `IVideoDecoder` session: the software MPEG-2 decoder parses headers and orders pictures, and each picture's
 slices go to the GPU through its offload hook as one batch: the 3D-to-media sequence, VFE and VLD state, the 24 kernels, a binding table
 of the destination and reference frames, one MEDIA_OBJECT per slice, read back after the batch) and `IntelGen4VideoCodecDevice`
@@ -223,16 +257,30 @@ order of section 7 and of the implementation checklist of section 18, whose item
             top-left rule, a triangle through the clip kernel, every refusal and memory running out at every allocation. The program
             cache (one program per shader pair) is the device's, G13.
 - [x] G13 The upper graphics interface (`IGraphicsDevice` or equivalent) for the user-mode side (18.15).
-            `IntelGen4GraphicsDevice.hpp/.cpp`: `info()` offers only what is complete (blend state, the address modes; one colour
-            target of B8G8R8A8 or R8G8B8A8, a D32 Y-tiled depth buffer, 8 vertex buffers, 16 textures, 7 varyings, 128 bytes of push
-            constants, triangle lists, and with `kFeatureLines` line and point lists); everything else the interface can ask for is refused with `Unsupported` (open gaps). Buffers and
+            `IntelGen4GraphicsDevice.hpp/.cpp`: `info()` offers only what is complete (blend state, the address modes; up to eight colour
+            targets of B8G8R8A8 or R8G8B8A8, a D32 Y-tiled depth buffer with an optional stencil plane, 8 vertex buffers, 16 textures, 7 varyings, 128 bytes of push
+            constants, triangle lists, and with `kFeatureLines` line and point lists; `kFeatureInstancing`, `kFeatureOcclusionQueries`,
+            and `kFeatureTimestampQueries` on G4X and Ironlake; every vertex format, `kFeatureVertexFormats`; volumes, arrays and cubes,
+            `kFeatureTextureKinds`); everything else the interface can ask for is refused with `Unsupported` (open gaps). Buffers and
             images live in Below-4G DMA memory mapped into the GGTT, cleaned before each submit and invalidated before CPU reads (the
             GTT entries are uncached). Pipelines compile the TGSI of their modules (`compile_gen4_shader`) and share programs through a
             cache keyed by module identity (modules get unique ids, so a new module at a freed address is not taken for an old one) and
             depth state; each pipeline has the plain and the depth-test variant. `submit()` replays the recorded commands: passes with
             colour and depth clears (a rectangle drawn with depth ALWAYS), pipelines, vertex and index buffers (alignment and bounds
             checked), push constants, textures with samplers (`fit_sampler_to_format`, border colours), viewport, scissor, draws and
-            indexed draws with a base vertex; a draw the batch or the heap cannot take ends the batch and goes into a fresh one. Each
+            indexed draws with a base vertex; a draw the batch or the heap cannot take ends the batch and goes into a fresh one.
+            Instancing (fourth round): each slot and stepping the attributes use is a hardware vertex buffer of its own; per-instance
+            buffers start at first_instance's element (so 3DPRIMITIVE's start instance stays 0, which the 965 lacks, and INSTANCEID counts
+            from 0 as TGSI's does), step rate 0 becomes the largest rate, and the elements the instances read are checked against the
+            buffer. VERTEXID comes from a device-owned identity buffer (dword i = i) fetched at the fetch index, so it carries the base
+            vertex (TGSI's VERTEXID); indexed draws read their index range on the CPU to size it (a negative index plus base vertex is
+            BadDraw, more than 2^22 fetch indices Unsupported), and growing it runs the open batch first. INSTANCEID is VF control 6.
+            Queries (fourth round): a 4 KiB GGTT page of start/end snapshots per slot; occlusion and the predicate are PIPE_CONTROL
+            depth-count writes with depth stall and the WM/CC/VS statistics enables on the draws inside them (clears do not count), with
+            a pipeline program built for statistics (the depth-count payload of the promoted kill case); timestamps are PIPE_CONTROL
+            timestamp writes converted at mainline's rate (G4X 1024 ns, Ironlake 1000 ns upper-dword ticks) with the 32-bit wrap carried
+            so the clock does not go back; TimestampFrequency is 1e9 and TimestampDisjoint 0. Slots begun twice, ends with nothing open
+            and queries left open fail with `BadQuery`; the statistics queries stay `Unsupported`. Each
             batch is waited for (2 s), a hang is recovered (10.6). `present()` blits into the surface `set_present_surface` named.
             `IntelGen4GraphicsDeviceTest` on 965G, G45 and Ironlake: colour and depth clears, smooth triangles compared with
             barycentric references, constants, flat shading with both provoking vertices, indexed draws, depth test and write, blending,
@@ -248,6 +296,107 @@ order of section 7 and of the implementation checklist of section 18, whose item
             gradient, flat colours from the first and the last vertex, a line clipped at the far plane by the clip kernel, a culling
             pipeline's lines, one-pixel points, a depth-tested and depth-written line, indexed lines with a base vertex, an incomplete
             last line, the SF state of a line draw; the program-cache counts per class and the adjacency/patch refusals.
+            Stencil (fourth round pass 2): `limits.stencil`; a D32Float image with `stencil` is a Y-tiled D32_FLOAT_S8X24_UINT buffer (8
+            bytes a pixel: the depth float, then the stencil byte), a stencil plane on another format is refused. The pipeline's
+            `StencilState` goes into COLOR_CALC_STATE (compare `(op + 1) & 7`, the eight operations, test and write masks, the reference;
+            the buffer write enable only with a nonzero write mask; double-sided off unless the pipeline has a separate back-face
+            state, pass 6); the stencil test is off when the pass's depth image has no stencil plane. Pipelines carry five program
+            variants per class (no depth, depth, depth counted, stencil, stencil counted), the pixel kernel compiled for the stencil
+            test/write bits of the IZ index; the counted variant shares the plain one when the state tests nothing. Stencil clears draw
+            with ALWAYS / REPLACE and write mask 0xFF (alone or with depth); the WM dispatches threads for a draw that only writes stencil.
+            `test_stencil` on three generations: masking with EQUAL/NOT_EQUAL, every operation including wrap and clamp, compare and
+            write masks, stencil and depth clears apart and together, the CC_STATE dwords, a pass without a stencil plane, a write mask 0
+            pipeline. Several colour targets (pass 2): `kFeatureMultipleTargets`, `limits.color_targets` 8; a pass of 1 to 8 colour
+            images (no gaps, all colour attachments of one size, distinct, level and layer 0, none bound as a texture), pipelines of 1 to
+            8 targets (BadDraw on a pass with fewer), the kernel compiled for the pipeline's count with render-target writes through
+            binding table entries 0 to n-1 (textures from entry 8), one blend state and write mask for every target (no independent
+            blend), FS_COLOR0_WRITES_ALL_CBUFS broadcasting COLOR[0], clears of every target (target 0 with depth and stencil, each other
+            target by a colour-only draw), the render-cache flush tracked for every target. `test_multiple_targets`: three targets of
+            two formats cleared, written with three colours, the binding table, broadcast, two blended targets of a three-target pass,
+            and the refusals. Vertex formats (pass 2; Half3 in fourth round pass 5, with `kFeatureVertexFormats`): every
+            `graphics::VertexFormat`; R16G16B16_FLOAT has no VB form on these chips, so Half3 is R16G16B16A16_FLOAT with three components
+            stored (`VertexFixup::Widen3To4`, two bytes read past the attribute, covered by the buffers' fetch slack).
+            `test_vertex_formats` draws each packed and three-component-integer one (Bgra8, Bgrx8, Rgb10A2Unorm/Uint, Rg11B10Float,
+            Uint8x3, Sint8x3, Uint16x3, Sint16x3) from a tightly packed buffer of exactly six attributes; `test_vertex_formats_all` draws
+            all 48 plain formats (every type, one to four components, the most negative SNORM code among the values) on the 965G, G45
+            and Ironlake against the interface's definition (Unorm, Snorm with -1 for the most negative code, integers, halves, the
+            missing components 0 and W 1).
+            Texture kinds (fourth round pass 5, `kFeatureTextureKinds`): `Texture3D` (up to 2048 x 2048 and `kMaxTextureLayers` slices,
+            the 3D layout), `Texture2DArray` (up to `kMaxTextureLayers` layers, the 2D layout QPitch apart) and `TextureCube` (square
+            faces; the 3D layout on 965/G4X, the 2D layout on Ironlake, 9.3 and quirk 35), one level and sampled only (the interface's
+            rule without `kFeature2MipmappedLayers` and `kFeature2LayeredTargets`), in every 8-bit, wide and block-compressed format the
+            device makes. Layers are filled and read through `write_layer_pixels`/`read_layer_pixels`, the `_float` forms and
+            `write_compressed(level, layer)`. RENDER_SURFACE_STATE: type 3D (depth = slices - 1), 2D with depth = layers - 1, or cube
+            (depth 0, all six face enables). The module's DCL SVIEW targets (parsed with the shared TGSI parser) are copied into the
+            pipeline, and the image bound to a unit must be of that kind (`TextureRefused` otherwise, before anything runs); 1D, 1D-array
+            and cube-array targets are refused at module creation. SAMPLER_STATE: the target's type; the r mode clamps (the interface
+            clamps a volume's depth and has no third address mode); a cube's three modes are "clamp" rather than "cube" (11.13), since the
+            interface samples a cube without filtering across faces. A texture view must be the whole image of its own kind.
+            `test_texture_kinds` (three generations): each kind's layers written, read back and found in GPU memory where the document's
+            formulas put them (computed in the test, not by the unit's layout code), a draw through a kernel of the image's target whose
+            sampler message carries r (the model's sampler answers with its parameters), the surface and sampler dwords, whole and
+            partial views, a kernel of another target, a module destroyed under its pipeline, an R32G32B32A32_FLOAT array on Ironlake,
+            a BC1 cube with face 5 checked in memory, and the refused images and targets.
+            Sampler and raster features (wave 2 pass 3): `kFeature2LogicOps` (COLOR_CALC_STATE's logic operation in place of blending
+            for every target, the function computed from the interface's truth table and checked against LOGICOP_* at compile time,
+            blending off, the write mask kept; every colour format is UNORM), `kFeature2SeparateFilters` (min and mag filter fields
+            apart), `kFeature2SamplerState` (anisotropy on the linear filters only, the ratio rounded down to 11.13's even steps, ratios
+            past 16 refused; custom border colours in every representation of SAMPLER_BORDER_COLOR_STATE) and
+            `kFeature3ProvokingVertexLast` (`provoking_last` selects the last-vertex setup and clip kernels). `test_logic_ops` on three
+            generations draws all sixteen operations over a cleared B8G8R8A8 target (some on R8G8B8A8, some with a write mask and a blend
+            state that must not be used) on the pipeline model, which now runs the logic operation bit by bit, and checks the CC dwords
+            and the out-of-range refusal; `test_textures` checks the SAMPLER_STATE filters, anisotropy codes and rounding enables in both
+            directions and the custom border floats (and Ironlake's UNORM8 form); `test_constants_flat_indexed` draws flat triangles with
+            `provoking_last` on a Direct3D and a GL module.
+            Image formats (fourth round pass 4): sRGB images (`kFeatureSrgbFormats`, every generation: the Formats companion gives
+            B8G8R8A8_UNORM_SRGB and R8G8B8A8_UNORM_SRGB sampling, filtering, render target and blend on all of them) are linear
+            B8G8R8A8_UNORM_SRGB / R8G8B8A8_UNORM_SRGB surfaces: the sampler decodes, the render-target write encodes, blending works on the
+            decoded destination; the CPU sees the stored codes and the mip chain is made from the codes (as the software device makes it);
+            a B8G8R8A8 sRGB image may be presented (its codes are what the display shows), an R8G8B8A8 one not. The wide formats are linear
+            surfaces of 8 or 16 bytes a pixel and one level (R16G16B16A16_FLOAT and R32G32B32A32_FLOAT on Ironlake only, since the 965 and
+            G4X do not filter 32-bit floats, 11.12 and quirk 34; R16G16B16A16_UNORM from G4X on, since the 965 does not blend it), written
+            and read by the CPU as Vec4s (halves rounded to nearest even, UNORM values clamped and rounded), refused for the 32-bit pixel
+            calls, presentation, depth use and levels. A logic operation is skipped on sRGB and float targets (11.11: UNORM only; the
+            interface writes them as if there were none) by turning it off in that draw's COLOR_CALC_STATE when every written target is
+            one of them; a pass that mixes them with UNORM targets under a logic operation is `Unsupported` (one CC state for every
+            target). Block-compressed textures (`kFeatureCompressedFormats`: BC1_UNORM, BC2_UNORM, BC3_UNORM and the three _SRGB forms,
+            sampled and filtered everywhere) are sampled-only linear surfaces of 4 x 4 blocks with any number of levels (9.3 aligns each
+            level to a block), filled by `write_compressed` row of blocks by row of blocks at the level's place. `test_srgb` (three
+            generations): clears stored encoded, 50 % white blended in linear space (and not in codes), plain colours, the binding table
+            codes of targets and textures, logic operations on one and two sRGB targets, the mixed refusal, the CPU's codes, present.
+            `test_wide_formats`: the feature bits and refusals per chip, clears (floats unclamped, UNORM clamped), blending, plain
+            colours, the surface format and pitch, the logic operation skipped on floats and applied to 16-bit channels, the CPU's values
+            both ways, textures with the linear filter kept, two targets under a logic operation and the float/UNORM refusal.
+            `test_compressed`: all six formats with three levels written block row by block row and checked through the GTT against the
+            layout, the surface state (format, size, levels, pitch of a block row) and sampler of a draw sampling them, and every refusal.
+            Rasterizer state (fourth round pass 6, `kFeature2RasterizerState`): `fill_mode` Solid or Wireframe (Point is
+            `kFeature3PolygonModes`, refused), `depth_bias`, `depth_clip` and `separate_back_stencil`/`back_stencil`. Wireframe and the
+            depth bias are done in the clip kernel (11.8's unfilled decomposition and polygon offset are the kernel's on these chips):
+            CLIP_STATE runs it for every triangle (mode 2, clip non-rejected) and it reads two raster constant registers after the
+            plane registers from CURBE (1/m00, 1/m11, m22, m32, the bias's constant, slope and clamp, the UNORM unit, 1/m22;
+            `fill_clip_raster_constants`, the CURBE clip part of 6 + 4 planes). The kernel takes the facing from the determinant of
+            the clip-space x, y, w rows (its sign times that of m00 m11 is the winding on the target, +Y down, the same for every
+            vertex in front of or behind the eye), kills an edge-on triangle, culls wireframe triangles itself (the SF state of a
+            wireframe program does not cull: edges are lines), clips with an edge flag carried in each list entry (bit 16; a vertex
+            made on a plane starts an edge only if it continues an original edge) and writes each original edge's visible part as a
+            two-vertex LINESTRIP, LINESTRIP_BF for a back face, so the setup kernel of the program (class Any) draws lines and the
+            colour calculator picks the face's stencil state. The bias is the interface's `depth_bias_value`: the slope max(|dz/dx|,
+            |dz/dy|) from the plane's cofactors (`-m22 n_x / (n_z m00)`, `-m22 n_y / (n_z m11)`), the float unit 2^(e - 23) from the
+            exponent of the clipped polygon's largest window depth (0 below a normal exponent) or 2^-bits for UNORM formats, clamped
+            and NaN made 0, added to each output vertex's NDC z (bias / m22) and clip z (times w). Without depth clipping the near and
+            far plane bits leave the clip mask and the viewport Z clip test is off; the depth is clamped to [min, max] by the CC
+            viewport. Programs are keyed by `ProgramRaster` (wireframe, culling, front winding and the bias being on; its values are
+            the draw's, so pipelines of other values share programs). Two-sided stencil sets DoubleSidedStencilEnable and the backface
+            reference, masks, compare and operations. `IntelGen4ClipKernelTest` (three generations): nine triangles of both windings
+            clipped against one to four planes, behind the eye, past the far plane and with an edge wholly outside, in wireframe with
+            each culling and winding (and a flipped viewport) and with nine bias settings (both formats' units, a clamp of each sign,
+            an empty and an inverted depth range, an infinite slope) with and without depth clipping, against a flagged
+            Sutherland-Hodgman reference; the raster constants, the refusals (triangle options on lines and points) and every failed
+            allocation of a raster kernel. `test_rasterizer_state` (three generations): outlines on edges only, culling of each kind
+            and winding, LINESTRIP_BF for back faces, a clipped outline, the CLIP_STATE mode, read length and the raster constants in
+            CURBE, the bias of six settings measured from the depth buffer, lines unbiased and wireframe edges biased, a triangle past
+            the far plane drawn whole with depth 1, two-sided stencil (filled and wireframe) and the CC dwords, the program cache and
+            the point-fill refusal; `test_unit_state` now draws and culls with the SF state.
 
 ### H. Display (12)
 
@@ -459,6 +608,8 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 
 | Gap | Cause |
 |---|---|
+| 3D device: SNORM vertex conversion | The document does not say how the fetcher converts SNORM (11.5 and the Formats companion give only which formats it reads). The interface wants the Direct3D 10 rule (v / (2^(n-1) - 1), the most negative code -1), and the pipeline model assumes the fetcher does that; if the hardware divides by 2^(n-1) or does not clamp, the most negative code reads slightly below -1 and the others slightly smaller. Not checked on hardware. |
+| 3D device: array layer and cube face selection | The document gives the layouts (9.3) and the surface fields (11.12) but not how the sampler turns an array's r into a layer (rounding and clamping) or how it treats a cube with the "clamp" modes at face edges. The interface wants the layer rounded to the nearest and clamped, and a cube without filtering across faces; the device relies on the sampler doing that (no shader-side rounding or clamping). The pipeline model's sampler answers with its parameters, so the tests check the message, not the texel chosen. Cubes on 965/G4X are sampled as SURFTYPE_CUBE in the 3D layout; 11.12's note on presenting a cube face as a plain 2D surface is read as applying to rendering and copies, not sampling. |
 | MI_FLUSH bit 5 on G4X | The Commands companion lists "Indirect State Pointers Disable" for generation 5 only; 10.4 uses 0x02000022 on G4X. The unit follows 10.4 (bit 5 on G4X and Ironlake, refused on the 965). Needs a hardware check or the G45 PRM. |
 | DISP_ARB_CTL tile-surface swizzle bit (D6) | 9.4 points to DisplayLegacy.md, which does not give the bit position. The unit sets bit 13, the position Gen6SandyBridge.md and DisplaySkylakeAndLater.Registers.md give for DISP_TILE_SURFACE_SWIZZLING in the same register; decided by inference, not verified for Ironlake (R1 still asks the document to say it). |
 | Library: undefined GTT size codes | `decode_gtt_size` refuses a size code the table does not list (Invalid), where the document says to leave PGTBL_CTL alone and assume 512 KiB. The start then fails at "configuration". |
@@ -482,7 +633,7 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | QPitch for compressed arrays | 9.3 says `h(0) + h(1) + 11 * 2` and "11 times the vertical alignment"; for compressed formats the alignment is a block. The unit uses 22 rows rounded up to the block height, as the formula reads. |
 | URB tiers | 11.3 step 1 "the preferred (larger) counts for the chip", step 2 "the table's preferred counts": read as the chip's VS/SF counts, then the base column (VS 32, SF 8), then the minimum. |
 | Models written by the driver's author | `FakeIntelGen4Gpu.hpp` and the rig were written by the same agent as the driver code, not independently (section 7.2). |
-| TSan | The check script has no TSan mode. The threaded tests (`IntelGen4CoreTest`, `IntelGen4PowerTest`, `IntelGen4InterruptsTest`, `IntelGen4SubmissionTest`, `IntelGen4RegistrationTest`) were built by hand with `-fsanitize=thread` in `build/hosttmp/gen4tsan/` during the review: all pass, no reports. |
+| TSan | The check script has no TSan mode. The threaded tests (`IntelGen4CoreTest`, `IntelGen4PowerTest`, `IntelGen4InterruptsTest`, `IntelGen4SubmissionTest`, `IntelGen4I915Test`, `IntelGen4RegistrationTest`) were built by hand with `-fsanitize=thread` in `build/hosttmp/IntelGen4-review-tsan/` during the wave 2 fourth-round review, after pass 6: all pass, no reports. |
 | Probe memory size | An integrated GPU has no memory of its own; `vram_bytes` reports the usable stolen memory (5.6, 7.2), which is what the firmware set aside for it. |
 | VERTEX_BUFFER_STATE dword 2 before Ironlake | The Commands companion gives "Max Index" there on 965/G4X, not an end address; 11.5 only says "end = last valid byte". The reference user-mode driver writes an end address only on Ironlake; the unit writes Max Index 0 on 965/G4X (read from the reference, not verified). |
 | Shadow comparison sense | 11.13 does not say in which order the sampler compares. The reference's comment says the hardware returns 0 when "texel OP ref", so the unit swaps and negates the API function (`prefilter_operation`). Fact taken from the reference, not verified. |
@@ -491,7 +642,16 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | Clip mode 5 | 11.8 names kernel clip (5); the companion's enumeration lists 0 to 4. The unit accepts 5. |
 | Independent alpha in surfaces | 11.12 mentions an independent-alpha bit; RENDER_SURFACE_STATE in the companion has none. The colour calculator's independent-alpha enable is used instead. |
 | Line loops | 11.5 lists line loops among the GS-only primitives; the unit sends them to the GS only with flat shading (for the provoking vertex of the closing line) and otherwise draws the hardware's LINELOOP topology. Interpretation, not verified. |
-| 3-component 8/16-bit integer formats | Fetched as the 4-component form (11.5's CPU fix-up), so the fetch reads one component past the last vertex; the caller must pad the buffer by one element. |
+| 3-component 8/16-bit integer formats | Fetched as the 4-component form (11.5's CPU fix-up), so the fetch reads one component past the last vertex; `vertex_fetch_format`'s caller must pad the buffer by one element. The 3D device allocates every buffer with 4 bytes of slack (`kFetchSlack`) and gives Ironlake's fetcher the end address of the slack, so the last attribute's read stays in the buffer's memory. The fourth component is stored by the element control (integer 1), never from memory. |
+| Packed vertex formats fetched directly | 11.5 says the 10-10-10-2 variants are fixed up in the kernel; the Formats companion's VB column gives R10G10B10A2_UNORM, R10G10B10A2_UINT and R11G11B10_FLOAT as fetchable on every chip. The 3D device fetches those three directly (the fixed-up variants are the signed, scaled and BGRA ones, which `graphics::VertexFormat` does not have) and Bgrx8Unorm as B8G8R8A8_UNORM with three components stored. Taken from the table; R11G11B10_FLOAT as a vertex source is not verified on hardware. |
+| 3D device: stencil format | 11.14 lists D32_FLOAT_S8X24_UINT and D24_UNORM_S8_UINT among the depth formats; the device uses D32_FLOAT_S8X24_UINT for stencil images so that depth keeps the float format of D32Float images (the interface's `D32Float` with `stencil`). 8 bytes a pixel, twice the memory of D24S8. |
+| 3D device: stencil compare order | The document does not say which side of the stencil comparison is the reference. The device follows the interface (`reference & mask` OP `stored & mask`) and the pipeline model does the same, so the order is not verified against hardware. |
+| Stencil-only draws | 11.10 lists the WM thread dispatch conditions as render-target writes, depth writes, discard and computed depth. A draw that writes only stencil (a stencil clear, a pipeline with the colour write mask 0) is dispatched too (`WmStateDesc::stencil_write`), on the reading that the stencil write happens in the pixel kernel's depth/stencil message path; not verified. |
+| 3D device: back-facing wireframe edges | The colour calculator takes a line's face from its topology: the clip kernel writes a back face's edges as LINESTRIP_BF (11.1's "_BF" topologies, read as back-facing), so the back stencil state applies to them. The document does not say how CC chooses the face for lines; inferred from the topology names, not verified. |
+| 3D device: depth clamp without depth clipping | With `depth_clip` off the near and far planes are not clipped and the viewport Z clip test is off; the depth must then be clamped to the viewport's range. The device relies on the CC viewport's min/max depth clamp (11.11's CC_VIEWPORT, which the reference user-mode driver relies on the same way); the pipeline model clamps there. Not verified on hardware. |
+| 3D device: depth bias unit and place | The bias is computed in the clip kernel from the clipped polygon (its largest window depth for a float format's unit, the slope of the whole triangle) and added to the vertices, instead of by the WM's global depth offset (whose unit and clamp the document does not give). A triangle clipped so that its visible part has a smaller largest depth gets a smaller float unit than the unclipped triangle would; the interface's rule is per primitive and says nothing on clipping. |
+| 3D device: wireframe line rules | Wireframe edges are drawn as one-pixel aliased lines with the line rules of the setup stage (see "Line and point rules"), last pixel off, so a triangle's corners may miss a pixel where two edges meet; the interface draws edges "as lines". |
+| 3D device: several targets | One blend state and write mask for every target (`kFeatureIndependentBlend` is not offered; the CC unit has one blend state on these chips). The other targets of a pass are cleared by one colour-only draw each, so a clear of n targets costs n draws. |
 | Line stipple inverse repeat | 11.9 gives 1/repeat in u1.13 without a rounding rule; the unit truncates (8192 / repeat). |
 | Non-smooth line width | Rounded, minimum 1 (the document gives the 1.5 minimum for smooth lines only). |
 | Ironlake WM slots | Slot n is programmed in Kernel Start Pointer n (pointers 1 and 2 at dwords 8 and 9); pointer 3 is unused. Read from the companion's layout. |
@@ -524,21 +684,30 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | No noperspective varyings | The TGSI the EU back end reads has no LINEAR qualifier (it is parsed and dropped), so every non-flat input is perspective-correct in the setup kernel and the pixel kernel alike. The clip kernel interpolates in clip space, which is right for those; a screen-linear varying would need its own interpolation there. |
 | Sprite coordinates | The setup kernel has the sprite slots (scaled by 1/w for the pixel kernel's perspective division), but TGSI here has no point-coordinate semantic, so `link_setup` never asks for them; the caller sets `SfInterpolation::SpriteCoord` itself. |
 | Decomposition output | The GS kernel emits TRILIST triangles (two per quad, one per flat polygon triangle) and LINESTRIP for line loops, not POLYGON: the setup kernel then sees ordinary triangles. Quad-strip vertices are taken in the order 0 1 3 2 as the hardware delivers a strip object (11.7); not verified. |
-| Edge flags | Neither the GS nor the clip kernel handles edge flags or unfilled polygons (11.8's unfilled decomposition, polygon offset selection): the caller must draw unfilled polygons another way. |
+| Edge flags | The GS kernel does not handle edge flags; the clip kernel draws wireframe triangles (all three edges flagged) and applies the depth bias itself (see G13, rasterizer state). Per-vertex edge flags from the vertex stream and point fill are not offered. |
 | Clip outcodes not trusted | On the 965's negative 1/W flag and on BAD (bit 13) the clip kernel clips against all six fixed planes instead of recomputing the outcodes (11.8): the same result, a little more work. |
 | Line gradients | The setup kernel's line plane is the gradient along the line, `a10 * (dx0, dy0) / (dx0^2 + dy0^2)`; 11.9 does not spell the line formula out. |
 | SF sampler count | VS/WM sampler count fields are left 0 (prefetch hint only), as the document says the reference does. |
 | GGTT user range | Section 17 does not say how the GGTT is split between the kernel and user objects. The unit keeps the kernel's own allocations (rings, status pages, the flush and scratch pages, state buffers) where they are and gives user objects the largest free run less a 16 MiB reserve for later kernel allocations. On the board model that run lies above the 128 MiB aperture (the GGTT allocator keeps the mappable part apart), so no user object is CPU-mappable through the aperture, which R6 forbids anyway. |
-| Quirk 23 on unbind | When the rings do not idle within 1 s before a user unbind, the unit counts it (`user_unbind_timeouts`) and removes the entries anyway: the object's pages are freed next, and a GTT still pointing at them would be worse. The kernel's own `unmap` keeps the entries instead (Timeout). |
+| Quirk 23 on unbind | When the rings do not idle within 1 s before a user unbind, the unit counts it (`user_unbind_timeouts`) and removes the entries anyway: the object's pages are freed next, and a GTT still pointing at them would be worse. The kernel's own `unmap` keeps the entries instead (Timeout); `unmap_release` keeps them together with the pages and removes both once the rings idle (the next map, unmap_release, hang check or resume), or at stop. If the deferred list cannot grow (no memory) it points the entries at scratch like a user unbind and counts it in `user_unbind_timeouts`. |
 | Hang check period | The scheduler checks ACTHD every 1.5 s while requests are on a ring (i915's hangcheck period), two still samples meaning a hang, so a hang is found after 1.5 to 3 s. |
 | Guilty context | The guilty request is the one whose sequence the hung ring had not passed; requests on a ring that was not hung, and requests behind the guilty one, are victims (GET_RESET_STATS `batch_pending`). |
-| Draw path limits | `IntelGen4DrawBuilder` drives no GS (lists, strips and fans of triangles, lines and points only: quads, quad strips, polygons and line loops need the decomposition kernel in the draw; the 3D device draws triangle, line and point lists only, so it needs none), no user clip planes (the clip kernel takes them, the draw passes none), one colour target, no stencil state of its own beyond CC_STATE's fields, and refuses a vertex kernel that reads a system-generated value (vertex or instance ID, `Unsupported`): the VF element for it is not placed. |
+| Draw path limits | `IntelGen4DrawBuilder` drives no GS (lists, strips and fans of triangles, lines and points only: quads, quad strips, polygons and line loops need the decomposition kernel in the draw; `graphics::PrimitiveTopology` has only triangle, line and point lists, adjacency lists and patches, so the 3D device never meets them), no user clip planes (the clip kernel takes them, the draw passes none), up to 8 colour targets below the texture entries (binding table base 8), no stencil state of its own beyond CC_STATE's fields. A vertex kernel reading VERTEXID or INSTANCEID gets its system-value element (fourth round); the vertex ID can only go to component 0 of that element (the 32-bit fetch's own component), which is where the EU back end puts it. |
+| 3D device: VERTEXID range | The identity buffer is capped at 2^22 entries (16 MiB): a draw reading VERTEXID whose highest fetch index (index plus base vertex) reaches 2^22 is refused with `Unsupported`. Indexed draws reading VERTEXID read their indices on the CPU to find that index (the device's buffers are CPU-visible and the GPU never writes them). |
+| 3D device: timestamps | The 965 counts at FSB / 4 and the FSB comes from CLKCFG, which the services do not expose (see "965 timestamp rate"), so `kFeatureTimestampQueries` is offered on G4X and Ironlake only and a 965 timestamp query is `Unsupported`. The upper dword wraps after 2^32 microseconds (73 minutes); the device carries the wrap into an epoch between results it reads, so results read further apart than that miss an epoch (the hardware gives no way to tell). TimestampDisjoint is always 0 (the device cannot tell). |
+| 3D device: statistics programs | A depth pipeline builds a third program per primitive class with pixel statistics on, for draws inside an occlusion query, even when its kernels end up the same as the depth program's (the program description has no equality to share them by): more compile time and program memory per depth pipeline. |
 | Setup read length | WM_STATE's setup URB read length is the pixel kernel's input count times two (the pixel kernel's `kSetupInputs`), following the document's "number of varying slots * 2", not SF's attribute rows. |
-| Draw test model | `tests/FakeIntelGen4Render.hpp` was written by the unit's author from section 11: the transpose layout of the setup kernel's URB writes (two rows per slot, Cx, Cy, 0, C0 per component), vertices reaching setup in assembly order, and state read through the generated field tables are its assumptions; it rasterises triangles (top-left rule), aliased lines and square points by rules of its own (see "Line and point rules"), does not model stencil, alpha test, logic ops or tiled colour targets, and textures can only be checked through the shared sampler fake (which answers with the message parameters), so no texture draw is compared with pixels. |
-| SF front winding | 11.9 does not say from which side the hardware's CCW is seen. Read from the reference user-mode driver: counter-clockwise as seen on the target with row 0 at the top, so the device sets FRONTWINDING = CCW for `FrontFace::CounterClockwise` in the interface's +Y-down clip space. The pipeline model does not cull, so only the SF_STATE encoding is tested. Fact taken from the reference, not verified. |
+| Draw test model | `tests/FakeIntelGen4Render.hpp` was written by the unit's author from section 11: the transpose layout of the setup kernel's URB writes (two rows per slot, Cx, Cy, 0, C0 per component), vertices reaching setup in assembly order, and state read through the generated field tables are its assumptions; it rasterises triangles (top-left rule), aliased lines and square points by rules of its own (see "Line and point rules"), models the stencil test of both faces (a triangle's face by its winding and FRONTWINDING, a line's by its _BF topology), culling, the CC viewport's depth clamp, the clip kernel's line and point outputs, with the stencil byte at byte 4 of each 8-byte depth pixel and the stencil operations applied before the pixel is shaded (a killing kernel with stencil is refused), render-target writes through any binding table entry with the depth write and statistics on the write marked last, does not model alpha test, logic ops or tiled colour targets, and textures can only be checked through the shared sampler fake (which answers with the message parameters), so no texture draw is compared with pixels. |
+| SF front winding | 11.9 does not say from which side the hardware's CCW is seen. Read from the reference user-mode driver: counter-clockwise as seen on the target with row 0 at the top, so the device sets FRONTWINDING = CCW for `FrontFace::CounterClockwise` in the interface's +Y-down clip space. The pipeline model culls by the same reading (`test_unit_state`), so the encoding and the model agree, but the reading is the model's too. Fact taken from the reference, not verified. |
 | Line and point rules | Section 11.9 gives the SF fields but not which pixels a non-antialiased line or a point covers. The pipeline model takes the parallelogram form: along the major axis from the first vertex (inclusive) to the second (exclusive, last pixel off), across it the pixel centres within [-w/2, w/2) of the line; points cover the pixel centres in [x - w/2, x + w/2) x [y - w/2, y + w/2). With w = 1 this is the interface's "the pixel a point's position falls in". Exact-half cases (a line passing through a pixel edge) are a guess; not verified on hardware. |
-| 3D device: line and point features | Lines are aliased and one pixel wide, points one pixel: `kFeature2LineModes` (smooth and quadrilateral lines: 11.9's AA lines need the end-cap and distance-mode settings checked against a model of the hardware's coverage) and `kFeature3PointSize` (sized points and sprite coordinates: TGSI here has no point-size output or point-coordinate input) are not offered. |
-| 3D device: features not offered | `IntelGen4GraphicsDevice` refuses (`Unsupported`, the feature bit clear): instancing (the VF instance step and the instance-ID element are not placed by the draw builder), stencil (the D32 depth buffer has no stencil and CC_STATE's stencil fields are not driven), MSAA (the hardware has none), occlusion and timestamp queries in command buffers (11.16 is built, the recording is not wired), more than one colour target, dual-source blending, user clip planes, geometry, tessellation and compute stages, vertex formats that need a kernel fix-up (Rgb10A2, 3-component 8/16-bit) and min/max sampler reduction. |
+| 3D device: line and point features | Lines are aliased and one pixel wide, points one pixel: `kFeature2LineModes` (smooth and quadrilateral lines: 11.9's AA lines need the end-cap and distance-mode settings checked against a model of the hardware's coverage) and `kFeature3PointSize` (sized points and sprite coordinates: the shared TGSI front end has PSIZE but no point-coordinate input, R10) are not offered. Smooth lines: 11.9 says an antialiased line narrower than 1.5 pixels "comes out as garbage" and must be programmed 1.5 wide, while the interface defines an alpha-antialiased line as a rectangle one pixel wide; the hardware's coverage function (end-cap region, distance mode) is not in the document, so no model can check the result. Quadrilateral lines (1.4 and 1.0 wide, rasterized as two triangles) have no hardware form: the line width field is u3.1, and expanding lines into triangles needs the transformed positions (a GS, which the draw does not drive). |
+| 3D device: logic operations on mixed targets | COLOR_CALC_STATE holds one logic operation for every target (11.11), and logic operations apply to UNORM targets only. The interface writes sRGB and float targets as if there were none, so a draw whose written targets are all sRGB or float turns it off; a pass that mixes those with UNORM targets under a logic operation would need it on for some targets and off for others, which the hardware cannot do: the draw fails with `Unsupported`. |
+| 3D device: float formats on 965 and G4X | R16G16B16A16_FLOAT and R32G32B32A32_FLOAT render, blend and sample on every generation, but the 965 and G4X cannot filter 32-bit float textures (11.12, quirk 34), and the interface's feature covers both formats with linear filtering: `kFeatureFloatFormats` is offered on Ironlake only. R16G16B16A16_UNORM does not blend on the 965 (Formats companion, Blend 4.5): `kFeatureUnorm16Formats` from G4X on. |
+| 3D device: sRGB and float conversion | The document does not give the precision of the hardware's sRGB encode/decode or of its float-to-half and float-to-UNORM16 conversions in the render-target write. The pipeline model uses the exact sRGB curves and round-to-nearest; the tests allow one code of difference for sRGB and 2e-3 for halves. Needs a hardware check. |
+| 3D device: compressed textures | The pipeline model does not sample textures, so BC1 to BC3 are checked by their memory layout, surface state and sampler, not by decoded texels; BC1's one-bit alpha (the hardware's BC1_UNORM against DXT1_RGB) is taken from the format names, not verified. |
+| 3D device: features not offered | `IntelGen4GraphicsDevice` refuses (`Unsupported`, the feature bit clear): MSAA (the hardware has none), the statistics queries (the reference does not read the statistics registers on Gen4/5, 11.16), independent blending (one CC blend state), dual-source blending, clip and cull distances (the shared TGSI front end has no CLIPDIST outputs and the EU back end writes the VUE header's clip flags as 0: R10; the clip kernel already clips against up to 8 user planes from CURBE), geometry, tessellation and compute stages and min/max sampler reduction. |
+| 3D device: sampler results | The pipeline model does not sample textures, so filters, anisotropy and border colours are checked as SAMPLER_STATE and SAMPLER_BORDER_COLOR_STATE dwords only. The hardware's anisotropic filter is its own (11.13 gives the ratio field, not the footprint method), so its results will differ from the interface's reference method of EXT_texture_filter_anisotropic as every GPU's do; a ratio between the hardware's even steps is rounded down (3 is 2:1). Not verified on hardware. |
+| 3D device: logic operation rounding | The source of a logic operation is the shader's colour converted to the 8-bit channel; the model converts with round to nearest, as for blending. The hardware's conversion rounding is not in 11.11; not verified. |
 | 3D device clears | Clears are drawn (a full-target rectangle with the clear colour as a constant and depth ALWAYS) because the BLT cannot write Y-tiled depth and the scissor must apply; a clear is one more draw per pass. |
 | 3D device synchronisation | `submit()` waits for its batch (up to 2 s) before returning, so resources are never in use by the GPU when the caller touches them; there are no fences between submits yet (one batch in flight). |
 | MPEG-2 VLD payload details | Media 3.1 gives the fields but not: the coded-block-pattern bit order (taken as 13818-2's, R1.2 bit 11 = Y0), which field-select bit belongs to which vector (bit 28 + i for vector R1.(4 + i)), whether uncoded blocks take coefficient registers (taken as packed: only coded blocks, in block order), whether the coefficients are dequantised (taken as levels: the payload carries the quantiser fields, so the kernel dequantises), the units of a field vector in a frame picture (taken as field rows, the final 13818-2 vectors, not differences), and what the VFE does with VLD_STATE's redefined top_field_first bit (the kernel picks the current-frame field itself from R1.0 bit 27, R1.2's picture type and parity). Interpretations, not verified on hardware. |
@@ -551,19 +720,20 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | MPEG-2 IDCT accuracy | Single precision, even/odd butterflies, floor(x + 0.5). Compared with the double-precision definition on the tested blocks (exact except within 1e-3 of a half); the IEEE 1180 statistics over its 10000-block sets were not run. |
 | MPEG-2 media reads | Every reference read starts at x & ~3 with width 20 (luma) or 12 (chroma), the Gen4 data port's alignment rule, also on G4X/Ironlake where the PRM allows byte alignment; reads leave by the sampler cache. A root thread ends with SFID 7 descriptor 0 (dereference the URB entry, ExecutionUnitIsa.md 11.10.2). The media thread model is written by the unit's author from ExecutionUnitIsa.Media.md. |
 | AVC-IT, AVC-MC, VC1-IT and IS-mode kernels | Media 2.9 states that the per-macroblock inline/indirect layouts and thread payloads of AVC-IT, AVC-MC and VC1-IT (Ironlake PRM Vol. 2 Part 2, 1.7.3.1 to 1.7.3.6 and 1.8.1.4 to 1.8.1.7) are not transcribed, and 3.3 gives IS mode's inline data but not the payload the VFE builds from it. No kernel can be written against an undocumented register layout; R9 asks for the document. Without it, H.264 decode (and MPEG-2 on the 965G, which has IS mode only) is not offered. |
-| Remaining checklist items | H1: not written (remaining work with causes under "Remaining work"); E4's aperture mapping waits for R6; H.264 decode waits for R9. |
+| Remaining checklist items | H1: not written (remaining work with causes under "Remaining work", R7); E4's aperture mapping waits for R6; H.264 decode waits for R9; the 3D device's texel access, integer formats and system inputs wait for R11. |
 
 ## Remaining work
 
 | Item | Why it is not done |
 |---|---|
 | E4 aperture CPU access | Needs a write-combining BAR mapping (R6). |
-| 3D device: instancing | Needs the instance step and an instance-ID element in the draw builder's vertex elements (`kFeatureInstancing`). |
+| 3D device: clip distances (review) | The clip kernel takes up to 8 user planes (CURBE) and the VUE header's clip flags, but no shader can write a clip distance: the shared TGSI parser has no CLIPDIST semantic and the EU back end writes the header's clip flags as 0 (both outside this unit, R10). `kFeatureClipDistances` stays clear and `clip_distances` is refused. |
+| 3D device: smooth lines and sized points (review) | `kFeature2LineModes` (no documented coverage function for AA lines, no hardware form for quadrilateral lines) and `kFeature3PointSize` (needs a point-coordinate input in the TGSI front end, R10); see "3D device: line and point features". |
 | 3D device: wiring | The instance does not hand `IntelGen4GraphicsDevice` out; the render node that asks for it is the integrator's. |
+| 3D device: remaining interface features | `kFeatureTexelAccess`, `kFeatureIntegerFormats` and `kFeatureSystemInputs` are not offered. The hardware can serve them (the sampler's ld and resinfo messages, the Formats companion's integer render targets), but the shaders cannot ask: the shared TGSI parser has no texel-fetch or size opcode (`TgsiOp` stops at TEX/TXB/TXL) and no PRIMID semantic, and the EU back end emits only the sample messages for Gen4/5 (R11). The interface reads integer textures only with fetch, so `kFeatureIntegerFormats` waits for the same opcode. Found by the wave 2 review, which checked `TgsiParse.hpp` and `IntelEuShaderBackend.cpp`; the earlier "no external blocker" was wrong. |
 | H1 display | DisplayLegacy's `IntelDisplayLegacyDisplayDevice` owns IIR/IMR/IER (965/G4X) and DEIMR/DEIER (Ironlake) and hands GT bits to an `IGtInterrupts`, while this unit's `IntelGen4Interrupts` owns the same registers (user bits masked until a waiter, DEIMR bit 25 for DRPS): two writers of one register. One side needs a mode that leaves the shared registers to the other (R7). Its scanout also expects an uncached or write-combining CPU view; the unit's DMA memory is cacheable and the display device does not clean caches before present (R6/R7). |
 | I1c H.264 decode | MPEG-2 is done; H.264 (G4X/Ironlake) and MPEG-2 on the 965G need the AVC-IT/MC and IS-mode kernels, whose payloads are not in the document (R9). |
 | M1 reach from user mode | Written and tested; the DRM node, sync files, CPU mappings of objects, userptr and PRIME are the integration's (R8). |
-| Kernel-side unmap timeout (review) | `IntelGen4Core::unmap` keeps the GGTT entries and returns Timeout when quirk 23's idle wait runs out, but `IntelGen4Mpeg2Decoder::release` and `IntelGen4GraphicsDevice`'s release free the DMA pages anyway, so the entries would point at freed memory. Latent only: quirk 23 needs `vtd_active`, which is false until R5. Fix: keep the pages (or point the entries at scratch as `unbind_user` does) when unmap fails. |
 
 ## Integration requests
 
@@ -633,6 +803,29 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 - Why: the media kernels read those registers; the document says they are not transcribed (2.9).
 - Without it: no AVC-IT/MC kernels (no H.264 decode on G4X/Ironlake) and no IS-mode kernel (no MPEG-2 decode on the 965G).
 
+### R10: clip distances and point coordinates in the TGSI front end and the EU back end
+- File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.hpp/.cpp (the shared TGSI parser, `TgsiSemantic`),
+  src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderVec4.cpp (`emit_vue_header_gen4`) and IntelEuShaderBackend.cpp
+- Change: (a) parse `CLIPDIST` outputs (two vec4 outputs, distances 0-7) and the `PCOORD` fragment input; (b) in the Gen4/5 vertex
+  epilogue, set VUE header dword 3 bits 7:0 from the sign of each written clip distance (ExecutionUnitIsa.md 11.12.8), report which
+  distances the kernel writes, and keep the distances in VUE slots for a fragment shader that reads them; (c) give a fragment input read
+  from `PCOORD` the setup kernel's sprite-coordinate slot (`SfInterpolation::SpriteCoord`).
+- Why: `kFeatureClipDistances` and `kFeature3PointSize` need shaders that write clip distances and read the point coordinate; the clip
+  and setup kernels of this unit already handle user plane outcodes and sprite slots.
+- Without it: the 3D device refuses `clip_distances` and does not offer sized points.
+
+### R11: texel fetch, texture size and primitive ID in the TGSI front end and the Gen4/5 EU back end
+- File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.hpp/.cpp (`TgsiOp`, `TgsiSemantic`),
+  src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.cpp and IntelEuShaderVec4.cpp
+- Change: (a) parse TXF (and SVIEW-based LOAD), TXQ and the PRIMID fragment input; (b) on Gen4/5, emit TXF as the sampler's ld
+  message and TXQ as resinfo (ExecutionUnitIsa.md 11.11.2) in the vertex and pixel kernels; (c) read PRIMID from a setup input slot and report that slot in the
+  metadata. This unit's setup kernel would then write the primitive's index into that slot, as it already does for the sprite
+  coordinates.
+- Why: `kFeatureTexelAccess` (`ITextureSet::fetch`/`size`/`sample_lod` in shaders), `kFeatureIntegerFormats` (integer textures are
+  read only with fetch) and `kFeatureSystemInputs` (the primitive index) need shaders that can do these things. The render targets,
+  surface formats and samplers for them are this unit's, and the hardware has them.
+- Without it: the 3D device leaves the three feature bits clear and refuses modules that need them.
+
 The unit is not listed in `src/Hardware/Driver/Units.list` yet, so no kernel image contains it.
 
 ## How to check
@@ -662,7 +855,7 @@ fields, the link), `IntelGen4DrawTest` (draws on the pipeline model on three gen
 memory running out at every allocation).
 The threaded ones were also run under `-fsanitize=thread` (see "Open gaps", TSan).
 
-Last check (wave 2 third round, pass 6):
+Last check (wave 2 fourth round, review after pass 6, `--clean`):
 
 ```
 compile x86_64: ok (33 sources, 0 warnings)

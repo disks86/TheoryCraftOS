@@ -149,6 +149,57 @@ void test_windows() {
   CHECK(gpu_memory_status_name(GpuMemoryStatus::kNotPosted)[0] != 0);
 }
 
+// The bus window of the VCN rings (status file: a reading of AmdgpuCore.md 9.2): an identity AGP aperture from 0 to just below VRAM, the
+// GART moved above VRAM when best fit had put it below.
+void test_bus_window() {
+  McLocation location;
+  location.fb_start = 0x0000008000000000ull;
+  location.fb_end = location.fb_start + 16 * kGiB - 1;
+  amd_core::McLayout l;
+  CHECK(place_windows(*chip_info(Chip::kNavi21), location, 16 * kGiB, 0, false, &l) == GpuMemoryStatus::kOk);
+  const amd_core::McLayout before = l;
+  CHECK(place_bus_window(false, &l) == GpuMemoryStatus::kOk);
+  CHECK(l.agp_enabled());
+  CHECK_EQ(l.agp_start, 0);
+  CHECK_EQ(l.agp_end, location.fb_start - 1);
+  CHECK_EQ(l.agp_bytes, location.fb_start);
+  CHECK_EQ((l.agp_end + 1) % kBusWindowGranule, 0);
+  CHECK(l.gart_start > l.vram_end);   // above VRAM, out of the window
+  CHECK_EQ(l.gart_end - l.gart_start + 1, before.gart_bytes);
+  CHECK(l.gart_end <= l.max_mc);
+  CHECK_EQ(l.gart_start % (4 * kGiB), 0);
+  CHECK_EQ(l.vram_start, before.vram_start);
+  if (before.gart_start > before.vram_end) CHECK_EQ(l.gart_start, before.gart_start);   // already high: left where it was
+  // A GART placed below VRAM moves up.
+  amd_core::McLayout low = before;
+  low.gart_start = 0x0000004000000000ull;
+  low.gart_end = low.gart_start + low.gart_bytes - 1;
+  CHECK(place_bus_window(false, &low) == GpuMemoryStatus::kOk);
+  CHECK(low.gart_start > low.vram_end);
+  CHECK_EQ(low.agp_start, 0);
+  // Refused, with the layout unchanged: a VF, VRAM too low for a 4 GiB window, no room above VRAM for the GART, bad arguments.
+  amd_core::McLayout v = before;
+  CHECK(place_bus_window(true, &v) == GpuMemoryStatus::kNoBusWindow);
+  CHECK(!v.agp_enabled() && v.gart_start == before.gart_start);
+  amd_core::McLayout small = before;
+  small.vram_start = 2 * kGiB;
+  small.vram_end = small.vram_start + 16 * kGiB - 1;
+  small.gart_start = small.vram_end + 1;
+  small.gart_end = small.gart_start + small.gart_bytes - 1;
+  CHECK(place_bus_window(false, &small) == GpuMemoryStatus::kNoBusWindow);
+  CHECK(!small.agp_enabled());
+  amd_core::McLayout top = before;
+  top.vram_end = top.max_mc - 1;
+  top.gart_start = 0x0000004000000000ull;
+  top.gart_end = top.gart_start + top.gart_bytes - 1;
+  CHECK(place_bus_window(false, &top) == GpuMemoryStatus::kNoBusWindow);
+  CHECK_EQ(top.gart_start, 0x0000004000000000ull);
+  CHECK(place_bus_window(false, nullptr) == GpuMemoryStatus::kBadArgument);
+  amd_core::McLayout empty;
+  CHECK(place_bus_window(false, &empty) == GpuMemoryStatus::kBadArgument);
+  CHECK(gpu_memory_status_name(GpuMemoryStatus::kNoBusWindow)[0] != 0);
+}
+
 void test_init() {
   Rig rig;
   for (uint64_t& w : rig.vram) w = 0xABABABABABABABABull;   // what the firmware left
@@ -523,6 +574,7 @@ void test_restore_and_shut_down() {
 int main() {
   test_mc_location();
   test_windows();
+  test_bus_window();
   test_init();
   test_init_apu_and_reserve();
   test_init_failures();

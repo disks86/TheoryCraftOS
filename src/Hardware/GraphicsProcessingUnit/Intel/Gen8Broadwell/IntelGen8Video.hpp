@@ -19,8 +19,10 @@
 // The video codec engines of a Gen8 GT as an IVideoCodecDevice (docs/Hardware/Intel/Gen8Broadwell.md 13, 13.1, 13.5; contract 4.5).
 //
 //  - IntelGen8VideoDevice: what the instance offers through video_codec(). It serves the codecs whose sessions are written (MPEG-2
-//    decode, IntelGen8Mpeg2Decoder; H.264 decode, IntelGen8AvcDecoder; VC-1 decode, IntelGen8Vc1Decoder) and announces only those; create_decoder() for anything else, and create_encoder(), return an
-//    empty pointer (the device does not serve them: info() says so).
+//    decode, IntelGen8Mpeg2Decoder; H.264 decode, IntelGen8AvcDecoder; VC-1 decode, IntelGen8Vc1Decoder;
+//    JPEG (MJPEG) decode, IntelGen8JpegDecoder; VP8 decode, IntelGen8Vp8Decoder; H.264 encode, IntelGen8AvcEncoder) and announces only
+//    those; create_decoder() and create_encoder() for anything else return an empty pointer (the device does not serve them: info()
+//    says so).
 //  - Gen8VideoShared: the state the device and its sessions share, kept alive by every session (SharedPointer) so that a session
 //    the caller still holds after the device was shut down only finds the engine gone. It holds the GT pointer, the closed and
 //    suspended flags, one lock per video engine (a picture is one batch that cannot be preempted, 13.1 rule 2, so a picture holds its

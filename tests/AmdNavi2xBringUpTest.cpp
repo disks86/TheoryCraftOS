@@ -33,6 +33,7 @@
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeAmdCorePci.hpp"
+#include "FakeAmdNavi2xCp.hpp"
 #include "FakeAmdNavi2xGpu.hpp"
 #include "FakeAmdNavi2xNbio.hpp"
 #include "FakeAmdNavi2xPspSide.hpp"
@@ -712,6 +713,187 @@ void test_sdma_block() {
   }
 }
 
+// The graphics-core block after the SMU and before SDMA (7.1 step 4, 18 item 6; AmdNavi2xGcBlock over the bring-up's memory and its
+// write-back page): the model command processor of tests/FakeAmdNavi2xCp.hpp reads the rings, MQDs and IBs through the GART entries the
+// bring-up's GPU memory wrote (GTT) or the CPU view of VRAM, so the KIQ, the ring tests and the IB tests run against the real placement.
+struct GcEngines {
+  GcEngines(Rig& rig_value, IGfxoffControl* gfxoff)
+      : rig(rig_value), gfx(rig.mmio, *rig.id.info), cp_model(rig.nbio.bar, rig.doorbells),
+        block(gfx, rig.up->memory(), rig.arena, &rig.doorbells, config(rig, gfxoff)) {
+    rig.nbio.bar.poke(0x3BA34, 0x80000000u);   // RLC_RLCS_BOOTLOAD_STATUS: the PSP's autoload completed
+    cp_model.translate = [this](uint64_t gpu) -> uint32_t* {
+      const hardware::amd_core::McLayout& w = rig.up->windows();
+      if (gpu >= w.gart_start && gpu <= w.gart_end) {
+        const uint64_t pte = rig.up->memory().gart_entry((gpu - w.gart_start) / kGpuPage);
+        if ((pte & 1) == 0) return nullptr;
+        return reinterpret_cast<uint32_t*>((pte & 0x0000FFFFFFFFF000ull) + (gpu & (kGpuPage - 1)));
+      }
+      if (gpu >= w.vram_start && gpu - w.vram_start < kVisible) return &reinterpret_cast<uint32_t*>(rig.vram.data())[(gpu - w.vram_start) / 4];
+      return nullptr;
+    };
+    // Whether the SMU had started when the RLC was pointed at the clear-state buffer (18: GC after the SMU).
+    rig.nbio.bar.define(0x3B288).on_write([this](uint64_t) { smu_was_up = smu != nullptr && smu->started(); });
+  }
+  static GcBlockConfig config(Rig& rig, IGfxoffControl* gfxoff) {
+    GcBlockConfig c;
+    c.cg_flags = effective_cg_flags(rig.id, false);
+    c.firmware = CpFirmwareVersions{64, 100, 122, 0};
+    // The test's discovery binary carries no GC info record: Navi 21's 4 SE x 2 SA x 4 RB x 5 WGP.
+    c.topology = GfxTopologyInput{4, 2, 4, 5};
+    c.gfxoff = gfxoff;
+    return c;
+  }
+  Rig& rig;
+  AmdNavi2xGfx gfx;
+  navi2xtest::FakeAmdNavi2xCp cp_model;
+  AmdNavi2xGcBlock block;
+  AmdNavi2xSmu* smu = nullptr;
+  bool smu_was_up = false;
+};
+
+void test_gc_block() {
+  {
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    GcEngines gc(rig, fw.smu.smu.get());
+    gc.smu = fw.smu.smu.get();
+    SdmaEngines sdma(rig, 0);
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.gc = &gc.block;
+    c.sdma = &sdma.block;
+    // SDMA starts after the graphics core (18 items 6, 7).
+    bool gc_was_up = false;
+    rig.nbio.bar.define(0x08020).on_write([&](uint64_t) { gc_was_up = gc.block.running(); });
+    CHECK(rig.up->init(c));
+    if (rig.up->error() != BringUpError::kNone) {
+      printf("  bring-up: %s at stage %u block %d, GC step %s gfx %s\n", bring_up_error_name(rig.up->error()),
+             unsigned(rig.up->sequencer_result().stage), rig.up->sequencer_result().block, gc_block_step_name(gc.block.step()), gfx_status_name(gc.block.gfx_status()));
+    }
+    CHECK(rig.up->error() == BringUpError::kNone);
+    for (const std::string& e : gc.cp_model.errors) printf("  model: %s\n", e.c_str());
+    CHECK(gc.cp_model.errors.empty());
+    CHECK(gc.block.running());
+    CHECK(gc.block.step() == GcBlockStep::kNone);
+    CHECK(gc.smu_was_up);
+    CHECK(gc_was_up);
+    CHECK(sdma.block.running());
+    // The rings took their slots from the bring-up's write-back page and live in the GART window.
+    CHECK(rig.up->writeback() != nullptr && rig.up->writeback()->used() > 0);
+    hardware::amd_core::AmdCoreRing* gfx0 = gc.block.ring(kGcRingGfx0);
+    CHECK(gfx0 != nullptr && gfx0->gpu_address() >= rig.up->windows().gart_start && gfx0->gpu_address() <= rig.up->windows().gart_end);
+    // The clear-state and cleaner-shader buffers are in VRAM.
+    CHECK(gc.block.clear_state_gpu() >= rig.up->windows().vram_start && gc.block.clear_state_gpu() <= rig.up->windows().vram_end);
+    CHECK(gc.block.cleaner_shader_used());
+    // Every ring was mapped and tested (IB tests on the ten graphics and compute rings).
+    uint32_t ibs = 0;
+    for (const char* name : {"gfx0", "gfx1", "compute0", "compute1", "compute2", "compute3", "compute4", "compute5", "compute6", "compute7"}) {
+      for (const std::string& op : gc.cp_model.opcodes(name)) ibs += op == "INDIRECT_BUFFER";
+    }
+    CHECK_EQ(ibs, 10);
+    CHECK(rig.up->late_init());
+    CHECK(gc.block.clock_gated());
+    CHECK(gc.block.power_gated());
+    CHECK(fw.smu.smu->gfxoff_allowed());
+    // S3: gating off (GFXOFF disallowed), the CP stopped; resume starts everything again after the GFX domain lost its state.
+    CHECK(rig.up->suspend());
+    CHECK(!gc.block.running() && !gc.block.clock_gated() && !gc.block.power_gated());
+    const uint32_t used_suspended = rig.up->writeback() ? rig.up->writeback()->used() : 0;
+    gc.cp_model.power_cycle();
+    CHECK(rig.up->resume(false, false));
+    CHECK(gc.block.running() && sdma.block.running());
+    CHECK(gc.block.clock_gated() && gc.block.power_gated());
+    CHECK(rig.up->writeback() != nullptr && rig.up->writeback()->used() > used_suspended);
+    CHECK(gc.cp_model.errors.empty());
+    // Teardown: the GC block's rings and buffers go before the write-back page and the GPU memory.
+    rig.up->fini();
+    CHECK(!gc.block.running() && !gc.block.allocated());
+    check_clean(rig, __LINE__);
+  }
+  {
+    // A GC block without the firmware blocks is refused before anything is written.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    GcEngines gc(rig, nullptr);
+    BringUpConfig c = rig.config();
+    c.gc = &gc.block;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kBadArgument);
+    CHECK(!wrote(rig.nbio.bar, kDoorbellAperEn));
+  }
+  {
+    // A graphics ring that never runs: the GC block fails at its place (5: after the SMU), SDMA is never started, everything is undone.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    GcEngines gc(rig, fw.smu.smu.get());
+    gc.cp_model.hang.push_back("gfx1");
+    SdmaEngines sdma(rig, 0);
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.gc = &gc.block;
+    c.sdma = &sdma.block;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kGc);
+    CHECK_EQ(rig.up->sequencer_result().block, 5);
+    CHECK(gc.block.step() == GcBlockStep::kRingTest);
+    CHECK_EQ(gc.block.failed_ring(), kGcRingGfx0 + 1);
+    CHECK(!gc.block.running() && !gc.block.allocated());
+    CHECK_EQ(sdma.doorbell_writes, 0);
+    CHECK(!rig.up->psp_loaded() && !rig.up->smu_started());
+    check_clean(rig, __LINE__);
+    CHECK(bring_up_error_name(BringUpError::kGc)[0] != '?');
+  }
+}
+
+// The bus window of the VCN rings in the GMC's software init (status file: the reading of AmdgpuCore.md 9.2), the VCN block's place
+// in the configuration and its platform without the firmware blocks.
+void test_bus_window() {
+  {
+    Rig rig(navi2xtest::Kind::kNavi21);
+    BringUpConfig c = rig.config();
+    c.bus_window = true;
+    CHECK(rig.up->init(c));
+    const amd_core::McLayout& w = rig.up->windows();
+    CHECK(w.agp_enabled() && w.agp_start == 0);
+    CHECK_EQ(w.agp_end + 1, w.vram_start & ~(kBusWindowGranule - 1));
+    CHECK(w.gart_start > w.vram_end);
+    CHECK_EQ(rig.up->vcn_platform().bus_window_end(), w.agp_end + 1);
+    // The IH ring still lives in the (moved) GART window.
+    const uint64_t ring_gpu = rig.up->ih_ring0()->gpu_address();
+    CHECK(ring_gpu >= w.gart_start && ring_gpu + kIhRing0Bytes - 1 <= w.gart_end);
+    // Without the firmware blocks the platform has no SMU or PSP to ask.
+    IVcnPlatform& p = rig.up->vcn_platform();
+    uint32_t bytes = 0, version = 0;
+    CHECK(!p.set_vcn_power(0, true) && !p.set_jpeg_power(true) && !p.vcn_image(&bytes, &version));
+    CHECK_EQ(p.vcn_tmr_address(0), 0);
+    CHECK(!p.load_vcn_sram(0, 0x1000, 0x100));
+    rig.up->fini();
+    check_clean(rig, __LINE__);
+  }
+  {
+    Rig rig(navi2xtest::Kind::kNavi21);
+    CHECK(rig.up->init(rig.config()));
+    CHECK(!rig.up->windows().agp_enabled());
+    CHECK_EQ(rig.up->vcn_platform().bus_window_end(), 0);   // not asked for
+    rig.up->fini();
+  }
+  {
+    // A VCN block needs the firmware blocks and the bus window; a VF has no bus window.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    VcnBlockConfig vc;
+    AmdNavi2xVcnBlock vcn(rig.id, rig.nbio.bar, rig.time, rig.up->memory(), rig.arena, rig.up->vcn_platform(), vc);
+    BringUpConfig c = rig.config();
+    c.vcn = &vcn;
+    c.bus_window = true;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kBadArgument);
+    c.bus_window = false;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kBadArgument);
+    c = rig.config();
+    c.bus_window = true;
+    c.virtual_function = true;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kBadArgument);
+    check_clean(rig, __LINE__);
+    CHECK(bring_up_error_name(BringUpError::kVcn)[0] != '?');
+  }
+}
+
 void test_flags() {
   Navi2xIdentity id;
   CHECK_EQ(effective_cg_flags(id, false), 0);   // no chip
@@ -733,11 +915,13 @@ void test_flags() {
 
 int main() {
   test_navi21();
+  test_bus_window();
   test_raphael();
   test_failures();
   test_firmware_blocks();
   test_firmware_failures();
   test_sdma_block();
+  test_gc_block();
   test_flags();
   if (g_failed) {
     printf("AmdNavi2xBringUpTest: %d failed\n", g_failed);

@@ -562,6 +562,36 @@ void test_resume_vf_and_serdes() {
 
 }  // namespace
 
+// 16, debug RLC microcode: with the option on, a debug build (RLC_GPM_GENERAL_6 = 0x108) gets its timers after the start; a release
+// build, or the option off, gets no write to them.
+void test_resume_debug_rlc() {
+  const std::vector<uint8_t> file = rlc_file(sample_rlc(), 7);
+  const RlcFirmware r = parsed(file);
+  RlcResumeParams p;
+  p.config = small_config();
+  p.csb_address = 0x0000004500001000ull;
+  p.csb_bytes = 3616;
+  p.firmware = &r;
+  p.psp_loaded = true;
+  for (int c = 0; c < 3; ++c) {
+    const bool option = c != 2;
+    const bool debug_build = c != 1;
+    Rig rig(Chip::kVega12);
+    rig.gpu.bar.poke(gc_byte(gcr::kRlcGpmGeneral6), debug_build ? 0x108 : 0x107);
+    rig.gpu.bar.clear_log();
+    p.debug_rlc = option;
+    const RlcResumeResult result = rig.rlc.resume(p);
+    CHECK(result.status == RlcStatus::kOk);
+    CHECK_EQ(result.debug_rlc_build, option && debug_build);
+    if (option && debug_build) {
+      CHECK(rig.gpu.bar.wrote_in_order({w(gcr::kRlcCntl, 1), w(gcr::kRlcGpmTimerInt3, 0x9C4), w(gcr::kRlcGpmGeneral12, 0x100)}));
+    } else {
+      CHECK(rig.gpu.bar.writes_to(gc_byte(gcr::kRlcGpmTimerInt3)).empty());
+      CHECK(rig.gpu.bar.writes_to(gc_byte(gcr::kRlcGpmGeneral12)).empty());
+    }
+  }
+}
+
 int main() {
   test_parsers();
   test_plan();
@@ -571,6 +601,7 @@ int main() {
   test_resume_raven();
   test_resume_refusals();
   test_resume_vf_and_serdes();
+  test_resume_debug_rlc();
   if (g_failed) {
     printf("AmdGfx9RlcTest: %d failure(s)\n", g_failed);
     return 1;

@@ -58,6 +58,13 @@ inline constexpr uint64_t kMigrateTableMapBase = uint64_t{1} << 30;            /
 inline constexpr uint64_t kMigrateZeroBase = kMigrateTableMapBase + (uint64_t{1} << 20);   // the zeroed CCS source
 inline constexpr uint64_t kMigrateZeroBytes = kMigrateMaxChunkCcs / kMigrateCcsRatio;     // 8 KiB
 inline constexpr uint64_t kMigrateWindowBase = uint64_t{2} << 30;              // what the reserved tables map (96 MiB)
+// Batch slots (optional, Xe2MigrateConfig::batch_slots): system memory mapped into the VM for the batches of the jobs the driver
+// builds at run time (clears of new memory, moves). Each slot holds one job: the update batch in its first kMigrateUpdateBytes, the
+// copy batch after it. Both run from the VM (Xe2MigrationJob::update_batch_ppgtt).
+inline constexpr uint64_t kMigrateBatchBase = kMigrateTableMapBase + (uint64_t{2} << 20);
+inline constexpr uint32_t kMigrateMaxBatchSlots = 16;
+inline constexpr uint64_t kMigrateBatchSlotBytes = uint64_t{64} << 10;
+inline constexpr uint64_t kMigrateUpdateBytes = uint64_t{48} << 10;   // two windows of 2048 entries with their headers fit
 
 enum class MigrateWindow : uint8_t { Source, Destination, Ccs };
 struct Xe2MigrateWindowRange {
@@ -97,6 +104,7 @@ struct Xe2MigrateConfig {
   uint8_t system_pat_index = 0;       // the window entries written for system memory pages (9.5)
   uint32_t mocs = 0;                  // the uncached MOCS index of the copy commands (9.6)
   bool coherent_walker = false;       // 9.4.2
+  uint32_t batch_slots = 0;           // batch slots to map at kMigrateBatchBase (0 to kMigrateMaxBatchSlots)
 };
 
 // One side of a job: local memory at an offset, or system memory as a list of 4 KiB pages.
@@ -149,6 +157,12 @@ class IntelXe2Migrate {
   const IntelXe2PageTable& vm() const { return vm_; }
   // The bus address of reserved table `index` (0 to 47).
   uint64_t reserved_table(uint32_t index) const { return index < kMigrateReservedTables ? tables_[index] : 0; }
+  // Batch slot `index` (below batch_slots): its CPU view (the caller writes the job's batches, then cleans it with
+  // batch_written) and its VM address. The caller decides which slot is free: a slot is in use until its job has finished.
+  uint32_t batch_slots() const { return ready_ ? config_.batch_slots : 0; }
+  ByteView batch_slot(uint32_t index) const;
+  uint64_t batch_slot_address(uint32_t index) const { return kMigrateBatchBase + uint64_t{index} * kMigrateBatchSlotBytes; }
+  void batch_written(uint32_t index) const;
 
   // One copy job of `bytes` (at most one chunk) from `source` to `destination`, with the CCS saved to or restored from `ccs_pages`
   // (system memory, (bytes / 512 + 4095) / 4096 pages; `bytes` then a multiple of 4 KiB). The update batch gets the window entries
@@ -169,6 +183,7 @@ class IntelXe2Migrate {
   allocators::IAllocator& allocator_;
   IntelXe2PageTable vm_;
   driver::DmaBuffer zero_;
+  driver::DmaBuffer batches_;
   uint64_t tables_[kMigrateReservedTables] = {};
   Xe2MigrateConfig config_;
   MigrateClearCommand clear_command_ = MigrateClearCommand::MemSet;

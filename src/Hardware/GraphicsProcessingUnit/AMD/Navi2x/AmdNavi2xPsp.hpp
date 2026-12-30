@@ -36,6 +36,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPspLoad.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xFirmwareBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xFirmwareFiles.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPspReset.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -60,19 +61,8 @@ enum class PspFwStatus : uint8_t {
 };
 const char* psp_fw_status_name(PspFwStatus status);
 
-// What the device knows when it loads firmware.
-struct PspFirmwareRequest {
-  IpVersion mp0;                  // the PSP version of the discovery table
-  IpVersion gc;                   // selects the DMCUB image of DCN 3.0.0 (8)
-  IpVersion vcn;                  // instance 0's VCN version (selects the image on GC 10.3.7)
-  IpVersion dcn;                  // the display version
-  bool virtual_function = false;
-  bool display = true;            // a DCN block is present (DMCUB image, the HDCP and DTM TAs)
-  uint8_t vcn_instances = 0;      // VCN instances of the discovery table (0: no VCN)
-  uint8_t vcn_harvest = 0;        // bit i: VCN instance i harvested (its image is not loaded)
-  bool memory_training = false;   // a GDDR6 board with a long-training request (FirmwarePspSmu 8.11)
-  bool ras = false;               // RAS is enabled: the RAS TA is started
-};
+// PspFirmwareRequest is in AmdNavi2xFirmwareBlock.hpp (the device builds it without the PSP headers).
+
 
 struct FirmwareVersion {
   bool present = false;

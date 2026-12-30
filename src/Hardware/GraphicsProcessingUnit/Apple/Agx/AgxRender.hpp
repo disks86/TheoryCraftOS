@@ -42,6 +42,7 @@
 #include "AgxFirmwareSpace.hpp"
 #include "AgxJob.hpp"
 #include "AgxMicrosequence.hpp"
+#include "AgxTilebuffer.hpp"
 #include "AgxTilerHeap.hpp"
 #include "AgxTiling.hpp"
 #include "AgxWorkQueue.hpp"
@@ -70,11 +71,7 @@ inline constexpr uint64_t kLayerMetaOffset = 0x200;           // the layer metad
 inline constexpr uint32_t kVertexRegisters = 57, kFragmentRegisters = 67;
 }  // namespace render
 
-// drm_asahi_zls_buffer, drm_asahi_bg_eot (17.4).
-struct AgxZlsBuffer {
-  uint64_t base = 0, comp_base = 0;
-  uint32_t stride = 0, comp_stride = 0;
-};
+// drm_asahi_bg_eot (17.4); drm_asahi_zls_buffer is AgxZlsBuffer (AgxTilebuffer.hpp).
 struct AgxBgEot {
   uint32_t usc = 0, rsrc_spec = 0;
 };

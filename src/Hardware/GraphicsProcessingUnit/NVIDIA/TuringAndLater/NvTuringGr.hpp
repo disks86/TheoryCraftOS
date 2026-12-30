@@ -142,8 +142,9 @@ struct NvTuringGrInit {
 [[nodiscard]] NvTuringGrStatus nv_turing_gr_init_zcull(const NvTuringChip& chip, driver::IRegisterSpace& bar0, const NvTuringGrTopology& topo);
 
 // The whole register sequence up to and including the ZBC tables (MaxwellPascal 7.9 steps 2 to 23 with the changes of 7.3).
-// Unsupported on chips without the non-GSP path; BadArgument when the firmware is not loaded or an input is missing; Timeout when GR does
-// not go idle after the register lists; Dead when BAR0 answers all-ones.
+// Unsupported on chips without the non-GSP path; BadArgument when the firmware is not loaded or an input is missing; BadTopology (nothing
+// written) when the topology does not fit the arrays or the chip or contradicts itself (init_fs and ZCULL check it the same way); Timeout
+// when GR does not go idle after the register lists; Dead when BAR0 answers all-ones.
 [[nodiscard]] NvTuringGrStatus nv_turing_gr_init(const NvTuringChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvTuringGrInit& init);
 
 // ---- context-switch firmware start (7.3) ----

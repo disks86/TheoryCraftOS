@@ -23,6 +23,7 @@
 #include <vector>
 #include "FakeAmdNavi3xCp.hpp"
 #include "FakeDriverTime.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xRlc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSubmit.hpp"
 #include "RegisterModel.hpp"
 
@@ -245,7 +246,7 @@ struct CpRig {
   static constexpr uint64_t kWbGpu = 0x0000800000100000ull, kIbGpu = 0x0000800000400000ull, kRingGpu = 0x0000800000200000ull;
   std::vector<uint32_t> wb_words = std::vector<uint32_t>(amd_core::AmdCoreWriteback::kWords, 0);
   std::vector<uint32_t> ib_words = std::vector<uint32_t>(64, 0);
-  std::vector<uint32_t> ring_words = std::vector<uint32_t>(1024, 0);
+  std::vector<uint32_t> ring_words;
   amd_core::AmdCoreMmio core{mmio, time};
   amd_core::AmdCoreWriteback wb{ArrayView<uint32_t>(wb_words.data(), wb_words.size()), kWbGpu};
   amd_core::AmdCoreRing ring;
@@ -260,8 +261,8 @@ struct CpRig {
     c.doorbell_64 = true;
     return c;
   }
-  explicit CpRig(amd_core::RingType type = amd_core::RingType::kGfx)
-      : ring(config(type), ArrayView<uint32_t>(ring_words.data(), ring_words.size()), kRingGpu, wb, core, &doorbells),
+  explicit CpRig(amd_core::RingType type = amd_core::RingType::kGfx, uint32_t words = 1024)
+      : ring_words(words, 0), ring(config(type), ArrayView<uint32_t>(ring_words.data(), ring_words.size()), kRingGpu, wb, core, &doorbells),
         cp(mmio, doorbells, 0x10, ArrayView<uint32_t>(ring_words.data(), ring_words.size()), wb_words, kWbGpu, ib_words, kIbGpu) {
     (void)ring.init();
     cp.set_rptr_slot(ring.rptr_slot());
@@ -309,6 +310,33 @@ void test_ring_tests() {
 }
 
 // 16.4 / 10.5: the shadow binding of a kernel gfx queue, word by word; the refusals; no room.
+// 11.2: the clear state a kernel gfx ring starts with.
+void test_clear_state() {
+  CpRig rig(amd_core::RingType::kGfx, 2048);
+  CHECK(submit_clear_state(rig.gc, rig.ring, 0) == SubmitStatus::kOk);
+  CHECK(rig.mmio.peek(reg::gc_byte(gc::CpMaxContext::at(reg::GcHeader::Gc1100))) == 7);
+  CHECK(rig.mmio.peek(reg::gc_byte(gc::CpDeviceId::at(reg::GcHeader::Gc1100))) == 1);
+  // The ring holds build_clear_state()'s words from position 0, then padding; the CP ran all of it.
+  std::vector<uint32_t> want(clear_state_words(), 0);
+  CHECK(build_clear_state(ArrayView<uint32_t>(want.data(), want.size())));
+  bool same = true;
+  for (uint32_t i = 0; i < want.size(); ++i) same &= rig.ring_words[i] == want[i];
+  CHECK(same && rig.ring.write_pointer() % 256 == 0 && rig.ring.write_pointer() >= want.size());
+  CHECK(rig.cp.packets_of(0x4A).size() == 2 && rig.cp.packets_of(0x12).size() == 1 && rig.cp.bad == 0);
+  // Gfx ring 1: CLEAR_STATE 0 only, no MMIO.
+  CpRig one(amd_core::RingType::kGfx, 2048);
+  CHECK(submit_clear_state(one.gc, one.ring, 1) == SubmitStatus::kOk);
+  CHECK(one.ring_words[0] == amd_core::pm4::type3_header(0x12, 0) && one.ring_words[1] == 0);
+  CHECK(one.mmio.writes_to(reg::gc_byte(gc::CpMaxContext::at(reg::GcHeader::Gc1100))).empty());
+  // Refusals: a third gfx ring, a compute ring; a ring too small takes nothing.
+  CHECK(submit_clear_state(one.gc, one.ring, 2) == SubmitStatus::kBadJob);
+  CpRig compute(amd_core::RingType::kCompute, 2048);
+  CHECK(submit_clear_state(compute.gc, compute.ring, 0) == SubmitStatus::kBadJob && compute.ring.write_pointer() == 0);
+  CpRig small(amd_core::RingType::kGfx, 512);
+  CHECK(submit_clear_state(small.gc, small.ring, 0) == SubmitStatus::kNoRoom);
+  CHECK(small.ring.write_pointer() == 0 && small.cp.packets.empty());
+}
+
 void test_shadow_binding() {
   CHECK(!kKernelGfxShadowingDefault);   // 16.4: off for kernel queues on GFX11
   std::vector<uint32_t> ring(64, 0xFFFFFFFFu);
@@ -378,6 +406,7 @@ int main() {
   test_de_meta_and_compute();
   test_ring_tests();
   test_shadow_binding();
+  test_clear_state();
   if (g_failed) {
     printf("AmdNavi3xSubmitTest: %d failed\n", g_failed);
     return 1;

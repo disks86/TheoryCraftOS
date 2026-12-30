@@ -197,6 +197,8 @@ SdmaStatus AmdNavi4xSdmaRing::start(bool restore, uint32_t hang_timeout_ms) {
     wptr_ = 0;
     __atomic_store_n(shared_word<uint64_t>(writeback(), kRptrOffset), uint64_t{0}, __ATOMIC_RELAXED);
     __atomic_store_n(shared_word<uint64_t>(writeback(), kWptrShadowOffset), uint64_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(shared_word<uint32_t>(writeback(), kTableFenceOffset), uint32_t{0}, __ATOMIC_RELEASE);
+    table_sequence_ = 0;
   }
   SdmaQueueConfig config;
   config.ring_address = gpu_address_;
@@ -290,6 +292,59 @@ SdmaStatus AmdNavi4xSdmaRing::submit_words(ArrayView<const uint32_t> packets) {
   const SdmaStatus status = commit(writer);
   if (status != SdmaStatus::kOk) [[unlikely]] wptr_ = before;   // room was checked: not expected, but nothing is left committed
   return status;
+}
+
+namespace {
+constexpr uint32_t kFenceDwords = 4;   // a 32-bit FENCE (10.6)
+}  // namespace
+
+uint32_t AmdNavi4xSdmaRing::max_fenced_dwords() const {
+  // One dword of the ring always stays empty; the fence and up to 15 padding dwords follow the packets.
+  const uint32_t overhead = 1 + kFenceDwords + (kSdmaRingAlignDwords - 1);
+  return dwords_ > overhead ? dwords_ - overhead : 0;
+}
+
+SdmaStatus AmdNavi4xSdmaRing::place_fenced(ArrayView<const uint32_t> packets, uint32_t* sequence) {
+  kernel::ScopedMutex guard(lock_);
+  if (!started_) [[unlikely]] return SdmaStatus::kNotReady;
+  const uint64_t available = room();
+  const uint64_t end = wptr_ + packets.size();
+  const uint64_t pad = (kSdmaRingAlignDwords - ((end + kFenceDwords) & (kSdmaRingAlignDwords - 1))) & (kSdmaRingAlignDwords - 1);
+  if (packets.size() + kFenceDwords + pad > available) return SdmaStatus::kFull;   // waited for by the caller
+  ArrayView<uint32_t> words = ring_words();
+  const uint64_t mask = words.size() - 1;
+  uint64_t at = wptr_;
+  for (const uint32_t word : packets) words[at++ & mask] = word;
+  const uint32_t next = table_sequence_ + 1;
+  amd_core::AmdCoreSdmaWriter writer(words, static_cast<uint32_t>(end), static_cast<uint32_t>(available - packets.size()),
+                                     kSdmaPacketVersion);
+  writer.fence32(writeback_gpu(kTableFenceOffset), next);
+  const uint64_t before = wptr_;
+  wptr_ = end;
+  const SdmaStatus status = commit(writer);
+  if (status != SdmaStatus::kOk) [[unlikely]] {
+    wptr_ = before;   // room was checked: not expected, but nothing is left committed
+    return status;
+  }
+  table_sequence_ = next;
+  *sequence = next;
+  return SdmaStatus::kOk;
+}
+
+SdmaStatus AmdNavi4xSdmaRing::submit_fenced(ArrayView<const uint32_t> packets) {
+  if (packets.size() == 0 || packets.size() > max_fenced_dwords()) [[unlikely]] return SdmaStatus::kBadConfig;
+  uint32_t sequence = 0;
+  SdmaStatus status = SdmaStatus::kFull;
+  (void)driver::IRegisterSpace::poll(mmio_.time(), kDeviceTimeoutUs, kPollIntervalUs, [&] {
+    status = place_fenced(packets, &sequence);
+    return status != SdmaStatus::kFull;
+  });
+  if (status != SdmaStatus::kOk) [[unlikely]] return status;
+  // Sequence numbers wrap: the fence has arrived once the slot is at or past ours.
+  const bool done = driver::IRegisterSpace::poll(mmio_.time(), kDeviceTimeoutUs, kPollIntervalUs, [&] {
+    return static_cast<int32_t>(load32(kTableFenceOffset) - sequence) >= 0;
+  });
+  return done ? SdmaStatus::kOk : SdmaStatus::kTimeout;
 }
 
 bool AmdNavi4xSdmaRing::wait_word(uint64_t offset, uint32_t value) {

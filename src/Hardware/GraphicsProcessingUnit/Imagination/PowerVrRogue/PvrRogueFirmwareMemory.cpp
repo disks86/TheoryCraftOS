@@ -25,7 +25,11 @@ namespace {
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t round_page(uint64_t bytes) { return (bytes + kPage - 1) & ~(kPage - 1); }
 // The flags of every firmware page (section 9, "Firmware memory").
-constexpr uint64_t page_flags(bool cached) { return kPtePmMetaProtect | (cached ? 0 : kPteSlcBypass); }
+// Rogue: uncached objects bypass the SLC. Volcanic has no such bit (section 9); AXCACHE 0 (device non-bufferable) is the strictest attribute and is
+// used for every firmware page, cached or not (the document gives no AXCACHE for the firmware heap; status file, open gaps).
+constexpr uint64_t page_flags(bool cached, bool volcanic) {
+  return volcanic ? (kPtePmMetaProtect | pte_axcache(0)) : (kPtePmMetaProtect | (cached ? 0 : kPteSlcBypass));
+}
 
 }  // namespace
 
@@ -135,16 +139,28 @@ void PvrRogueFwObject::zero() const {
 
 // --- PvrRogueFirmwareHeap
 
-FwMemoryError PvrRogueFirmwareHeap::initialize(FirmwareProcessor processor, uint32_t phys_bus_width) {
+FwMemoryError PvrRogueFirmwareHeap::initialize(FirmwareProcessor processor, uint32_t phys_bus_width, bool volcanic, bool entry_parity) {
   shutdown();
   FirmwareHeapLayout layout;
-  if (!firmware_heap_layout(processor, &layout) || phys_bus_width < 32 || phys_bus_width > 64) [[unlikely]] return FwMemoryError::BadRange;
+  if (!firmware_heap_layout(processor, &layout, volcanic) || phys_bus_width < 32 || phys_bus_width > 64) [[unlikely]] return FwMemoryError::BadRange;
   if (!general_.reset(0, layout.general_end)) [[unlikely]] return FwMemoryError::BadRange;
   const bool below_4g = phys_bus_width <= 32;
   if (processor == FirmwareProcessor::Mips) {
     if (!mips_table_.initialize(allocator_, layout.log2_size, phys_bus_width)) [[unlikely]] return FwMemoryError::OutOfMemory;
-  } else if (!kernel_vm_.initialize(below_4g)) [[unlikely]] {
+  } else if (!kernel_vm_.initialize(below_4g, volcanic && entry_parity)) [[unlikely]] {
     return FwMemoryError::OutOfMemory;
+  }
+  if (volcanic) {
+    // Volcanic section 8, "Firmware memory": the code, private-data and read-only-data sub-heaps hold only the image's objects. They are taken out of
+    // the general part now (no memory behind them), so that no interface object lands inside one; the image's fixed placements reuse them.
+    for (uint32_t i = 0; i < kVolcanicPrivateSubHeaps; ++i) {
+      const VolcanicSubHeap& sub = kVolcanicPrivateSubHeap[i];
+      if (!general_.reserve(sub.offset, sub.bytes)) [[unlikely]] {
+        shutdown();
+        return FwMemoryError::BadRange;
+      }
+      fixed_[i] = FixedRange{sub.offset, sub.bytes, false, true};
+    }
   }
   layout_ = layout;
   phys_bus_width_ = phys_bus_width;
@@ -237,7 +253,7 @@ FwMemoryError PvrRogueFirmwareHeap::place(uint64_t offset, uint64_t bytes, bool 
     if (!mips_table_.map(fw, memory.bus(), rounded, cached)) [[unlikely]] return FwMemoryError::Unreachable;
     mips_changed_ = true;
   } else {
-    switch (kernel_vm_.map(firmware_gpu_address(offset), memory.bus(), rounded, page_flags(cached))) {
+    switch (kernel_vm_.map(firmware_gpu_address(offset), memory.bus(), rounded, page_flags(cached, layout_.volcanic))) {
       case PvrRogueAddressSpace::Result::Done: break;
       case PvrRogueAddressSpace::Result::OutOfMemory: return FwMemoryError::OutOfMemory;
       case PvrRogueAddressSpace::Result::NotReady: return FwMemoryError::NotReady;

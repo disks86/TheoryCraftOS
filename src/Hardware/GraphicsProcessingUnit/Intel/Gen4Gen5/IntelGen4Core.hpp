@@ -72,6 +72,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemTlb.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUncore.hpp"
 #include "Kernel/Sync.hpp"
+#include "ObjectContainer/List.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -161,6 +162,14 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   // GGTT objects (9.1): `pages` bound from a new range, snooped where asked and the chip has it (G4X, ILK), in the aperture if `mappable`.
   [[nodiscard]] MemStatus map(ArrayView<const uint64_t> pages, bool snooped, bool mappable, uint64_t* gpu_address);
   [[nodiscard]] MemStatus unmap(uint64_t gpu_address);
+  // The GGTT range at `gpu_address` and the memory behind it given back together; `pages` is always taken. When the entries cannot go
+  // yet (quirk 23's idle wait timed out, or the core is suspended and the GTT is restored on resume), the core keeps the range and
+  // the pages and retries when every ring is idle (at the next map, unmap_release, check_hang and after resume); stop() frees them
+  // once the GTT is gone. The memory is therefore never freed while an entry still points at it. Returns what the unmap gave: Ok
+  // (freed now), Timeout or NotReady (kept, `deferred_releases()` counts them), BadArgument (not an allocation start: the pages are
+  // freed, no entry of ours points at them), or Ok for a stopped core (the GGTT and its entries are gone).
+  [[nodiscard]] MemStatus unmap_release(uint64_t gpu_address, driver::DmaBuffer&& pages);
+  uint64_t deferred_releases() const;
 
   // The GGTT range the i915 interface places user objects in (17, the GGTT is the only address space on these chips): the largest free
   // range once kKernelReserveBytes are left for the kernel's own later buffers (display surfaces, cursors), taken once while running.
@@ -174,7 +183,7 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   // range. unbind_user: back to scratch; on Ironlake mobile with VT-d (16, quirk 23) every ring is waited for first. A wait that times
   // out is counted (user_unbind_timeouts) and the entries still go, since the pages behind them are about to be freed.
   [[nodiscard]] MemStatus bind_user(uint64_t address, ArrayView<const uint64_t> pages, bool snooped);
-  MemStatus unbind_user(uint64_t address, uint64_t bytes);
+  [[nodiscard]] MemStatus unbind_user(uint64_t address, uint64_t bytes);
   uint64_t user_unbind_timeouts() const { return __atomic_load_n(&user_unbind_timeouts_, __ATOMIC_RELAXED); }
   // The chipset write buffer written out (section 6), for CPU writes to objects before a submission.
   void chipset_flush();
@@ -196,12 +205,12 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   // Ironlake. power_status(): how the last start or resume left them (Ok, or the status they failed with).
   IntelGen4Drps& drps() { return drps_; }
   IntelGen4Energy& energy() { return energy_; }
-  MemStatus power_status() const { return power_status_; }
+  [[nodiscard]] MemStatus power_status() const { return power_status_; }
   uint64_t pcu_events() const { return __atomic_load_n(&pcu_events_, __ATOMIC_RELAXED); }
 
   CoreStep failed_step() const { return failed_step_; }
   intel_mem::GtStep gt_failed_step() const { return gt_failed_step_; }
-  MemStatus failed_status() const { return failed_status_; }
+  [[nodiscard]] MemStatus failed_status() const { return failed_status_; }
   const intel_mem::StolenLayout& stolen() const { return stolen_; }
   const SwizzleModes& swizzle() const { return swizzle_; }
   uint64_t preserved_start() const { return preserve_start_; }
@@ -227,12 +236,17 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   struct EngineMemory {
     driver::DmaBuffer ring, status;
   };
+  // A range whose entries could not be removed yet, with the pages they point at (unmap_release).
+  struct DeferredRelease {
+    uint64_t gpu = 0;
+    driver::DmaBuffer pages;
+  };
 
   // IIntelMemGtHooks.
-  MemStatus load_firmware(bool resume) override;
-  MemStatus start_engines(bool resume) override;
-  MemStatus apply_workarounds(bool resume) override;
-  MemStatus create_golden_contexts() override;
+  [[nodiscard]] MemStatus load_firmware(bool resume) override;
+  [[nodiscard]] MemStatus start_engines(bool resume) override;
+  [[nodiscard]] MemStatus apply_workarounds(bool resume) override;
+  [[nodiscard]] MemStatus create_golden_contexts() override;
   void stop_engines() override;
   void unload_firmware() override;
 
@@ -242,14 +256,17 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   IntelGen4Submission& submission(Engine engine) { return engine == Engine::Render ? render_sub_ : video_sub_; }
   const IntelGen4Submission& submission(Engine engine) const { return engine == Engine::Render ? render_sub_ : video_sub_; }
   bool sanitize_allowed() const;
-  MemStatus prepare_engines();
-  MemStatus bind(const driver::DmaBuffer& buffer, intel_mem::CacheLevel cache, uint64_t* address);
-  MemStatus enable_interrupts();
-  MemStatus start_power();
-  MemStatus wait_idle_locked(uint64_t timeout_us);
-  MemStatus recover_locked(const bool (&hung)[kEngines]);
-  MemStatus recover_steps();
-  MemStatus fail(CoreStep step, MemStatus status);
+  [[nodiscard]] MemStatus prepare_engines();
+  [[nodiscard]] MemStatus bind(const driver::DmaBuffer& buffer, intel_mem::CacheLevel cache, uint64_t* address);
+  [[nodiscard]] MemStatus enable_interrupts();
+  [[nodiscard]] MemStatus start_power();
+  [[nodiscard]] MemStatus wait_idle_locked(uint64_t timeout_us);
+  [[nodiscard]] bool rings_idle_locked();
+  [[nodiscard]] MemStatus unmap_locked(uint64_t gpu_address);
+  void retry_deferred_locked();
+  [[nodiscard]] MemStatus recover_locked(const bool (&hung)[kEngines]);
+  [[nodiscard]] MemStatus recover_steps();
+  [[nodiscard]] MemStatus fail(CoreStep step, MemStatus status);
   void release_memory();
 
   IntelGen4CoreConfig config_;
@@ -295,6 +312,7 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   RecoveryRecord recovery_;
   uint64_t user_start_ = 0, user_end_ = 0;   // the i915 user range (0, 0: not taken)
   uint64_t user_unbind_timeouts_ = 0;
+  List<DeferredRelease> deferred_;   // under mutex_
   uint64_t error_interrupts_ = 0, page_table_errors_ = 0;
   CoreStep failed_step_ = CoreStep::None;
   MemStatus failed_status_ = MemStatus::Ok;

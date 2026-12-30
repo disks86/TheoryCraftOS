@@ -45,6 +45,7 @@ struct Nv50FalconFirmware {
   driver::IFirmwareSource* source = nullptr;   // the video engines' nouveau/nvXX_fucYYY files; null: none
   ConstByteView sec_code, sec_data;            // SEC (G98, MCP77/79): nvkm's g98 microcode
   ConstByteView ce_code, ce_data;              // PCE0 (GT215-GT218): nvkm's gt215 copy-engine microcode
+  ConstByteView pmu_code, pmu_data;            // the PMU (GT215-GT218, MCP89; 15.3): nvkm's gt215 PMU microcode (Nv50Pmu)
 };
 
 enum class Nv50FalconState : uint8_t {

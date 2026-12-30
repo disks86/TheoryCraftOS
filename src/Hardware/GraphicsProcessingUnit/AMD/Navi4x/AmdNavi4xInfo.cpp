@@ -145,8 +145,8 @@ amd_core::AmdInfoBlock info_block(const IpVersion& gc, const IpVersion& sdma, ui
       break;
     case InfoBlock::kVcn:
     case InfoBlock::kJpeg:
-      // VCN 5.0.0 and its JPEG 5.0.0 (one decode ring per instance) are listed by the table but run by the VideoCodecs unit (H6):
-      // present, not valid, so HW_IP_INFO answers zeros and HW_IP_COUNT refuses them.
+      // VCN 5.0.0 and its JPEG 5.0.0 (one decode ring per instance): the kernel brings them up (H6a, AmdNavi4xVideo) but no user
+      // command submission reaches their rings yet (H6b): present, not valid, so HW_IP_INFO answers zeros and HW_IP_COUNT refuses them.
       b.present = vcn_instances != 0 && vcn.major != 0;
       b.valid = false;
       b.major = vcn.major;
@@ -238,6 +238,8 @@ amd_core::AmdInfoFirmware AmdNavi4xInfo::firmware(InfoFirmware which, uint32_t i
     case InfoFirmware::kMes: return both(e->mes() ? e->mes()->version_word(kMesPipeScheduler) : 0, 0);
     case InfoFirmware::kMesKiq: return both(e->mes() ? e->mes()->version_word(kMesPipeKiq) : 0, 0);
     case InfoFirmware::kSmc: return both(e->smu() ? e->smu()->firmware_version() : 0, 0);
+    // The VCN microcode version of the running video engines (H6a); 0 while video is off.
+    case InfoFirmware::kVcn: return both(e->video() ? e->video()->firmware_version() : 0, 0);
     case InfoFirmware::kSos: return both(p.sos, p.sos_feature);
     case InfoFirmware::kToc: return both(p.toc, p.toc_feature);
     case InfoFirmware::kAsd: return ta(amd_fw::TaImage::Asd);
@@ -248,7 +250,7 @@ amd_core::AmdInfoFirmware AmdNavi4xInfo::firmware(InfoFirmware which, uint32_t i
     case InfoFirmware::kTaRap: return ta(amd_fw::TaImage::Rap);
     case InfoFirmware::kTaSecureDisplay: return ta(amd_fw::TaImage::SecureDisplay);
     // GC 12 has no second MEC image, no CE, no MC microcode, no RLCP/RLCV (RLC v2.3/v2.4), no MP5, UVD or VCE; CAP is a virtual
-    // function's; VCN and DMCUB are the video and display units' (H6); VPE is an APU block.
+    // function's; DMCUB is the display unit's (H6c); VPE is an APU block.
     case InfoFirmware::kMec2:
     case InfoFirmware::kCe:
     case InfoFirmware::kGmc:
@@ -258,7 +260,6 @@ amd_core::AmdInfoFirmware AmdNavi4xInfo::firmware(InfoFirmware which, uint32_t i
     case InfoFirmware::kUvd:
     case InfoFirmware::kVce:
     case InfoFirmware::kCap:
-    case InfoFirmware::kVcn:
     case InfoFirmware::kDmcu:
     case InfoFirmware::kDmcub:
     case InfoFirmware::kVpe:
@@ -412,10 +413,14 @@ Optional<uint64_t> AmdNavi4xInfo::ras_features() {
   kernel::ScopedMutex guard(device_.lifecycle_);
   AmdNavi4xEngines* e = running(device_, device_.engines_) ? device_.engines_.get() : nullptr;
   if (!e || !e->umc()) return {};
-  // 15.8: the blocks the unit services; with no RAS TA they are both the enabled blocks and the running features.
+  // 15.8: the blocks the unit services are the enabled blocks; the running features are the blocks whose RAS TA features are on (the
+  // same blocks when no RAS TA runs: the driver's own counters are then the only feature).
   uint64_t blocks = d::kAmdgpuInfoRasEnabledUmc;
   if (e->athub_fatal().enabled()) blocks |= d::kAmdgpuInfoRasEnabledDf;
-  return blocks << 32 | blocks;
+  static_assert(kRasFeatureUmc == d::kAmdgpuInfoRasEnabledUmc && kRasFeatureDf == d::kAmdgpuInfoRasEnabledDf, "TA features as INFO bits");
+  const AmdNavi4xPsp* psp = e->psp();
+  const uint64_t features = psp && psp->ras_ta() ? uint64_t{psp->ras_features()} : blocks;
+  return blocks << 32 | features;
 }
 
 Optional<ArrayView<const amd_core::AmdInfoVideoCodec>> AmdNavi4xInfo::video_codecs(bool encode) {

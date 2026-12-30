@@ -23,6 +23,7 @@
 //     the size the Resizable BAR capability reports; without it VRAM is reached through MM_INDEX);
 //   - the VBIOS frame-buffer reservation of 9.9, the MC windows of 7.2 step 4, the VRAM heap and the GART table in VRAM, and the GTT on
 //     it (AmdGfx9Memory);
+//   - the video BIOS (AmdGfx9Vbios: the VRAM copy or the ROM port) with the memory type and width of 9.8;
 //   - the probe (IGpuProbe): VRAM size and the temperature of 15.7 (AmdGfx9FwDevice).
 // The engine bring-up of section 18 steps 3-11 (NBIO, GMC hardware init, IH, PSP, GC, SDMA) runs from here once the PSP load (8.2) is
 // wired (status file, P1). Until then the instance changes no register: it reads, and it writes only VRAM it reserved (the GART table).
@@ -31,16 +32,21 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9BringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Chip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9DeviceEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Discovery.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9FwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Gc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Gmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Memory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Nbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Reset.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Vbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9VramAccess.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
+#include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware::amd_gfx9 {
@@ -67,6 +73,34 @@ struct DeviceFacts {
   FbInfo fb;
   amd_core::McLayout layout;
   uint64_t gart_table_offset = 0;      // VRAM byte offset of the GART table
+  // The video BIOS (AmdGfx9Vbios) and the memory width of 9.8 / 16.
+  bool vbios_tried = false;
+  bool vbios_read = false;
+  amd_atom::AtomSource vbios_source = amd_atom::AtomSource::Atrm;   // where the image came from (when vbios_read)
+  amd_atom::AtomError vbios_error = amd_atom::AtomError::NoImage;   // why no image was used (when not vbios_read)
+  VbiosFacts vbios;
+  VramWidth vram_width;
+  // 18 steps 3-10: the engine bring-up (AmdGfx9BringUp) and where it stopped.
+  bool engines_tried = false;
+  bool engines_running = false;
+  const char* engine_blocker = nullptr;   // why the bring-up was not started (AmdGfx9DeviceEngines::blocker), or nullptr
+  GcConfig gc_config;
+  BringUpReport bring_up;
+  MicrocodeError microcode = MicrocodeError::kNone;
+};
+
+// A full reset (15.6, AmdgpuCore.md 15.4).
+struct ResetRequest {
+  bool aborted_s3_resume = false;   // 15.6: the Raven2-class parts on the Picasso ID reset only then
+  Optional<ResetMethod> forced;     // the reset-method option; otherwise the 15.6 table
+};
+struct ResetReport {
+  ResetMethod method = ResetMethod::kNone;
+  ResetStatus status = ResetStatus::kNotRunning;
+  bool fini_clean = false;          // the 7.12 fini before the reset reported no failure (a hung engine makes it false; it ran anyway)
+  bool vram_lost = false;           // AmdgpuCore.md 15.3: always after mode 1, else by the reset magic
+  amd_atom::AtomPostResult post;
+  BringUpReport bring_up;           // the bring-up after the reset
 };
 
 class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, private IGartFlush {
@@ -80,10 +114,21 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   const char* status() const override { return status_; }
   bool start() override;
   void stop() override;
-  // Nothing in the device is enabled by this instance; the GART table in VRAM is rebuilt on resume.
-  bool suspend() override { return started_; }
+  // The engines are stopped in the order of 7.12 with the suspend reason (the memory kept); resume rebuilds the GART table and runs
+  // the bring-up again (MQDs restored).
+  bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
+
+  // 15.6 / AmdgpuCore.md 15.4 steps 2-9 for this device: the method (15.6; BACO is never chosen, the discrete SMU is not started:
+  // G-SMUVRAM), the reset magic of the GART table, the 7.12 fini with the reset reason (the PSP kept), mode 1 through the PSP or mode 2
+  // through the APU SMU, the POST (ATOM asic_init with the VBIOS kept since start), the VRAM-lost check, the GART table rebuilt and the
+  // GTT bound again, and the bring-up again with the firmware reloaded `in_reset`. The schedulers and user queues around it are the
+  // owner's (AmdgpuCore.md 15.4 steps 1 and 8-9). kDropped writes nothing (the Raven rule of 15.6); every other failure leaves the engines
+  // stopped and says why in status().
+  [[nodiscard]] ResetStatus reset_asic(const ResetRequest& request, ResetReport* report);
+  // How many resets lost VRAM (reported to user mode, AmdgpuCore.md 15.4 step 5).
+  uint32_t vram_lost_count() const { return vram_lost_count_; }
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
@@ -96,8 +141,11 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   AmdGfx9VramHeap* vram_heap() { return heap_ ? heap_.get() : nullptr; }
   AmdGfx9Gart& gart() { return gart_; }
   AmdGfx9FwDevice* fw_device() { return fw_ ? fw_.get() : nullptr; }
+  AmdGfx9BringUp* engines() { return bring_up_ && bring_up_->running() ? bring_up_.get() : nullptr; }
   driver::IRegisterSpace* doorbells() { return doorbells_; }
   const amd_core::DiscoveryTable* discovery_table() const { return discovery_ ? discovery_.get() : nullptr; }
+  // The opened video BIOS, or null when none was found (facts().vbios_error says why).
+  const amd_atom::AmdAtomImage* vbios() const { return vbios_ ? &vbios_->image : nullptr; }
 
  private:
   // IGartFlush: the HDP flush; the TLB flush once the GART is enabled.
@@ -108,15 +156,24 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   [[nodiscard]] bool read_facts();
   [[nodiscard]] bool check_discovery_table();
   void map_apertures();
+  // The video BIOS and the 9.8 memory width; neither stops the probe.
+  void read_vbios();
   // 9.9 and 7.2 step 4. A status text on failure, nullptr on success.
   [[nodiscard]] const char* place_memory();
+  // 18 steps 3-10 once memory is placed: the engines, or the status text of where they stopped (the probe goes on either way).
+  void start_engines();
+  void stop_engines(GfxFiniReason reason);
+  void set_engine_status(const char* what, const char* detail);
+  // The first 64 bytes of the GART table (the reset magic, AmdgpuCore.md 15.3). False without placed memory or when VRAM does not read.
+  [[nodiscard]] bool read_gart_magic(uint8_t (&bytes)[amd_core::kResetMagicBytes]);
+  [[nodiscard]] bool rebuild_gart();
+  ResetStatus reset_failed(ResetStatus status, ResetReport* report);
 
   driver::DriverBindContext context_;
   const char* status_ = "not started";
   const char* memory_note_ = "identified";   // the status when start() succeeded without placing VRAM
   FixedString<64> name_;
   bool started_ = false;
-  bool gart_enabled_ = false;
   driver::MmioRegisterSpace mmio_storage_;
   driver::MmioRegisterSpace vram_storage_;
   driver::MmioRegisterSpace doorbell_storage_;
@@ -132,8 +189,13 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   UniquePointer<AmdGfx9VramHeap> heap_;
   AmdGfx9Gart gart_;
   UniquePointer<AmdGfx9Gtt> gtt_;
+  UniquePointer<Gfx9Vbios> vbios_;
   UniquePointer<AmdGfx9FwDevice> fw_;
+  UniquePointer<AmdGfx9DeviceEngines> engine_platform_;
+  UniquePointer<AmdGfx9BringUp> bring_up_;
+  FixedString<96> status_text_;
   DeviceFacts facts_;
+  uint32_t vram_lost_count_ = 0;
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_gfx9(const driver::DriverBindContext& context);

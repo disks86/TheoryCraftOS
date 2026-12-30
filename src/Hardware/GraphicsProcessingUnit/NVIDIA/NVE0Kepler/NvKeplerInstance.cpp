@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerInstance.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerBoot.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerShaders.hpp"
 #include "Kernel/Thread.hpp"
 
 namespace hardware::nv_kepler {
@@ -96,7 +97,11 @@ NvKeplerInstance::NvKeplerInstance(const driver::DriverBindContext& context, con
 
 void NvKeplerInstance::set_status(const char* text) { copy_text(status_, sizeof(status_), text); }
 
-bool NvKeplerInstance::start() { return start_with(false); }
+bool NvKeplerInstance::start() {
+  if (!start_with(false)) [[unlikely]] return false;
+  open_video();
+  return true;
+}
 
 bool NvKeplerInstance::start_with(bool resumed) {
   {
@@ -161,8 +166,128 @@ bool NvKeplerInstance::bring_up_locked(bool resumed) {
   set_status(device_->status());
   if (started != NvKeplerStatus::Ok) [[unlikely]] return false;
   copy_text(name_, sizeof(name_), device_->name());
+  if (!backend_.has_value()) {
+    nv_isa::Generation generation;
+    if (nvk_shader_generation(device_->chip(), &generation) == NvKeplerStatus::Ok) backend_.emplace(*services.allocator, generation);
+  }
   __atomic_store_n(&lost_, false, __ATOMIC_RELEASE);
+  device_->set_teardown_hook(&NvKeplerInstance::on_device_teardown, this);
+  plan_video_locked();
+  start_graphics_locked();
   return true;
+}
+
+// L3: the decode core's VRAM is the top of the range the 3D device would take by default (above the display's scanout area, below the
+// tag RAM), when all three video falcons run; the 3D device keeps the rest. Without them the 3D device has the whole range.
+void NvKeplerInstance::plan_video_locked() {
+  video_planned_ = false;
+  graphics_vram_start_ = graphics_vram_bytes_ = 0;
+  if (!device_ || !device_->running() || device_->instmem() == nullptr) return;
+  static constexpr NvKeplerVideoEngine kEngines[] = {NvKeplerVideoEngine::Msvld, NvKeplerVideoEngine::Mspdec, NvKeplerVideoEngine::Msppp};
+  for (const NvKeplerVideoEngine e : kEngines) {
+    if (device_->video(e) == nullptr) return;
+  }
+  const nv_memfifo::NvMemFifoVram& vram = device_->vram();
+  const uint64_t big = device_->instmem()->big_page_bytes();
+  uint64_t start = vram.heap_count != 0 ? vram.heaps[0].start : 0;
+  if (NvKeplerDisplay* display = device_->display()) {
+    const uint64_t end = display->scanout_vram() + display->scanout_bytes();
+    start = end > start ? end : start;
+  }
+  start = (start + big - 1) & ~(big - 1);
+  const uint64_t limit = device_->tag_ram();
+  const uint64_t bytes = limit > start ? (limit - start) & ~(big - 1) : 0;
+  constexpr uint64_t kMinVideo = uint64_t{32} << 20, kMaxVideo = uint64_t{256} << 20, kMinGraphics = uint64_t{64} << 20;
+  uint64_t video = (bytes / 4) & ~(big - 1);
+  video = video > kMaxVideo ? kMaxVideo : video;
+  if (video < kMinVideo || bytes - video < kMinGraphics) [[unlikely]] return;
+  video_config_ = NvKeplerVdConfig{};
+  video_config_.vram_start = start + bytes - video;
+  video_config_.vram_bytes = video;
+  graphics_vram_start_ = start;
+  graphics_vram_bytes_ = bytes - video;
+  if (!video_core_) video_core_ = SharedPointer<NvKeplerVdCore>::make(*context_.services.allocator, *context_.services.allocator,
+                                                                      *context_.services.time, &mutex_);
+  if (video_core_ && !video_codec_) {
+    video_codec_ = UniquePointer<NvKeplerVideoCodec>::make(*context_.services.allocator, *context_.services.allocator, video_core_,
+                                                           context_.pci_device.address, device_->vram_bytes());
+  }
+  video_planned_ = static_cast<bool>(video_codec_);
+}
+
+// Without the lock: the core takes its own lock, then the instance's for each step that touches the device.
+void NvKeplerInstance::open_video() {
+  NvKeplerDevice* device = nullptr;
+  NvKeplerVdConfig config;
+  {
+    kernel::ScopedMutex lock(mutex_);
+    if (!video_planned_ || !video_core_ || !device_ || !device_->running() || device_->suspended()) return;
+    device = device_.get();
+    config = video_config_;
+  }
+  (void)video_core_->open(*device, config);   // the driver runs without decode when the engines do not answer
+}
+
+void NvKeplerInstance::close_video() {
+  if (video_core_) video_core_->close();
+}
+
+IVideoCodecDevice* NvKeplerInstance::video_codec() {
+  kernel::ScopedMutex lock(mutex_);
+  if (!video_codec_ || !video_core_ || !video_core_->is_open() || !device_ || !device_->running() || device_->suspended()) return nullptr;
+  return video_codec_.get();
+}
+
+// The device calls this first thing in its teardown (stop, or a resume that fails): the 3D device's channels, context and VM go while
+// the FIFO and the instance memory they live in still exist. (Called with the lock held: every teardown runs under it.)
+void NvKeplerInstance::on_device_teardown(void* context) {
+#if defined(NVK_GRAPHICS_DEVICE)
+  static_cast<NvKeplerInstance*>(context)->graphics_.reset();
+#else
+  (void)context;
+#endif
+}
+
+// H3: the 3D device on the running device; the driver runs without it when it cannot start (no context firmware, out of memory, a
+// PGRAPH that does not answer). Its VRAM range is the default one (above the display's scanout area, below the tag RAM).
+void NvKeplerInstance::start_graphics_locked() {
+#if defined(NVK_GRAPHICS_DEVICE)
+  graphics_.reset();
+  if (!device_ || !device_->running() || !device_->graphics_contexts()) return;
+  NvKeplerGdConfig config;
+  config.vram_start = graphics_vram_start_;   // (0 bytes: the default range)
+  config.vram_bytes = graphics_vram_bytes_;
+  graphics_ = UniquePointer<NvKeplerGraphicsDevice>::make(*context_.services.allocator, *context_.services.allocator, *device_,
+                                                          *context_.services.time, &mutex_, config);
+  if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_.reset();
+#endif
+}
+
+// present()'s target: the display's framebuffer as it is now (its size follows the mode).
+void NvKeplerInstance::update_present_surface_locked() {
+#if defined(NVK_GRAPHICS_DEVICE)
+  NvKeplerDisplay* display = device_ ? device_->display() : nullptr;
+  nv_evo::NvEvoDisplayDevice* screen = device_ ? device_->display_device() : nullptr;
+  if (!graphics_ || display == nullptr || screen == nullptr) return;
+  NvKeplerGdPresentSurface surface;
+  surface.vram_offset = display->scanout_vram();
+  surface.pitch = nv_evo::nv_evo_framebuffer_pitch(screen->width());   // the pitch the display commits its framebuffer with
+  surface.width = screen->width();
+  surface.height = screen->height();
+  if (uint64_t{surface.pitch} * surface.height > display->scanout_bytes()) [[unlikely]] return;
+  (void)graphics_->set_present_surface(surface);
+#endif
+}
+
+graphics::IGraphicsDevice* NvKeplerInstance::graphics_device() {
+#if defined(NVK_GRAPHICS_DEVICE)
+  kernel::ScopedMutex lock(mutex_);
+  if (!graphics_ || !graphics_->ready() || !device_ || !device_->running() || device_->suspended()) return nullptr;
+  update_present_surface_locked();
+  return graphics_.get();
+#else
+  return nullptr;
+#endif
 }
 
 // 14.1: one PCI interrupt, MSI supported. The thread half is started first, then the line attached, then the message programmed, so
@@ -241,6 +366,9 @@ void NvKeplerInstance::service() {
 }
 
 void NvKeplerInstance::release_locked() {
+#if defined(NVK_GRAPHICS_DEVICE)
+  graphics_.reset();   // (its channels and memory go while the device still runs)
+#endif
   if (device_) {
     device_->set_msi(false);
     device_->stop();
@@ -262,6 +390,7 @@ void NvKeplerInstance::tear_down() {
 }
 
 void NvKeplerInstance::stop() {
+  close_video();   // (before the lock: the core takes it inside its own)
   const bool was_running = device_ && device_->running();
   tear_down();
   if (was_running) set_status("stopped");
@@ -281,6 +410,8 @@ void NvKeplerInstance::detach_interrupts() {
 }
 
 bool NvKeplerInstance::suspend() {
+  // 15.8: VRAM does not survive; the sessions' buffers go and decoding starts again at the next IDR picture after resume.
+  close_video();
   detach_interrupts();
   kernel::ScopedMutex lock(mutex_);
   if (!device_ || !device_->running()) {
@@ -293,6 +424,11 @@ bool NvKeplerInstance::suspend() {
   if (messages_ != nullptr) messages_->clear_message();
   messages_ = nullptr;
   msi_.reset();
+#if defined(NVK_GRAPHICS_DEVICE)
+  // 15.8: VRAM does not survive the sleep: the 3D device's contents go to system memory first (a device that cannot save them is lost
+  // and dropped; a new one is made at resume).
+  if (graphics_ && !graphics_->suspend()) [[unlikely]] graphics_.reset();
+#endif
   const NvKeplerStatus kept = device_->suspend();
   if (kept != NvKeplerStatus::Ok) [[unlikely]] {
     // The device refused (busy engines, a preempt that never finished, no memory for the copy): it is stopped as a whole instead, so the
@@ -325,19 +461,33 @@ bool NvKeplerInstance::resume() {
       kept = same && device_->resume() == NvKeplerStatus::Ok;
       set_status(device_->status());
       if (!kept) release_locked();
+#if defined(NVK_GRAPHICS_DEVICE)
+      // The 3D device's VRAM written back; one that cannot be restored (or was dropped at suspend) is made again.
+      if (kept && (!graphics_ || !graphics_->resume())) start_graphics_locked();
+#endif
     }
   }
   if (kept) {
     attach_interrupts();
+    open_video();
     return true;
   }
   // 15.8 and VideoBios section 15: after a suspend the devinit state is gone, so the device runs the boot scripts again.
-  return start_with(true);
+  if (!start_with(true)) [[unlikely]] return false;
+  open_video();
+  return true;
+}
+
+gpu::IShaderBackend* NvKeplerInstance::shader_backend() {
+  kernel::ScopedMutex lock(mutex_);
+  return device_ && device_->running() && backend_.has_value() ? &backend_.value() : nullptr;
 }
 
 IGraphicsProcessingUnit* NvKeplerInstance::display() {
   kernel::ScopedMutex lock(mutex_);
-  return device_ && device_->running() ? device_->display_device() : nullptr;
+  // The screen: the display device with the plane channels parked around its commits (NvKeplerScreen).
+  NvKeplerDisplay* display = device_ && device_->running() ? device_->display() : nullptr;
+  return display != nullptr ? display->screen() : nullptr;
 }
 
 IGpuProbe* NvKeplerInstance::probe() {

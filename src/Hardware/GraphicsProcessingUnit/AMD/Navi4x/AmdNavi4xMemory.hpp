@@ -58,6 +58,7 @@ enum class MemoryStatus : uint8_t {
   kHub,              // a hub refused its configuration
   kFlush,            // a TLB flush failed (the entries are written; the TLB may hold stale ones)
   kNotReady,
+  kEngine,           // the engine that writes video-memory page tables (SDMA) did not complete an update
 };
 const char* memory_status_name(MemoryStatus status);
 
@@ -83,10 +84,20 @@ struct MemoryPlan {
   uint64_t physical(uint64_t vram_offset) const { return ((vram.fb_offset_field & 0xFFFFFF) << 24) + vram_offset; }
   uint64_t mc_address(uint64_t vram_offset) const { return mc.vram_start + vram_offset; }
   uint64_t gart_pages() const { return mc.gart_bytes / kGpuPageBytes; }
+  // The AGP aperture is the identity window (below): a bus address under kAgpIdentityBytes is also its VMID 0 MC address.
+  bool agp_identity() const { return mc.agp_enabled() && mc.agp_start == 0 && mc.agp_end == kAgpIdentityEnd; }
+  static constexpr uint64_t kAgpIdentityBytes = 4ull << 30;
+  static constexpr uint64_t kAgpIdentityEnd = kAgpIdentityBytes - 1;
 };
-// The windows of 9.1 for GC 12.0.x: VRAM at its MC location, the default GART (512 MiB), AGP as placed by amd_core, the four-level
-// geometry, retry faults off (the GC 12.0 default). The GART table goes at the top of the CPU-visible video memory, above the pre-OS
-// reservation `reserved_low` (rounded up to a page).
+// The windows of 9.1 for GC 12.0.x: VRAM at its MC location, the default GART (512 MiB), the four-level geometry, retry faults off (the
+// GC 12.0 default). The GART table goes at the top of the CPU-visible video memory, above the pre-OS reservation `reserved_low` (rounded
+// up to a page).
+//
+// The system (AGP) aperture of 9.3 step 2 (AGP_BASE 0, BOT = AGP start >> 24, TOP = AGP end >> 24) is opened over MC [0, 4 GiB): MC
+// address m < 4 GiB reaches system address m, so memory the kernel hands out below 4 GiB (driver::DmaZone::Below4G) is reached at its
+// bus address in VMID 0, with no GART entry. The VideoCodecs unit's rings place their ring and fence memory there and give the engine
+// those bus addresses (status file). The GART then moves to the next 4 GiB boundary, [4 GiB, 4 GiB + 512 MiB). When video memory starts
+// below the end of that GART the aperture stays closed and the GART is placed by amd_core as before (agp_identity() false).
 [[nodiscard]] MemoryStatus plan_memory(const VramLocation& vram, IpVersion gc, uint8_t pci_revision, uint64_t visible_bytes,
                                        uint64_t reserved_low, MemoryPlan* out);
 
@@ -122,6 +133,9 @@ class AmdNavi4xVram {
   // `bytes` at a VRAM offset aligned to `alignment` (a power of two); empty when full.
   [[nodiscard]] Optional<uint64_t> allocate(uint64_t bytes, uint64_t alignment);
   [[nodiscard]] bool release(uint64_t offset);
+  // Takes [offset, offset + bytes) out of the free space until the next reset() (a region the firmware writes: the memory-training data
+  // area of FirmwarePspSmu 8.11). Counted as pinned. False, and nothing changes, unless all of it is free.
+  [[nodiscard]] bool reserve(uint64_t offset, uint64_t bytes);
   // Section 17 (VRAM_GTT, MEMORY): what the kernel holds. Every kernel buffer is pinned, so `pinned` is the reservation and the GART
   // table plus every allocation, and `visible_pinned` the part of it below the CPU-visible limit.
   struct Usage {

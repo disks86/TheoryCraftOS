@@ -32,8 +32,13 @@ indexed draw that reads the index buffer through its own IB entry (G3b1). The fo
 RISC-V and LoongArch). Wave 2 pass 5 added PCOUNTER (K1: `Nv50Pcounter`, the signal tables generated from the Pcounter companion,
 single, quad and record modes, wired into the device with the record target released before its channel is closed or faulted),
 checked against a PCOUNTER model written from the companion. Wave 2 pass 6 added the GT215-family and MCP89 engine reclocking of 15.3
-steps 1-7 (I3a: `Nv50ClockGt215`, tested by a register model and read back through the 15.3 clock read). Still open: the PMU and
-memory reclocking (I3b, I4) and the display (J1).
+steps 1-7 (I3a: `Nv50ClockGt215`, tested by a register model and read back through the 15.3 clock read). Wave 2 run 3 added the
+display (J1: `Nv50DisplayBios`, `Nv50Display` on the DisplayEvo unit, wired into the device's start, stop, interrupt service, GPIO
+hot-plug, suspend and resume and offered by the driver instance as `display()`), the G80-GT200 memory reclock of 15.6 (I4a: `Nv50Ram`,
+the HWSQ script run by the sequencer model) and the performance-level API that calls the engine and memory reclocks with the VBIOS
+limits (I7: `Nv50Device::set_performance_level`). The review after run 3 added the PMU (I3b: `Nv50Pmu` on the Falcon unit's
+`NvFalconLegacyPmu`, booted with the owner's microcode, PMC bit 18 in the service, I2C_ and MEMX INFO, stopped on a storm, held in reset
+over suspend and stop). Still open as a gap: the GT215-family MEMX memory reclock script (I4b), whose step 10 the document does not give.
 
 ## Checklist
 
@@ -270,9 +275,38 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       (`Nv50ClockGt215Test`) by a register model and read back through I1's 15.3 read, on GT215 and MCP89. The PLL table entries
       (reference, limits) and core_intm come from the caller (the VideoBios unit's PLL and performance tables); nothing in the
       device calls it yet, as with I2 (nvkm reclocks only on request).
-- [gap] I3b the PMU (15.3 PMU steps 1-7 and its message queues): the boot sequence uploads nvkm's built-in microcode, which is neither
-      in the document nor in linux-firmware, and there is no falcon assembler in the tree (same cause as H6 and the SEC/CE images)
-- [ ] I4 memory reclocking (15.6): HWSQ on G80-GT200, PMU MEMX on GT215/6/8, vblank wait
+- [x] I3b the PMU (15.3 PMU steps 1-7, the message queues, the process table; `Nv50Pmu.hpp/.cpp` on the Falcon unit's
+      `NvFalconLegacyPmu`): presence on GT215/GT216/GT218/MCP89 after the fuses, the boot with the owner's code and data images
+      (`Nv50FalconFirmware::pmu_code`/`pmu_data`: nvkm's built-in microcode is neither in the document nor in linux-firmware, so the
+      registration passes none and the PMU is then not touched), a failed boot masked and held in reset (0x022210 bit 0), the interrupt
+      (PMC bit 18: messages drained and counted, the access fault, the MMIO trap), a storm stopping it, 15.3 "Stop" (0x10a014 = 0x60) plus
+      the reset on stop and suspend, the boot again on resume; `Nv50Device::pmu_state`, `pmu_status`, `pmu_events`, `pmu_i2c_read8`,
+      `pmu_i2c_write8`; MEMX INFO and the PMU handed to an `NvFalconMemx` script builder. Tested by Nv50PmuTest (the Falcon unit's falcon
+      and PMU-firmware models, used read-only) and Nv50DeviceTest (GT216, MCP89, GT218 failure)
+- [x] I4a memory reclocking on G80-GT200 (15.6 "G80 to GT200", `Nv50Ram.hpp/.cpp`): step 1 (`nv50_ram_plan`: the first perf entry
+      with a memory clock at least the target, its RAM configuration for the board's ramcfg and the timing entry it names; T0-T8 by
+      the 15.6 table for DDR2 and GDDR3 with the GT200 `u` and T6 forms and the "no CWL" rule, or the present words with CL, CWL and
+      WR derived when there is no timing entry (`nv50_ram_timings`); the GDDR3 MR0 / MR1 codes with the low and high CL tables, ODT,
+      RON, WR and DLL off (`nv50_gddr3_mode_registers`); the single-stage MPLL from the VBIOS limits of `0x4008` with the P bias; the
+      vblank head of section 12, `nv50_ram_vblank_event`); steps 2-12 as one HWSQ script built from the registers' present values
+      (`nv50_ram_script`: the vblank wait, display fetch and PFIFO freeze, FB pause, the ODT and FBVDDQ GPIO drives through the
+      sequencer, precharge / refresh / self-refresh, the MPLL, MR1 then MR0 forced, the timings in the order T3, T1, T6, T7, T8, T0, T2,
+      T4, T5, the step 9 rebuild of `0x100710`-`0x10071c`, `0x1005a0`/`0x1005a4`, the DLL reset, the resume and step 12); `nv50_ram_set`
+      runs it with `nv50_hwsq_run`. Only GDDR3 (other types, the GT215 family and MCP7x/MCP89 are Unsupported). On G80-G92 the script
+      (80 words) does not fit the 64-word sequencer and is refused before anything is written (Open gaps). Tested (`Nv50RamTest`) by the
+      sequencer model on G94, G96 and GT200 with the registers read back, the length on all eight chips, and truncated and bit-flipped
+      tables
+- [gap] I4b memory reclocking on GT215, GT216, GT218 (15.6 MEMX): the script transport is there (I3b, `NvFalconMemx`), but step 10's
+      rebuild of `0x100714`/`0x100718`/`0x10071c`/`0x111100` is given only as "per-bit rules in `ramgt215.c`; GT218 differs", and the
+      version 0x10 memory-map and ramcfg byte layouts of steps 1, 3, 7, 10 and 12 are not spelled out (Open gaps)
+- [x] I7 performance levels (`Nv50Device::performance_level_count`, `performance_level`, `set_performance_level`): the VBIOS perf
+      entries (versions 0x20-0x3f fields, version 0x40 sub-entries with the GT215 domain indexes), the boot clocks read at the first
+      start as the ceiling (no voltage control: a level above them is refused), the engine clocks through I2 (`nv50_clock_set` with the
+      VBIOS limits of NVPLL `0x4028` and SPLL `0x4020`) on G80-GT200 or I3a (`nv50_gt215_clock_set` with the PLL table entries of
+      `0x4200`/`0x4220` through `Nv50Vbios::gt215_pll_limits` and the core-intermediate domain) on the GT215 family and MCP89, then the
+      memory clock through I4a (the ramcfg index from the strap and the BIT 'M' token, the timing table of BIT 'P', the GPIO table).
+      Tested in Nv50DeviceTest on G94 (engine and memory, read back) and G84 (engine; memory refused for its 64 words), a stopped device
+      and a VBIOS without levels
 - [x] I5 thermal sensor (G80 with the VBIOS calibration, G84+ with the fuse `0x1a8` check, GT215) and alarms (`Nv50Therm`: thresholds
   and the hysteresis emulation through PBUS bit 16 on G84-GT200/MCP7x, software comparison on the GT215 family); fan PWM on lines
   4/9/16 with each PWM clock rule and the inversion, the tachometer; `Nv50Device::temperature` and the probe's
@@ -291,7 +325,17 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 
 ### J-L. Display, performance counters, tests (12, 16, 18; checklist 14, 16, 17)
 
-- [ ] J1 display through the DisplayEvo unit (12)
+- [x] J1 display through the DisplayEvo unit (12): `Nv50DisplayBios` (the DisplayEvo BIOS interface from the VideoBios unit: DCB
+      outputs with type 0xf skipped, CCB, GPIO, connector table with eDP and the hot-plug lines, IED 2.x scripts with the head and OR
+      modifiers run by the VideoBios interpreter, VPLL limits of `0x614100`/`0x614900` with the fall-back, the LVDS strap from `0x101000`
+      bits 27:24, the DP table, the DAC load), `Nv50Display` (EVO1 on NV50: the 64 KiB display instance block with its RAMHT and the
+      SYNCBUF, VRAM, pitch and tiled framebuffer ctxdmas of the NV50 layout, the engine and core channel through DisplayEvo, the caps
+      read, the boot state of the armed SORs and heads taken over, the scanout in VRAM mapped through BAR1 with a power-of-two fall-back
+      down to 8 MiB, the output engine and display device, hot-plug from the GPIO edges); in `Nv50Device` the start after the media
+      engines (only with 0x154c bit 2 and a VBIOS with outputs), PMC bit 26 in the decode and dispatch, the GPIO hot-plug edges handed
+      over, the storm policy (bit 26 masked and the display stopped), stop, suspend (the display stopped, the device kept) and resume
+      (started again behind the same `display_device()` pointer). The driver instance offers it as `display()`. Tested by
+      Nv50DisplayBiosTest, Nv50DisplayTest (an EVO1 model, `tests/FakeNv50DisplayEngine.hpp`) and Nv50DeviceTest on G84 and GT215
 - [x] K1 PCOUNTER (`NV50Tesla.Pcounter.md`): `generate_pcounter.py` writes `Nv50PcounterSignals.hpp` from the nine signal tables of
       section 7 (213 rows, 14 chip columns, `--` absent and `??` unknown kept apart); the domains and clocks of every chip (1: 5 on G80,
       7 on MCP77/79, 8 elsewhere), the signal lookup by name and occurrence, the trailer and its signals (3); the `_OP` words with the
@@ -314,7 +358,7 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       only written if the device was touched), stop, suspend and resume (I6), the ISR (B6), the channel API under the device lock.
       `enable_interrupts` reports failure: with a scheduler, a deferred-work thread that cannot be started falls back to the poll thread,
       and a poll thread that cannot be started either leaves the device unarmed with a status saying so (the registration then refuses
-      the start); without a scheduler (early boot, host tests) the owner runs `poll()`. The display (J1) is not in the start.
+      the start); without a scheduler (early boot, host tests) the owner runs `poll()`. The display (J1) starts last, when enabled.
 - [x] M3 the board model `tests/FakeNv50Board.hpp` (BAR0 with INTR_0 computed from the units, the PFB trap index pair, the VGA CRTC
       for the posted test, the PGRAPH reset through PMC.ENABLE, the VRAM windows, a PCI function with sizable BARs) and the end-to-end
       tests Nv50DeviceTest (every chip) and Nv50RegistrationTest (through `DriverHost::bind_pci`)
@@ -336,7 +380,7 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 9.2, 9.3, 10, 7.5 objects | `Nv50Fifo.hpp/.cpp` | Nv50FifoTest | complete against the register and VRAM models |
 | 9.2 tags | `Nv50Device.hpp/.cpp` (on MemoryAndFifo's tag allocator) | Nv50DeviceTest | D3b complete |
 | 4 (PCI) | `Nv50Pci.hpp/.cpp` | Nv50PciTest | complete against a configuration-space model |
-| 7.1, 14, 15.5 recovery, suspend and resume | `Nv50Device.hpp/.cpp`, `Nv50Instmem` (heap save), `Nv50Fifo` (channel suspend), `Nv50Pci` (header, D3hot) | Nv50DeviceTest (with `tests/FakeNv50Board.hpp`), Nv50PciTest, Nv50RegistrationTest | complete against the board model; C1, C2, I5, H1-H4 in the start; I3, I4, J not yet |
+| 7.1, 14, 15.5 recovery, suspend and resume | `Nv50Device.hpp/.cpp`, `Nv50Instmem` (heap save), `Nv50Fifo` (channel suspend), `Nv50Pci` (header, D3hot) | Nv50DeviceTest (with `tests/FakeNv50Board.hpp`), Nv50PciTest, Nv50RegistrationTest | complete against the board model; C1, C2, I5, H1-H4 and J1 in the start; I2, I3a and I4a behind `set_performance_level` (I7) |
 | Methods, Formats | `generate_methods.py`, `Nv50Methods.hpp` (generated), `Nv50MethodTable.hpp/.cpp` | Nv50MethodTableTest | G2 complete |
 | 7.5, 11 (method streams) | `Nv50Graphics.hpp/.cpp` | Nv50GraphicsTest | G3a complete against a PGRAPH model written from the document |
 | 10.4 IB entries and ring, 11.4 indices from the index buffer | `Nv50IbRing.hpp/.cpp`, `Nv50Graphics.hpp/.cpp` (`nv50_emit_draw_index_buffer`) | Nv50IbRingTest | G3b1 complete against a DMA-pusher and element model written from the document |
@@ -350,9 +394,11 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 15.2 | `Nv50Hwsq.hpp/.cpp` | Nv50ClockTest (with `tests/FakeNv50Hwsq.hpp`) | complete against a sequencer model written from 15.2 |
 | 15.4 | `Nv50Therm.hpp/.cpp` | Nv50ThermTest, Nv50DeviceTest | complete against the register model |
 | 15.3 engine reclock | `Nv50ClockGt215.hpp/.cpp` | Nv50ClockGt215Test | I3a complete against a clock-tree register model, read back through I1 |
-| 15.3 PMU, 15.6 | not started | | I4 open, I3b a gap |
+| 15.6 G80-GT200 | `Nv50Ram.hpp/.cpp` (on the VideoBios perf, ramcfg, timing and GPIO tables) | Nv50RamTest (with `tests/FakeNv50Hwsq.hpp`), Nv50DeviceTest | I4a complete against the sequencer model |
+| 15.3 PMU | `Nv50Pmu.hpp/.cpp` (on the Falcon unit's `NvFalconLegacyPmu`), `Nv50Device` | Nv50PmuTest (with the Falcon unit's `tests/FakeNvFalcon.hpp` and `tests/FakeNvFalconPmu.hpp`, read-only), Nv50DeviceTest | I3b complete against the falcon and PMU-firmware models; the microcode is the owner's |
+| 15.6 MEMX (GT215 family) | not started | | I4b gap (step 10 and the version 0x10 table layouts are not in the document) |
 | Pcounter companion | `generate_pcounter.py`, `Nv50PcounterSignals.hpp` (generated), `Nv50Pcounter.hpp/.cpp`, `Nv50Device` (`pcounter_*`) | Nv50PcounterTest (with `tests/FakeNv50Pcounter.hpp`), Nv50DeviceTest | K1 complete against a PCOUNTER model written from the companion |
-| 12 | DisplayEvo unit | | J1 |
+| 12 | `Nv50DisplayBios.hpp/.cpp`, `Nv50Display.hpp/.cpp` (on the DisplayEvo and VideoBios units), `Nv50Device`, `Nv50Registration.cpp` (`display()`, BAR1) | Nv50DisplayBiosTest (with `tests/FakeNv50DisplayVbios.hpp`), Nv50DisplayTest (with `tests/FakeNv50DisplayEngine.hpp`), Nv50DeviceTest | J1 complete against an EVO1 model written from section 12 |
 | Registration, driver instance | `Nv50Registration.cpp` | Nv50RegistrationTest | complete against the board model |
 | Concurrency (the device mutex, the poll thread, the fast routine) | `Nv50Device.hpp/.cpp` | Nv50ThreadTest (real threads, also run under TSan) | complete against the board model |
 | Test helpers | `tests/FakeNv50Check.hpp` (CHECK, report, chip by number), `tests/FakeNv50Vram.hpp` (VRAM, PRAMIN and BAR3 windows, an MMU walk written from 9.2), `tests/RegisterModel.hpp`, `tests/FakeDriverTime.hpp`, `tests/DmaArena.hpp` | all | complete |
@@ -383,10 +429,14 @@ adds `register_nv50` to the generated unit list (integration request R6).
 | Gap | Cause |
 |---|---|
 | 3D device (G4) | The model executes the streams' state, clears, copies, blits and fences but not the shader programs or the rasterizer: a draw is checked by its methods, not by its pixels. Not documented, taken from Mesa's conventions and recorded here: COLOR_MASK has one 4-bit field per channel with value 1 for "written"; with SCREEN_Y_CONTROL 0 the interface's counter-clockwise front face is sent as FRONT_FACE_CW; a viewport's z maps clip-space 0..1 (scale max - min, translate min). Refused rather than guessed: per-instance step rate 0 (whether a divisor of 0 means "every instance reads the first element" is not in the document), the GL translator's TGSI conventions (`tgsi_gl`), sampler comparison constants, anisotropy, unnormalized coordinates and custom border colours, depth read-back, stencil, multisampling, more than one colour target, layered and mipmapped targets, queries, compute and stream output. The images' VRAM in the driver instance starts above the first 64 MiB (a quarter of a smaller board), left to the firmware's scanout framebuffer whose real extent is not known to the unit (R9). |
-| Checklist items marked `[ ]` | Not done yet (remaining work, not gaps): I4 (memory reclocking: the GT215 PMU MEMX path needs that microcode; the G80-GT200 HWSQ path needs the VBIOS performance / memory-map / timing entries from the VideoBios unit, and step 9's rebuild of `0x100710`-`0x10071c` from ramcfg bits is not given bit by bit in the document, so that one fact has to be resolved from nvkm `ramnv50.c` and recorded here; the vblank wait of section 12 belongs to it), J1 (the display through the DisplayEvo unit, wave 1, with `NvKeplerDisplay` as the pattern: the display BIOS outputs, the display instance memory, PMC bit 26 in the interrupt service, the 15.5 display save before suspend). Both are implementable and not gaps. |
+| I4a facts taken from nvkm | 15.6 does not give these bit by bit; they were taken from nvkm `ramnv50.c`, `rammap.c` and `gddr3.c` (reference checked for these facts only): (1) the step 9 rebuild of `0x100710`-`0x10071c`: start from the present values with `0x100710` bit 8, `0x100714` bits 31:28 and 5, `0x100718` bit 8 and `0x10071c` bit 8 cleared; up to G96 clear `0x100710` bits 6:5, 3:1 and `0x100714` bit 8, then set `0x100710` 0x60 unless ramcfg 3/0x08, `0x100714` bit 8 unless FBVDDQ, `0x100710` 0x0e with ramcfg 4/0x04; after G96 clear `0x100710` bit 0 and set it unless 3/0x08; on all chips `0x10071c` bit 8 = 3/0x01, `0x100710` bit 8 = 3/0x02, `0x100714` bit 5 = not 3/0x08, `0x100714` bits 30:28 = 4/0x04, `0x100718` bit 8 = 4/0x20; written as masked writes in the order 714, 71c, 718, 710; (2) the perf 0x3x ramcfg byte meanings the VideoBios unit decodes (timing index at byte 1 with 0xff = none, byte 3 bit 2 DLL off, bit 4 RON (as value 2), bit 7 FBVDDQ); (3) the GPIO drive inside the script: the line's nibble in `0xe104`/`0xe108`/`0xe280`/`0xe284`, its bit 3 inverting the sense, log[1] bit 0 the polarity, (state \| 2) into bits 1:0, then 20 us, nothing written when the line already has that drive; FBVDDQ is driven to the inverse of the ramcfg bit; (4) without a timing entry, ODT is MR1's present field and WR = (T1 bits 31:24) - 1 - CWL. "Write MR1 again" in step 9 is a masked write, which emits nothing after step 8's forced write. |
+| I4a on G80-G92 | The 15.6 script is 80 words with the GPIO drives (83 with G92's `0x100da0`), and 15.2 gives the G80-G92 sequencer 64 words, so the memory reclock is refused there (`ScriptTooLong`) before anything is written; G94-GT200 hold it in their 128 words. Whether nvkm splits the script or the G80-G92 buffer is larger than 15.2 says needs a hardware check. |
+| I4a VBIOS forms | Only perf tables 0x30-0x3f carry the RAM configuration sub-entries the VideoBios unit reads (`read_perf_ramcfg`); boards with a 0x25-0x2f perf table (step 1 of 15.6 allows them) are refused with Unsupported until the VideoBios unit reads their form (integration request R10). The ramcfg index is the VideoBios unit's rule (BIT 'M' strap translation or the strap bits). |
+| I7 voltage | The document describes no core-voltage control for the family, so `set_performance_level` refuses a level with any clock above the boot clocks (the boot voltage carries them); the perf entry's voltage id is reported, not applied. MCP77/79 have a clock read but no reclock sequence in 15.1 (engine result Unsupported); the memory of the IGPs is system memory. Levels are not reapplied after resume (the boot clocks come back with devinit). |
+| J1 display | Checked against an EVO1 model written from section 12 (core channel, caps, UPDATE, the armed state), not a card. The registration's board model maps no BAR1, so under Nv50RegistrationTest the display stops at the scanout step and the GPU runs without it (`display_status()` says why). The scanout takes the first 1 MiB-aligned block at the start of the first VRAM heap, at most a quarter of VRAM and 64 MiB, below the instance heap, where the firmware framebuffer already is (R9). Only the core channel: no overlay or cursor channels, no page flipping. Hot-plug comes from the GPIO edges of the hot-plug lines; AUX/DP training needs a link provider from the owner (`display_links`), and none is given by the registration. |
 | Devinit only as good as the VideoBios unit | The boot scripts, the IED output scripts and the GPIO reset run through the VideoBios interpreter; they were checked against images built from the VideoBios formats (`tests/FakeNv50VbiosImage.hpp`), never a real NV50 VBIOS. A board that is not posted and has no readable image fails at step "post" with "devinit: board not posted and no VBIOS image". |
 | PCI expansion ROM | The registration does not map the PCI ROM BAR; the PCI ROM and platform sources are offered only when the owner passes them in `Nv50DeviceConfig::vbios`. PRAMIN and PROM, read through BAR0, are always tried. |
-| Suspend and resume | 15.5 steps 1-2 are the owner's: the display (J1, not driven by this unit) and the owner's own VRAM buffers (only the instance heap is this unit's) must be saved before `suspend()`. The heap copy is the whole heap (16-32 MiB of system memory while asleep), since the heap allocator does not list its allocations. The D3hot to D0 wait is the PCI power-management 10 ms (the document gives only the 200 us after entering D3hot). The MSI is programmed again on resume. A failed copy stops the device and a failed resume starts it from scratch: the channels are then lost (the owner sees `failed_step()`). Never tried on hardware. |
+| Suspend and resume | 15.5 step 1: the display is stopped before the heap copy and started again on resume (its scanout contents are not saved: the display device redraws). Step 2 is the owner's: the owner's own VRAM buffers (only the instance heap is this unit's) must be saved before `suspend()`. The heap copy is the whole heap (16-32 MiB of system memory while asleep), since the heap allocator does not list its allocations. The D3hot to D0 wait is the PCI power-management 10 ms (the document gives only the 200 us after entering D3hot). The MSI is programmed again on resume. A failed copy stops the device and a failed resume starts it from scratch: the channels are then lost (the owner sees `failed_step()`). Never tried on hardware. |
 | Xtensa engines | 8.3 step 2's `0xd10`/`0xd08` words and the step-8 status words `0xd04`/`0xd0c` are undocumented and written / compared as the document gives them. Region 12's LIMIT is the buffer size (0x40000 >> 8), the "size" of step 5. CHANNEL_CUR is taken as an instance address >> 12 (bits 29:0), the form of the other engines' channel registers (10.8); the document does not give its format, so a fault is only counted against a channel when that reading matches an instance block. An image that cannot be read for lack of memory is reported as NoFirmware (the firmware source does not tell the two apart). No microcode (H6): the boot path was checked only against the register model. |
 | Compression tag count | 0x100320 reads count - 1 with 0 meaning no tags (5.5 table, MemoryAndFifo); 9.2's "0x100320 + 1 cells" is read with that exception. Tags are neither cleared on allocation nor saved over a suspend (the document describes no tag clear on NV50); compressed contents across a sleep are the owner's to re-create. |
 | Reference PLL at 0xe810 | The G80 dom6 reference PLL (`0xe810/0xe814`) is taken to run from the crystal; the document does not name its input. |
@@ -423,7 +473,8 @@ adds `register_nv50` to the generated unit list (integration request R6).
 | Transfer-area size | The listing never updates `size` explicitly; the unit takes the companion's rule "8 x max_strand_length" literally and keeps the longest strand of the area on every X line. |
 | H6 video microcode | NVIDIA's microcode is not in linux-firmware and no source lists the per-chip files (document section 19). The unit will return the engine as absent with the missing image's name. |
 | L1 hardware tests | No hardware with an NV50-family GPU; no QEMU model. |
-| I3b PMU | 15.3 boots the PMU with nvkm's built-in microcode (`pmu/fuc/*.fuc`), which the document does not contain and linux-firmware does not ship; the tree has no falcon assembler to build it. Without it the MEMX path of I4 cannot run either. |
+| I3b PMU microcode | 15.3 boots the PMU with nvkm's built-in microcode (`pmu/fuc/*.fuc`), which the document does not contain and linux-firmware does not ship; the tree has no falcon assembler to build it. The unit boots whatever images the owner passes in `Nv50FalconFirmware::pmu_code`/`pmu_data`; the registration passes none, so on a real system the PMU is left as the firmware left it (not touched) and `pmu_state()` is NoFirmware. Checked only against the Falcon unit's models of the falcon and of that firmware's protocol. |
+| I4b MEMX script | 15.6 gives steps 1-12 of the GT215 reclock but step 10 only as "per-bit rules in `ramgt215.c`; GT218 differs", and the bytes of the version 0x10 memory-map / ramcfg entries that steps 1, 3, 7, 10 and 12 test are named by flag but not by layout. Building the script from guessed bits could leave the memory controller misprogrammed, so the GT215 family's memory result stays Unsupported. Needs the document extended (and the VideoBios unit to read the version 0x10 tables). |
 | PCOUNTER only checked against its own model | The model (`tests/FakeNv50Pcounter.hpp`) is written from the same companion as the unit; no card, capture or reference driver programs PCOUNTER on this family (the companion says neither nvkm nor Mesa does). Cross-domain EVENT and FLAG are modelled as the previous cycle's value (CONTINUOUS import); the PULSE import, the unknown CTRL bits 16 and 30 and SPEC_SRC's second input (bits 15:8, written 0) are not modelled. |
 | PCOUNTER decisions | The companion leaves these open; the unit decided: (1) a PRE_OP write swaps in quad mode on G80 as well (5.2 says so without a chip list; the register table says "G84+", but G80 has no other way to swap, having no SWAP input); (2) RECORD_DMA takes the DMA object's offset in the instance block >> 4 (16 bits wide, the form of every other engine's DMA object reference), and RECORD_CHAN bits 29:0 the instance address >> 12 (as the other channel registers, 10.8); (3) a recording domain stops by CTRL back to SINGLE, and the target is unbound by RECORD_CHAN = 0 (VALID clear) once no domain records (the companion gives no stop sequence); (4) MCP89 has eight domains with the memory clock at 4 (it has the memory-clock column; section 1 lists only G84-GT218 and MCP7x); (5) the G96 entry `r28` of PVP2.CG_IFACE_DISABLE is reported as unknown rather than 0x28; the memory-clock row `PCOUNTER,USER` is read as PCOUNTER.USER; (6) QUAD_STATE 2 (undefined) is reported as no response; after an OVERFLOW both sets are acknowledged, since only the later is readable; (7) a stuck domain (RECORD_STATUS bit 0) is never sent FAULT_CLEAR, so a new driver instance still sees it stuck: the companion says only a GPU reset recovers it, and this unit has no GPU reset that reaches PCOUNTER (it has no PMC.ENABLE bit). The counters do not survive suspend (they are stopped and every domain is single mode after resume). |
 | GT215 PMPEG and `0x1540` bit 30 | The document lists bit 30 as "video engines present" without naming PMPEG on GT215 explicitly; the unit drops PMPEG with the other video engines when the bit is clear. Decided from the document's wording; needs a hardware check on a GT215 with fused video. |
@@ -431,7 +482,7 @@ adds `register_nv50` to the generated unit list (integration request R6).
 | PGRAPH TLB idle timeout | The document does not say what to do when PGRAPH never idles; the unit restores method intake, skips the flush (a flush of a busy PGRAPH can hang the chip, 9.3) and returns `Timeout`. |
 | MP execution errors | The unit visits every enabled MP of a TP whose MP trap status has bit 16, 17 or 26 set, and keeps at most 64 error records per interrupt (16 TPs x 4 MPs); every MP is still cleared. |
 | Texture and PROP detail words | Logged into the report, not decoded beyond the PROP fault address and CUDA access word: no source decodes them (document 19). |
-| loongarch64 compiler notes | The cross toolchain prints "triple-implied ABI conflicts with provided target-abi 'lp64s'" twice per source (54 for the 27 sources); this is the toolchain's note, not from this unit's code. |
+| loongarch64 compiler notes | The cross toolchain prints "triple-implied ABI conflicts with provided target-abi 'lp64s'" twice per source (62 for the 31 sources); this is the toolchain's note, not from this unit's code, and it cannot be changed inside the unit (the flags come from the build's `build-loongarch64` configuration). |
 | IB no-prefetch bit on NV50 | 10.4 records that envytools' two sources disagree on whether bit 31 of IB word 1 is NO_PREFETCH or the top of SIZE before GF100. The unit keeps lengths below 2^21 words, so bit 31 is only ever the flag, and sets it only for indices the GPU wrote (`gpu_written`), as nvkm does for no-prefetch submissions. Which reading the hardware uses needs a hardware check. |
 | SETUP OFFSET unit | 11.4 gives U8_SETUP's offset as `start & 3` and U16_SETUP's as `odd start << 31` in the 2-bit OFFSET field (Methods companion), which the unit and its element model read as bytes skipped in the first word. Never run on hardware. |
 | IB ring ownership | The ring and the writer have no lock: one submitter (the channel's owner) uses them; the device publishes IB_PUT through `Nv50Device::kick`. The IB_GET to pass to `update_get` is read from USERD 0x88 by the owner. |
@@ -444,7 +495,7 @@ adds `register_nv50` to the generated unit list (integration request R6).
 ## Integration requests
 
 Nothing outside the unit folder, its tests (`tests/Nv50*`, `tests/FakeNv50*`) and this file was changed. The unit builds and passes
-without any of these: R1-R5 are worked around inside the unit (each named under Open gaps), R6 is the wiring into the kernel, R7 a ShaderIsa extension, R8 and R9 shared-layer changes the 3D device works around (AArch64, the boot scanout range).
+without any of these: R1-R5 are worked around inside the unit (each named under Open gaps), R6 is the wiring into the kernel, R7 a ShaderIsa extension, R8 and R9 shared-layer changes the 3D device works around (AArch64, the boot scanout range), R10 a VideoBios extension the memory reclock refuses without.
 
 ### R1: MemoryAndFifo pause and resume for the NV50 generations
 - File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoInterrupt.hpp/.cpp (`nvmf_nv04_fifo_pause`, `nvmf_nv04_fifo_resume`)
@@ -512,6 +563,12 @@ without any of these: R1-R5 are worked around inside the unit (each named under 
 - Why: the 3D device must not place images where the boot display still reads.
 - Without it: `Nv50Registration.cpp` leaves the first 64 MiB of VRAM (a quarter on smaller boards) untouched, which covers a 4K display
   at 32 bpp, and takes the images' VRAM from above it.
+
+### R10: VideoBios RAM configuration of perf tables 0x25-0x2f
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMemory.cpp (`read_perf_ramcfg`)
+- Change: read the RAM configuration (timing index and flags) of perf entries of versions 0x25-0x2f, which 15.6 step 1 accepts.
+- Why: the G80-GT200 memory reclock (I4a) needs the ramcfg of every board whose perf table it may meet.
+- Without it: `nv50_ram_plan` refuses those boards with Unsupported; the engine reclock still works on them.
 
 ## How to check
 
@@ -600,7 +657,31 @@ into a linear VRAM surface, suspend / resume across a VRAM wipe, and the failure
 a device that never started, bad TGSI, a geometry stage, GL conventions, stencil, a missing attribute, a normalized byte format,
 storage buffers, a draw outside a pass, the patch topology, a foreign command buffer).
 
-Last run (wave 2 pass 4, after G4): compile x86_64, aarch64, riscv64: ok (25 sources), 0 warnings; loongarch64: ok, 50 toolchain notes; the twenty-three tests passed, Nv50GraphicsDeviceTest among them. Earlier (review pass 4, after G3b2): compile x86_64, aarch64, riscv64: ok (24 sources), 0 warnings; loongarch64: ok, 48 toolchain notes
+Review after run 3: Nv50PmuTest (presence on all fourteen chips and with the PMU fused off; the boot on GT215, GT216, GT218 and MCP89 with
+the 0x022210 reset pulse, data and code in DMEM/IMEM, boot vector 0, IRQMASK 0xe0, a second boot over a running PMU, the stop with
+0x10a014 = 0x60 with and without the reset; no code image and chips without a PMU writing nothing; the queues never published (2 s,
+Failed, in reset), queues outside DMEM (Protocol), a dead device; I2C_ RD08 and WR08 with and without sync, the 10-bit address, a failed
+transfer, a firmware that does not answer; MEMX INFO for both areas and a script run through `NvFalconMemx`; unsolicited messages,
+access faults and MMIO traps with their acknowledgements, a disabled bit, all-ones, nothing after stop) and in Nv50DeviceTest the PMU in
+the device (no microcode: 0x022210 never written; a boot that times out held in reset; GT216 and MCP89 booted, PMC bit 18 serviced with
+nothing unclaimed, suspend holding it in reset and resume booting it again, a storm stopping it while the device stays armed, stop).
+
+Wave 2 run 3 tests: Nv50DisplayBiosTest (the DCB outputs with the unused entry skipped, the IED scripts with the head and OR
+modifiers, the VPLL limits on G84 and GT215, no DP table, an image without tables, bit flips), Nv50DisplayTest (bring-up and takeover of
+the armed head on G84 and GT215 against the EVO1 model, the instance block, RAMHT and ctxdmas read back from VRAM, nothing lit, the
+scanout fall-back, a failure at each step with everything undone and the BAR1 mapping released, the status mapping), Nv50RamTest (T0-T8
+and the mode registers worked out by hand for G84, GT200 and DDR2, the derived words without a timing entry, every CL / WR / CWL
+refusal, the vblank head, the plan, the refusals by memory type, chip family, perf version, ramcfg and timing, the script length on all
+eight G80-GT200 chips, the whole script run by the sequencer model on G94, G96 and GT200 with its order, the paused writes, the GPIO
+drives (already driven, inverted) and the registers afterwards, a hung sequencer, no head, no GPIO table, a dead device, truncated
+images and four bit flips of every table byte), and in Nv50DeviceTest the display on G84 and GT215 (start, takeover, vblank interrupts
+through PMC bit 26 without polling, hot-plug edges, suspend and resume on the same pointer, stop with nothing left; no display engine, no
+VBIOS, display off, a core channel that never answers) and the performance levels on G94 and G84 (levels, boot ceiling, engine and
+memory reclock read back, engine only, a stopped device, no perf table).
+
+Last run (review after run 3, after I3b, `--clean`): compile x86_64, aarch64, riscv64: ok (31 sources), 0 warnings; loongarch64: ok, 62 toolchain notes (two per source); the twenty-nine tests passed, Nv50PmuTest among them (the compile stage and Nv50PmuTest run again after the last edit, which removed an unused field clang warned about).
+Earlier (wave 2 run 3, after J1, I4a and I7): compile x86_64, aarch64, riscv64: ok (30 sources), 0 warnings; loongarch64: ok, 60 toolchain notes (two per source, see Open gaps); the twenty-eight tests passed, Nv50DisplayBiosTest, Nv50DisplayTest and Nv50RamTest among them.
+Earlier (wave 2 pass 4, after G4): compile x86_64, aarch64, riscv64: ok (25 sources), 0 warnings; loongarch64: ok, 50 toolchain notes; the twenty-three tests passed, Nv50GraphicsDeviceTest among them. Earlier (review pass 4, after G3b2): compile x86_64, aarch64, riscv64: ok (24 sources), 0 warnings; loongarch64: ok, 48 toolchain notes
 (two per source, see Open gaps); the twenty-two tests passed, Nv50ShaderLinkTest among them. Review pass 2: 22 sources, twenty tests. Earlier (review pass 1): 21 sources, nineteen tests. Earlier (after pass 6, `--clean`): Nv50ThreadTest also passed under `-fsanitize=thread` with no report. Since the
 unit needs the Falcon unit, whose objects take a `kernel::Mutex`, every test that links `@needs` also links `src/Kernel/Sync.cpp` (or, for
 Nv50ThreadTest, `tests/HostThreads.cpp`).

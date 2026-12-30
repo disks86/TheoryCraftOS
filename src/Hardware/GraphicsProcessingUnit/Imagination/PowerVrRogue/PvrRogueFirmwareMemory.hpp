@@ -121,6 +121,15 @@ class PvrRogueFwObject {
   bool fixed_ = false;
 };
 
+// Volcanic section 8, "Firmware memory": the sub-heaps of the image (code 512 KiB at the heap base, private data 192 KiB, read-only data 128 KiB),
+// as heap offsets. A Volcanic heap keeps them out of the general part (PvrRogueVolcanicFirmware.hpp vfwheap checks the values against its own).
+struct VolcanicSubHeap {
+  uint64_t offset;
+  uint64_t bytes;
+};
+inline constexpr uint32_t kVolcanicPrivateSubHeaps = 3;
+inline constexpr VolcanicSubHeap kVolcanicPrivateSubHeap[kVolcanicPrivateSubHeaps] = {{0, 512 * 1024}, {512 * 1024, 192 * 1024}, {704 * 1024, 128 * 1024}};
+
 class PvrRogueFirmwareHeap {
  public:
   static constexpr uint32_t kMaxObjects = 256;   // general-part allocations at a time
@@ -133,7 +142,9 @@ class PvrRogueFirmwareHeap {
 
   // Lays the heap out for the processor (section 9: 32 MiB for META and RISC-V, 16 MiB with 1 MiB reserved for MIPS) and creates the address space the
   // firmware reaches it through. `phys_bus_width` 32 (or less) keeps every object and table below 4 GiB.
-  [[nodiscard]] FwMemoryError initialize(FirmwareProcessor processor, uint32_t phys_bus_width);
+  // `volcanic`: a Volcanic core (PowerVrRogue.Volcanic.md sections 8 and 9): its RISC-V firmware addresses, page-table entries without SLC bypass (bit 3
+  // does not exist; every firmware page has AXCACHE 0, device non-bufferable), and with `entry_parity` (MH_PARITY cores) PT_PARITY in every leaf.
+  [[nodiscard]] FwMemoryError initialize(FirmwareProcessor processor, uint32_t phys_bus_width, bool volcanic = false, bool entry_parity = false);
   // Every object must have been released first (an object still alive is left pointing at nothing: release them before).
   void shutdown();
   bool ready() const { return layout_.processor != FirmwareProcessor::None; }

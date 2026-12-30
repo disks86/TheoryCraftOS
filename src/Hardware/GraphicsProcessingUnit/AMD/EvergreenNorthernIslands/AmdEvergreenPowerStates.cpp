@@ -64,6 +64,8 @@ bool read_mode(const amd_atom::AmdAtomPowerPlay& table, const AmdEvergreenChip& 
     // The Sumo layout has no memory clock and a voltage index rather than millivolts: the IGP's memory clock is not the GPU's to change,
     // and its voltage follows the engine clock in the SMU, so the profile method programs neither.
     mode->mclk_10khz = defaults.mclk_10khz;
+    mode->vddc_index = info.vddc_index;   // the Sumo DPM programs these (15.7.3)
+    mode->tdp_limit = info.tdp_limit;
     return mode->sclk_10khz != 0;
   }
   mode->mclk_10khz = info.mclk_10khz;
@@ -111,6 +113,11 @@ PowerTableSource read_power_states(const amd_atom::AmdAtomImage& image, const Am
   }
   bool boot_found = false;
   if (source == PowerTableSource::PowerPlay) {
+    const amd_atom::AtomPplibHeader& header = table.header();
+    out->platform_caps = header.platform_caps;
+    out->voltage_time_us = header.voltage_time;
+    out->backbias_time_us = header.backbias_time;
+    out->thermal_controller = header.thermal.type;
     const uint32_t states = table.state_count();
     for (uint32_t i = 0; i < states; ++i) {
       amd_atom::AtomPplibState state;
@@ -135,8 +142,12 @@ PowerTableSource read_power_states(const amd_atom::AmdAtomImage& image, const Am
       }
       if (s.mode_count == 0) continue;   // a state without a usable mode is not kept
       s.classification = info.classification;
+      s.classification2 = info.classification2;
       s.type = state_type(info.classification);
       s.single_display_only = (info.caps & power_state::kCapsSingleDisplayOnly) != 0;
+      s.caps = info.caps;
+      s.vclk_10khz = info.vclk;
+      s.dclk_10khz = info.dclk;
       s.boot = (info.classification & power_state::kClassBoot) != 0;
       if (s.boot && !boot_found) {
         boot_found = true;

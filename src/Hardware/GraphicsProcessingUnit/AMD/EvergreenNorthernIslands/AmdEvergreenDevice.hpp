@@ -33,9 +33,13 @@
 //
 // Audio (12.6) is set up at step 13 with its pin disabled and torn down at suspend; the mode sets are the display layer's (audio()).
 //
-// Not part of this bring-up yet (each a checklist item of the status file): VCE (13.2, Aruba), power management (15.7,
-// 7.1 step 8: the clocks stay as the VBIOS set them), and the CRTCs (12). The bring-up therefore offers no VCE ring and drives no
-// display.
+// VCE (13.2, Aruba) is started like UVD. The CRTCs are the display layer's (AmdEvergreenKms, set_display()).
+//
+// Power management (15.7, 7.1 step 8): on Cedar .. Hemlock with DPM selected, the Cypress DPM (AmdEvergreenCypressPm) is set up and
+// enabled at step 8, late-enabled after the ring tests, disabled at suspend and stop, and enabled again at resume before the start-up;
+// when it does not start (or does not resume) the profile method (AmdEvergreenPm) runs instead, as in the radeon driver. Palm, Sumo and
+// Sumo2 run the Sumo DPM (AmdEvergreenSumoPm) the same way. BTC, Cayman and Aruba run the profile method until their DPM is wired
+// (status file, K9, K10, K12).
 //
 // Locking: start(), stop(), suspend() and resume() are called by the driver host one at a time. poll() and the interrupt routine may
 // run on other cores at any time between start() and stop(): the fast routine (AmdEvergreenIh) is lock-free, and poll() only processes
@@ -52,8 +56,11 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenGartTable.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenGpuInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenIrq.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenKms.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPcie.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressPm.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenSumoPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPowerStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenReset.hpp"
@@ -163,7 +170,9 @@ struct AmdEvergreenLayout {
 
 class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
                                  public amd_radeon::IAmdRadeonInfoState,
-                                 private IAmdEvergreenPmEnvironment {
+                                 public IAmdEvergreenDisplayClocks,
+                                 private IAmdEvergreenPmEnvironment,
+                                 private IAmdEvergreenCypressPmEnvironment {
  public:
   // Fixed GTT offsets of the driver's own system-memory buffers (7.1 step 9, 10.1).
   static constexpr uint64_t kGttWriteback = 0, kGttIh = 64u << 10, kGttGfxRing = 128u << 10, kGttDma0Ring = kGttGfxRing + kGfxRingBytes,
@@ -237,6 +246,13 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   uint64_t vce_buffer_address() const { return vce_buffer_; }
   // 12.6: the HDMI/DP audio blocks, for the display layer's mode sets (valid while running).
   AmdEvergreenAudio* audio() { return running_ ? audio_.get() : nullptr; }
+  // The register access of the display layer (valid from start() to stop()).
+  AmdEvergreenHardware* hardware() { return hw_.get(); }
+  // H5: the display layer that drives the CRTCs (null: none). Its CRTCs get their watermarks at every clock change, and only CRTCs it
+  // does not drive (the firmware's) hold back the power management. Set after start(), cleared before stop().
+  void set_display(AmdEvergreenKms* kms);
+  // IAmdEvergreenDisplayClocks: the clocks now (the profile method changes both together: high and low are the same).
+  void display_clocks(WatermarkClocks* high, WatermarkClocks* low) override;
   // 15.7, the profile method (null when the BIOS runner or the power states are missing); what the last change did, and whether a
   // change waits because the firmware still scans out of a CRTC this driver does not drive yet.
   AmdEvergreenPm* pm() { return pm_.get(); }
@@ -244,11 +260,36 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   PmInitStatus pm_init_status() const { return pm_init_; }
   amd_radeon::PmChangeStatus pm_last_change() const { return pm_last_; }
   bool pm_deferred() const { return pm_deferred_; }
-  // Runs the profile change (after start and resume; again when the user's profile or the power source changed).
+  // Runs the profile change (after start and resume; again when the user's profile or the power source changed). With DPM running it
+  // runs the DPM state choice instead (dpm_apply) and reports Unchanged.
   amd_radeon::PmChangeStatus pm_apply();
+  // 15.7 Cypress DPM (Cedar .. Hemlock when select_pm_method chooses DPM): the controller (null when DPM is not in use: not selected,
+  // or its set-up or enable failed and the profile method runs instead), why it is not in use, and the last state choice.
+  AmdEvergreenCypressPm* cypress_pm() { return cy_pm_.get(); }
+  CyPmStatus cypress_pm_status() const { return cy_pm_status_; }
+  CyPmStatus dpm_last_change() const { return dpm_last_; }
+  // The DPM state choice (deferred, as the profile change, while a CRTC this driver does not drive scans out).
+  [[nodiscard]] CyPmStatus dpm_apply();
+  // 15.7.3 Sumo DPM (Palm, Sumo, Sumo2 when select_pm_method chooses DPM): as the Cypress DPM above.
+  AmdEvergreenSumoPm* sumo_pm() { return sumo_pm_.get(); }
+  SumoPmStatus sumo_pm_status() const { return sumo_pm_status_; }
+  SumoPmStatus sumo_last_change() const { return sumo_last_; }
+  [[nodiscard]] SumoPmStatus sumo_apply();
   bool interrupts_attached() const { return line_attached_; }
   // GTT address of a GTT offset.
   uint64_t gtt_address(uint64_t offset) const { return layout_.address.gtt_start + offset; }
+  // --- GTT and the GFX ring for the layers above (the 3D device, AmdEvergreenGraphicsBackend). The GTT from kGttDriverBytes to its
+  // end is theirs to place buffers in; the bindings are kept in the GART shadow, so they survive a suspend (15.8).
+  uint64_t gtt_bytes() const { return layout_.address.gtt_end - layout_.address.gtt_start + 1; }
+  // Binds the pages of `buffer` (4 KiB aligned, a whole number of pages) at `gtt_offset` (page aligned, at or past kGttDriverBytes,
+  // inside the GTT), snooped (9.3). False when the range or the buffer does not fit, or the GART refuses.
+  [[nodiscard]] bool bind_client_gtt(const driver::DmaBuffer& buffer, uint64_t gtt_offset);
+  // Points the range back at the dummy page.
+  void unbind_client_gtt(uint64_t gtt_offset, uint64_t bytes);
+  // Runs `words` dwords of a GFX IB at `gpu_address` (10.2) and waits for its fence (at most `timeout_us`). False when the device is
+  // not running, the scheduler refused it, or the fence did not come.
+  [[nodiscard]] bool run_gfx_ib(uint64_t gpu_address, uint32_t words, uint64_t timeout_us);
+  allocators::IAllocator& allocator() const { return *setup_.allocator; }
   uint32_t resets() const { return resets_; }
 
   // --- IAmdRadeonIrqEvents (no display is driven yet: the events are counted for the log)
@@ -265,7 +306,7 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   uint64_t bytes_moved() override { return 0; }
   uint64_t vram_usage() override { return vram_pool_.bytes_used(); }
   uint64_t gtt_usage() override { return gart_common_ ? kGttDriverBytes : 0; }
-  bool temperature(int32_t* millicelsius) override;
+  [[nodiscard]] bool temperature(int32_t* millicelsius) override;
   uint32_t current_sclk_10khz() override;
   uint32_t current_mclk_10khz() override;
   uint32_t reset_counter() override { return resets_; }
@@ -296,11 +337,17 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   void wait_idle();
   // 15.7: the power states, the method and the profile controller (7.1 step 8); never fatal.
   void setup_pm();
+  // The profile controller over `table` (7.1 step 8 without DPM, and when DPM fails to start or to resume).
+  void setup_profile(const PowerStateTable& table);
+  // After the ring tests: the DPM late enable and state choice, or the profile change.
+  void pm_after_rings();
+  // IAmdEvergreenCypressPmEnvironment (wait_rings_idle and active_crtc_mask are shared with IAmdEvergreenPmEnvironment).
+  void dpm_bandwidth_update(const WatermarkClocks& high, const WatermarkClocks& low) override;
   // CRTCs with CRTC_MASTER_EN set: the firmware's scan-out until this driver sets modes (H5).
   uint32_t enabled_crtcs();
   // IAmdEvergreenPmEnvironment.
   bool wait_rings_idle() override;
-  uint32_t active_crtc_mask() override { return 0; }   // the driver drives no CRTC yet (H5)
+  uint32_t active_crtc_mask() override { return display_ ? display_->active_crtcs() : 0; }
   void bandwidth_update(const WatermarkClocks& clocks) override;
   void halt_engines();           // 15.8 steps 3-7
   void release();                // every buffer and object
@@ -371,6 +418,13 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   PmInitStatus pm_init_ = PmInitStatus::NoProfiles;
   amd_radeon::PmChangeStatus pm_last_ = amd_radeon::PmChangeStatus::Unchanged;
   bool pm_deferred_ = false;
+  PmSelection pm_selection_;
+  UniquePointer<AmdEvergreenCypressPm> cy_pm_;
+  CyPmStatus cy_pm_status_ = CyPmStatus::NotEnabled;
+  CyPmStatus dpm_last_ = CyPmStatus::Unchanged;
+  UniquePointer<AmdEvergreenSumoPm> sumo_pm_;
+  SumoPmStatus sumo_pm_status_ = SumoPmStatus::NotEnabled;
+  SumoPmStatus sumo_last_ = SumoPmStatus::Unchanged;
 
   // Interrupts.
   UniquePointer<AmdEvergreenIrqHardware> irq_hw_;
@@ -419,6 +473,7 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   StartStep failed_ = StartStep::None;
   uint32_t resets_ = 0;
   uint32_t hotplug_pins_ = 0, short_pulse_pins_ = 0, thermal_events_ = 0;
+  AmdEvergreenKms* display_ = nullptr;   // H5 (set_display)
 };
 
 }  // namespace hardware::amd_evergreen

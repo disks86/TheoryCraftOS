@@ -161,6 +161,11 @@ void program_sh_mem(AmdNavi4xMmio& mmio, GrbmBanks& banks, uint32_t first_comput
   }
 }
 
+void program_gfx_constants(AmdNavi4xMmio& mmio, bool virtual_function, bool single_gfx_pipe) {
+  if (!virtual_function) (void)mmio.write_field(kGrbmCntl, kGrbmCntl_ReadTimeout, kGrbmReadTimeout);
+  if (single_gfx_pipe) (void)mmio.write_field(kDbRingControl, kDbRingControl_CounterControl, 1);
+}
+
 void rlc_stop(AmdNavi4xMmio& mmio) { (void)mmio.write_field(reg::kRlcCntl, reg::kRlcCntl_RlcEnableF32, 0); }
 
 void rlc_prepare(AmdNavi4xMmio& mmio) {

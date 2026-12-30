@@ -258,11 +258,12 @@ void test_query_vega20() {
 
 void test_arcturus_platform() {
   {
-    Rig rig(Chip::kArcturus);   // no platform
+    Rig rig(Chip::kArcturus);   // no platform: the query is refused before any access, the init (no SMU message) runs
     UmcQuery q;
-    CHECK(rig.ras->init() == UmcStatus::kBadArgument);
     CHECK(rig.ras->query(&q, ArrayView<UmcErrorRecord>()) == UmcStatus::kBadArgument);
     CHECK(rig.umc_model.log().empty());
+    CHECK(rig.ras->init() == UmcStatus::kOk);
+    CHECK(!rig.umc_model.log().empty());
   }
   FakePlatform platform;
   UmcRasParams params;
@@ -485,6 +486,41 @@ void test_dead_and_unusable() {
   }
 }
 
+void test_df_hash() {
+  // DF_CS_UMC_AON0_DfGlobalCtrl: GlbHashIntlvCtl64K [20], 2M [21], 1G [22] (Vega.KernelRegisters.md, DF 3.6 segment 0 index 0xFE).
+  const UmcDfHash none = df_hash_from_global_ctrl(0xFF8FFFFFu);   // every other bit set
+  CHECK(!none.hash_64k && !none.hash_2m && !none.hash_1g);
+  const UmcDfHash h64 = df_hash_from_global_ctrl(1u << 20);
+  CHECK(h64.hash_64k && !h64.hash_2m && !h64.hash_1g);
+  const UmcDfHash h2m = df_hash_from_global_ctrl(1u << 21);
+  CHECK(!h2m.hash_64k && h2m.hash_2m && !h2m.hash_1g);
+  const UmcDfHash h1g = df_hash_from_global_ctrl(1u << 22);
+  CHECK(!h1g.hash_64k && !h1g.hash_2m && h1g.hash_1g);
+  const uint32_t global_ctrl_byte = 4 * (0x7000 + 0x00FE);
+  for (const Chip chip : {Chip::kVega20, Chip::kArcturus, Chip::kAldebaran}) {
+    FakeAmdGfx9Gpu gpu;
+    drivertest::FakeDriverTime time;
+    hardware::amd_core::AmdCoreMmio mmio(gpu.bar, time);
+    gpu.bar.poke(global_ctrl_byte, (1u << 20) | (1u << 22) | 0x5);
+    const Optional<UmcDfHash> read = read_df_hash(mmio, chip, bases(chip));
+    CHECK(read.has_value());
+    if (read.has_value()) CHECK(read->hash_64k && !read->hash_2m && read->hash_1g);
+    gpu.bar.poke(global_ctrl_byte, 0xFFFFFFFFu);   // a lost device
+    CHECK(!read_df_hash(mmio, chip, bases(chip)).has_value());
+    Bases no_df = bases(chip);
+    no_df.df = 0;
+    CHECK(!read_df_hash(mmio, chip, no_df).has_value());
+  }
+  // DF 2.x / 3.0 chips: the register is in no companion, nothing is read.
+  for (const Chip chip : {Chip::kVega10, Chip::kVega12, Chip::kRaven, Chip::kRenoir}) {
+    FakeAmdGfx9Gpu gpu;
+    drivertest::FakeDriverTime time;
+    hardware::amd_core::AmdCoreMmio mmio(gpu.bar, time);
+    gpu.bar.poke(global_ctrl_byte, 7u << 20);
+    CHECK(!read_df_hash(mmio, chip, bases(chip)).has_value());
+  }
+}
+
 void test_pcs() {
   CHECK(pcs_links(Chip::kVega20).size() == 4);
   CHECK(pcs_links(Chip::kArcturus).size() == 8);
@@ -588,6 +624,7 @@ int main() {
   test_poison_mode();
   test_ecc_table();
   test_dead_and_unusable();
+  test_df_hash();
   test_pcs();
   test_threads();
   if (g_failed) {

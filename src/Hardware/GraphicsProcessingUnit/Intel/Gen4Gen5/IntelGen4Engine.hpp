@@ -104,8 +104,8 @@ class IntelGen4Engine {
   const EngineDiagnosis& diagnosis() const { return diagnosis_; }
 
  private:
-  MemStatus clear_once(bool* cleared);
-  MemStatus fail(uint8_t step, MemStatus status);
+  [[nodiscard]] MemStatus clear_once(bool* cleared);
+  [[nodiscard]] MemStatus fail(uint8_t step, MemStatus status);
 
   IntelGen4Mmio& mmio_;
   Group group_;

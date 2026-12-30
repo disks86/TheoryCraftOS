@@ -7,6 +7,8 @@ register: hardware::intel_xelp::register_intel_xelp
 arch: x86_64 aarch64
 needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
 needs: src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC
+# The 3D device compiles its kernels with the EU back end (ExecutionUnitIsa.md).
+needs: src/Hardware/GraphicsProcessingUnit/Intel/EuIsa
 
 source: IntelXeLpPlatform.cpp
 source: IntelXeLpTopology.cpp
@@ -35,36 +37,41 @@ source: IntelXeLpUc.cpp
 source: IntelXeLpGtHardware.cpp
 source: IntelXeLpSecurity.cpp
 source: IntelXeLpPxp.cpp
+source: IntelXeLpGraphicsQueue.cpp
+source: IntelXeLp3d.cpp
+source: IntelXeLpGraphicsDevice.cpp
 source: IntelXeLpInstance.cpp
 source: IntelXeLpRegistration.cpp
 
-test: IntelXeLpPlatformTest tests/IntelXeLpPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpTopologyTest tests/IntelXeLpTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpMocsTest tests/IntelXeLpMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpWorkaroundsTest tests/IntelXeLpWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpMemoryTest tests/IntelXeLpMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpPcodeTest tests/IntelXeLpPcodeTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpCommandsTest tests/IntelXeLpCommandsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpAuxTableTest tests/IntelXeLpAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpEngineTest tests/IntelXeLpEngineTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpInterruptsTest tests/IntelXeLpInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpPowerTest tests/IntelXeLpPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpResetTest tests/IntelXeLpResetTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpRenderTest tests/IntelXeLpRenderTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpSurfaceTest tests/IntelXeLpSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpVirtualizationTest tests/IntelXeLpVirtualizationTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpRpsTest tests/IntelXeLpRpsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpPipelineTest tests/IntelXeLpPipelineTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpSurfaceStateTest tests/IntelXeLpSurfaceStateTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpBlitterTest tests/IntelXeLpBlitterTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpI915Test tests/IntelXeLpI915Test.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpOaTest tests/IntelXeLpOaTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpGtTest tests/IntelXeLpGtTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpGtHardwareTest tests/IntelXeLpGtHardwareTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpRegistrationTest tests/IntelXeLpRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpSecurityTest tests/IntelXeLpSecurityTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
-test: IntelXeLpPxpTest tests/IntelXeLpPxpTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpPlatformTest tests/IntelXeLpPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpTopologyTest tests/IntelXeLpTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpMocsTest tests/IntelXeLpMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpWorkaroundsTest tests/IntelXeLpWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpMemoryTest tests/IntelXeLpMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpPcodeTest tests/IntelXeLpPcodeTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpCommandsTest tests/IntelXeLpCommandsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpAuxTableTest tests/IntelXeLpAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpEngineTest tests/IntelXeLpEngineTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpInterruptsTest tests/IntelXeLpInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpPowerTest tests/IntelXeLpPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpResetTest tests/IntelXeLpResetTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpRenderTest tests/IntelXeLpRenderTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpSurfaceTest tests/IntelXeLpSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpVirtualizationTest tests/IntelXeLpVirtualizationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpRpsTest tests/IntelXeLpRpsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpPipelineTest tests/IntelXeLpPipelineTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpSurfaceStateTest tests/IntelXeLpSurfaceStateTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpBlitterTest tests/IntelXeLpBlitterTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpI915Test tests/IntelXeLpI915Test.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpOaTest tests/IntelXeLpOaTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpGtTest tests/IntelXeLpGtTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpGtHardwareTest tests/IntelXeLpGtHardwareTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpRegistrationTest tests/IntelXeLpRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpSecurityTest tests/IntelXeLpSecurityTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: IntelXeLpPxpTest tests/IntelXeLpPxpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
 # The GuC joined to the whole-GPU model: the GuC/HuC unit's shim, CT and image fakes (tests/FakeIntelUc*.hpp, header only).
-test: IntelXeLpGucTest tests/IntelXeLpGucTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpGucTest tests/IntelXeLpGucTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
 # The display unit is x86_64 only: the unit uses its PlaneState type (header only); the test checks the result with its plane code.
-test: IntelXeLpScanoutTest tests/IntelXeLpScanoutTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlane.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlatform.cpp -pthread
+test: IntelXeLpScanoutTest tests/IntelXeLpScanoutTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlane.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlatform.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+# The 3D device on the render-engine model (tests/FakeIntelXeLp3d.hpp) and the EU instruction model of the EuIsa unit.
+test: IntelXeLpGraphicsDeviceTest tests/IntelXeLpGraphicsDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread

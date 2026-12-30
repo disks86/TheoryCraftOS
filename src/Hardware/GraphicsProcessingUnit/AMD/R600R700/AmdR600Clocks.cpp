@@ -138,4 +138,8 @@ amd_video::ClockStatus AmdR600UvdClocks::r6xx(uint32_t vclk, uint32_t dclk) {
   return amd_video::ClockStatus::Ok;
 }
 
+UniquePointer<IAmdR600UvdClocks> make_uvd_clocks(AmdR600Mmio& mmio, allocators::IAllocator& allocator, uint32_t spll_reference) {
+  return UniquePointer<IAmdR600UvdClocks>::make_as<AmdR600UvdClocks>(allocator, mmio, spll_reference);
+}
+
 }  // namespace hardware::amd_r600

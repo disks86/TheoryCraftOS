@@ -33,11 +33,17 @@ class FakeAmdNavi3xSdmaEngine {
   // `ring` is the ring's CPU view; `wb_words` the write-back memory at `wb_gpu`; `rptr_slot` the ring's read-pointer slot.
   FakeAmdNavi3xSdmaEngine(RegisterModel& doorbells, uint32_t doorbell_slot, ArrayView<uint32_t> ring,
                           std::vector<uint32_t>& wb_words, uint64_t wb_gpu)
+      : FakeAmdNavi3xSdmaEngine(doorbells, doorbell_slot, ring, ArrayView<uint32_t>(wb_words.data(), wb_words.size()), wb_gpu) {}
+  // Over a write-back page the driver allocated itself.
+  FakeAmdNavi3xSdmaEngine(RegisterModel& doorbells, uint32_t doorbell_slot, ArrayView<uint32_t> ring, ArrayView<uint32_t> wb_words,
+                          uint64_t wb_gpu)
       : ring_(ring), wb_(wb_words), wb_gpu_(wb_gpu) {
     doorbells.define(uint64_t{doorbell_slot} * 4).width(8).on_write([this](uint64_t value) { run(value >> 2); });
   }
 
   void set_rptr_slot(uint32_t slot) { rptr_slot_ = slot; }
+  // The queue was started again with its pointers at 0 (a resume): the engine reads from ring word 0.
+  void restart() { rptr_ = 0; }
   bool stalled = false;
   uint32_t unknown = 0, writes = 0, fences = 0, nops = 0;
 
@@ -80,7 +86,7 @@ class FakeAmdNavi3xSdmaEngine {
   }
 
   ArrayView<uint32_t> ring_;
-  std::vector<uint32_t>& wb_;
+  ArrayView<uint32_t> wb_;
   uint64_t wb_gpu_;
   uint64_t rptr_ = 0;
   uint32_t rptr_slot_ = 0xFFFFFFFFu;

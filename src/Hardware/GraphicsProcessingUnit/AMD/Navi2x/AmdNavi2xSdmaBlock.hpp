@@ -81,6 +81,13 @@ class AmdNavi2xSdmaBlock final : public amd_core::IAmdBlock {
   // The reason of the next suspend and resume (15.7). Set by the bring-up before it calls the sequencer.
   void set_s0ix(bool s0ix) { s0ix_ = s0ix; }
 
+  // The SDMA firmware version the PSP read (before this block's hardware init): the gating gates of 8.
+  void set_firmware_version(uint32_t version) {
+    config_.firmware_version = version;
+    gating_.set_firmware_version(version);
+  }
+  uint32_t firmware_version() const { return config_.firmware_version; }
+
   // --- IAmdBlock
   amd_core::BlockGroup group() const override { return amd_core::BlockGroup::kSdma; }
   [[nodiscard]] bool sw_init() override;

@@ -144,7 +144,7 @@ class IntelGen4I915Memory final : public intel_mem::IIntelMemI915GemBackend,
   [[nodiscard]] bool pages_locked(const Storage& storage, List<uint64_t>* out);
   template <class Step>
   [[nodiscard]] int32_t walk_locked(Storage& storage, uint64_t offset, uint64_t size, Step&& step);
-  bool snooped(const intel_mem::IntelMemI915Object& object) const;
+  [[nodiscard]] bool snooped(const intel_mem::IntelMemI915Object& object) const;
   [[nodiscard]] int32_t write_entries_locked(const Storage& storage, uint64_t address, bool snoop);
 
   IntelGen4Core& core_;

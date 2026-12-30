@@ -143,7 +143,7 @@ class IntelGen4Mpeg2Decoder final : public IVideoDecoder, private mpeg2::IOffloa
   [[nodiscard]] Mpeg2Failure build_batch(const mpeg2::OffloadPicture& picture, const Picture& p, uint32_t* dwords);
   [[nodiscard]] Mpeg2Failure run_batch(IntelGen4Core& core, uint32_t dwords);
   void read_back(const mpeg2::OffloadPicture& picture, const Frame& frame);
-  bool fail(Mpeg2Failure failure);
+  [[nodiscard]] bool fail(Mpeg2Failure failure);
 
   allocators::IAllocator& allocator_;
   SharedPointer<IntelGen4VideoLink> link_;

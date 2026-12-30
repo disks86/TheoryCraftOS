@@ -133,7 +133,7 @@ class IntelGen4I915Scheduler final : public intel_mem::IIntelMemI915Submission {
   static Engine engine_of(uint32_t i) { return i == 0 ? Engine::Render : Engine::Video; }
 
   Entry* entry_locked(uint64_t token);
-  bool may_start_locked(const Entry& entry) const;
+  [[nodiscard]] bool may_start_locked(const Entry& entry) const;
   void retire_locked();
   void submit_locked();
   void notice_recovery_locked();

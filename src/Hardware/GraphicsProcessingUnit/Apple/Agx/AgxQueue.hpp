@@ -62,8 +62,11 @@ class AgxUserVm {
   AgxUserVm& operator=(const AgxUserVm&) = delete;
 
   [[nodiscard]] Status create(uint64_t kernel_start, uint64_t kernel_end);
-  // One bind operation; a bind keeps `gem` alive for as long as the VM exists. Invalid when a VM-private object of another VM is named.
+  // One bind operation. A bind keeps `gem` alive while any page of it stays mapped in this VM (a later bind over the range or an unbind
+  // that covers its last mapped page lets it go: the TLB was invalidated by then). Invalid when a VM-private object of another VM is named.
   [[nodiscard]] Status bind(const AgxBindOp& op, const SharedPointer<AgxGemObject>& gem);
+  // Objects the VM keeps alive (for the tests).
+  uint32_t kept_objects() const;
 
   uint32_t id() const { return id_; }
   AgxVm& vm() { return vm_; }
@@ -74,8 +77,22 @@ class AgxUserVm {
   AgxGpu& gpu_;
   AgxContextTable& contexts_;
   AgxVm vm_;
-  kernel::Mutex lock_;
-  List<SharedPointer<AgxGemObject>> kept_;
+  // A mapped range [start, end) of one kept object, and the objects with how many ranges map them.
+  struct Mapping {
+    uint64_t start = 0, end = 0;
+    const AgxGemObject* gem = nullptr;
+  };
+  struct Kept {
+    SharedPointer<AgxGemObject> gem;
+    uint64_t ranges = 0;
+  };
+  // Takes [start, end) out of the mappings (splitting one that covers it on both sides) and drops the objects no range maps any more.
+  void forget_locked(uint64_t start, uint64_t end);
+  void count_locked(const AgxGemObject* gem, int64_t delta);
+
+  mutable kernel::Mutex lock_;
+  List<Mapping> mappings_;
+  List<Kept> kept_;
   uint32_t id_;
   uint32_t in_flight_ = 0;   // submits holding the VM's context (AgxContextTable::acquire / release)
 };

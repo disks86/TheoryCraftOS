@@ -2,13 +2,15 @@
 
 The unit `src/Hardware/GraphicsProcessingUnit/AMD/Navi3x` (manifest `Driver.unit`, name `AmdNavi3x`, namespace
 `hardware::amd_navi3x`, built for every architecture, registered as `amd-navi3x` through `register_amd_navi3x`; not yet in
-`Units.list` (R1); it offers `probe()` only: the GC bring-up is not yet assembled in the instance, N1b) is written from
+`Units.list` (R1); it offers `probe()`, and with `InstanceOptions::bring_up` (off by default) the bring-up of 7.1 without display and
+video: COMMON, GMC, IH, the PSP with every firmware image, the SMU with the swsmu start, GC with its kernel rings, SDMA, and the MES
+scheduler) is written from
 [docs/Hardware/AMD/Navi3x.md](../../AMD/Navi3x.md) and its companions (`Navi3x.Registers.md`, `.KernelRegisters.md`, `.Commands.md`,
 `.MesApi.md`, `.GoldenRegisters.md`, `.Swizzle.md`, `.PciIds.md`). It builds on the wave-1 units AmdgpuCore (`hardware::amd_core`:
 identification, discovery, generic rings, PM4/SDMA encoders, MES frames, IH, NBIO, bring-up sequencer, reset ladder) and FirmwarePspSmu
 (`hardware::amd_fw`: common/gfx/mes/rlc headers, the GC 11 auto-load TOC); this unit adds what is specific to GC 11. **It has never
 run on hardware or in QEMU: every part is complete only against the host register models of its tests. The unit is incomplete: the
-device bring-up in `start()` (N1b-2), the `IGraphicsDevice` (G8), user and kernel queues for user space (M2, M3), display (H1) and
+rest of the device bring-up in `start()` (N1b-2: the recovery ladder and `bring_up` on by default), the `IGraphicsDevice` (G8), user and kernel queues for user space (M2, M3), display (H1) and
 video (H2) are not built yet (see the checklist).**
 
 Pass 1 laid down the base: the generated GC / hub / OSSSYS / NBIO / HDP / LSDMA register headers, the golden and IMU RLC RAM tables and
@@ -67,6 +69,37 @@ built from AmdCore rings (base, size, write-back slots, 4.1 doorbells, 10.3 prio
 KIQ, the register ring test of the KIQ and every kernel ring, the unmap in reverse order, and the SMU firmware hand-off of step 8. The whole
 GC init of 7.3 now runs end to end on the register model with real KIQ / ring CP models (AmdNavi3xGcHostTest).
 
+Wave 2 fourth round pass 4 added the MES block of 7.1 step 10 (`AmdNavi3xMesBlock`, last in the `AmdNavi3xBringUp` list): the scheduler
+pipe's ring, MQD, EOP, context, query-fence, resource and event-log memory in GTT; the pipe enabled by the block itself with the legacy
+KIQ (the GC step enables both pipes with the MES KIQ, and is now handed the event log for it); the scheduler queue mapped and unmapped
+with the KIQ's MAP_QUEUES / UNMAP_QUEUES on engine select 5 (`unmap_mes_scheduler_queue_kiq` is new in `AmdNavi3xQueues`); the version
+word read; SET_HW_RESOURCES / _1 and QUERY_MES_STATUS (and the context array sizes) with discovery's segment bases; suspend, resume
+(new ring and timeline, the context page zeroed again) and teardown. AmdNavi3xMesBlockTest runs GMC, GC and MES through `AmdCoreBringUp`
+with the CP models on the KIQ and AmdgpuCore's MES model on the scheduler doorbell, the latter loading the queue from the MQD at each map.
+
+Wave 2 third round pass 3 added the GC and SDMA blocks of 7.1 steps 7 and 8 (`AmdNavi3xGcBlock`, `AmdNavi3xSdmaBlock`) to the bring-up
+list: the kernel queue memory (KIQ ring, gfx / compute rings, MQD pages, EOP buffers) in one GTT buffer, the clear-state buffer of 11.2 in
+VRAM, the GFXHUB with the GART flushes of the GMC block, the whole 7.3 list with the PSP load, the CSB sent on gfx ring 0 (and
+CLEAR_STATE on ring 1) after the kernel queues are mapped, and every SDMA instance's kernel queue started, routed in NBIO and ring
+tested; each failure is undone and the rings give their write-back slots back at hardware fini.
+
+Wave 2 second round pass 1 added the first half of the device bring-up of 7.1 (`AmdNavi3xBringUp`, the `amd_core::IBringUpPlatform`):
+the firmware files of a PSP-loaded part read and parsed in one set (`AmdNavi3xFirmwareSet`), the firmware unit's device over this unit's
+memory, NBIO pair and HDP flush (`AmdNavi3xFwDevice`, with kernel VRAM buffers in `AmdNavi3xMemory`), the PSP block over
+`amd_fw::AmdFwPsp` / `AmdFwPspLoader` with the SMU image after the GC plan (`AmdNavi3xPspBlock`), the write-back page, IB pools,
+firmware buffer and reset magic of the platform, the reset-before-init check of 7.2 step 6 in `start()` (now an `Optional`), and the
+instance's CPU byte view of the VRAM window.
+
+Wave 2 fifth round pass 5 added the video BIOS and the instance's reset side (`AmdNavi3xVbios`, `AmdNavi3xResetHost`, `AmdNavi3xPost`):
+the image fetched through the AtomBios unit in the amdgpu order of AtomBios.md 7.1.1 from the sources the driver services can reach (the
+VRAM copy, the PCI expansion ROM BAR, the SMUIO ROM port of 5.2 / 7.1.2), the VRAM copy of an un-posted discrete GPU dropped (7.4 rule 6),
+the BIOS scratch base and the smc_dpm_info board table taken from it and handed to the bring-up; the `IResetHost` of the instance (the
+BIOS_SCRATCH_3 engine-hung flag, PCI save / restore and bus mastering through AmdgpuCore's `AmdCorePciFunction`, the PSP bootloader wait of
+FirmwarePspSmu.md 6.2 with each MP0 version's registers and retries); and the POST of AmdgpuCore.md 7.5 through the AtomBios interpreter
+(ASIC_Init v2.1 after the 7.2 step 6 reset, inside the bring-up through the new `IAsicPost`, and before the bring-up when BIOS_SCRATCH_7
+says the boot firmware did not post the GPU). A chip whose PSP bootloader already ran is now reset, POSTed and brought up through the
+instance instead of refused.
+
 ## The existing Strix Halo driver: what it lacks
 
 An earlier driver for one chip of this family lives outside this unit: `src/Hardware/GraphicsProcessingUnit/AMD/Soc21/*`
@@ -120,10 +153,22 @@ layer. Measured against Navi3x.md, the existing code:
 | 7.3 GC init as one ordered step list (plan per load type, undo on failure, suspend / resume), the GC block of AmdCore's sequencer (7.1 step 7) | `AmdNavi3xGcInit.hpp/.cpp`, `AmdNavi3xGcSteps.hpp/.cpp` | AmdNavi3xGcInitTest (threads; PSP / RS64 end to end on the GC register model) | complete against the host models; the KIQ, queue mapping, ring tests and SMU firmware steps are the host's (`IGcInitHost`, N1b) |
 | 7.3 steps 8 and 14.5 to 14.7: the KIQ (MES KIQ pipe or legacy KIQ), kernel queue MQDs and mapping through the KIQ, ring tests, SMU firmware hand-off | `AmdNavi3xGcHost.hpp/.cpp` | AmdNavi3xGcHostTest (CP models of `FakeAmdNavi3xCp.hpp` on the KIQ and on each kernel ring; the 7.3 init end to end with this host, its failure at the ring tests undone, suspend / resume) | complete against the host models; the legacy KIQ's pipe / queue is the caller's (Open gaps) |
 | 4 BARs, Resizable BAR, visible VRAM, APU carve-out (A7) | `AmdNavi3xBars.hpp/.cpp` | AmdNavi3xInstanceTest | complete against the host models (AmdgpuCore's `FakeAmdCorePci`) |
-| 18 step 1: the driver instance (identification, BARs, discovery, facts) and the registration with the PCI patterns of A6 (N1a) | `AmdNavi3xInstance.hpp/.cpp`, `AmdNavi3xRegistration.cpp` | AmdNavi3xInstanceTest (through DriverRegistry / DriverHost; board: `FakeAmdNavi3xBoard.hpp`) | complete against the host models as a probe; the GC bring-up in start() is N1b |
+| 18 step 1: the driver instance (identification, BARs, discovery, facts, the 7.2 step 6 check, the VRAM byte view, the optional bring-up) and the registration with the PCI patterns of A6 (N1a) | `AmdNavi3xInstance.hpp/.cpp`, `AmdNavi3xRegistration.cpp` | AmdNavi3xInstanceTest (through DriverRegistry / DriverHost; board: `FakeAmdNavi3xBoard.hpp`) | complete against the host models as a probe, with the VBIOS, reset host and POST built in `start()`; with the bring-up the blocks' late init, the INFO answers (`info()`) attached after start and resume and detached before stop and suspend, and the VRAM-lost counter; the bring-up option is off by default (N1b-2, Open gaps) |
+| 17.1 the render node's INFO answers: `amd_core::IAmdInfoDevice` (DEV_INFO, HW_IP_INFO / COUNT, FW_VERSION of every GC 11 firmware, MEMORY / VRAM_GTT / VRAM_USAGE, GDS, READ_MMR_REG with the 15.6 allow list, SE / SH select and GFXOFF held, TIMESTAMP, SENSOR on the discrete SMU 13.0.0 / 13.0.7 / 13.0.10 metrics, VBIOS / VBIOS INFO, VRAM_LOST_COUNTER), detach / attach safe against concurrent queries; the facts built from discovery, GC init, the SMU and the video BIOS, and the live host over the bring-up | `AmdNavi3xInfoDevice.hpp/.cpp`, `AmdNavi3xInfoHost.hpp/.cpp` | AmdNavi3xInfoDeviceTest (through AmdCore's `amd_info_ioctl`; the GC register model; made-up firmware headers, PSP containers, pptable and ImageBuilder VBIOS; every refusal; 4 query threads while the main thread detaches and attaches 300 times) | complete against the host models; APU sensors, CRTC / VIDEO_CAPS / RAS, PCIe gen and facts looked up (Open gaps) |
 | 17.1 DEV_INFO GC 11 fields, UQ_FW_AREAS work areas, 16.5 queue modes and `userq_ip_mask`, 7.6 gc_info cache geometry and MALL size, 16.3 report (L2) | `AmdNavi3xInfo.hpp/.cpp` | AmdNavi3xInfoTest (DEV_INFO byte layout through AmdCore's `build_device_info`; truncation and bit flips of the discovery binary) | complete against the host models; the DEV_INFO answer of the device instance is N1b |
 | 16.4 register shadowing: SET_Q_PREEMPTION_MODE under COND_EXEC, off by default on kernel queues | `AmdNavi3xSubmit.hpp/.cpp` | AmdNavi3xSubmitTest | complete against the host models |
 | 15.4 reset method choice, mode 1 (SMU, debug mailbox, PSP fallback), mode 2 with recovery, BACO, PrepareMp1ForReset | `AmdNavi3xReset.hpp/.cpp`, `AmdNavi3xResetPsp.cpp` | AmdNavi3xResetTest (threads), AmdNavi3xResetPspTest | complete against the host models; the recovery ladder platform is N1 |
+| 8.1 / 8.2 and FirmwarePspSmu 7.2 step 3, 8.1 to 8.5: every file of a PSP-loaded part (CP, RLC, IMU, MES, MES KIQ, SDMA, `_sos` / `_toc`, `_ta`, SMU) read and parsed | `AmdNavi3xFirmwareSet.hpp/.cpp` | AmdNavi3xFirmwareSetTest (made-up files of `FakeAmdNavi3xFirmware.hpp`; truncation at every length, bit flips in every header byte, out of memory) | complete against the host models; the APU `_toc` layout is a guess (Open gaps) |
+| FirmwarePspSmu.md 4: `IAmdFwDevice` over this unit (segment bases from discovery, SMN through the NBIO pair, HDP flush, GTT / VRAM buffers); 9.1 kernel VRAM buffers | `AmdNavi3xFwDevice.hpp/.cpp`, `AmdNavi3xMemory` | AmdNavi3xFwDeviceTest (threads) | complete against the host models |
+| 7.1 step 4: the PSP block (AmdFwPsp init, image plan plus the SMU image, firmware buffer, the 7.2 load, suspend / resume) | `AmdNavi3xPspBlock.hpp/.cpp` | AmdNavi3xPspBlockTest (FirmwarePspSmu's GPU and PSP models) | complete against the host models; no TA is started (Open gaps) |
+| 7.1 step 5, 15.4, FirmwarePspSmu.md 7.3 / 14.2 / 15.6 / 15.9 / 15.10: the SMU (combined power-play table, board table overlay, swsmu start, PCIe levels, DPM tables, thermal range, BACO, APU power-up, suspend / resume / unload, mode-1 / BACO / mode-2 reset, GFXOFF, MP1 events) and its sequencer block | `AmdNavi3xSmu.hpp/.cpp`, `AmdNavi3xSmuBlock.hpp/.cpp` | AmdNavi3xSmuTest (FirmwarePspSmu's PMFW model; parser truncation and bit flips, allocation failure at every index) | complete against the host models; facts looked up and WBRF refused (Open gaps) |
+| 7.1 steps 1 to 5, 7, 8, 10 and 7.2 step 6: the bring-up of COMMON, GMC, IH, PSP, SMU, GC, SDMA and MES through `AmdCoreBringUp` with the device-wide platform steps, and the mode-1 reset of a dirty chip through the SMU | `AmdNavi3xBringUp.hpp/.cpp` | AmdNavi3xBringUpTest (one register model built from a discovery table; every failure undone, allocation failure at every index; the reset with a host and the POST after it, still dirty, no POST, refused, not driven; a table without SDMA refused) | partial: a successful PSP load and so the SMU / GC / SDMA / MES stages are not modelled end to end through this class (N2; AmdNavi3xGcBlockTest runs GMC, GC and SDMA, AmdNavi3xMesBlockTest GMC, GC and MES through `AmdCoreBringUp`) |
+| 7.1 step 7, 7.3, 11.2: the GC block (kernel queue topology and memory, CSB in VRAM, GFXHUB, the 7.3 plan for the PSP load over `AmdNavi3xGcHost`, rings built at hardware init, suspend / resume with the CSB rewritten, clock / power gating) | `AmdNavi3xGcBlock.hpp/.cpp` | AmdNavi3xGcBlockTest (GMC, GC and SDMA through `AmdCoreBringUp` on register models with CP and SDMA engine models; MES or legacy KIQ, one ring, hung ring, every refusal, allocation failure at every index) | complete against the host models; PSP load only, assumed submission size and legacy KIQ slot (Open gaps) |
+| 7.1 step 10, 7.5 (scheduler pipe 0), 10.2, 10.4: the MES block (scheduler ring, MQD, EOP, context / fence / resource / event-log pages, pipe enable with the legacy KIQ, MAP_QUEUES / UNMAP_QUEUES of the scheduler queue on the KIQ, version word, SET_HW_RESOURCES / _1, QUERY_MES_STATUS, context array sizes, suspend / resume / teardown) | `AmdNavi3xMesBlock.hpp/.cpp` | AmdNavi3xMesBlockTest (GMC, GC and MES through `AmdCoreBringUp`; CP models on the KIQ, AmdgpuCore's `FakeAmdCoreMes.hpp` on the scheduler doorbell; MES or legacy KIQ, old firmware, firmware contexts, event log, commands from four threads, failing / hung MES, stalled KIQ, no write-back slot, full GTT, every refusal, allocation failure at every index; TSan clean) | complete against the host models; the aggregated-doorbell page and the event-log size are this unit's choice (Open gaps) |
+| Section 4 "Option ROM / video BIOS", AtomBios.md 5.1, 5.2, 7.1, 7.4: the image (VRAM copy, PCI expansion ROM BAR, SMUIO ROM port) in the amdgpu order, the un-posted VRAM copy dropped, the BIOS scratch base, smc_dpm_info | `AmdNavi3xVbios.hpp/.cpp` | AmdNavi3xVbiosTest (ImageBuilder images of the AtomBios unit; ROM BAR sizing and restore, the ROM port with REGS_ROM_OFFSET_CTRL, truncation at every length, bit flips, every refusal, allocation failure at every index), AmdNavi3xInstanceTest | complete against the host models; ATRM / VFCT / SPM / platform ROM not reachable (Open gaps, R11) |
+| 15.4 "Mode 1" host side, FirmwarePspSmu.md 6.1 / 6.2: engine-hung flag, PCI save / restore, bus mastering, PSP bootloader wait per MP0 version | `AmdNavi3xResetHost.hpp/.cpp` | AmdNavi3xVbiosTest (MP0 13.0.0 / 13.0.4 / 15.0.0, time-out after 10 basic waits, unknown MP0, missing base), AmdNavi3xInstanceTest | complete against the host models |
+| AmdgpuCore.md 7.4 / 7.5, AtomBios.md 6.1, 7.6: the POST (interpreter host over AmdCoreMmio and the PCI bus, ASIC_Init v2.1 after a reset and when not posted), `IAsicPost` of the bring-up | `AmdNavi3xPost.hpp/.cpp` | AmdNavi3xVbiosTest (ASIC_Init run on the register model, the hung flag cleared, a 1.x / missing ASIC_Init, bootloader time-out, configuration writes that keep the status bits, allocation failure at every index), AmdNavi3xBringUpTest (POST after the reset, refused without one) | complete against the host models |
+| 7.1 step 8, 10.7: the SDMA block (the kernel queue of every instance, NBIO doorbell route, ring tests, suspend / resume) | `AmdNavi3xSdmaBlock.hpp/.cpp` | AmdNavi3xGcBlockTest (`test_sdma`: a hung instance undone, one instance, refusals, stages out of order) | complete against the host models; SDMA trap interrupts are routed by the GC block's 7.3 step 16, their IRQ handlers are not bound (Open gaps) |
 
 ## Checklist
 
@@ -241,7 +286,9 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
 - [x] K4 GFX power gating per flag (15.3) with RLC_PG_DELAY_3 on the APUs; VCN / JPEG / ATHUB / MMHUB PG belong to their units.
 - [x] K5 Per-queue reset, MMIO path: gfx (CP_VMID_RESET under the CP index mutex), compute, SDMA, and the gfx / compute pipe resets.
   The MES RESET frame is AmdCore's `AmdCoreMes`; the remapping of the other kernel queues after a pipe reset uses F3.
-- [x] K6 Soft reset: the GFX soft reset (steps 1 to 9; step 10 is the CP restart of D9 and the MES RESUME) and the SDMA engine soft reset.
+- [x] K6 Soft reset: the GFX soft reset (steps 1 to 9, the busy / idle interrupts of step 1 in `CP_INT_CNTL` as 15.4 says, not the
+  ring 0 copy that 14.5 gives clock gating: corrected in the review after wave 2 sixth round pass 6; step 10 is the CP restart of D9 and
+  the MES RESUME) and the SDMA engine soft reset.
 - [x] K7 Mode 1 / mode 2 / BACO through the SMU by MP1 version (15.4): `choose_reset_method` (with the forced option), `AmdNavi3xReset`
   (mode 1 through Mode1Reset or the debug mailbox, the PSP when the SMU has no mode-1 path; mode 2 with GfxDriverResetRecovery where the
   PMFW has it; BACO; PrepareMp1ForReset). The `amd_core::IRecoveryPlatform` that ladders per-queue reset (K5), soft reset (K6) and these
@@ -303,14 +350,69 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
   released). Run through `AmdCoreBringUp` after COMMON and GMC on NBIO 4.3 / OSSSYS 6.0 (Navi 31) and NBIO 7.11 / OSSSYS 6.1 (Strix
   Point), an entry dispatched through the ring, and each failure: an OSSSYS without a layout, no write-back page, a full one, room for
   ring 0 only, failing bus mastering, full GTT memory, stages out of order, allocation failure at every index.
-- [ ] N1b-2 The GC bring-up in `start()`: the AmdCore sequencer over COMMON (7.2), GMC (MMHUB, GART), IH (blocks done: N1b-2a, N1b-2b), PSP / SMU (FirmwarePspSmu),
-  the GC block of D10 with `AmdNavi3xGcHost`, SDMA and MES (the scheduler pipe's queue on the KIQ, SET_HW_RESOURCES); the reset-before-init
-  check of 7.2 step 6; then the recovery ladder platform of K7 and the DEV_INFO answer built on `fill_device_state`.
+- [x] N1b-2c (wave 2 second round pass 1) The PSP step and the device platform (review items N1b-2 (a) PSP part, (d), (e), (f) and the
+  nit): `AmdNavi3xFirmwareSet` (every file of a PSP-loaded part read and parsed, the MES name fallback, the optional IMU / MES KIQ / TA /
+  TOC files, the APU `_toc`), `AmdNavi3xFwDevice` (the firmware unit's device: discovery segment bases, SMN through the NBIO pair with a
+  failure count, HDP flush, GTT buffers and kernel VRAM buffers with the VRAM-or-GTT policy of Open gaps), `AmdNavi3xPspBlock` (AmdFwPsp
+  init, the GC image plan plus the SMU image in one GTT firmware buffer, the 7.2 load, suspend, resume, teardown), `AmdNavi3xBringUp` (the
+  `IBringUpPlatform`: the block objects built from the discovery table, the write-back page, the three IB pools, the firmware buffer, the
+  PMFW check of step 5, the reset magic, the 7.2 step 6 check with `needs_reset_before_init` now returning `Optional<bool>`), and in the
+  instance the 7.2 step 6 check on discrete parts, the CPU byte view of the VRAM window and the `bring_up` option (off by default: Open
+  gaps). Host tests: AmdNavi3xFirmwareSetTest, AmdNavi3xFwDeviceTest (threads), AmdNavi3xPspBlockTest, AmdNavi3xBringUpTest, and new cases
+  in AmdNavi3xNbioTest and AmdNavi3xInstanceTest.
+- [x] N1b-2d (wave 2 second round pass 2) The SMU step of 7.1 step 5 and the reset of 7.2 step 6 (review item N1b-2 (a)):
+  `AmdNavi3xSmu` over FirmwarePspSmu's swsmu start (`AmdFwSwsmuStart` with this unit's `ISwsmuStartHooks`): the MP1 versions of GC 11
+  (13.0.0 / 13.0.4 / 13.0.7 / 13.0.10 / 13.0.11, 14.0.x, 15.0.x), the PMFW check, the driver and tool tables, on the discrete chips the
+  combined power-play table read from the PMFW (`parse_powerplay`, the VBIOS board table overlay `apply_board_table`, the PCIe levels
+  of the SkuTable capped to the slot), the THM thermal range and interrupts, the MP1 interrupt, BACO from the platform caps, the DPM
+  tables of every enabled clock, the APU power-up (GFX IMU, VCN / JPEG per instance and harvest, UMSCH, MALL), suspend (15.10, the
+  tables kept), resume, unload (PrepareMp1ForUnload), the resets of 15.4 (mode 1 by the debug mailbox or Mode1Reset, BACO, mode 2) over
+  `AmdNavi3xReset`, GFXOFF and the MP1 events; `AmdNavi3xSmuBlock` (the sequencer's kSmu block); in `AmdNavi3xBringUp` the block in
+  the list after the PSP, its configuration from discovery (MP1, THM, VCN instances and harvest) and the caller (board table, slot
+  PCIe limit, BIOS_SCRATCH_0, display), and the 7.2 step 6 reset of a dirty chip through the SMU with the caller's `IResetHost`
+  (`reset_host`), checked again after it (kNeedsReset still dirty, kResetFailed). Host tests: AmdNavi3xSmuTest (new) and new cases in
+  AmdNavi3xBringUpTest.
+- [x] N1b-2e (wave 2 third round pass 3) The GC block of D10 with `AmdNavi3xGcHost` (`AmdNavi3xGcBlock`: ring / MQD / EOP memory from
+  `AmdNavi3xMemory`, `hub_config()`, the CSB of 11.2 in VRAM and on gfx ring start, the GFXHUB joining the GART flushes) and the SDMA
+  block (`AmdNavi3xSdmaBlock`), both in the `AmdNavi3xBringUp` list after the SMU (AmdNavi3xGcBlockTest, new cases in
+  AmdNavi3xGcHostTest, AmdNavi3xSubmitTest and AmdNavi3xBringUpTest).
+- [x] N1b-2f (wave 2 fourth round pass 4) The MES block of 7.1 step 10 (`AmdNavi3xMesBlock`, review item N1b-2 MES part): the scheduler
+  pipe's queue (ME 3, pipe 0, queue 0, doorbell 0x00B) as a MES-pipe MQD mapped through the GC block's KIQ (MAP_QUEUES ME 2, engine 5)
+  and unmapped at suspend and teardown, the pipe enabled here with the legacy KIQ (and halted again), the version word, SET_HW_RESOURCES
+  with the GC block's topology and discovery's bases, SET_HW_RESOURCES_1 from firmware 0x52, QUERY_MES_STATUS, the context array sizes
+  with firmware-kept contexts, the event log on either KIQ, in the `AmdNavi3xBringUp` list after SDMA (AmdNavi3xMesBlockTest, updated
+  AmdNavi3xBringUpTest).
+- [x] N1b-2g (wave 2 fifth round pass 5) The VBIOS, the reset host and the POST: `AmdNavi3xVbios` (AtomBios.md 7.1.1 amdgpu order over
+  the VRAM copy, the PCI expansion ROM BAR and the SMUIO ROM port; the VRAM copy of an un-posted discrete chip dropped; atomfirmware
+  required; the BIOS scratch base and the smc_dpm_info table), `AmdNavi3xResetHost` (the instance's `IResetHost`: BIOS_SCRATCH_3 bit 29,
+  PCI save / restore and bus mastering, the 6.2 bootloader wait per MP0), `AmdNavi3xPost` (`IAsicPost`: ASIC_Init v2.1 after the 7.2 step 6
+  reset in the bring-up, and before the bring-up when BIOS_SCRATCH_7 says the GPU is not posted), all built in `start()` and passed to
+  `AmdNavi3xBringUp` (`reset_host`, `post`, `bios_scratch0_dword`, `smc_dpm_info`). New `BringUpError::kPostFailed`. Host tests:
+  AmdNavi3xVbiosTest (new), new cases in AmdNavi3xBringUpTest and AmdNavi3xInstanceTest.
+- [x] N1b-2h (wave 2 sixth round pass 6) The INFO answers of the device (`AmdNavi3xInfoDevice`, `AmdNavi3xInfoHost`): the
+  `amd_core::IAmdInfoDevice` of AmdCore's `amd_info_ioctl` over a facts snapshot (`build_info_facts`: `fill_device_state` with GC init's
+  units and harvest and discovery's gc_info and cache table, `fill_common_state` with the video BIOS's core reference clock, boot clocks
+  and vram_info / integratedsysteminfo memory type and width, the SMU's DPM range, VA / PFN / fragment, GDS; the discovery IP versions
+  and instances; FW_VERSION of ME / PFP / MEC / RLC and its lists / RLCP / RLCV / IMU / MES / MES KIQ / SDMA / sOS / TOC / TA / SMC;
+  the pstate clocks from the pptable) and a live host (golden TSC, tested rings, kernel memory use from `AmdNavi3xMemory::vram_bytes_held`
+  and the GART, GFXOFF and the 1 ms metrics cache of `AmdNavi3xSmu::read_metrics`, MES KIQ version word). READ_MMR_REG through the 15.6
+  allow list with GRBM_GFX_INDEX select and GFXOFF held; SENSOR on the discrete SMU 13.0.0 / 13.0.7 / 13.0.10. `runtime_resume` holds a
+  reference that `detach` waits for, so a multi-call answer never mixes two states. In the instance: the blocks' late init (with the
+  reset magic) after init, the INFO answers attached after start and resume, detached before stop, suspend and release, and the
+  VRAM-lost counter from the reset magic at resume. Host tests: AmdNavi3xInfoDeviceTest (new, threads), a new case in
+  AmdNavi3xInstanceTest.
+- [ ] N1b-2 The rest of the bring-up in `start()`: the recovery ladder platform of K7 (it needs the kernel ring schedulers of G8 for
+  its stop / restart / guilty-job steps); `bring_up` on by default once it runs (it also needs the scanout reservation of H1).
 - [ ] N2 (partly: `AmdNavi3xGcInitTest` runs the PSP / RS64 GC init end to end on the register model; since wave 2 pass 4
   `AmdNavi3xGcHostTest` runs it with the real host, the KIQ and every kernel ring on CP models) A model of the whole GC bring-up
-  for an end-to-end host test, and a multi-threaded test of the GC lock users. The ten threaded tests (Firmware, Nbio, Hub, Sdma, Submit,
-  Clock, Queues, Ih, and since wave 2 pass 3 GcInit and Instance) pass under g++ `-fsanitize=thread` with no report. The end-to-end
-  model waits on N1b.
+  for an end-to-end host test, and a multi-threaded test of the GC lock users. In wave 2 fourth round pass 4 the newer bring-up tests
+(GcBlock, BringUp, Smu, PspBlock, FwDevice, FirmwareSet, GcHost, SocBlocks, IhBlock and the new MesBlock, which sends MES frames from
+four threads) were built with g++ `-fsanitize=thread` and run under `setarch -R` (output in `build/hosttmp/navi3x-tsan-p4/`): no
+ThreadSanitizer report. The ten threaded tests (Firmware, Nbio, Hub, Sdma, Submit,
+  Clock, Queues, Ih, and since wave 2 pass 3 GcInit and Instance) pass under g++ `-fsanitize=thread` with no report. Since wave 2 second
+  round pass 1 AmdNavi3xBringUpTest runs COMMON, GMC and IH on one register model built from a discovery table, up to a PSP that does not
+  answer, with every failure undone; a PSP load that succeeds needs a PSP model over this unit's memory (FirmwarePspSmu's `FakeAmdFwPsp`
+  reads buffers through its own fake GPU only: R10). The end-to-end model waits on the rest of N1b-2.
 
 ## Never run on hardware
 
@@ -336,7 +438,18 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | IH SRAM power gating off | Navi3x.md 14.3 gives only the enable sequence. `disable_sram_power_gating` (the IH block's `set_power_gating(false)`, which AmdCore's suspend calls) clears the two `MEM_POWER_CTRL_EN` bits, the first step of that sequence, and leaves the deep-sleep selection, so the memories stay powered until it is enabled again. The document should say what the driver writes to turn it off. |
 | RLC stop: no serdes wait | Navi3x.md 7.4 says to wait for the serdes to be idle after `RLC_CNTL` = 0, but the serdes status registers are not in the companion; the Linux GFX11 `rlc_stop` also only writes `RLC_CNTL` (looked up). `rlc_stop` writes only `RLC_CNTL`. |
 | A7 BAR sizing | `driver::IPciBus` has no BAR-size query: `probe_memory_bar` sizes a BAR by the standard all-ones probe with memory decoding off; the resize is AmdCore's `AmdCorePciFunction`. The rebar option defaults to on. |
-| Instance is a probe (N1b) | `start()` identifies the GPU and maps its windows but does not run the GC bring-up: the PSP / SMU firmware, IH, GART and MES objects are not yet assembled into an `amd_core::AmdCoreBringUp` in the instance. `status()` says "probe only". The reset-before-init check of 7.2 step 6 (C2PMSG_81) belongs to that bring-up. |
+| Bring-up off by default (N1b-2) | `InstanceOptions::bring_up` runs `AmdNavi3xBringUp` (COMMON, GMC, IH, PSP, SMU, GC, SDMA, MES) in `start()`, but defaults to off: no display, no recovery and no user-space interface sit on top of it yet, and the VRAM the boot firmware still scans out of is not known to the instance (`reserved_vram_bytes`, 9.2 step 4 needs DCN registers: "Scanout reservation"), so the GART table, the PSP's TMR and ring could overwrite the boot frame buffer. `status()` says "probe only" without it. A chip whose PSP bootloader already ran (7.2 step 6) is reported in `facts()` and `status()`; with the option the instance passes its `AmdNavi3xResetHost` and `AmdNavi3xPost`, so `AmdNavi3xBringUp` resets it through the SMU, POSTs it and goes on (since wave 2 fifth round pass 5). |
+| VBIOS sources (wave 2 fifth round pass 5) | AtomBios.md 7.1.1 names ACPI ATRM and VFCT, SPM (located through SRAT) and the platform ROM besides the VRAM copy, the ROM BAR and the ROM port. `driver::DriverServices` offers no ACPI method call, no ACPI table lookup and no SRAT, and the boot services' PCI option ROM image is gone after ExitBootServices, so `AmdNavi3xVbios` answers "absent" for those sources and the order moves on. On an APU (VFCT first, no ROM port) this leaves the VRAM copy (the carve-out, which BAR 0 maps) and the ROM BAR. Integration request R11. The disabled-ROM sequence of 7.1.3 is amdgpu's for SI / CIK / VI only. |
+| VBIOS posted test before the image (wave 2 fifth round pass 5) | 7.1.1 step 4 takes the VRAM copy only when the GPU does not need posting, but the test of 7.4 rule 6 reads BIOS_SCRATCH_7 at the scratch base that only the image's firmware_info gives. `AmdNavi3xVbios` takes the VRAM copy first, reads BIOS_SCRATCH_7 at its scratch base, and on a discrete chip drops it and tries the later sources when the bit is clear. An image that validates but whose scratch base is wrong would be trusted; needs the hardware test. |
+| ASIC_Init on GC 11 (wave 2 fifth round pass 5) | AmdgpuCore.md 7.5 says GC 11.0.0 and later wait for the PSP bootloader and then run the atomfirmware ASIC_Init with the boot clocks. `AmdNavi3xPost` runs it through the AtomBios interpreter with no PLL or MC space (amdgpu has neither on any chip); what a real Navi 3x ASIC_Init table touches has not been seen (no image was run): needs the hardware test. |
+| Combined power-play table (wave 2 second round pass 2) | FirmwarePspSmu.md 7.3 step 6 says the pptable comes from the SMU firmware file or the VBIOS powerplayinfo. For SMU 13.0.0 / 13.0.7 (Navi 31 / 32 / 33) neither holds it: looked up in the Linux driver (recorded, not transcribed), the driver reads `TABLE_COMBO_PPTABLE` (table 1, 0x4000 bytes) from the PMFW with TransferTableSmu2Dram, and the header layout (`smu_13_0_0_powerplay_table`: structure size u16 at 0, format revision at 2 (15), table revision at 4, the offset of the PPTable_t at 6, platform caps at 18 (HARDWAREDC 0x4, BACO 0x8, MACO 0x10), software shutdown temperature at 29) is not in the companion; the PPTable_t is copied out and, unless SCPM, the VBIOS `smc_dpm_info` (after its 4-byte ATOM header) is laid over its `BoardTable`. `AmdNavi3xSmu` does this; the document should describe the combined table. SCPM is not detected (the unit always uploads). |
+| SMU facts of the APU power-up (wave 2 second round pass 2) | FirmwarePspSmu.md 7.3 step 7 names the power-up messages but not their arguments or which instances: looked up (recorded, not transcribed): VCN per non-harvested instance with the instance in bits 16 and up (PowerUpVcn0 / PowerUpVcn1 on MP1 14, PowerUpVcn elsewhere), JPEG one PowerUpJpeg 0 on MP1 13, PowerUpJpeg0 and (14.0.1 only) PowerUpJpeg1 on MP1 14, PowerUpJpeg per instance on MP1 15; PowerUpUmsch 0 on MP1 14 / 15; on 14.0.1 MALLPowerController 1 then MALLPowerState 0. The APU DPM tables (from the DPMCLOCKS table) are not built: `dpm_table` is empty on the APUs; their thermal range is not documented, so no THM interrupt is armed on an APU. |
+| WBRF refused | The WIFIBAND table (`WifiBandEntryTable_t`) of SMU 13.0.0 / 13.0.7 is not in FirmwarePspSmu.TablesSmu13.md, so `SmuConfig::wbrf` (EnableUCLKShadow and the band exclusion of 7.3) is refused (kConfig); the driver table is sized without it (the combined table, 0x4000 bytes, is the largest documented table). |
+| Mode 2 and PCI reset on the discrete chips | The 13.0.0 / 13.0.7 message maps have no GfxDeviceDriverReset, so `AmdNavi3xSmu::reset` answers kNotSupported for mode 2 there, and refuses a PCI reset (not a method of 15.4); BACO needs BIOS_SCRATCH_0 (`bios_scratch0_dword`). |
+| APU `_toc` layout | FirmwarePspSmu.md 7.2 step 3 and 8.1 name the `_toc` file of the v13 APUs but not its layout. `AmdNavi3xFirmwareSet` takes it as a PSP container when it parses as one with a TOC image, otherwise the payload of its common header as the TOC. Needs a real APU firmware file. |
+| VRAM placement of the PSP buffers | FirmwarePspSmu.md 4 lets the device choose for `Placement::VramOrGtt`: `AmdNavi3xFwDevice` puts such buffers in VRAM on the discrete chips and in GTT on the APUs (their VRAM is a carve-out of system memory), falling back to GTT when VRAM is full. Kernel VRAM buffers come from the CPU-visible VRAM after the scratch page (at most 32 at once); the PSP's firmware reservation of 7.2 step 6 (top of usable VRAM) is reported by the loader but not yet kept out of that range, which only matters when the CPU sees all of VRAM. |
+| No TA started; no memory training | The PSP block loads no trusted application of 7.2 step 14 (`tas` = 0): RAS is off in this unit, and HDCP, DTM, RAP and secure display serve the display unit (H1). The memory training of step 1 is not asked for (`memory_training` off): Navi3x.md does not describe the training reservation. |
+| Firmware buffer in GTT | The firmware buffer of AmdgpuCore.md 7.3 step 3 is one GTT buffer: the GC plan (4 KiB placements of AmdNavi3xPspLoad) followed by the SMU image rounded up to 4 KiB. The document does not say where it lives; GTT keeps it out of the VRAM range the boot firmware may still use. |
 | GFXHUB 11.5.0 (GC 11.5.x / 11.7.x) | Navi3x.KernelRegisters.md's 11.5.0 section lists only 18 of the 46 hub registers the enable and flush use (its sources do not include `gfxhub_v11_5_0.c`). `generate_hubs.py` marks the rest absent, so `enable`, `flush_cpu` and `emit_vm_flush` refuse with `kAbsent` on those chips. The generated `at(Gc1150)` of `AmdNavi3xRegisters.hpp` falls back to 11.0.0 indices for GCVM registers the 11.5.0 section does not list; the hub code does not use it. The companion needs the 11.5.0 GCVM indices. |
 | MMHUB 3.4.x | has no registers in the companion: `mmhub_table` returns null and the hub is refused. MMHUB 3.3.x's SAW registers are listed but no step of 9.3 uses them. No MMHUB lists `FB_LOCATION_TOP`, so `read_vram_location` reads base only and the size comes from the caller. |
 | PASID lookup table (9.5 step 5) | `IH_VMID_0_LUT` / `IH_VMID_0_LUT_MM` have no index in the companion, so the ring flush does not write the VMID-to-PASID entry and a flush by PASID without the KIQ / MES is not possible. |
@@ -361,12 +474,21 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | DEV_INFO always-on CUs | `cu_ao_mask` / `cu_ao_bitmap` are not described for GC 11 in Navi3x.md; `fill_device_state` leaves them as the caller set them (0). |
 | GCRD / UTCL1 harvest targets (16.2) | Whether the RLC fills `GCRD_SA0/1_TARGETS_DISABLE` and `UTCL1_UTCL0_INVREQ_DISABLE` on harvested chips is the section 19 hardware test; the driver writes nothing either way. |
 | Legacy KIQ HQD | Navi3x.md 7.3 step 14.5 says "program the legacy KIQ on compute ME 1" without the pipe and queue. `GcHostKiq::legacy_pipe` / `legacy_queue` are the caller's; `AmdNavi3xGcHost` refuses a slot the chip lacks or that a kernel compute ring uses. The MES KIQ (the default, `mes_kiq`) is fully given by 7.5. |
+| Kernel ring sizes (wave 2 third round pass 3) | AmdgpuCore.md 10.1 sizes a ring from the IP's max_dw_per_submission, which Navi3x.md does not give for GC 11 or SDMA 6. `AmdNavi3xGcBlock` and `AmdNavi3xSdmaBlock` take 1024 (`kMaxDwordsPerSubmission`): KIQ 1 MiB, gfx / compute / SDMA rings 8 KiB. Needs the value from the hardware document. |
+| Legacy KIQ slot chosen by the GC block | With the legacy KIQ (`mes_kiq` off or firmware without the MES KIQ) the GC block takes the last queue of the last ME 1 pipe, a slot the kernel compute rings (filled from queue 0) never use; the document names none (see Legacy KIQ HQD). |
+| RS64 start address 0 | A firmware header with start address 0 is taken as FirmwarePspSmu.md 8.3's default 0x3000 for the RS64 PFP / ME / MEC program counters. |
+| GC block load modes | `AmdNavi3xGcBlock` offers the PSP load only (`GcBlockConfig::load` other than kPsp is refused with kBadConfig): the RLC-backdoor and direct loads of 7.3 run in AmdNavi3xGcInitTest but the device never selects them (FirmwarePspSmu.md: PSP load on every GC 11 part). |
+| MES aggregated-doorbell page (wave 2 fourth round pass 4) | Navi3x.md 10.2 says "MES doorbell page start + 2 x level" without placing the page. `AmdNavi3xMesBlock` takes the 4 KiB page at 32-bit slot 0x800 (BAR byte 0x2000), past the kernel assignment of 4.1 (the last index 0x190 is slot 0x320); the reference driver puts it in the page after its kernel doorbell range (`db_start_dw_offset`); that this is slot 0x800 on GC 11 was not confirmed. The block refuses a page outside the doorbell BAR. Needs the hardware test. |
+| MES event-log size and firmware contexts | Navi3x.md 7.5 step 2.1 and 10.2 give no event-log size: `MesBlockConfig::event_log_bytes` is the caller's (0, off, by default; `BringUpConfig::mes_event_log_bytes`). 10.2 sets `use_rs64mem_for_proc_gang_ctx` "when the firmware keeps process and gang contexts" without saying how the driver knows: `MesBlockConfig::firmware_contexts` is off by default and the bring-up does not set it. |
+| Kernel ring fences and interrupts | (still open after wave 2 sixth round pass 6) The kernel gfx / compute / SDMA rings run their ring tests by register and write-back polling; their fence timelines and the IH router binding of the EOP / SDMA trap interrupts (14.5) wait on the IGraphicsDevice (G8) and the scheduler entities. |
 | KIQ ring re-initialised by the host | `AmdCoreRing::init()` gives back its write-back slots and takes the lowest free ones again; the KIQ's `AmdCoreFences` keeps the fence slot it was built on. `AmdNavi3xGcHost::start_kiq` refuses (kRing) when the re-init moved that slot (R7). |
-| loongarch64 compile warnings | The 64 warnings of the loongarch64 compile (two per source) are the clang driver's "triple-implied ABI conflicts with provided target-abi 'lp64s'", from the flags `scripts/driver-unit-check.sh` takes from `build-loongarch64` (`cmake/loongarch64.cmake` passes `-mabi=lp64s` with the `loongarch64-unknown-elf` triple). None is in this unit's code: x86_64, aarch64 and riscv64 compile with 0 warnings. Contract 8.6 (no warnings) therefore cannot hold for loongarch64 until R8 is applied. |
+| loongarch64 compile warnings | The warnings of the loongarch64 compile (two per source) are the clang driver's "triple-implied ABI conflicts with provided target-abi 'lp64s'", from the flags `scripts/driver-unit-check.sh` takes from `build-loongarch64` (`cmake/loongarch64.cmake` passes `-mabi=lp64s` with the `loongarch64-unknown-elf` triple). None is in this unit's code: x86_64, aarch64 and riscv64 compile with 0 warnings. Contract 8.6 (no warnings) therefore cannot hold for loongarch64 until R8 is applied. |
 | Hardware tests | Every item of Navi3x.md section 19 "Needs a hardware test" applies; nothing of this unit has run on a GPU. |
 | NBIO 7.11.0 to 7.11.3 clock-gating fields | The companion lists `BIF_BIF256_CI256_RC3X4_USB4_CPM_CONTROL` / `_PCIE_CNTL2` without fields; `set_clock_gating` uses the NBIO 4.3 / 7.7 bit positions (15.3 names the same fields). Needs the hardware test. |
 | NBIO 7.11.4 clock gating | No `CPM_CONTROL` / `PCIE_CNTL2` index for NBIF 6.3.1 / 4.10 in the companion: `set_clock_gating` returns kAbsent. |
 | HDP_CLK_CNTL on HDP 6.1.0 | The companion lists HDP 6.0.0 only; the 6.1.0 index 0xD5 is taken from 15.1. ATHUB 3.0.1 / 3.3.0 / 3.4.2 `ATHUB_MISC_CNTL` indices (0xD7, 0xD8) likewise come from 15.1, not the companion. |
+| INFO facts looked up (wave 2 sixth round pass 6) | Navi3x.md 17.1 and AmdgpuCore.md leave these open; looked up in the Linux driver (recorded, not transcribed). SENSOR on SMU 13.0.0 / 13.0.7: GFX_SCLK is the post-deep-sleep average gfx clock while AverageGfxActivity is at most 15 %, the pre-deep-sleep one otherwise (MHz, x100 by AmdCore); GFX_MCLK is CurrClock[UCLK]; GPU_LOAD AverageGfxActivity; GPU_AVG_POWER AverageSocketPower; VDDGFX AvgVoltage[GFX]; GPU_INPUT_POWER, VDDNB and GPU_TEMP are not read by the SMU there (EOPNOTSUPP), which the INFO ioctl answers as EINVAL. The pstate clocks: gfx peak = the pptable's GameClockAc when non-zero and below the gfx DPM maximum, else that maximum; gfx standard = BaseClockAc by the same rule; UCLK standard and peak = the UCLK DPM maximum; min = the DPM minima. FW_VERSION: MEC2 is 0 on GC 11; IMU and SMC report feature 0 (SMC = GetSmuVersion); sOS reports the header ucode version with the sOS descriptor version as feature; TOC and TA report the descriptor version as both; MES / MES_KIQ report the raw CP_MES_GP3_LO word, the KIQ's read with pipe 1 of ME 3 selected. GDS: GWS 64 and OA 16 entries (the 4 KiB GDS is the document's). READ_MMR_REG answers GB_ADDR_CONFIG from GC init's cached value. |
+| INFO answers not given (wave 2 sixth round pass 6) | The APU sensors (SMU 13.0.4 / 13.0.11, 14.0.x, 15.0.x metrics) are not answered (EINVAL as with DPM off): their SmuMetrics_t semantics are not in the document. CRTC_FROM_ID, VIDEO_CAPS and the RAS queries answer as a device without display, video and RAS (H1 / H2, RAS off). DEV_INFO's PCIe generation and width masks are 0: this unit has no link-capability query (the slot cap of the SMU's PCIe levels is the caller's). User queues are reported off (`userq_ip_mask` 0) until M2. |
 | MMHUB 3.0.2 / 3.4.x `MM_ATC_L2_MISC_CG` | Not in the companion. Navi 33 (3.0.2) has no MC clock-gating flag, so nothing is lost there; 3.4.x (GC 11.7) is refused with kBadConfig. |
 
 ## Integration requests
@@ -433,21 +555,46 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 - Why: contract 8.6 asks for no warnings; the warning comes from the build flags and appears for every unit built for loongarch64 (`arch: all`).
 - Without it: the loongarch64 objects compile and the check passes, with two warnings per source that are not from the unit's code.
 
+### R9: a write-combined mapping for VRAM windows
+- File: `src/Hardware/Driver/DriverRegistry.hpp` (`IRegisterMapper`) and its kernel implementation
+- Change: a way to map a prefetchable BAR as write-combined (x86 PAT WC, Arm Normal non-cacheable, RISC-V PMA / Svpbmt NC) instead of
+  the uncached device mapping that `map_registers` gives.
+- Why: `AmdNavi3xInstance::vram_cpu()` hands the bring-up a byte view of the mapped VRAM window; byte copies to an uncached mapping are
+  slow on x86-64 and unaligned accesses to Arm Device memory fault.
+- Without it: the bring-up option (off by default) uses the uncached mapping, which is correct on x86-64 only.
+
+### R11: ACPI access for the video BIOS sources
+- File: `src/Hardware/Driver/DriverRegistry.hpp` (`DriverServices`) and its kernel implementation
+- Change: a way for a PCI unit to read an ACPI table by signature (VFCT; SRAT for SPM) and to call a method of the device's ACPI node with
+  integer arguments returning a buffer (ATRM), as AtomBios.md 7.1.1 needs; the AtomBios unit already parses both (`find_vfct_image`,
+  `read_atrm`).
+- Why: on APUs the system BIOS hands the VBIOS over through VFCT first; some discrete boards carry it in ATRM only.
+- Without it: `AmdNavi3xVbios` reads the VRAM copy, the ROM BAR and the ROM port only (AmdNavi3xVbiosTest); a board whose image is only in
+  VFCT or ATRM runs without one (no board table overlay, no engine-hung flag, no POST after a reset: such a reset is refused).
+
+### R10: FirmwarePspSmu PSP model over another device's memory
+- File: `tests/FakeAmdFwPsp.hpp`
+- Change: take a buffer resolver (`std::function<ByteView(uint64_t gpu_address, uint64_t bytes)>`) and a register model instead of a
+  `FakeAmdFwGpu`, defaulting to the fake GPU's.
+- Why: a family unit's bring-up hands the PSP buffers from its own memory (GART / VRAM addresses), which the model cannot read today.
+- Without it: AmdNavi3xBringUpTest stops at a PSP that does not answer; the PSP block itself is tested end to end over the fake GPU
+  (AmdNavi3xPspBlockTest).
+
 ## How to check
 
 ```
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --clean
 ```
 
-Run one test with `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --test AmdNavi3xNbioTest`. Seventeen tests are linked with `-pthread` in `Driver.unit` (Firmware, Nbio, Hub, Sdma, Submit, Clock, Queues, Ih, Lsdma, PspLoad, Reset, ResetPsp, GcInit, GcHost, Instance, SocBlocks, IhBlock). The review after wave 2 pass 6 built all seventeen with g++ `-fsanitize=thread` (clang's TSan runtime is not installed here; sources and flags from `scripts/driver_units.py test-command`, output in `build/hosttmp/navi3x-tsan-review/`, run under `setarch -R`): every one passes with no ThreadSanitizer report. On hardware, once R1 is applied, look for the boot-log line of the instance: `identified NAVI31 (probe only: ...)` or the failing step (`not a GC 11 part`, `BARs: too small`, ...).
+Run one test with `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --test AmdNavi3xNbioTest`. Twenty-six tests are linked with `-pthread` in `Driver.unit` (Firmware, Nbio, Hub, Sdma, Submit, Clock, Queues, Ih, Lsdma, PspLoad, Reset, ResetPsp, GcInit, GcHost, Instance, SocBlocks, IhBlock, PspBlock, FwDevice, FirmwareSet, BringUp, Smu, GcBlock, MesBlock, Vbios, InfoDevice). The review after wave 2 pass 6 built the first seventeen with g++ `-fsanitize=thread` (clang's TSan runtime is not installed here; sources and flags from `scripts/driver_units.py test-command`, output in `build/hosttmp/navi3x-tsan-review/`, run under `setarch -R`), and wave 2 fourth round pass 4 the newer ones (`build/hosttmp/navi3x-tsan-p4/`): every one passes with no ThreadSanitizer report. On hardware, once R1 is applied, look for the boot-log line of the instance: `identified NAVI31 (probe only: ...)` (with `[PSP bootloader already ran: reset needed before init]` when 7.2 step 6 says so) or the failing step (`not a GC 11 part`, `BARs: too small`, ...).
 
-Last result (review after wave 2 pass 6, `--clean`):
+Last result (review after wave 2 sixth round pass 6, `--clean`):
 
 ```
-compile x86_64: ok (32 sources, 0 warnings)
-compile aarch64: ok (32 sources, 0 warnings)
-compile riscv64: ok (32 sources, 0 warnings)
-compile loongarch64: ok (32 sources, 64 warnings)   (toolchain ABI-flag warnings, R8)
-test AmdNavi3x*Test: 27 of 27 passed
+compile x86_64: ok (46 sources, 0 warnings)
+compile aarch64: ok (46 sources, 0 warnings)
+compile riscv64: ok (46 sources, 0 warnings)
+compile loongarch64: ok (46 sources, 92 warnings)   (toolchain ABI-flag warnings, R8)
+test AmdNavi3x*Test: 36 of 36 passed
 driver-unit-check: AmdNavi3x passed
 ```

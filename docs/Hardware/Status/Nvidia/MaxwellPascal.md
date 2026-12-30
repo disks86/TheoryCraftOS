@@ -10,10 +10,18 @@ image (`arch: all`: the discrete GPUs sit on PCIe on every architecture). It is 
 hardware::nv_maxwell::register_nv_maxwell`): the instance brings a board up to the probe stage (identification, MC, privring, VBIOS and
 devinit, FB, LTC, the memory stage with VRAM management, the MMU set-up and BAR1/BAR2, PFIFO with USERD and its interrupts, the VPR
 scrub, the ACR when linux-firmware's files are there (pass 5), the copy-engine interrupts (pass 6), thermal, interrupts) and offers
-`probe()` and `shader_backend()`; the other engines (PGRAPH, display) are built and tested as parts but not yet run by the device, so `graphics_device()` and `display()` stay null. **It has never
+`probe()` and `shader_backend()`; since wave 2c pass 4 it also runs PGRAPH (init, FECS/GPCCS start, the golden context kept across
+suspend, the ZBC tables reloaded) when the context-switch firmware can be started; since wave 2 implementation pass 2 (second round) it
+also runs the display through the DisplayEvo unit (stage `Display`, between the copy engines and PGRAPH) and offers it as `display()`
+when the board's VBIOS has a DCB and the kernel maps BAR1; since wave 2 implementation pass 3 (second round) it runs command
+submission (`NvMaxwellSubmission`, stage `Channels`: graphics and copy channels with fences, the validator, the fault and hang
+recovery, kept over suspend), which the instance owns; since wave 2 implementation pass 4 (second round) it offers `graphics_device()`:
+the 3D device `NvMaxwellGraphicsDevice` over that submission (Q6; not on AArch64, R5). **It has never
 run on hardware**; everything is checked against register models written from the document.
 
-State: wave 2c implementation pass 2, after the six wave 2 implementation passes below. Done in pass 1: the generated tables (A1, A2), the chip description (A3, A4, A5), MC (B1-B4),
+State: wave 2 implementation pass 6 of the second round (the board's display engine and the display coming up inside the device,
+the PMU devinit of an unposted GM200+ board at device level: S1 done), after pass 5 of the second round (the ACR success path and GM200+ PGRAPH at device level, Q1; the board's PMU /
+SEC2 models, S1; the Pascal 3D device and the instance's `graphics_device()` through DriverHost, Q6), after the passes below. Done in pass 1: the generated tables (A1, A2), the chip description (A3, A4, A5), MC (B1-B4),
 the privring (C1-C4), the LTC (F1-F6) and the PGRAPH topology and floorsweeping values (L1-L4). Done in pass 2: posting and fuses
 (D1-D3), the bundle and method-default ports and the GR idle wait (L7, L14), the ZBC GR tables and their manager (L12), the copy-engine
 interrupt (M1), thermal and fan (O1-O3). Done in pass 3: the generated kind tables (A6), the frame buffer (E1-E4: size and heaps, the
@@ -32,8 +40,28 @@ stage of the device (`NvMaxwellMemory`, part of Q1: VRAM allocator, flush page, 
 store and LTC set-up of 7.5, BAR1 / BAR2 bound to instance blocks in VRAM written through PRAMIN) with NvMaxwellMemoryTest.
 Implementation pass 3 of wave 2c: the PFIFO and VPR stages of the device (part of Q1: USERD in its own BAR1 window, `nvmaxwell_fifo_init`,
 the VPR scrub on the NVDEC falcon PTOP names, PFIFO allowed in the stall tree and its interrupts serviced), the board model's PFIFO,
-PTOP, VPR and MMU_CTRL registers (S1), and a fix of BAR1's linear view (it was empty on every real heap layout, see Decisions). See the
-checklist.
+PTOP, VPR and MMU_CTRL registers (S1), and a fix of BAR1's linear view (it was empty on every real heap layout, see Decisions).
+Implementation pass 4 of wave 2c: the PGRAPH stage of the device (`NvMaxwellPgraph`, stage `Gr`, part of Q1 and Q7): the topology, the
+firmware, `nvmaxwell_gr_init` with the VBIOS tables, the FECS/GPCCS start (after `NvMaxwellSecureBoot::boot_gr` on ACR chips), the
+GR address space with the three global buffers and the generation channel in coherent system memory, the golden context kept by the
+instance across suspend (`NvMaxwellPgraphKept`) with the ZBC manager that reloads its tables, the PGRAPH interrupt joined to the stall
+tree and serviced; the board model's GR registers, the Falcon unit's FECS/GPCCS model on the board's BAR0, nouveau's mailbox and a BIT
+image in the PROM window (S1); NvMaxwellDeviceGrTest; the g84 thermal alarm registers recorded as a gap. Wave 2 implementation pass 2
+(second round): the display (N1-N3, Q4 `display()`, part of Q1): `NvMaxwellDisplayBios` (the VBIOS's DCB, GPIO, CCB, connector, IED,
+DP, LVDS and DAC-load tables and scripts as DisplayEvo's `INvEvoBios`), `NvMaxwellDisplayEngine` (section 12's classes checked against
+DisplayEvo's identification, the objects in one VRAM block, ctxdmas, engine init, core channel, capabilities, boot state, takeover,
+scanout area, hot plug, the PMC DISP and GPIO/I2C bits), `NvMaxwellBar1DisplayMemory` (BAR1 windows carved below USERD for the CPU's
+view), the device's `Display` stage and the instance's BAR1 mapper; NvMaxwellDisplayTest and NvMaxwellDeviceDisplayTest with a
+synthetic display VBIOS (`tests/FakeNvMaxwellDisplayVbios.hpp`). Wave 2 implementation pass 3 (second round): command submission
+(most of Q6, the rest of Q7): `NvMaxwellSubmission` with graphics channels (the four classes of 1.3 bound on subchannels 0-3, the Maxwell
+texture headers selected, a context image per channel from the kept golden image with the patch list for the global buffers of 11.2)
+and copy channels (subchannel 4, on the copy engine's runlist), every channel in a TSG of its own, all its memory coherent system memory
+in one shared address space, the runlists in VRAM after the USERD array; fences as 16-byte semaphore releases with a non-stall
+interrupt, waited for by polling; a validator of the GF100 method stream; MMU faults (by instance), fatal PBDMA errors, PGRAPH traps
+(0x409b00) and hangs (the job timeout) recover the channel through `nvmaxwell_fifo_recover`, with the engine reset through PMC and GR
+brought up again from the kept golden image; ZBC entries and client mappings passed through; the device's stage `Channels` attaches
+it on every start (the channels back on the hardware, the runlists resubmitted) and detaches it on stop; the host model
+`tests/FakeNvMaxwellHost.hpp` (S1) and NvMaxwellSubmissionTest. See the checklist.
 
 ## Checklist
 
@@ -245,24 +273,55 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 
 ### N. Display (12; 18.15)
 
-- [ ] N1 the display engine through NvEvo with the GM107 / GM200 / GP100 / GP102 classes and channel-control schemes.
-- [ ] N2 GM107 DP training patterns, GM200 DP drive per lane, HDMI 2.0 (0x61c5bc), SOR routing words.
-- [ ] N3 HD-audio presence (0x08a15c, 0x101034, 0x10ebb0), GP102 channel start-up and channel error words.
+- [x] N1 the display engine through NvEvo with the GM107 / GM200 / GP100 / GP102 classes and channel-control schemes
+      (`NvMaxwellDisplayEngine`, pass 2 of the second round): section 12's table (`nvmaxwell_display_classes`: GM107_DISP 0x9470 / core
+      0x947d on GM107 and GM108, GM200_DISP 0x9570 / 0x957d on GM200..GM206, GP100_DISP 0x9770 / 0x977d, GP102_DISP 0x9870 / 0x987d on
+      GP102..GP108, with the GK110 base and GK104 overlay, overlay-immediate and cursor classes; none on the Tegra parts) must agree with
+      DisplayEvo's identification of the same chipset, EVO2 with ctxdmas and the same push-register scheme, or the display is refused
+      (Unsupported). Then DisplayEvo.md 7.3 / 7.5: one 128 KiB VRAM block (instance block 64 KiB aligned at +0, sync buffer at +64 KiB,
+      core push buffer at +68 KiB), RAMHT reset, the SYNCBUF / VRAM / framebuffer ctxdmas bound for the core channel, the host flush
+      before INST, the engine init, the core channel started on its VRAM push buffer, SET_CONTEXT_DMA_NOTIFIER and GET_CAPABILITIES, the
+      boot state, the takeover of the heads the VBIOS lit on a 32 / 16 / 8 MiB scanout area, and hot plug on every DCB connector with a
+      hot-plug pin. Every failing step undoes the earlier ones (`step()` names it). NvMaxwellDisplayTest (GM107 lit, GM204 and GP104 dark,
+      every failure path).
+- [x] N2 GM107 DP training patterns (0x61c110 / 0x61c12c), GM200 DP drive per lane, HDMI 2.0 scrambling (0x61c5bc) and the GM200 SOR
+      routing words (0x612308 / 0x612388): DisplayEvo's `NvEvoDpSor`, `NvEvoHdmi` and `NvEvoOutputs` select them from the chip the unit
+      hands them (`NvEvoOutputEngine` and `NvEvoSuperStage` over `nv_evo_identify_chipset` of the same chipset, checked in N1), and
+      DisplayEvo's NvEvoDpTest / NvEvoOutputTest / NvEvoModesetTest check the words on these chips. The unit adds no register of its own
+      here; its tests check that the engine and the stage are built for the chip (classes, push scheme) and run on the board's VBIOS.
+- [x] N3 HD-audio presence (0x08a15c, falling back to 0x101034 on GM200 and 0x10ebb0 >> 8 on GP100 / GP102: DisplayEvo's
+      `NvEvoOutputs::hda_sors`, NvEvoOutputTest), the GP102 channel start-up (the push word at 0x611494 + 0x10 x channel instead of
+      0x610494, checked in NvMaxwellDisplayTest on GP104 against GM107 / GM204) and the channel error words (a core exception acknowledged
+      with 0x90000000 at 0x6111f0 on GP104 and 0x6101f0 on GM204, counted by the engine; NvMaxwellDisplayTest).
 
 ### O. Thermal and fan (15; 18.16)
 
 - [x] O1 temperature (GM107..GM206 0x020400 with fuse 0x0212a8; Pascal 0x020460), sensor set-up and the 20 ms settle.
 - [x] O2 GM107 fan tachometer set-up and PWM fan control (0x10eb10..0x10eb24); shutdown of the thermal interrupts.
 - [x] O3 Tegra thermal slowdown (0x020798, 0x020700.., 0x0202c8..), engine idle filters.
+- [ ] O4 GM107/GM108 core clocks and voltage (15: "GM107/GM108 use the Kepler clock and voltage code"; table 1.3 Clocks = GK104):
+      reading and programming the 0x137000 clock domains and the PWM/GPIO voltage of NVE0Kepler.md 15.1-15.2, with the VBIOS
+      performance, voltage and clock tables. Not implemented: `NvMaxwellChip::clocks` names the variant (`NvMaxwellClocks::Gk104`) but no
+      code uses it; the boards run at their boot clocks. Found missing by the review after pass 6 (it was neither done nor listed). The
+      memory reclock of 7.4 step 9 is a gap (see Open gaps); the Tegra clocks (GM20B, GP10B) belong to the Tegra unit (Tegra.md).
 
 ### P. Quirks (16; 18.17)
 
-- [ ] P1 every row of section 16 applied where its section is implemented (GR reset GP107/GP108 in B4, 0x000260 never written, remapper,
+- [x] P1 every row of section 16 applied where its section is implemented (GR reset GP107/GP108 in B4, 0x000260 never written, remapper,
       HSMMU copies, fixed tile tables in L2, SM order in L2, VPR, ACR restart, helper invocation loads, compression fallback).
+      Checked inside the started device in pass 4 of the second round (NvMaxwellGraphicsDeviceTest `quirks`): on GM107 over the whole
+      start, PGRAPH, the channels and a 3D submission, 0x000260 is never written, PMC_ENABLE keeps GR on (no GP107/GP108 reset), 0x419f78
+      bit 3 is cleared (helper invocation loads), the remapper and the HSMMU copies are not touched; on GP104 the remapper bit is
+      cleared, 0x000260 and the HSMMU copies untouched. The other rows are checked where the device runs them: the GP107/GP108 GR reset
+      (`nvmaxwell_gr_reset_quirk`, called by `nvmaxwell_gr_init`; NvMaxwellMcTest, NvMaxwellGrInitTest: the board model runs PGRAPH on
+      GM107 only, see S1), the GP100 HSMMU copies and the remapper of the memory stage (NvMaxwellMemoryTest), the fixed tile tables and
+      the SM order (NvMaxwellGrTopologyTest, used by the PGRAPH stage), the VPR scrub stage (NvMaxwellVprTest, NvMaxwellDeviceCeTest),
+      the ACR restart (NvMaxwellSecureBootTest, NvMaxwellDeviceAcrTest), the Pascal compression fallback (NvMaxwellAddressSpaceTest). The
+      GM20B row (0x100ce4 without ACR) does not apply: the unit always runs GM20B with ACR (Open gaps).
 
 ### Q. Device and upper interfaces (17; contract 3, 4)
 
-- [ ] Q1 the device class (`NvMaxwellDevice`, `NvMaxwellPci`, `NvMaxwellVbios`): done for the probe stage of 7 (the BAR walk of section 4
+- [x] Q1 the device class (`NvMaxwellDevice`, `NvMaxwellPci`, `NvMaxwellVbios`): done for the probe stage of 7 (the BAR walk of section 4
       with sizing under decode off, BAR0 through `driver_register_space`, PMC_BOOT_0 with Kepler / Volta / Tegra / dead chips refused before
       any write, MC and privring, the VBIOS shadow and tables, the posted test and devinit, the engine fuses, FB size and mixed density, the
       GP100 RAM scripts, LTC, thermal and the GM107 fan tachometer), every step undone on failure (PMC_ENABLE back, tree disarmed).
@@ -295,30 +354,165 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
       firmware left is cleared at the start (a PRI-error or dead read fails the start with everything undone); the PTOP bits join the
       stall tree; service() logs and clears each CE in its scheme (Maxwell launch error cleared with 0, Pascal code read only), counts
       launch errors and bits 13.1 does not name, and passes a bad read up without writing. NvMaxwellDeviceCeTest (GM107, GM204, GP104).
-      Open: the HS load has only been seen failing at device level (the board has no falcon model, S1); PGRAPH init, FECS start and the
-      golden context are not run yet.
+      Done in wave 2c pass 4: the PGRAPH stage (stage `Gr`, 7 step 8 after the CEs: 7.8, 7.9, 7.10, 11.2, 14.2; `NvMaxwellPgraph`):
+      the topology, the firmware (nouveau's files on GM107 / GM108, the register lists on GM200+), `nvmaxwell_gr_init` with the VBIOS
+      P0260 table and GR script (GM107 / GM200 need the VBIOS image) and the scripts environment, the FECS/GPCCS start (ACR chips first
+      boot them through `NvMaxwellSecureBoot::boot_gr`), the GR address space (the memory stage's format and big page) with the page
+      pool, bundle and attribute buffers and the context buffer mapped from 1 MiB with a guard page each, the generation channel's 4 KiB
+      instance block bound to that space, the golden context generated once and kept, the PGRAPH PTOP bit joined to the stall tree and
+      `nvmaxwell_gr_intr` run by service(). A board that cannot run PGRAPH (no ACR, no GR files, no VBIOS image) runs without it and
+      says why (`gr_missing()`, the status line); any other failure fails the start with every step undone. NvMaxwellDeviceGrTest (GM107
+      end to end, the kept image, the skip paths, three handshake failures, out of memory at every allocation).
+      Done in wave 2 pass 2 of the second round: the display stage (stage `Display`, 7 step 7 after the CEs and before PGRAPH): the VBIOS's
+      display tables (`NvMaxwellDisplayBios`), BAR1 windows for the CPU's view of the display's VRAM (`NvMaxwellBar1DisplayMemory`,
+      carved downward from the USERD window), `NvMaxwellDisplayEngine`; its PMC bits (DISP, GPIO/I2C) join the stall tree and service()
+      hands them to the display. It is skipped, with `display_missing()` saying why, when switched off (`display = false`), on a chip
+      without an EVO display, without a DCB in the VBIOS, or without a CPU view of BAR1; any failing step of its start leaves the GPU
+      running without it (everything given back, the step and status named), a lost GPU or a PRI error fails the start. stop() takes it
+      down before the ACR and the memory stage. NvMaxwellDeviceDisplayTest (the skip paths; a start that reaches GET_CAPABILITIES on the
+      board, which has no display engine model, and gives every window and block back; the BAR1 window allocator by itself).
+      Pass 6 of the second round: the display comes up inside the device on the board's display engine
+      (`tests/FakeNvMaxwellBoardDisplay.hpp`, S1). NvMaxwellDeviceDisplayTest `comes_up` (GM107, GM204, GP104, dark): the stage
+      succeeds, `display_device()` runs, INST names the object block that a BAR1 window below USERD maps, the core channel runs on its
+      push buffer there (the GP102 push register on GP104), SET_CONTEXT_DMA_NOTIFIER and GET_CAPABILITIES decoded from it, the display's
+      PMC bits in the stall tree; `service()` hands a core channel exception to the display, acknowledged in the scheme's word
+      (0x6101f0 / 0x6111f0), and a hot-plug edge; `stop()` takes the core channel down and turns the edges off, and a second device
+      start brings it up again; `comes_up_lit` (GM107, head 0 lit by the VBIOS, a 1080p monitor on DCB output 0): the head taken over
+      and shown from the 32 MiB scanout area in its own BAR1 window; `core_never_starts`: the GPU runs on without the display and keeps
+      nothing of it. The PMU devinit of an unposted GM200+ board at device level (7.2, D3 inside the device): NvMaxwellDevicePostTest
+      on GM204 (PMC_ENABLE bit 0x2000 reset) and GP104 (falcon 0x3c0 reset): DEVINIT loaded and run, completion by 0x10a040 bit 13,
+      PRE_OS loaded and started, all before the first FB register, the device running, 0x000260 never written; a resume runs it again
+      though 0x02240c says posted, a cold start of the posted board leaves the PMU alone; a VBIOS without PRE_OS; no BIT 'I', no BIT
+      'p' and no DEVINIT entry refused before any PMU write; a DEVINIT that never completes fails the start after the 2 s wait with the
+      PMU reset again and the board as it was.
+      Wave 2 implementation pass 5 of the second round: the HS load success path and the GM200+ PGRAPH path at device level, on the
+      board's PMU / SEC2 HS models (`tests/FakeNvMaxwellAcr.hpp`, S1). NvMaxwellDeviceAcrTest: GM204 (HS load on the PMU, v0 descriptor)
+      and GP104 (on SEC2, v1 descriptor with the shadow copy, then the SEC2 RTOS) load, keep the WPR region the HS image reports inside
+      the WPR area, find the image in VRAM where the instance block's ACR space says, unload on stop (SEC2 UNLOAD, HS unload) and load
+      again on a restart; a WPR region that disagrees with the device's and a failing HS mailbox fail the start after the unload; a
+      failing unload is reported (`last_acr_unload()`); a halted RTOS is blocked (EN_CLEAR) once. NvMaxwellDeviceGrTest
+      `test_gp104_end_to_end`: GP104 PGRAPH through the ACR (BOOTSTRAP_FALCON for FECS, then GPCCS), the register lists, the FECS methods,
+      the golden image (with its magic) kept. The devinit (7.2) now refuses an unposted board whose image has no BIT 'I' with
+      `NoFirmware` ("not posted and no init table in the VBIOS"), before any script or PMU write, instead of `BadArgument`; the GM107 host
+      devinit of an unposted board, at start and on resume, runs in NvMaxwellRegistrationTest `unposted_board`.
 - [x] Q2 interrupts: a message line through `allocate_message_line`, the fast routine (`claim_interrupt`: the PMC leaves against the
       allowed masks, delivery held off, no lock), the thread half on DeferredWork under the instance mutex, the MSI re-arm only when the
       message is programmed, polling (service() and every probe read) when no line or no message. PRIVRING, LTC, THERM, PFIFO and (pass 6)
       the copy engines are the units allowed at this stage. NvMaxwellRegistrationTest and NvMaxwellInstanceThreadTest (three threads, 300 alarms, under ASan/UBSan).
 - [x] Q3 `NvMaxwellRegistration.cpp`: vendor 0x10de, class 0x03, device IDs 0x1340..0x1d7f as six aligned blocks (compile-time checked to
       cover every PciIds row), the factory refusing missing services and platform devices, priority 1, `IDriverInstance`.
-- [ ] Q4 `probe()` (IGpuProbe: name from the PciIds tables, VRAM size, temperature) done; `display()` through NvEvo open (N1-N3).
+- [x] Q4 `probe()` (IGpuProbe: name from the PciIds tables, VRAM size, temperature); `display()` (pass 2 of the second round): the
+      device's `NvEvoDisplayDevice` while the device runs and its display came up, null otherwise; the instance lends the device a CPU
+      view of BAR1 through the register mapper (`NvMaxwellBar1Mapper`: each range mapped once and kept, as the mapper keeps it) or the
+      options' aperture.
 - [x] Q5 `shader_backend()`: `NvIsaPreVoltaBackend` for the chip's generation (`generation_for_chipset`), only while the device runs.
-- [ ] Q6 `graphics_device()`: channels, objects of 1.3, ZBC, software methods, faults reported (17).
-- [ ] Q7 suspend / resume / shutdown (15, 8.6): done for the probe stage (suspend tears everything down, resume starts again with the
+- [x] Q6 `graphics_device()`: channels, objects of 1.3, ZBC, software methods, faults reported (17). Done in pass 3 of the second round:
+      everything below the adapter, in `NvMaxwellSubmission` (owned by the instance, lent to the device as `config.submission`, stage
+      `Channels` after `Gr`): `open()` of a graphics channel (needs PGRAPH and the golden image; Unsupported otherwise) or a copy channel
+      (CE n of PTOP), IDs 1..64, each in a TSG of its own (1.3; Pascal requires it), instance block, GPFIFO ring and push ring, context
+      buffer, fence semaphores, the GR global buffers and the page tables all in coherent system memory under one address space of
+      256 GiB (v1 with the space's big page, v2 on Pascal), mapped privileged where 11.2 needs it, with a guard page after each
+      buffer; the objects of 1.3 bound by the kernel (3D, compute, inline-to-memory, 2D on subchannels 0-3, copy on 4) and
+      SET_SELECT_MAXWELL_TEXTURE_HEADERS written TRUE on 3D (0x0f10) and compute (0x0218) (11.6); `submit()` validates the GF100
+      stream (no SET_OBJECT, no software subchannels 5-7, no END_PB_SEGMENT, no engine method on an unbound subchannel, no run from the
+      host range into the engine's, no truncated header), copies it into the push ring and kicks GP_PUT (10.4); fences are 16-byte
+      SEMAPHORE releases after wait-for-idle plus NON_STALL_INTERRUPT, `wait()` / `finished()` poll the semaphore; `map()` / `unmap()`
+      put client memory into the space; `add_zbc_*()` go to the kept ZBC manager (11.5); the device forwards MMU faults (by instance),
+      fatal PBDMA errors (including a DEVICE interrupt: there is no software object, see Open gaps), PGRAPH traps, illegal methods and
+      classes and data errors (by 0x409b00) to the submission, which recovers the channel in `service()` (14.3: `nvmaxwell_fifo_recover`
+      with the device's engine reset hook: PMC reset bit of PTOP, GR brought up again from 7.9 with the kept golden image), marks it
+      dead with the error kept and fails its fences; a `wait()` past the 2 s job timeout reports a hang, recovered the same way.
+      Pass 4 of the second round: the adapter, `NvMaxwellGraphicsDevice` (`graphics::IGraphicsDevice`, made by the instance's
+      `graphics_device()` at the first call while the device runs with PGRAPH and channels, dropped before the device stops or
+      suspends). Over one graphics and one copy channel (the first CE PTOP lists): coherent buffers mapped pitch kind and read in place;
+      B8G8R8A8Unorm / R8G8B8A8Unorm colour images (colour target A8R8G8B8 0xcf / A8B8G8R8 0xd5) and D32Float depth (ZF32), Texture2D,
+      one level, block-linear with one-GOB blocks, mapped with GENERIC_16BX2 (0xfe) and ZF32 (0x7b, see Open gaps) kinds through the new
+      `kind` argument of `NvMaxwellSubmission::map`; `write_pixels` / `read_pixels` through a pitch staging buffer and a copy-engine
+      LAUNCH_DMA (pitch to block-linear and back), so the CPU never needs the GOB swizzle; vertex and fragment programs from TGSI through
+      `NvIsaPreVoltaBackend`, placed by `place_program` in one 1 MiB code segment (SET_PROGRAM_REGION, the last 0x800 bytes unused),
+      programs whose local memory exceeds 2 KiB per thread refused; the local-memory buffer sized as NVC0Fermi 11.5 step 5;
+      pipelines with every `VertexFormat` (COMPONENT_BIT_WIDTHS / NUMERICAL_TYPE / SWAP_R_AND_B), eight vertex streams with per-instance
+      streams and step rates (SET_VERTEX_STREAM_INSTANCE_A / FREQUENCY, the first instance's element as the stream start), the blend
+      state (OGL factors and operations, the blend constant, the write mask), depth test / write / compare, cull and front face, and
+      every unsupported field of `GraphicsPipelineDesc` refused; command buffers (`graphics::CommandRecorder`) translated into one GF100
+      stream per `submit()`: the pass's targets, surface clip and CLEAR_SURFACE clears, viewport (scale and offset computed with
+      `emulation::softfloat`) and scissor, the pipeline's state, the vertex streams and limits, push constants and texture handles as
+      inline LOAD_CONSTANT_BUFFER (c[1], c[2]; the driver's base vertex / instance in c[0]), fresh TIC / TSC entries per bind in the
+      pools (TEXHEAD_BL or its Pascal form, TSC with filters, anisotropy, address modes and the border colour), BEGIN / DRAW_VERTEX_ARRAY
+      or DRAW_INDEX_BUFFER / END once per instance (INSTANCE_ID FIRST then SUBSEQUENT); a stream larger than one submission, or more
+      binds than the pools hold, is run in parts. `submit()` waits for the fence; a channel the recovery marked dead is reopened with
+      its initial state on the next call. `present()` copies the image to the display device (`display()`) and presents it. Features:
+      blend state, instancing, lines and points, every vertex format, the address modes, separate filters, sampler state; limits 16
+      attributes, 16 varyings, 16 texture units, 1 colour target, 8 vertex buffers, 4 KiB of push constants. Everything else the
+      interface makes optional (compute, queries, stencil, MRT, multisampling, mipmaps, other formats, copies and resolves) is not
+      offered, and commands that need it are refused (`GdFailure::Unsupported`). NvMaxwellGraphicsDeviceTest runs it on the GM107
+      board with the host model and an engine model of LAUNCH_DMA and CLEAR_SURFACE (`tests/FakeNvMaxwellEngines.hpp`): set-up and
+      its method stream, refused configurations, the pixel round trip with the bytes checked in the block-linear surface, clears seen
+      by `read_pixels`, presentation, the full method stream of a textured, blended, instanced draw and of an indexed line draw (TIC /
+      TSC contents decoded with the generated field tables), refused shaders, pipelines and command buffers (each leaving the device
+      usable), the pools running over, a faulted channel reopened, a hung engine, and memory running out at every allocation of the
+      set-up. Writing the test found a bug in the submission: a new channel reused its ID's fence slot with the value a closed channel
+      left there, so its first fences read as passed before the host ran them; `open()` now clears the slot (NvMaxwellSubmissionTest
+      `test_faults` checks it). Pass 5 of the second round: `pascal` runs it on the GP104 board (ACR, SEC2 RTOS, v2 page tables, class
+      0xc197 on subchannel 0, the Pascal copy class on 4): a pixel round trip, a textured draw whose TIC entry is decoded with the
+      Pascal TEXHEAD_BL table (ADDRESS_BITS48TO32 included) and a clear read back; `instance` runs it through DriverHost (Q7).
+- [x] Q7 suspend / resume / shutdown (15, 8.6): done for the probe stage (suspend tears everything down, resume starts again with the
       devinit forced, a board whose VBIOS cannot be read is refused); pass 5: SEC2 UNLOAD and the HS unload run on every stop/suspend
-      and the ACR is prepared and loaded again on resume (VRAM did not survive). The kept golden image, ZBC and runlist reload come with
-      the engines in Q1.
+      and the ACR is prepared and loaded again on resume (VRAM did not survive). Pass 4: the golden image and the ZBC manager are kept by
+      the instance (`NvMaxwellPgraphKept`, freed on a stop or a failed first start, kept over suspend); the next start uses the image
+      when FECS reports the same size (else generates again) and reloads every ZBC entry, the defaults only on the first start. Pass 3
+      of the second round: the channels (`NvMaxwellSubmission`) are kept by the instance over suspend (released on stop and on a failed
+      first start); a stop detaches them (each disabled, preempted, taken off its runlist and unbound, what was in flight failed), and
+      the next start's `Channels` stage puts every live channel back (RAMFC written again, bound, its objects bound again) and submits
+      the runlists again (15). Checked by NvMaxwellSubmissionTest `test_resume` with a stop and a new device start over the same
+      submission, and since pass 5 of the second round by NvMaxwellGraphicsDeviceTest `instance`: the instance bound through DriverHost
+      (BAR1 through the kernel's register mapper), its `graphics_device()` made once, used, dropped by suspend and made again after a
+      real resume whose forced devinit runs the board's init scripts.
 
 ### S. Models
 
-- [ ] S1 `tests/FakeNvMaxwellBoard.hpp`: the PCI function and a BAR0 model written from the document (sections 1.2, 4, 5.1, 5.4-5.6,
+- [x] S1 `tests/FakeNvMaxwellBoard.hpp`: the PCI function and a BAR0 model written from the document (sections 1.2, 4, 5.1, 5.4-5.6,
       7.1-7.5, 15) driving the probe-stage bring-up through the registry; pass 3 added PFIFO (5.8, 7.7: PBDMA count, channels, runlists),
       PTOP (5.3: GR and three CEs on Maxwell; GR, two CEs, SEC2 and NVDEC on Pascal; an ignored MSPDEC record), VPR (`lock_vpr()`) and
-      MMU_CTRL's invalidate slots. GR and the falcons are added with the device's engine stages (the part tests use FakeNvFalcon* and
-      their own models until then); there is still no unposted-board test with a VBIOS image. The ACR file set of the tests is shared in
+      MMU_CTRL's invalidate slots. Pass 4: the board embeds the Falcon unit's `FakeNvGpu` (its BAR0 and clock), and `model_gr()` adds the
+      GR topology registers, the FE power switch, FECS/GPCCS (`FakeNvFalconGr`, read only) and nouveau's mailbox of 7.10;
+      `install_vbios()` puts a BIT image built with the VideoBios unit's `FakeNvVbiosImage.hpp` into the PROM window. The ACR file set of the tests is shared in
       `tests/FakeNvMaxwellFirmware.hpp` (pass 5, moved out of NvMaxwellSecureBootTest).
+      Pass 2 of the second round: `tests/FakeNvMaxwellDisplayVbios.hpp`, a display VBIOS written from VideoBios.md 6 (DCB 4.1 with a
+      TMDS and a DP output, CCB 4.1 PMGR entries, GPIO 4.1 with the two hot-plug lines, connector table 0x40), used on DisplayEvo's
+      model and in the board's PROM window (the board's display engine: pass 6 below).
+      Pass 3 of the second round: `tests/FakeNvMaxwellHost.hpp`, the host (PFIFO scheduler and PBDMA) written from 9.1, 9.2, 10.1-10.4,
+      14.3, 14.4 and NVE0Kepler.md 10.7-10.8: channel RAM bind / enable / disable, runlist submit read from VRAM (TSG headers checked,
+      Pascal channels outside a TSG and instances that differ from channel RAM are violations), RAMFC read from the instance block, its
+      own v1 / v2 page-table walk, GPFIFO entries and the GF100 method stream executed (SET_OBJECT checked against the runlist's classes,
+      semaphore release and acquire, non-stall interrupt, engine methods logged with their class), MMU faults on HOST0 and PBDMA errors
+      raised; it runs on the board's virtual clock.
+      Pass 4 of the second round: the host takes an engine model (`engine`, with `gpu_memory()` for the channel's space) and clears a
+      channel's halt when the channel is enabled again (a recovered channel's ID reused); `tests/FakeNvMaxwellEngines.hpp` models the
+      copy class's LAUNCH_DMA (pitch and one-GOB block-linear surfaces) and the 3D class's CLEAR_SURFACE of colour target 0 and the
+      ZF32 depth target, recording what it was asked for and refusing other block sizes.
+      Pass 5 of the second round: `tests/FakeNvMaxwellAcr.hpp`, the PMU and (GP102+) SEC2 as the Falcon unit's `FakeNvFalcon` on the
+      board, with an HS model written from 8.5-8.8 (the boot-loader descriptor in DMEM, the instance block bound through the falcon's
+      context bind word, the ACR space walked, the flcn_acr_desc read, the WPR query register 0x100cd4 answered, the WPR header list
+      checked in VRAM, the mailbox written; assumptions H1-H5 in its header) and the SEC2 RTOS through the Falcon unit's
+      `FakeNvFalconRtos` (BOOTSTRAP_FALCON, UNLOAD); `tests/FakeNvMaxwellWalk.hpp`, the v1 / v2 page-table walk moved out of the host
+      model, with big-page tables (v1 PDE low half, v2 PD0 bytes 0..7) added; `FakeNvMaxwellBoard::pramin_vram()` (VRAM rebuilt from
+      the PRAMIN writes), the golden image's magic written by NVIDIA's FECS firmware model (`golden_save_image`), `unpost()` and an
+      init table in `install_vbios(true)` (one INIT_ZM_REG that sets 0x02240c bit 1); `FakeNvMaxwellBar1Mapper` in FakeNvMaxwellHost.hpp
+      (BAR1 through the register mapper, backed by the host's VRAM where BAR1's page tables map a contiguous run); `add_gr_lists()` in
+      FakeNvMaxwellFirmware.hpp.
+      Pass 6 of the second round: `tests/FakeNvMaxwellBoardDisplay.hpp`, the board's display engine: BAR0 0x610000..0x6fffff routed to
+      DisplayEvo's engine model (`tests/FakeNvEvoDisplay.hpp`, read only) for the board's chipset, every other offset the board's BAR0,
+      given to the device as its BAR0; the core channel's push buffer found by the VRAM address of the push word (0x610494 or, on
+      GP102+, 0x611494) in the CPU view of the BAR1 window that maps it (`BoardDisplayAperture` plus the device's BAR1 translation),
+      GET_CAPABILITIES and UPDATE answered in the notifier of the sync buffer 64 KiB into the INST block (DisplayEvo 7.3 / 7.5, 9.4),
+      four heads and SORs, `light()` for a head the VBIOS left lit (1080p60 on SOR 0); its assumptions are in its header.
+      `tests/FakeNvMaxwellPmuDevinit.hpp`, an unposted GM200+ board's PMU devinit: a VBIOS with BIT 'I' (v1, 0x1c bytes: the devinit
+      tables and boot scripts) and BIT 'p' (v2: the falcon application table with DEVINIT and PRE_OS descriptors of 7.2 step 2, the
+      argument block of step 5 inside DEVINIT's data), and the PMU (the Falcon unit's `FakeNvFalcon`, read only, with the chip's
+      reset) whose DEVINIT checks every byte the host loaded (IMEM boot and secure main code, DMEM data, tables and scripts at the
+      argument slots, 0x10a040 = 0x5000), sets 0x02240c bit 1 and halts with mailbox bit 13, unless told never to complete; PRE_OS
+      checked the same way; any other start passed on (for the ACR's HS model on the same PMU) or reported.
 
 ## Parts
 
@@ -348,20 +542,26 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 | 7.6 VPR scrub | `NvMaxwellVpr.hpp/.cpp` | NvMaxwellVprTest | complete (needs Falcon) |
 | 7.9 PGRAPH init, VBIOS P0260 and GR script | `NvMaxwellGrInit.hpp/.cpp` | NvMaxwellGrInitTest | complete except GP10B (gap) |
 | 7.10 FECS/GPCCS start, csdata | `NvMaxwellGrStart.hpp/.cpp` | NvMaxwellGrStartTest | complete except the golden context (L10) |
-| 8.1-8.8 ACR secure boot, SEC2 and Tegra PMU RTOS | `NvMaxwellSecureBoot.hpp/.cpp` | NvMaxwellSecureBootTest | complete; the device (Q1) supplies the memory |
+| 8.1-8.8 ACR secure boot, SEC2 and Tegra PMU RTOS | `NvMaxwellSecureBoot.hpp/.cpp` | NvMaxwellSecureBootTest, NvMaxwellDeviceAcrTest | complete; the device (Q1) supplies the memory |
 | 11.2 global context buffers, patch list, context image, instance pointer | `NvMaxwellGrContext.hpp/.cpp` | NvMaxwellGrContextTest | complete |
 | 7 step 4, 7.4 steps 4-8, 7.5 steps 2-3, 9.4 the device's memory stage | `NvMaxwellMemory.hpp/.cpp` | NvMaxwellMemoryTest, NvMaxwellRegistrationTest | complete |
-| 8.5, 8.6 step 2 the ACR's memory (WPR area, ACR space, HS copies, instance block) | `NvMaxwellAcrMemory.hpp/.cpp` | NvMaxwellAcrMemoryTest | complete; the device does not create it yet (Q1) |
+| 8.5, 8.6 step 2 the ACR's memory (WPR area, ACR space, HS copies, instance block) | `NvMaxwellAcrMemory.hpp/.cpp` | NvMaxwellAcrMemoryTest, NvMaxwellDeviceAcrTest | complete; the device creates it in its ACR stage (Q1) |
 | - | `NvMaxwellFalconStatus.hpp` | NvMaxwellVprTest | the Falcon unit's status in the unit's terms |
 | 13.1 copy engines | `NvMaxwellCe.hpp/.cpp` | NvMaxwellCeTest | complete |
 | 15 thermal and fan | `NvMaxwellTherm.hpp/.cpp` | NvMaxwellThermTest | complete |
+| 15 clocks and voltage (GM107/GM108, Kepler code) | none | none | not implemented (O4); memory reclock an open gap; GM200+ an open gap |
 | - | `NvMaxwellStatus.hpp`, `NvMaxwellPoll.hpp` | every test | the unit's status codes, the dead / PRI-error read check, the register wait, the masked write with the BOOT0 dead check |
 | 7.10 golden context | `NvMaxwellGrGolden.hpp/.cpp` | NvMaxwellGrGoldenTest | complete |
 | Companions Methods3D, MethodsOther, Descriptors | `generate_tables.py` -> `NvMaxwellMethods.hpp`, `NvMaxwellDescriptors.hpp` (generated) | NvMaxwellMethodsTest | complete |
 | 4 PCI function | `NvMaxwellPci.hpp/.cpp` | NvMaxwellRegistrationTest | complete |
-| VideoBios 6 (shadow, tables, script environment) | `NvMaxwellVbios.hpp/.cpp` | NvMaxwellRegistrationTest | complete for posted boards; unposted boards need an image (no test image yet) |
-| 7 bring-up, 14.1 dispatch, 17 probe | `NvMaxwellDevice.hpp/.cpp` | NvMaxwellRegistrationTest, NvMaxwellDeviceAcrTest, NvMaxwellDeviceCeTest | up to the ACR and the copy engines (Q1) |
-| contract 3.11, 3.14 | `NvMaxwellInstance.hpp/.cpp`, `NvMaxwellRegistration.cpp` | NvMaxwellRegistrationTest, NvMaxwellInstanceThreadTest | probe stage |
+| VideoBios 6 (shadow, tables, script environment) | `NvMaxwellVbios.hpp/.cpp` | NvMaxwellRegistrationTest | complete; unposted GM107 boards run the init scripts (`unposted_board`), unposted GM204 / GP104 boards the PMU devinit (NvMaxwellDevicePostTest) |
+| 7 bring-up, 14.1 dispatch, 17 probe | `NvMaxwellDevice.hpp/.cpp` | NvMaxwellRegistrationTest, NvMaxwellDeviceAcrTest, NvMaxwellDeviceCeTest, NvMaxwellDeviceGrTest, NvMaxwellDeviceDisplayTest, NvMaxwellDevicePostTest, NvMaxwellSubmissionTest | complete (Q1): every stage of 7, the ACR and GM200+ PGRAPH included |
+| 12 with VideoBios 6 / 12: the display tables and scripts | `NvMaxwellDisplayBios.hpp/.cpp` | NvMaxwellDisplayTest, NvMaxwellDeviceDisplayTest | complete (needs VideoBios, DisplayEvo) |
+| 12, DisplayEvo 6.3, 6.5, 7.3, 7.5, 12.13.2: the display engine, BAR1 windows | `NvMaxwellDisplay.hpp/.cpp` | NvMaxwellDisplayTest, NvMaxwellDeviceDisplayTest | complete (needs DisplayEvo) |
+| 7 step 8, 7.8-7.10, 11.2, 14.2, 15 the device's PGRAPH stage and kept state | `NvMaxwellPgraph.hpp/.cpp` | NvMaxwellDeviceGrTest | complete |
+| 10, 11.2, 11.5, 11.6, 14.3, 14.4, 15, 17 command submission: channels, objects, fences, validator, recovery | `NvMaxwellSubmission.hpp/.cpp` | NvMaxwellSubmissionTest | complete (the new channel's fence slot cleared since pass 4) |
+| 1.3, 9.5.5, 11.5, 11.6, 17; Methods3D, MethodsOther, Descriptors; ShaderIsa 7, 9 the 3D device | `NvMaxwellGraphicsDevice.hpp/.cpp`, `NvMaxwellInstance::graphics_device()` | NvMaxwellGraphicsDeviceTest (engine model `tests/FakeNvMaxwellEngines.hpp`) | complete for the features it offers (Q6); compute and the other optional features not offered |
+| contract 3.11, 3.14 | `NvMaxwellInstance.hpp/.cpp`, `NvMaxwellRegistration.cpp` | NvMaxwellRegistrationTest, NvMaxwellInstanceThreadTest | probe stage, `display()` |
 
 ## Never run on hardware
 
@@ -383,6 +583,17 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 | Size of a VPR region the scrubber could not release | 7.6 says the top of VRAM stays unused but gives no size; `nvmaxwell_vpr_scrub` reports `locked`, and the device (Q1) cannot carve out an exact range until the document names the VPR range registers of GP102+. |
 | GM107/GM108 context-switch firmware | nouveau's own FECS/GPCCS firmware is compiled into nouveau and is not a file; the unit loads the optional files `nouveau/nv117_fuc409c/d`, `fuc41ac/d` of 8.1 and reports NoFirmware without them. Writing an own falcon firmware is outside the document. |
 | GM20B GPC MMU without ACR | Tegra.md adds 0x100ce4 = 0xffffffff with a read-back when GM20B runs without ACR; 7.9 does not, and the unit always runs GM20B with ACR (NVIDIA firmware), so the write is not made. |
+| g84 thermal alarm registers on GM107..GP108 (0x020480 / 0x020484, 0x0204c0, 0x0204c4) | 15 says nouveau programs none of them on these chips and nvgpu none on GP106, and 19 lists whether they still work as a hardware test. The unit names them (`kThermAlarm*` in NvMaxwellTherm.hpp), programs no threshold and polls the sensor like nouveau. EVT_EXT_THERM (0x020700 + 4 x event) is done for the Tegra slowdown (O3). |
+| Software objects (NVIF_CLASS_SW_GF100: methods on subchannels 5-7) | Neither the document nor its companions name a software class or its methods (1.3 lists the hardware classes only; the software method 0x1528 of L13 is PGRAPH's). The submission binds no software object, its validator refuses methods on subchannels 5-7, and a PBDMA DEVICE interrupt (a method the host could not route) is a channel error that recovers the channel. Needs the class and its methods in the document (19). |
+| Fences older than the last 32 failures | `FenceTimeline` remembers the last 32 failed fences (Hardware/Driver/Fence.hpp); a channel has at most 32 submissions in flight, so every fence its failure abandons answers Failed, but a fence waited for after 32 later failures answers Done. |
+| The depth kind of the 3D device (0x7b) | MemoryAndFifo.Tables.md lists 0x7b as a valid uncompressed kind (the fallback of 0x86-0x89) but names no kind; that 0x7b is ZF32 comes from Mesa's gm107 `dev_mmu.h` (read-only reference, nothing copied). Needs the kind names in the document (19). |
+| Units of the copy class's block-linear surface fields | MethodsOther.md gives the fields of SET_SRC/DST_WIDTH and ORIGIN but not their units; the device gives widths and X in bytes, as NVK's copy code does (read-only reference). LINE_LENGTH_IN is in bytes with MULTI_LINE_ENABLE. Needs a hardware test (19). |
+| The GOB layout inside a block-linear surface | No document gives the swizzle of the 64-byte by 8-row GOB. The device never touches block-linear bytes from the CPU (pixels go through the copy engine); the size of a surface with one-GOB blocks is taken as ceil(bytes per row / 64) x 64 x ceil(rows / 8) x 8 (MemoryAndFifo 9.5.5 names the GOB size only). The engine model of the test lays bytes out row by row inside a GOB. |
+| SET_GLOBAL_BASE_VERTEX_INDEX | Methods3D.md lists it without a description; the device writes the draw's vertex offset there for an indexed draw (0 otherwise), and the programs also get it in c[0][0]. Needs a hardware test. |
+| Texture levels, LOD bias and LOD clamps | Descriptors.md gives TSC's MIN/MAX_LOD_CLAMP and the bias fields without their number formats, and TEXHEAD's level fields without the level layout of a block-linear mip chain. The device offers one-level images only and refuses a sampler whose bias or minimum LOD could change the choice between two different filters. |
+| The 3D device on AArch64 | `Graphics3D/IGraphicsDevice.hpp` needs floating-point registers that the AArch64 kernel is built without (`-mgeneral-regs-only`); the device file is empty there and `graphics_device()` answers null (R5). |
+| GDDR5 memory reclock on GM107 and GM20x (7.4 step 9) | 7.4 points to the Kepler RAM code; NVE0Kepler.md 15.3 runs it as a MEMX script on the PMU, which needs nouveau's own PMU program (not a file; the Kepler unit lists the same gap, K3). The boot memory clock is kept. |
+| GM107/GM108 core clocks and voltage (O4) | Not a gap with an outside cause: implementable from NVE0Kepler.md 15.1-15.2 and not yet done (see O4 and Remaining). |
 | dGPU clocks, voltage and fan on GM200..GP108 | The PMU firmware NVIDIA uses is not available (15, 19); the boot clocks are used and the VBIOS PRE_OS application keeps the fans under control. |
 
 ### Decisions taken by the unit
@@ -392,12 +603,22 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 | GP106 takes the GP104 GR variant and constants (topology maxima 6/5/3, tpc_per_gpc 5, the GP102/GP104 row of 11.2) | Table 1.3 lists the GR variants as "GP102/GP104/GP104/GP107", and the tables of 1.3, 7.8 and 11.2 have no GP106 row. Settled from nouveau's chip table (`nv136` uses `gp104_gr`; read-only reference, nothing copied). |
 | GM108 has neither NVDEC nor NVENC | Table 1.3 writes "1 / 0x3 (GM108: none)"; nouveau's `nv118` entry lists neither engine (read-only reference). |
 | Poll intervals: 10 us for waits up to 20 ms, 100 us for the 2 s waits | The document gives only the timeouts. |
+| Command submission is owned by the instance and attached by the device on each start | 15 loses every engine's state on suspend, but the system memory a channel lives in survives; keeping the channels in the instance lets a client's channel IDs and fences stay valid over a suspend, and the stage resubmits the runlists. |
+| Every channel memory in coherent system memory, one shared address space, runlists in VRAM after USERD | A per-client space needs a client model the contract does not define yet; one space keeps the GR global buffers (11.2) mapped once. 10.2 puts runlists in VRAM or non-coherent memory; the USERD block already sits in VRAM behind the CPU's BAR1 view, so its spare tail holds them. |
+| The 3D device's images are block-linear with one-GOB blocks, its pixel transfers synchronous copy-engine copies | A pitch colour target cannot be combined with a depth target (the 3D class drops the depth buffer when a colour target is pitch-linear, as Mesa's nvc0 state validation does), so targets must be block-linear; one-GOB blocks need no tiling choice per size, and the copy engine moves pixels between a pitch staging buffer and the surface, so no CPU code depends on the unknown GOB swizzle. |
+| The 3D device's descriptors are fresh TIC / TSC entries per bind and per submission, the pools invalidated at each submission's start | No descriptor cache to keep coherent with destroyed images; 256 entries per submission, a larger command buffer runs in parts. |
+| Push constants and texture handles as inline constant-buffer loads | LOAD_CONSTANT_BUFFER is ordered with the draws in the stream, so one buffer serves every draw of a submission, and the CPU never writes memory a running draw reads. |
+| Fences by polling the semaphore (1 ms) rather than waking on the non-stall interrupt | The interrupt carries no channel; the poll bounds the latency the same way and works on a polled device. A job older than 2 s (the document's poll limit) is a hang. |
+| The validator refuses SET_OBJECT, subchannels 5-7 and END_PB_SEGMENT | The kernel binds the objects (a client could otherwise bind any class on GR's runlist), no software object exists, and END_PB_SEGMENT would end the entry before the fence. |
 | A read of 0xffffffff in any poll ends it with DeviceLost; a 0xbadf.... value with PrivError | A register never reads all-ones; PRI errors read as 0xbadf.... (6). |
 | Privring acknowledge: poll the command register's bits 5:0 for 2 s every 20 us | nouveau waits 2 s, nvgpu 100 x 20 us; the longer bound with nvgpu's interval. |
 | GM20B ring reset on a privring fault repeats the whole start-up of 7.3 | 14.1 says "reset the ring (7.3)". |
 | GM20B ring start-up writes 0x1200a8 = 0 (SLCG) before command 4, as GP10B does | 7.3 step 3: nvgpu loads the privring SLCG setting just before the start command; 5.4 gives the field. |
 | An all-ones PMC_ENABLE is a lost device only when PMC_BOOT_0 is all-ones too | 7.1 writes 0xffffffff to PMC_ENABLE, so a live chip may read it back as all-ones; PMC_BOOT_0 never does. |
 | A PRI error is a value whose top 16 bits are 0xbadf | Section 6 gives the pattern as "0xbadf....". |
+| The golden-context generation channel's instance block and context buffer are in coherent system memory; the instance word target is 2 (0x20000000, coherent) | 7.10 gives only the VRAM form of the word; `nvmaxwell_gr_golden` reads and writes both through CPU views, and the target codes are MemoryAndFifo's (VRAM 0, coherent 2, non-coherent 3). The page pool, bundle and attribute buffers are in coherent system memory too (11.2 allows any target). |
+| PGRAPH is skipped, not failed, without the ACR, the GR files or (GM107 / GM200) the VBIOS image | The rest of the device is still useful (probe, display later); the reason is in `gr_missing()` and the status line, as the ACR's missing file is. |
+| The golden image and the ZBC manager are kept by the instance, not by the device | The device is rebuilt on every resume; the image does not depend on VRAM (it lives in system memory) and 15 asks for the ZBC tables to be reloaded. A different chipset, firmware kind or context size makes the image useless and it is generated again. |
 | The MSI re-arm of GM107..GM206 is a byte write at 0x088068 | Section 4 names a config byte; a 32-bit write would also change the three bytes beside it. |
 | ZCULL bank words take tiles i + j < tpc_total only; the tile loop stops at tpc_total | 7.9 step 8 leaves open what tiles past tpc_total contribute (tile_nr may be up to 32). nouveau's `gf117_gr_init_zcull` stops at tpc_total (read-only reference, nothing copied); with that bound the tiles past tpc_total are never read, so the tile loop need not fill them. |
 | The GM107 alpha/beta loop keeps "the lowest `abits` set bits" as 7.8 step 4 says, by removing set bits from the bottom | `abits` is always all or none of a PPC's TPCs, so the result does not depend on which bits are kept. |
@@ -479,9 +700,34 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 | BAR2 tables are preallocated for the whole aperture at 4 KiB pages | 9.4 maps instance memory through BAR2 from the paths that must not fail for want of memory (channel set-up, recovery). |
 | GM20x spaces use 128 KiB big pages (per-space mode) | 9.2: with 128 KiB pages one tag line covers one big page, so no compressed placement falls back (the GM20x 64 KiB case of G2). Pascal must use 64 KiB (9.1). |
 | The memory stage refuses BAR apertures that are not powers of two, below 1 MiB or past the chip's VA bits | PCI apertures are powers of two; 9.1 gives the 40 / 49 address bits. |
+| The display runs before PGRAPH (stage `Display` between `Ce` and `Gr`) | 7 lists "PFIFO, copy engines, display" as step 7 and PGRAPH as step 8; a board whose PGRAPH cannot run (no ACR files) still gets its display. |
+| The display's VRAM is reached by the CPU through BAR1 windows carved below the USERD window, each 2 MiB aligned, mapped onto its own VRAM block with the pitch kind, the linear view put back on release | The VRAM allocator hands out blocks anywhere in VRAM, mostly above BAR1's linear view; the scanout area and the push buffer must be written by the CPU. Windows are carved from the top downward (below USERD) for the reason USERD is: the console sits at the bottom. At most four windows. |
+| The display's instance block, sync buffer and core push buffer share one 128 KiB VRAM block | DisplayEvo.md 6.5 / 6.3: 64 KiB instance block, 4 KiB sync and push buffers; one allocation and one BAR1 window. Push buffers in VRAM avoid the GP10x rule of DisplayEvo.md 16 (a push buffer in system memory must lie below 2^40). |
+| The flat-panel strap is read from 0x001800 bits 3:0 | VideoBios.md: GM10x and later move the strap from 0x101000 bits 27:24 (`NvMaxwellDisplayBios::lvds_panel`). |
+| GPIO edges come through DisplayEvo's `NvEvoIrq` with the GPIO block (PMC bit 0x00200000), not through a GPIO handler of the unit | 5.1 gives the GPIO/I2C bit beside DISP; DisplayEvo's interrupt reads and acknowledges 0x00dc00 / 0x00dc80 and hands the edges to the hot-plug decode in its deferred routine. |
+| Section 12's classes are compared with DisplayEvo's identification, and a mismatch refuses the display | Two documents describe the same table; the unit uses DisplayEvo's sequences, so a disagreement is a document error that must not be run. |
+| The deferred display routine is stopped first in the engine's teardown, and the counters it updates are atomic | With a kernel thread, NvEvoIrq's deferred routine runs the hot-plug refresh outside the device's lock; it must be over before the display device goes. |
 | The fault-buffer disable checks the 0x002a70 read before clearing its state | The wave 2c review listed this as open; it was already in place from review pass 1 (NvMaxwellFaultBufferTest covers it). |
 
 ## Integration requests
+
+### R6: MemoryAndFifo accepts a pre-Volta TSG timeslice scale above 3
+- File: `src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRunlist.cpp` (`nvmf_runlist_entry`, the Kepler..Pascal TSG
+  header branch).
+- Change: before building the pre-Volta header word, refuse `item.timeslice.scale > 3` (return false); keep `timeslice_ok`'s
+  `scale <= 0xf` for the Volta form, whose scale field is 4 bits wide.
+- Why: MaxwellPascal.md 10.2 (and NVE0Kepler.md) give the scale in TSG header bits 15:14; `scale << 14` with a scale of 4..15 sets
+  bits 17:16 of the header, which the document does not define.
+- Without it: the unit refuses such a scale itself in `NvMaxwellScheduler::create_tsg` (NvMaxwellChannelTest `test_scheduler_maxwell`), so its
+  runlists are correct; other callers of MemoryAndFifo are not protected.
+
+### R5: a 3D device on AArch64
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` (and the AArch64 kernel's flags in `cmake/`).
+- What: the interface passes `float` values (viewports, clear colours, blend constants, sampler LODs) in its structures; the AArch64
+  kernel is built with `-mgeneral-regs-only`, so the header cannot be used there. The unit's `NvMaxwellGraphicsDevice` reads those
+  floats only as bit patterns (`emulation::softfloat`), so it would build once the header did (floats in the structures stored as
+  bit patterns, or the FP registers allowed and saved for this code).
+- Without it: on AArch64 `graphics_device()` answers null; `display()`, `shader_backend()` and the submission work as elsewhere.
 
 ### R4: IFirmwareSource cannot report running out of memory
 
@@ -494,7 +740,7 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 ### R1: loongarch64 build flags make the compiler driver warn on every source
 - File: `cmake/` (the toolchain or flag setup that `build-loongarch64` is configured with), as the Falcon unit's request R2.
 - What: the loongarch64 compiles print "triple-implied ABI conflicts with provided target-abi 'lp64s', using target-abi" twice per
-  source (66 warnings for the 33 sources). The warning is about the build's flags, not about the unit's code.
+  source (72 warnings for the 36 sources). The warning is about the build's flags, not about the unit's code.
 - Without it: the unit compiles for loongarch64 (the driver uses `lp64s` as intended); x86_64, aarch64 and riscv64 compile with 0
   warnings.
 
@@ -524,7 +770,23 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellP
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal --no-compile --test NvMaxwellLtcTest
 ```
 
-Tests: NvMaxwellGrInitTest (pass 6, `tests/HostThreads.cpp` with the VideoBios unit for the BIT, ROM and interpreter and its
+Independent review after pass 6 of the second round: the `--clean` check passed (x86_64, aarch64, riscv64 0 warnings, loongarch64 76
+from R1; all 38 tests pass); `generate_tables.py` left every generated header unchanged. The review limited the TSG timeslice scale to
+the 2-bit field of 10.2 (`kTsgTimesliceScaleMax`, R6 for MemoryAndFifo) and re-ran NvMaxwellChannelTest, NvMaxwellSubmissionTest and
+NvMaxwellFifoIntrTest (pass), and found O4 (GM107/GM108 clocks and voltage) neither done nor listed.
+
+Pass 6 of the second round added NvMaxwellDevicePostTest (HostThreads, `@unit @needs @driver`, on the board model with
+`tests/FakeNvMaxwellPmuDevinit.hpp`) and, in NvMaxwellDeviceDisplayTest, `comes_up`, `comes_up_lit` and `core_never_starts` on
+`tests/FakeNvMaxwellBoardDisplay.hpp`; no source of the unit changed. Result: the full check (x86_64, aarch64 and riscv64 compile the
+38 sources with 0 warnings, loongarch64 with 76, the build's flags, R1; the 37 earlier tests pass, NvMaxwellDeviceDisplayTest in its
+new form), then `--no-compile --test NvMaxwellDevicePostTest --test NvMaxwellDeviceDisplayTest`: both pass; 38 tests in all.
+
+Previous result (pass 5 of the second round): x86_64, aarch64 and riscv64 compile the 38 sources with 0 warnings, loongarch64 with 76
+(the build's flags, R1); the 37 tests pass; `driver-unit-check: NvMaxwell passed`.
+
+Tests: NvMaxwellGraphicsDeviceTest (pass 4 of the second round, `tests/HostThreads.cpp` with every unit it needs, like
+NvMaxwellSubmissionTest; it takes a test name as its argument to run one test: initialize, configurations, pixels, clear, draw,
+pipelines, commands, pools, dead, memory, pascal, instance), NvMaxwellGrInitTest (pass 6, `tests/HostThreads.cpp` with the VideoBios unit for the BIT, ROM and interpreter and its
 `tests/FakeNvVbiosImage.hpp`), NvMaxwellGrContextTest (pass 6, `tests/KernelStubs.cpp`), NvMaxwellVprTest and NvMaxwellGrStartTest (pass 6,
 on the Falcon unit's `tests/FakeNvFalcon.hpp` / `tests/FakeNvFalconGr.hpp`, read only), NvMaxwellChannelTest and NvMaxwellFifoIntrTest (pass 5, `tests/HostThreads.cpp` with MemoryAndFifo; the channel test also ran under
 TSan by hand, clean), NvMaxwellGrFirmwareTest and NvMaxwellGrIntrTest (pass 5), NvMaxwellAddressSpaceTest and NvMaxwellFifoTest (pass 4, `tests/HostThreads.cpp` with MemoryAndFifo), NvMaxwellChipTest, NvMaxwellMcTest (with a test of allow()/block() racing the interrupt service frame on five threads),
@@ -562,11 +824,57 @@ Wave 2 implementation pass 5 added NvMaxwellDeviceAcrTest (HostThreads, `@unit @
 (GP104) with the unload tried and everything given back, the WPR image written through PRAMIN, a truncated ucode_load.bin, and memory
 running out at every allocation of a GP104 start.
 
+Wave 2 implementation pass 3 of the second round added NvMaxwellSubmissionTest (HostThreads, `@unit @needs @driver`, on the board
+model with PGRAPH and nouveau's files, and the host model `tests/FakeNvMaxwellHost.hpp`): GM107 graphics and copy channels and a GP104
+copy channel (v2 page tables, TSGs), 300 submissions round the rings, the validator with truncation and bit flips, an MMU fault, a
+foreign fault, a fatal PBDMA error, a PGRAPH trap with GR reset and restarted from the kept image, a hang, a stop and a new start
+over the same submission, ZBC and mappings, memory running out at every allocation of `open()` and of the start, two threads
+submitting and waiting at once, and the board left as it was after `release()`.
+
 Wave 2 implementation pass 6 added NvMaxwellDeviceCeTest (HostThreads, `@unit @needs @driver`, on the board model, whose CE status
 words are write-one-to-clear after `model_ce_status()`; the board's `ce_interrupts()` gives the CE bits the device must allow, which
 NvMaxwellRegistrationTest now expects in the stall tree too).
 
-Last check (wave 2 implementation pass 6, full, after the copy-engine stage): 33 sources, 32 host tests.
+Wave 2c implementation pass 4 added NvMaxwellDeviceGrTest (HostThreads, `@unit @needs @driver`, on the board model with
+`model_gr()` and `install_vbios()`).
+
+Wave 2 implementation pass 2 of the second round added the manifest line `needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo`
+and, on every test that links `@needs`, the sources DisplayEvo uses and does not carry (`AMD/HdmiInfoframe.cpp`, `AMD/I2cEdid.cpp`,
+`Font8x16.cpp`, `FramebufferGpu.cpp`, `Monitor/Edid.cpp`, as DisplayEvo's own tests list them). New tests: NvMaxwellDisplayTest
+(HostThreads, `@unit @needs @driver`, on DisplayEvo's `tests/FakeNvEvoDisplay.hpp`, read only, the real `NvMaxwellVbios` over the
+synthetic image of `tests/FakeNvMaxwellDisplayVbios.hpp` and a host-memory `INvMaxwellDisplayMemory`) and NvMaxwellDeviceDisplayTest
+(HostThreads, `@unit @needs @driver`, on the board model with that image in the PROM window and a host-memory BAR1 view).
+
+Last check (wave 2 implementation pass 2 of the second round, full, after the display): 36 sources, 35 host tests; the two display
+tests were run again after their last edit.
+
+```
+compile x86_64: ok (36 sources, 0 warnings)
+compile aarch64: ok (36 sources, 0 warnings)
+compile riscv64: ok (36 sources, 0 warnings)
+compile loongarch64: ok (36 sources, 72 warnings)      <- the build's flags, R1
+test NvMaxwellChipTest .. NvMaxwellDeviceGrTest: passed (33 tests)
+test NvMaxwellDisplayTest: passed
+test NvMaxwellDeviceDisplayTest: passed
+driver-unit-check: NvMaxwell passed
+```
+
+Earlier check (wave 2c implementation pass 4): the full check passed every compile and 32 of 33 tests; NvMaxwellDeviceAcrTest expected the
+"without the ACR firmware" status line, which the PGRAPH change had replaced; after the fix NvMaxwellDeviceAcrTest and
+NvMaxwellDeviceGrTest were run again and the four compiles (which also saw the NvMaxwellTherm.hpp constants added during the run).
+
+```
+compile x86_64: ok (34 sources, 0 warnings)
+compile aarch64: ok (34 sources, 0 warnings)
+compile riscv64: ok (34 sources, 0 warnings)
+compile loongarch64: ok (34 sources, 68 warnings)      <- the build's flags, R1
+test NvMaxwellChipTest .. NvMaxwellDeviceGrTest: passed (32 of 33 tests in the full run; NvMaxwellDeviceAcrTest passed after the fix)
+test NvMaxwellDeviceAcrTest: passed
+test NvMaxwellDeviceGrTest: passed
+driver-unit-check: NvMaxwell passed
+```
+
+Earlier check (wave 2 implementation pass 6, full, after the copy-engine stage): 33 sources, 32 host tests.
 
 ```
 compile x86_64: ok (33 sources, 0 warnings)
@@ -642,10 +950,17 @@ driver-unit-check: NvMaxwell passed
 
 ## Remaining
 
-Q1 (the device runs the remaining engines: the ACR stage runs since pass 5, but its success path is only tested on its own (the board
-model needs PMU / SEC2 falcon models with HS firmware callbacks that walk the ACR address space for a device-level load), PGRAPH init, FECS start and the golden context; VPR and PFIFO run since pass 3, the copy engines since pass 6), then Q6 (`graphics_device()` over channels and the
-generated classes), Q7 (the engine parts of suspend / resume), N1-N3 and Q4's `display()` (NvEvo), P1 (tick once the rows run in the
-device: every row has its code, the ACR restart in `NvMaxwellSecureBoot::boot_gr`), S1 (board model grows with the engine stages). To be
-done in the next passes; none of them is blocked by a gap.
+After pass 6 of the second round every checklist item but O4 is done or an open gap with its cause (see Open gaps). What stays open:
+
+- O4: the GM107/GM108 core clocks and voltage of section 15 (the Kepler clock and voltage code of NVE0Kepler.md 15.1-15.2, the
+  0x137000 domains and the voltage map from the VBIOS). Nothing of it exists in the unit; the review after pass 6 found it missing.
+
+- The optional parts of the 3D device that `graphics::IGraphicsDevice` lets a device leave out and Q6 does not offer (compute dispatch
+  through the compute class and QMD v1.7, stencil, several colour targets, more formats, multisampling, copies and queries). The
+  device does not advertise them and refuses commands that need them with `GdFailure::Unsupported`; none is blocked by a gap except
+  mip levels (Open gaps).
+- The software objects on subchannels 5-7 (Open gaps: the document names no software class).
+- Nothing has run on hardware (document section 19).
+- Integration requests R1-R6 (R1 is the cause of the loongarch64 warnings).
 
 `generate_tables.py` rewrites the generated headers in place; running it must leave them unchanged.

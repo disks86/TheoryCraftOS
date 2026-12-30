@@ -316,6 +316,13 @@ AmdR600UvdStatus AmdR600UvdEngine::ib_test(amd_radeon::AmdRadeonScheduler& sched
   return status;
 }
 
+AmdR600UvdStatus AmdR600UvdEngine::destroy_session(amd_radeon::AmdRadeonScheduler& scheduler, amd_radeon::AmdRadeonIbPool& pool,
+                                                   uint32_t handle) {
+  if (!started_) [[unlikely]] return AmdR600UvdStatus::NotStarted;
+  kernel::ScopedMutex guard(message_lock_);   // the message page is shared with the IB test
+  return send_message(scheduler, pool, uvd::kMessageDestroy, handle);
+}
+
 UniquePointer<IAmdR600UvdBlock> make_uvd_engine(AmdR600Mmio& mmio, allocators::IAllocator& allocator) {
   return UniquePointer<IAmdR600UvdBlock>::make_as<AmdR600UvdEngine>(allocator, mmio, allocator);
 }

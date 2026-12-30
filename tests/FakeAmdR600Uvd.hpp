@@ -27,6 +27,11 @@
 // - On the ring, UVD_GPCOM_VCPU_CMD = 0 writes a fence (1.0: DATA1 to the address DATA0; 2.2: UVD_CONTEXT_ID to DATA0 | DATA1 << 32)
 //   and CMD = 2 raises the trap (on_trap). UVD_RBC_IB_SIZE runs the IB at UVD_RBC_IB_BASE; in an IB, CMD = code << 1 names a buffer
 //   by DATA0 | DATA1 << 32, and code 0 (the message) is read and acted on: create (type 0) takes the handle, destroy (type 2) frees it.
+// - A made-up "decode": UVD_ENGINE_CNTL = 1 in an IB after a decode message (type 1) of a known handle writes a picture into the
+//   buffer of command 2 (the target) at the message's dt_luma_top_offset / dt_chroma_top_offset with its dt_pitch: luma(x, y) =
+//   (31 n + x + 2 y) & 0xFF, chroma pairs (17 n + x, 13 n + y) & 0xFF at chroma pair (x, y), n the message's feedback number, over the
+//   message's width_in_samples x height_in_samples (H.264; VC-1 Advanced) or 16 x that in macroblocks (VC-1 Simple and Main). The
+//   decode message is kept whole; the feedback buffer's first word is checked to be 2048. Nothing of the bitstream is decoded.
 #pragma once
 #include <stdint.h>
 #include <functional>
@@ -46,6 +51,20 @@ class FakeAmdR600Uvd {
   struct Message {
     uint32_t size, type, handle, width, height;
   };
+  struct Decode {
+    std::vector<uint8_t> message;     // the whole decode message (3556 bytes)
+    uint64_t dpb = 0, bitstream = 0, target = 0, feedback = 0;   // the buffers of the IB
+    uint32_t feedback_word = 0;       // the first word of the feedback buffer
+    std::vector<uint8_t> bits;        // the first bsd_size bytes of the bitstream buffer
+    uint32_t word(uint32_t offset) const {
+      return offset + 4 <= message.size() ? uint32_t{message[offset]} | uint32_t{message[offset + 1]} << 8 |
+                                                uint32_t{message[offset + 2]} << 16 | uint32_t{message[offset + 3]} << 24
+                                          : 0;
+    }
+  };
+  static uint8_t luma(uint32_t n, uint32_t x, uint32_t y) { return static_cast<uint8_t>(31 * n + x + 2 * y); }
+  static uint8_t cb(uint32_t n, uint32_t x) { return static_cast<uint8_t>(17 * n + x); }
+  static uint8_t cr(uint32_t n, uint32_t y) { return static_cast<uint8_t>(13 * n + y); }
 
   FakeAmdR600Uvd(RegisterModel& bar, bool uvd22) : bar_(bar), uvd22_(uvd22) {
     bar_.poke(kSrbmSoftReset, 1u << 18);   // UVD held in the system reset at power-on
@@ -79,6 +98,15 @@ class FakeAmdR600Uvd {
   const std::vector<Message>& messages() const { return messages_; }
   const std::set<uint32_t>& handles() const { return handles_; }
   const std::vector<uint32_t>& ib_commands() const { return commands_; }
+  const std::vector<Decode>& decodes() const { return decodes_; }
+  uint32_t engine_starts() const { return starts_; }
+  uint32_t refused_decodes() const { return refused_; }
+  bool hang_on_decode = false;   // the next decode never finishes: the ring stops (no fence) until revive()
+  void revive() {
+    hung = false;
+    stopped_ = false;
+    hang_on_decode = false;
+  }
 
  private:
   void update_status() {
@@ -118,7 +146,7 @@ class FakeAmdR600Uvd {
       ++bad_;
       return;
     }
-    while (rptr_ != wptr) {
+    while (rptr_ != wptr && !stopped_) {
       const uint32_t header = ring[rptr_];
       rptr_ = (rptr_ + 1) & (kRingWords - 1);
       const uint32_t type = header >> 30;
@@ -140,6 +168,12 @@ class FakeAmdR600Uvd {
 
   void write_register(uint32_t reg, uint32_t value, bool in_ib) {
     if (reg == kContextId && drop_context_writes) return;
+    if (reg == kEngineCntl && in_ib && value == 1) {
+      bar_.poke(reg, value);
+      ++starts_;
+      decode();
+      return;
+    }
     if (reg == kNoOp || reg == kEngineCntl) {
       bar_.poke(reg, value);
       return;
@@ -158,7 +192,12 @@ class FakeAmdR600Uvd {
     const uint32_t data0 = static_cast<uint32_t>(bar_.peek(kData0)), data1 = static_cast<uint32_t>(bar_.peek(kData1));
     if (in_ib) {
       commands_.push_back(value >> 1);
-      if ((value >> 1) == 0) message(uint64_t{data0} | uint64_t{data1} << 32);
+      const uint64_t address = uint64_t{data0} | uint64_t{data1} << 32;
+      if ((value >> 1) == 0) message(address);
+      if ((value >> 1) == 1) current_.dpb = address;
+      if ((value >> 1) == 2) current_.target = address;
+      if ((value >> 1) == 3) current_.feedback = address;
+      if ((value >> 1) == 0x100) current_.bitstream = address;
       return;
     }
     if (value == 0) {
@@ -202,6 +241,8 @@ class FakeAmdR600Uvd {
       hung = true;   // the VCPU never gets past the message: no fence follows
       return;
     }
+    current_ = Decode{};
+    message_address_ = address;
     uint32_t w[11] = {};
     for (uint32_t i = 0; i < 11; ++i) {
       if (!read32(address + 4 * i, &w[i])) return;
@@ -211,8 +252,84 @@ class FakeAmdR600Uvd {
     if (w[1] == 2) handles_.erase(w[2]);
   }
 
+  uint8_t* at(uint64_t address) { return resolve ? resolve(address, 1) : nullptr; }
+
+  void decode() {
+    uint32_t type = 0;
+    if (!read32(message_address_ + 4, &type) || type != 1) {
+      ++refused_;
+      return;
+    }
+    Decode d = current_;
+    d.message.resize(3556);
+    for (uint32_t i = 0; i < 3556; i += 4) {
+      uint32_t w = 0;
+      if (!read32(message_address_ + i, &w)) return;
+      for (uint32_t b = 0; b < 4 && i + b < 3556; ++b) d.message[i + b] = static_cast<uint8_t>(w >> (8 * b));
+    }
+    if (handles_.count(d.word(8)) == 0 || d.target == 0 || d.bitstream == 0 || d.dpb == 0) {
+      ++refused_;
+      return;
+    }
+    (void)read32(d.feedback, &d.feedback_word);
+    const uint32_t bsd = d.word(0x58);
+    d.bits.resize(bsd);
+    for (uint32_t i = 0; i < bsd; ++i) {
+      const uint8_t* p = at(d.bitstream + i);
+      if (!p) {
+        ++bad_;
+        return;
+      }
+      d.bits[i] = *p;
+    }
+    if (hang_on_decode) {
+      hung = true;
+      stopped_ = true;   // the rest of the ring (the fence) is not executed
+      decodes_.push_back(d);
+      return;
+    }
+    const uint32_t n = d.word(0x0C), stream = d.word(0x10);
+    uint32_t width = d.word(0x18), height = d.word(0x1C);
+    const uint32_t profile = d.word(0xE0);
+    if (stream == 1 && profile != 2) {   // VC-1 Simple and Main: macroblocks
+      width *= 16;
+      height *= 16;
+    }
+    const uint32_t pitch = d.word(0x70);
+    const uint64_t luma_top = d.word(0x80), chroma_top = d.word(0x88);
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        uint8_t* p = at(d.target + luma_top + uint64_t{y} * pitch + x);
+        if (!p) {
+          ++bad_;
+          return;
+        }
+        *p = luma(n, x, y);
+      }
+    }
+    // The chroma plane's pitch is that of R8G8 elements at half width: the same bytes per row as the luma plane here.
+    for (uint32_t y = 0; y < height / 2; ++y) {
+      for (uint32_t x = 0; x < width / 2; ++x) {
+        uint8_t* p = at(d.target + chroma_top + uint64_t{y} * pitch + 2 * x);
+        uint8_t* q = at(d.target + chroma_top + uint64_t{y} * pitch + 2 * x + 1);
+        if (!p || !q) {
+          ++bad_;
+          return;
+        }
+        *p = cb(n, x);
+        *q = cr(n, y);
+      }
+    }
+    decodes_.push_back(d);
+  }
+
   RegisterModel& bar_;
   bool uvd22_;
+  Decode current_;
+  uint64_t message_address_ = 0;
+  uint32_t starts_ = 0, refused_ = 0;
+  bool stopped_ = false;
+  std::vector<Decode> decodes_;
   uint32_t last_soft_reset_ = 0;
   bool running_seen_ = false;
   uint64_t ring_high_ = 0;

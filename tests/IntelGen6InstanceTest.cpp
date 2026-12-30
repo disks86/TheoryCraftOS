@@ -795,7 +795,8 @@ void test_render() {
   CHECK(b.streamer.violations().empty());
 }
 
-// Section 16: a pre-production part (revision below 8) has no blitter for the device: run() and present() refuse it; the 3D device runs.
+// Section 16: a pre-production part (revision below 8) has no blitter for the device: run() refuses it; the 3D device runs (and presents
+// through the 3D pipeline: IntelGen6PixelTest).
 void test_render_preproduction() {
   Board b(0x0116, 7);
   UniquePointer<IntelGen6Instance> i = b.make();

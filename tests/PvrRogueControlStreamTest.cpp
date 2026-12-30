@@ -467,8 +467,59 @@ void test_writer() {
 
 }  // namespace
 
+// The other file sections of the document (texstate, pbestate, cr, kmd_stream, ipf), fields typed by hand from their tables.
+void test_other_sections() {
+  namespace pbe = hardware::pvr_rogue::csb::pbestate;
+  namespace tex = hardware::pvr_rogue::csb::texstate;
+  namespace cr = hardware::pvr_rogue::csb::cr;
+  namespace kmd = hardware::pvr_rogue::csb::kmd_stream;
+  // PBE STATE_WORD0 address_low 31:0 (address >> 2) and STATE_WORD1 address_high 5:0 (address >> 34): one 40-bit address split in two.
+  CHECK(pbe::StateWord0::address_low.low == 0 && pbe::StateWord0::address_low.width == 32 && pbe::StateWord0::address_low.shift == 2);
+  CHECK(pbe::StateWord0::address_low.kind == csb::FieldKind::AddressLow && pbe::StateWord1::address_high.kind == csb::FieldKind::AddressHigh);
+  uint32_t w0[1] = {}, w1[1] = {};
+  const uint64_t address = 0xAB'CDEF'1234ull;
+  CHECK(csb::set_address(ArrayView<uint32_t>(w0), pbe::StateWord0::address_low, address) && w0[0] == static_cast<uint32_t>(address >> 2));
+  CHECK(csb::set_address(ArrayView<uint32_t>(w1), pbe::StateWord1::address_high, address) && w1[0] == (address >> 34));
+  CHECK(!csb::set_address(ArrayView<uint32_t>(w0), pbe::StateWord0::address_low, address | 1));   // 4-byte aligned
+  // STATE_WORD1: packmode 12:7, norm 13, source_pos 15:14, mrt_index 18:16; source_pos_offset_128 only on some cores.
+  CHECK(pbe::StateWord1::packmode.low == 7 && pbe::StateWord1::packmode.width == 6 && pbe::StateWord1::norm.low == 13);
+  CHECK(pbe::StateWord1::mrt_index.low == 16 && pbe::StateWord1::mrt_index.width == 3 && pbe::StateWord1::source_pos_offset_128.conditional);
+  CHECK(static_cast<uint32_t>(pbe::Packmode::kU8u8u8u8) == 0 && static_cast<uint32_t>(pbe::Packmode::kF32) == 0x36 &&
+        static_cast<uint32_t>(pbe::Packmode::kF32f32f32f32) == 0xD);
+  CHECK(csb::set(ArrayView<uint32_t>(w1), pbe::StateWord1::packmode, pbe::Packmode::kF16f16f16f16) && ((w1[0] >> 7) & 0x3F) == 0xA);
+  // REG_WORD0: linestride 49:34 in units of 2 pixels, memlayout 33:32, swizzles 31:20, size_z 55:52; REG_WORD1 sizes and clips.
+  uint32_t r0[2] = {};
+  CHECK(pbe::RegWord0::kDwords == 2 && pbe::RegWord0::linestride.low == 34 && pbe::RegWord0::linestride.width == 16 && pbe::RegWord0::linestride.unit == 2);
+  CHECK(csb::set_bytes(ArrayView<uint32_t>(r0), pbe::RegWord0::linestride, 641) && r0[1] == (321u << 2));
+  CHECK(csb::set(ArrayView<uint32_t>(r0), pbe::RegWord0::memlayout, pbe::Memlayout::kTwiddle2d) && r0[1] == (321u << 2 | 1));
+  CHECK(pbe::RegWord0::swiz_chan3.low == 29 && pbe::RegWord0::swiz_chan0.low == 20 && pbe::RegWord0::minclip_x.low == 6 && pbe::RegWord0::minclip_x.width == 14);
+  CHECK(pbe::RegWord1::size_x.low == 60 && pbe::RegWord1::maxclip_x.low == 32 && pbe::RegWord1::maxclip_y.width == 14 && pbe::RegWord1::size_y.low == 28);
+  CHECK(static_cast<uint32_t>(pbe::Size::k16kPixel) == 14 && pbe::RegWord2::surface_y_size.low == 32);
+  // TEXSTATE IMAGE_WORD0: textype 2:0, texformat 33:27 (MAX 127), width 47:34 and height 61:48 (minus one), smpcnt 63:62.
+  CHECK(tex::ImageWord0::textype.low == 0 && tex::ImageWord0::texformat.low == 27 && tex::ImageWord0::texformat.width == 7);
+  CHECK(tex::ImageWord0::width.low == 34 && tex::ImageWord0::height.low == 48 && tex::ImageWord0::smpcnt.low == 62 && tex::ImageWord0::minlod.low == 17);
+  // SAMPLER_WORD0 texaddr_plane2_lo 63:50 (address >> 2) and SAMPLER_WORD1 texaddr_plane2_hi 23:0 (address >> 16): one address split in two.
+  uint32_t s0[2] = {}, s1[2] = {};
+  const uint64_t plane = 0x12'3456'789Cull;
+  CHECK(csb::set_address(ArrayView<uint32_t>(s0), tex::SamplerWord0::texaddr_plane2_lo, plane) && csb::get(ArrayView<const uint32_t>(s0), tex::SamplerWord0::texaddr_plane2_lo) == ((plane >> 2) & 0x3FFF));
+  CHECK(csb::set_address(ArrayView<uint32_t>(s1), tex::SamplerWord1::texaddr_plane2_hi, plane) && s1[0] == (plane >> 16));
+  CHECK(tex::SamplerWord0::addrmode_u.low == 41 && tex::SamplerWord0::minfilter.low == 38 && tex::SamplerWord0::magfilter.low == 36 &&
+        tex::SamplerWord0::dadjust.width == 13);
+  // CR: ISP_ZLSCTL (zloaden 15, zstoreen 19, the formats 24:23 / 26:25, mloaden / mstoreen only on non-XE cores), ISP_ZLOAD_BASE addr >> 4,
+  // EVENT_PIXEL_PDS_INFO, PM_VHEAP_TABLE_SIZE still there.
+  CHECK(cr::IspZlsctl::kDwords == 2 && cr::IspZlsctl::zloaden.low == 15 && cr::IspZlsctl::zstoreen.low == 19 && cr::IspZlsctl::zloadformat.low == 23 &&
+        cr::IspZlsctl::zstoreformat.low == 25 && cr::IspZlsctl::mloaden.conditional && cr::IspZlsctl::zlsextent_y_s.low == 48);
+  CHECK(cr::IspZloadBase::addr.low == 4 && cr::IspZloadBase::addr.shift == 4 && cr::IspZloadBase::addr.kind == csb::FieldKind::Address);
+  CHECK(cr::kPmVheapTableSize == 0x180);
+  // KMD_STREAM: EXTHDR_GEOM0 type 31:29 default 0, continuation 28, has_brn49927 0; the clear-register count 8.
+  CHECK(kmd::ExthdrGeom0::type.low == 29 && kmd::ExthdrGeom0::type.has_default && kmd::ExthdrGeom0::continuation.low == 28 &&
+        kmd::ExthdrFrag0::has_brn49927.low == 1 && kmd::ExthdrFrag0::has_brn47217.low == 0 && kmd::kUscClearRegisterCount == 8);
+  CHECK(kmd::PixelPhantom::phantom_1.low == 4 && static_cast<uint32_t>(kmd::PixelPhantomState::kEnabled) == 0xF);
+}
+
 int main() {
   test_pack();
+  test_other_sections();
   test_vdm_blocks();
   test_index_list();
   test_cdm_and_structure();

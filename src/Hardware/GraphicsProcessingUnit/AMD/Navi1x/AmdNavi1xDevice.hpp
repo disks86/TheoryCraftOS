@@ -52,8 +52,10 @@
 //      stop(), a failure after it) un-gates in the reverse order before the engines halt. The power-gating rows of 15.3 (GFXOFF, ATHUB
 //      power gating, VCN/JPEG) are SMU features or the video unit's and are not run.
 //
-// What follows in 7.1 (SMU, display, VCN) is not run yet: status() then reads "graphics and SDMA running; SMU, display and video
-// not started", and the device offers the identification probe (IGpuProbe) only, since no upper rendering or compute interface is
+//  14. the video engines of 13 after SDMA (AmdNavi1xVideo: VCN 2.0 and JPEG 2.0 powered up through the SMU, started and their rings
+//      tested). Their failure does not fail start(): the step stays in facts().video and the status says video is not started.
+//
+// The display of 7.1 is not run yet (nor, without a video BIOS, the SMU): status() says so, and the device offers the identification probe (IGpuProbe) only, since no upper rendering or compute interface is
 // implemented. Nothing reports a capability it does not have. suspend() and stop() stop SDMA and the graphics core first (the flush routes
 // back to the direct path before), then take the PSP's TAs, TMR and ring down before the hubs stop and before any memory the PSP reads is
 // given back.
@@ -64,6 +66,8 @@
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreNbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPower.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDiscovery.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFirmware.hpp"
@@ -78,6 +82,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPspFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xSdmaQueues.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/FixedString.hpp"
@@ -110,13 +115,23 @@ struct DeviceFacts {
   bool sdma_running = false;         // 10.8 finished: both kernel SDMA rings passed their tests, the GART flush goes through SDMA 0
   SdmaQueuesResult sdma;             // the SDMA bring-up's result
   bool clock_gating = false;         // 7.1 step 5 finished: every clock-gating feature of the chip's 15.3 flags enabled
+  bool vbios_found = false;          // the video BIOS was read (AtomBios.md 7.1.1, AmdNavi1xVbios)
+  uint8_t vbios_source = 0;          // amd_atom::AtomSource it came from
+  bool power_running = false;        // 7.1 step 7 / 15.6 finished: the SMU runs with its features (Cyan Skillfish: the version query)
+  PowerReport power;                 // the bring-up's report (its failing step when start() failed there)
+  bool gfxoff_allowed = false;       // 7.1 step 12: GFXOFF allowed through the SMU
+  bool video_running = false;        // 13: VCN 2.0 and JPEG 2.0 started and their ring tests passed (AmdNavi1xVideo)
+  VideoReport video;                 // the video bring-up's report (kNoFirmware, kAbsent or the failing step when it did not start)
 };
 
 // The status texts of start() after the PSP or IH step (tests compare against them).
 inline constexpr const char* kStatusGraphicsRunning = "graphics and SDMA running; SMU, display and video not started";
+inline constexpr const char* kStatusGraphicsAndSmuRunning = "graphics, SDMA and SMU running; display and video not started";
+inline constexpr const char* kStatusGraphicsSmuVideoRunning = "graphics, SDMA, SMU and video running; display not started";
+inline constexpr const char* kStatusSmuNoGcLayout = "SDMA and SMU running; graphics not started: GC layout unknown";
 inline constexpr const char* kStatusNoGcLayout = "SDMA running; graphics not started: GC layout unknown";
 
-class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, private IAmdNavi1xGartTlb {
+class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, private IAmdNavi1xGartTlb, private IAmdNavi1xInterruptSink {
  public:
   explicit AmdNavi1xDevice(const driver::DriverBindContext& context);
   ~AmdNavi1xDevice() { teardown(); }
@@ -134,7 +149,8 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
-  int32_t temperature_millicelsius() override { return -1; }   // unknown: the SMU metrics table is not read yet (15.6, open gap)
+  // 15.6: the edge temperature of the SMU metrics table; -1 when the SMU does not run (no video BIOS, Cyan Skillfish) or the read failed.
+  int32_t temperature_millicelsius() override { return power_ ? power_->temperature_millicelsius() : -1; }
 
   const DeviceFacts& facts() const { return facts_; }
   const IpLayout& layout() const { return layout_; }
@@ -146,9 +162,18 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   IAmdNavi1xPspFirmware* psp_firmware() { return psp_firmware_ ? psp_firmware_.get() : nullptr; }
   AmdNavi1xGfx* gfx() { return gfx_ ? gfx_.get() : nullptr; }
   AmdNavi1xSdmaQueues* sdma() { return sdma_ ? sdma_.get() : nullptr; }
+  AmdNavi1xPower* power() { return power_ ? power_.get() : nullptr; }
 
  private:
   bool flush_gart_tlb() override;
+  // IAmdNavi1xInterruptSink: the THM, ROM_SMUIO and MP1 sources go to the power layer.
+  void on_interrupt(const IhClassified& event, const amd_core::IvEntry& iv) override;
+  // AtomBios.md 7.1.1 after the memory controller maps BAR 0: the image the power-play table and the boot clocks come from.
+  void read_vbios();
+  // The SMU objects over the firmware device (created when missing). False for an unknown MP1 version, or for lack of memory (`no_memory`).
+  [[nodiscard]] bool create_smu(bool* no_memory);
+  // 7.1 step 7 (15.6). False (status set) when the SMU refused; true without a bring-up when there is no video BIOS (status says so).
+  [[nodiscard]] bool bring_up_power();
   [[nodiscard]] bool fail(const char* status, const char* detail = nullptr);
   [[nodiscard]] bool map_windows();
   [[nodiscard]] bool read_firmware();
@@ -165,6 +190,8 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   void stop_engines();
   // 7.1 step 5 (late): clock gating by the 15.3 flags. False (with the status set) when the RLC or NBIO refused.
   [[nodiscard]] bool enable_clock_gating();
+  // 13 after SDMA (AmdNavi1xVideo). A video engine that does not come up leaves the rest running: the step is kept in facts().video.
+  void bring_up_video();
   // The reverse of enable_clock_gating(), when it was run (stop_engines() calls it first).
   void disable_clock_gating();
   // One pass of the sequence. False with *reset_done when the chip was found running and has been reset: start() runs it once more.
@@ -198,9 +225,15 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   UniquePointer<AmdNavi1xPsp> psp_;
   UniquePointer<IAmdNavi1xPspFirmware> psp_firmware_;
   bool psp_active_ = false;
+  UniquePointer<ByteBuffer> vbios_;
+  amd_atom::AmdAtomImage vbios_image_;
+  SmuSetup smu_setup_;
+  UniquePointer<AmdNavi1xSmu> smu_;
+  UniquePointer<AmdNavi1xPower> power_;
   bool gating_applied_ = false;   // enable_clock_gating() has written something: disable_clock_gating() undoes it   // a load was started and the PSP not suspended since: its ring and TMR are in use
   UniquePointer<AmdNavi1xGfx> gfx_;   // holds references to gc_, gmc_, memory_, writeback_ and the doorbells: destroyed before them
   UniquePointer<AmdNavi1xSdmaQueues> sdma_;   // the same references; destroyed before gfx_
+  UniquePointer<AmdNavi1xVideo> video_;       // over the registers, doorbells, memory and power layer; destroyed before them
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_navi1x(const driver::DriverBindContext& context);

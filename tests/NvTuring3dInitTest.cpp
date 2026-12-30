@@ -278,11 +278,41 @@ void refusals() {
   CHECK(nv_turing_3d_init(p, 0xc597, lib, s));
 }
 
+// 11.10: the conservative rasterisation control's bits 24:23 through SET_PRIV_REG at the Volta-to-Ada or Hopper address, the other bits
+// kept, after the 3D initialisation uploaded the macros; refusals append nothing.
+void conservative_raster() {
+  for (const ClassCase& k : kCases) {
+    const bool blackwell = k.threed >= 0xcd97, hopper = k.threed >= 0xcb97;
+    const NvMemFifoChip chip = chip_of(k.chipset);
+    NvTuringMacroLibrary lib;
+    CHECK(lib.build(k.threed));
+    std::vector<uint32_t> buffer(1 << 16);
+    NvMemFifoPushWriter push(chip, ArrayView<uint32_t>(buffer.data(), buffer.size()));
+    CHECK(nv_turing_3d_init(push, k.threed, lib, make_setup(k.sm)));
+    CHECK(nv_turing_set_conservative_raster_priv(push, k.threed, lib, 2));
+    const uint64_t before = push.size();
+    NvTuringMacroLibrary other;
+    CHECK(other.build(k.threed == 0xc597 ? 0xc797 : 0xc597));
+    CHECK(!nv_turing_set_conservative_raster_priv(push, k.threed, lib, 4));
+    CHECK(!nv_turing_set_conservative_raster_priv(push, k.threed, other, 1));
+    CHECK(!nv_turing_set_conservative_raster_priv(push, 0xc5c0, lib, 1));
+    CHECK(push.size() == before && !push.failed());
+    FakeNvTuringEngine engine(blackwell);
+    const uint32_t reg = hopper ? 0x420800u : 0x418800u, unused = hopper ? 0x418800u : 0x420800u;
+    engine.priv[reg] = engine.priv[unused] = 0xffffffffu;
+    CHECK(engine.execute(chip, push.words()));
+    for (const auto r : engine.macro_results) CHECK(r == NvTuringMmeError::None);
+    CHECK(engine.priv[reg] == 0xff7fffffu);      // bits 24:23 = 2: bit 24 kept, bit 23 cleared
+    CHECK(engine.priv[unused] == 0xffffffffu);
+  }
+}
+
 }  // namespace
 
 int main() {
   every_class();
   optional_parts();
   refusals();
+  conservative_raster();
   return nvturingtest::report("NvTuring3dInitTest");
 }

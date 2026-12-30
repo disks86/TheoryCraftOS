@@ -116,8 +116,8 @@ class IntelGen4Drps {
   uint32_t refused_sets() const;   // sets that found MEMSWCTL busy
 
  private:
-  MemStatus set_point_locked(uint8_t point, bool* accepted);
-  MemStatus read_current_level_locked(uint8_t* level);
+  [[nodiscard]] MemStatus set_point_locked(uint8_t point, bool* accepted);
+  [[nodiscard]] MemStatus read_current_level_locked(uint8_t* level);
 
   IntelGen4Mmio& mmio_;
   IntelGen4Interrupts& interrupts_;

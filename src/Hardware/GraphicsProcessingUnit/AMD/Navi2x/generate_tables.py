@@ -8,6 +8,8 @@
 #   AmdNavi2xPipeRegisters.hpp  every pipeline register of Navi2x.Registers.md with offset, write path and fields, and its enumerations
 #   AmdNavi2xTables.hpp     the PCI IDs of Navi2x.md 1.1, the product names of Navi2x.ProductNames.md, the golden tables of
 #                           Navi2x.GoldenRegisters.md, the clear-state extents and the cleaner shader of Navi2x.ClearState.md
+#   AmdNavi2xPowerPlayLayouts.hpp  the size and the board-section and temperature-limit fields of the Sienna Cichlid and Beige Goby
+#                           PPTable layouts (FirmwarePspSmu.TablesSmu9to12.md) and of atom_smc_dpm_info_v4_9 (AtomBios.FirmwareTables.md)
 #
 # The tables are parsed strictly: a row that does not have the documented shape stops the script, so a change of the documents cannot be
 # dropped silently. Do not edit the generated files: change the document and run this again.
@@ -782,6 +784,115 @@ def emit_pipe(regs, enums):
     return '\n'.join(out), nfields
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Power-play layouts
+# ---------------------------------------------------------------------------------------------------------------------------------------
+SMU_STRUCT_HEAD = re.compile(r'^#### `(\w+)` \(struct, (\d+) bytes = 0x[0-9A-F]+\)$')
+SMU_FIELD_ROW = re.compile(r'^\| (0x[0-9A-F]+) \| `(\w+)` \| (\w+) \| (\d*) \| [^|]*\|$')
+ATOM_STRUCT_HEAD = re.compile(r'^#### (\w+)$')
+ATOM_SIZE = re.compile(r'^struct, (\d+) bytes\.$')
+ATOM_FIELD_ROW = re.compile(r'^\| (0x[0-9A-F]+) \| (\d+) \| (\w+) \| ([\w\[\]]+) \|$')
+TYPE_BYTES = {'uint8_t': 1, 'int8_t': 1, 'uint16_t': 2, 'int16_t': 2, 'uint32_t': 4, 'int32_t': 4, 'uint64_t': 8}
+
+
+def smu_struct(text, section, name):
+    """The size and fields (offset, element type, count) of one structure of a FirmwarePspSmu tables section."""
+    start = text.find('## `' + section + '`')
+    if start < 0:
+        fail('no section %s' % section)
+    end = text.find('\n## ', start + 1)
+    lines = text[start:end if end > 0 else len(text)].split('\n')
+    for i, line in enumerate(lines):
+        m = SMU_STRUCT_HEAD.match(line)
+        if not m or m.group(1) != name:
+            continue
+        fields = {}
+        for row in lines[i + 1:]:
+            if row.startswith('#### '):
+                break
+            if not row.startswith('| 0x'):
+                continue
+            f = SMU_FIELD_ROW.match(row)
+            if not f:
+                fail('%s %s: bad row %r' % (section, name, row))
+            fields[f.group(2)] = (int(f.group(1), 16), f.group(3), int(f.group(4) or '1'))
+        return int(m.group(2)), fields
+    fail('no structure %s in %s' % (name, section))
+
+
+def atom_struct(text, name):
+    lines = text.split('\n')
+    for i, line in enumerate(lines):
+        m = ATOM_STRUCT_HEAD.match(line)
+        if not m or m.group(1) != name:
+            continue
+        size = None
+        fields = {}
+        for row in lines[i + 1:]:
+            if row.startswith('#### '):
+                break
+            s = ATOM_SIZE.match(row)
+            if s:
+                size = int(s.group(1))
+                continue
+            if not row.startswith('| 0x'):
+                continue
+            f = ATOM_FIELD_ROW.match(row)
+            if not f:
+                fail('%s: bad row %r' % (name, row))
+            fields[f.group(3)] = (int(f.group(1), 16), int(f.group(2)))
+        if size is None:
+            fail('%s: no size line' % name)
+        return size, fields
+    fail('no structure %s' % name)
+
+
+def power_play_layouts():
+    smu = read('FirmwarePspSmu.TablesSmu9to12.md')
+    section = 'pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h'
+    out = []
+    for label, struct in (('SiennaCichlid', 'PPTable_t'), ('BeigeGoby', 'PPTable_beige_goby_t')):
+        size, fields = smu_struct(smu, section, struct)
+        for need in ('I2cControllers', 'BoardReserved', 'TemperatureLimit'):
+            if need not in fields:
+                fail('%s lacks %s' % (struct, need))
+        board_off, board_type, board_count = fields['BoardReserved']
+        temp_off, temp_type, temp_count = fields['TemperatureLimit']
+        if temp_type != 'uint16_t' or board_type not in TYPE_BYTES:
+            fail('%s: unexpected field types' % struct)
+        out.append((label, struct, size, fields['I2cControllers'][0], board_off + TYPE_BYTES[board_type] * board_count, temp_off,
+                    temp_count))
+    atom = read('AtomBios.FirmwareTables.md')
+    dsize, dfields = atom_struct(atom, 'atom_smc_dpm_info_v4_9')
+    for need in ('I2cControllers', 'BoardReserved'):
+        if need not in dfields:
+            fail('atom_smc_dpm_info_v4_9 lacks %s' % need)
+    dpm = (dsize, dfields['I2cControllers'][0], dfields['BoardReserved'][0] + dfields['BoardReserved'][1])
+    return out, dpm
+
+
+def emit_power_play(layouts, dpm):
+    lines = [LICENSE, '',
+             '// Generated by generate_tables.py from docs/Hardware/AMD/FirmwarePspSmu.TablesSmu9to12.md (smu11_driver_if_sienna_cichlid.h) and',
+             '// docs/Hardware/AMD/AtomBios.FirmwareTables.md (atom_smc_dpm_info_v4_9). Do not edit.',
+             '#pragma once', '#include <stdint.h>', '', 'namespace hardware::amd_navi2x::pplayout {', '',
+             '// One PPTable layout: its size, the board section [board_begin, board_end) that smc_dpm_info overlays (I2cControllers up to the',
+             '// end of BoardReserved), and TemperatureLimit (uint16_t[temperature_count], degrees C).',
+             'struct PpTableLayout {', '  const char* name;', '  uint32_t bytes;', '  uint32_t board_begin;', '  uint32_t board_end;',
+             '  uint32_t temperature_limit;', '  uint32_t temperature_count;', '};', '']
+    for label, struct, size, begin, end, temp, count in layouts:
+        lines.append('inline constexpr PpTableLayout k%s{"%s", 0x%X, 0x%X, 0x%X, 0x%X, %d};' % (label, struct, size, begin, end, temp, count))
+    lines += ['', '// atom_smc_dpm_info_v4_9: its size and its board section [I2cControllers, end of BoardReserved).',
+              'inline constexpr uint32_t kSmcDpmInfoV49Bytes = 0x%X;' % dpm[0],
+              'inline constexpr uint32_t kSmcDpmInfoV49BoardBegin = 0x%X;' % dpm[1],
+              'inline constexpr uint32_t kSmcDpmInfoV49BoardEnd = 0x%X;' % dpm[2], '']
+    for label, struct, size, begin, end, temp, count in layouts:
+        lines.append('static_assert(k%s.board_end - k%s.board_begin == kSmcDpmInfoV49BoardEnd - kSmcDpmInfoV49BoardBegin, '
+                     '"the board sections must match");' % (label, label))
+    lines += ['', '}  // namespace hardware::amd_navi2x::pplayout', '']
+    return '\n'.join(lines)
+
+
 def main():
     opcodes_cp, gfx_mqd, compute_mqd = cp_packets()
     with open(os.path.join(here, 'AmdNavi2xCpPackets.hpp'), 'w', encoding='utf-8') as f:
@@ -808,6 +919,10 @@ def main():
     with open(os.path.join(here, 'AmdNavi2xPipeRegisters.hpp'), 'w', encoding='utf-8') as f:
         f.write(ptext)
     print('pipeline registers %d (%d fields), enumerations %d' % (len(pregs), pfields, len(enums)))
+    layouts, dpm = power_play_layouts()
+    with open(os.path.join(here, 'AmdNavi2xPowerPlayLayouts.hpp'), 'w', encoding='utf-8') as f:
+        f.write(emit_power_play(layouts, dpm))
+    print('power-play layouts %d, smc_dpm_info board section %d bytes' % (len(layouts), dpm[2] - dpm[1]))
 
 
 if __name__ == '__main__':

@@ -198,8 +198,8 @@ uint64_t NvTegraDrmDevice::take_mmap_offset(uint64_t bytes) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------- a file
 
-NvTegraDrmFile::NvTegraDrmFile(NvTegraDrmDevice& device, INvTegraUserMemory& user, INvTegraSyncobjs* syncobjs)
-    : device_(device), user_(user), syncobjs_(syncobjs), handles_(device.allocator()), legacy_contexts_(device.allocator()), contexts_(device.allocator()),
+NvTegraDrmFile::NvTegraDrmFile(NvTegraDrmDevice& device, INvTegraUserMemory& user, INvTegraSyncobjs* syncobjs, uint64_t owner)
+    : device_(device), user_(user), syncobjs_(syncobjs), owner_(owner), handles_(device.allocator()), legacy_contexts_(device.allocator()), contexts_(device.allocator()),
       syncpoints_(device.allocator()), jobs_(device.allocator()) {}
 
 int NvTegraDrmFile::ioctl(uint32_t nr, ByteView a) {
@@ -295,7 +295,7 @@ int NvTegraDrmFile::gem_create(ByteView a) {
   const uint64_t offset = device_.take_mmap_offset(rounded);
   if (offset == 0) [[unlikely]] return E::kEnomem;
   SharedPointer<NvTegraBuffer> buffer = SharedPointer<NvTegraBuffer>::make(device_.allocator());
-  if (!buffer || !buffer->create(device_.allocator(), rounded, buffer_zone(device_.soc()), offset)) [[unlikely]] return E::kEnomem;
+  if (!buffer || !buffer->create(device_.allocator(), rounded, buffer_zone(device_.soc()), offset, device_.shared_domain())) [[unlikely]] return E::kEnomem;
   // TILED selects the Tegra 2/3/4 tiled layout, BOTTOM_UP the flag GET_FLAGS reports; the reference ignores the other bits.
   if (flags & kGemCreateTiled) {
     NvTegraTiling tiling;
@@ -485,7 +485,8 @@ int NvTegraDrmFile::open_context(List<UniquePointer<Context>>& list, uint32_t ho
 }
 
 void NvTegraDrmFile::close_context(Context& context) {
-  context.mappings.clear();   // (a job still using one of their buffers keeps it)
+  context.mappings.clear();   // (a job still using one of their buffers keeps it, and its mapping)
+  context.memory = SharedPointer<NvTegraMemoryContextLease>();
   engine_put(context.client);
 }
 
@@ -529,9 +530,19 @@ int NvTegraDrmFile::get_syncpt_base(ByteView a) {
 int NvTegraDrmFile::channel_open(ByteView a) {
   if (uapi_get32(a, channel_open::kFlags) != 0) [[unlikely]] return E::kEinval;
   uint32_t id = 0;
-  const int error = open_context(contexts_, uapi_get32(a, channel_open::kHost1xClass), false, &id);
+  int error = open_context(contexts_, uapi_get32(a, channel_open::kHost1xClass), false, &id);
   if (error != 0) return error;
-  const NvTegraEngineClient& client = find_context(contexts_, id)->client->client;
+  Context* context = find_context(contexts_, id);
+  const NvTegraEngineClient& client = context->client->client;
+  // 9.1: on Tegra186+ an engine that isolates contexts runs this process in its memory context (the engine is powered now, so it knows whether it can).
+  NvTegraMemoryContexts* pool = device_.config_.contexts;
+  if (pool && device_.soc().wide() && client.engine && client.engine->memory_contexts()) {
+    error = pool->acquire(owner_, &context->memory);
+    if (error != 0) [[unlikely]] {
+      (void)erase_context(contexts_, id);
+      return error;
+    }
+  }
   uapi_put32(a, channel_open::kContext, id);
   uapi_put32(a, channel_open::kVersion, client.version);
   uapi_put32(a, channel_open::kCapabilities, client.cache_coherent ? kChannelCapCacheCoherent : 0);
@@ -551,12 +562,23 @@ int NvTegraDrmFile::channel_map(ByteView a) {
   Mapping mapping;
   mapping.id = lowest_free_id(context->mappings, [](const Mapping& m) { return m.id; });
   mapping.buffer = handle->buffer;
-  // No IOMMU: the engine sees the buffer at its bus address, which must lie inside the host1x DMA mask (9.1).
-  mapping.iova = handle->buffer->bus();
   mapping.bytes = handle->buffer->size();
   mapping.flags = flags;
-  const uint32_t bits = device_.soc().dma_bits;
-  if (bits < 64 && (mapping.iova >> bits != 0 || (mapping.iova + mapping.bytes - 1) >> bits != 0)) [[unlikely]] return E::kEnomem;
+  if (context->memory) {
+    // The process's memory context (9.1): the buffer gets its own mapping in the context's domain, readable and writable as the flags say.
+    SharedPointer<NvTegraContextMapping> mapped = SharedPointer<NvTegraContextMapping>::make(device_.allocator());
+    if (!mapped) [[unlikely]] return E::kEnomem;
+    mapped->lease = context->memory;
+    const uint32_t access = ((flags & kChannelMapRead) ? kIommuRead : 0u) | ((flags & kChannelMapWrite) ? kIommuWrite : 0u);
+    if (!mapped->mapping.map(context->memory->context().range(), handle->buffer->bus(), mapping.bytes, access)) [[unlikely]] return E::kEnomem;
+    mapping.iova = mapped->mapping.iova();
+    mapping.context_mapping = static_cast<SharedPointer<NvTegraContextMapping>&&>(mapped);
+  } else {
+    // The shared domain, or no IOMMU: the bus address, which must lie inside the host1x DMA mask (9.1).
+    mapping.iova = handle->buffer->device_address(context->client->client.shared_domain);
+    const uint32_t bits = device_.soc().dma_bits;
+    if (bits < 64 && (mapping.iova >> bits != 0 || (mapping.iova + mapping.bytes - 1) >> bits != 0)) [[unlikely]] return E::kEnomem;
+  }
   if (!context->mappings.push_back(mapping)) [[unlikely]] return E::kEnomem;
   uapi_put32(a, channel_map::kMapping, mapping.id);
   return 0;
@@ -664,7 +686,7 @@ int NvTegraDrmFile::submit(ByteView a) {
     Handle* target = find_handle(uapi_get32(e, submit_reloc::kTargetHandle));
     if (!cmdbuf || !target) [[unlikely]] return E::kEnoent;
     if ((reloc.cmdbuf_offset & 3) != 0 || reloc.cmdbuf_offset >= cmdbuf->buffer->size()) [[unlikely]] return E::kEinval;
-    const NvTegraMapping mapping{target->buffer->bus(), target->buffer->size()};
+    const NvTegraMapping mapping{target->buffer->device_address(client->client.shared_domain), target->buffer->size()};
     if (!relocation_target(mapping, uapi_get32(e, submit_reloc::kTargetOffset), &reloc.address)) [[unlikely]] return E::kEinval;
     if (!relocs.push_back(reloc) || !targets.push_back(target->buffer)) [[unlikely]] return E::kEnomem;
   }
@@ -804,6 +826,7 @@ int NvTegraDrmFile::channel_submit(ByteView a) {
     const NvTegraMapping range{mapping->iova, mapping->bytes};
     if (!relocation_target(range, uapi_get64(e, submit_buf::kTargetOffset), &relocation.address)) [[unlikely]] return E::kEinval;
     if (!relocations.push_back(relocation) || !mappings.push_back(range) || !job->buffers.push_back(mapping->buffer)) [[unlikely]] return E::kEnomem;
+    if (mapping->context_mapping && !job->context_mappings.push_back(mapping->context_mapping)) [[unlikely]] return E::kEnomem;
   }
   if (!apply_relocations(data, relocations.view()).ok()) [[unlikely]] return E::kEinval;
 
@@ -880,7 +903,9 @@ int NvTegraDrmFile::channel_submit(ByteView a) {
   description.increments = uapi_get32(a, channel_submit::kSyncptIncrements);
   description.commands = commands.view();
   description.serialize = true;
-  description.stream_id = client->client.fallback_stream_id;
+  // 10.6 step 4: the job's memory context, or the engine's own stream ID.
+  job->memory = context->memory;
+  description.stream_id = context->memory ? context->memory->stream_id() : client->client.fallback_stream_id;
   description.engine_stream_id_offset = client->client.stream_id_offset;
   description.timeout_us = kDefaultJobTimeoutUs;
   error = push(job, description);
@@ -897,6 +922,8 @@ int NvTegraDrmFile::channel_submit(ByteView a) {
 // --- jobs and closing
 
 void NvTegraDrmFile::finish(Job& job) {
+  job.context_mappings.clear();   // (unmapped from the context before the buffers can go)
+  job.memory = SharedPointer<NvTegraMemoryContextLease>();
   job.buffers.clear();
   job.gathers.release();
   if (job.powered) engine_put(job.client);

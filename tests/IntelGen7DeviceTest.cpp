@@ -149,7 +149,10 @@ void test_start(const Chip& chip) {
     const Gen7DisplayError display_error = gen7(instance)->display_error();
     CHECK(display_error == (gen7(instance)->variant().byt() ? Gen7DisplayError::NotIdentified : Gen7DisplayError::NoPch));
     CHECK(instance->probe() != nullptr);
-    CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
+    CHECK(instance->display() == nullptr);
+    // The 3D device is made on every chip (it needs no display; its present() then fails with NoDisplay).
+    CHECK(instance->graphics_device() != nullptr);
+    if (!instance->graphics_device()) printf("  graphics: %s\n", gen7_gd_failure_name(gen7(instance)->graphics_error()));
     const uint32_t command = rig.board.pci.get32(0x04) & 0xffffu;
     CHECK((command & 0x406u) == 0x406u);   // memory, master, INTx disabled
     IntelGen7Device* device = gen7(instance)->device();

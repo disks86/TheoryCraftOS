@@ -238,11 +238,70 @@ void test_apu_power_up() {
   CHECK(report.failed_step == fw::SwsmuStartStep::ApuPowerUp);
 }
 
+// Navi2x.md 13 (status file: the arguments and the MM_DPM_PG gate are the reference's): the discrete back end names the VCN instance
+// in bits 16 and up and sends only while MM_DPM_PG is enabled; the APU back ends power every instance with argument 0, always.
+void test_video_power() {
+  {
+    Rig rig(v(10, 3, 0), v(11, 0, 7), false);
+    bool sent = true;
+    CHECK(rig.smu->set_vcn_power(0, true, &sent) == SmuStatus::InvalidArgument);   // not started
+    CHECK(!sent);
+    Started s(rig);
+    CHECK(s.ok);
+    // MM_DPM_PG off (the primed PMFW enables only GFXCLK and UCLK DPM): Ok, nothing sent.
+    CHECK(rig.smu->set_vcn_power(1, true, &sent) == SmuStatus::Ok);
+    CHECK(!sent);
+    CHECK(rig.smu->set_jpeg_power(true, &sent) == SmuStatus::Ok);
+    CHECK(!sent);
+    CHECK_EQ(rig.count(sw::Message::PowerUpVcn) + rig.count(sw::Message::PowerUpJpeg), 0);
+    const uint8_t bit = rig.feature_bit(sw::Feature::MmDpmPg);
+    CHECK(bit < 64);
+    uint64_t enabled = 1ull << (bit & 63);
+    for (sw::Feature f : {sw::Feature::DpmGfxclk, sw::Feature::DpmUclk}) enabled |= 1ull << (rig.feature_bit(f) & 63);
+    rig.output(sw::Message::GetEnabledSmuFeaturesLow, [enabled](uint32_t) { return static_cast<uint32_t>(enabled); });
+    rig.output(sw::Message::GetEnabledSmuFeaturesHigh, [enabled](uint32_t) { return static_cast<uint32_t>(enabled >> 32); });
+    rig.output(sw::Message::GetEnabledSmuFeatures, [enabled](uint32_t a) { return static_cast<uint32_t>(a ? enabled >> 32 : enabled); });
+    CHECK(rig.smu->set_vcn_power(1, true, &sent) == SmuStatus::Ok);
+    CHECK(sent);
+    CHECK(rig.smu->set_vcn_power(0, false, &sent) == SmuStatus::Ok && sent);
+    CHECK(rig.smu->set_jpeg_power(true, &sent) == SmuStatus::Ok && sent);
+    CHECK(rig.smu->set_jpeg_power(false) == SmuStatus::Ok);
+    CHECK(rig.sent_in_order({rig.msg(sw::Message::PowerUpVcn, 0x10000), rig.msg(sw::Message::PowerDownVcn, 0),
+                             rig.msg(sw::Message::PowerUpJpeg, 0), rig.msg(sw::Message::PowerDownJpeg, 0)}));
+    CHECK(rig.smu->set_vcn_power(2, true, &sent) == SmuStatus::InvalidArgument);
+    CHECK(!sent);
+    // A refused message is reported, and nothing counts as sent.
+    rig.respond(sw::Message::PowerUpVcn, 0xFF);
+    CHECK(rig.smu->set_vcn_power(0, true, &sent) == SmuStatus::Failed);
+    CHECK(!sent);
+  }
+  {
+    Rig rig(v(10, 3, 1), v(11, 5, 0), true);
+    Started s(rig);
+    CHECK(s.ok);
+    if (rig.number(sw::Message::PowerUpVcn) != sw::kAbsent) {
+      bool sent = false;
+      const uint32_t before = rig.count(sw::Message::PowerDownVcn);
+      CHECK(rig.smu->set_vcn_power(1, false, &sent) == SmuStatus::Ok && sent);   // no feature gate on the APUs
+      CHECK_EQ(rig.count(sw::Message::PowerDownVcn), before + 1);
+      CHECK(rig.sent_in_order({rig.msg(sw::Message::PowerDownVcn, 0)}));
+    }
+    if (rig.number(sw::Message::PowerUpJpeg) == sw::kAbsent) CHECK(rig.smu->set_jpeg_power(true) == SmuStatus::NotSupported);
+  }
+}
+
 void test_sensors() {
   Rig rig(v(10, 3, 0), v(11, 0, 7), false);
   uint32_t value = 0;
   CHECK(rig.smu->read_sensor(fw::MetricsSensor::EdgeTemperature, &value) == SmuStatus::InvalidArgument);   // not started
   CHECK_EQ(rig.smu->temperature_millicelsius(), -1);
+  {
+    uint8_t copy[512] = {};
+    uint32_t copied = 7;
+    fw::MetricsLayout layout = fw::MetricsLayout::None;
+    CHECK(rig.smu->copy_metrics(ByteView(copy, sizeof(copy)), &copied, &layout) == SmuStatus::InvalidArgument);   // not started
+    CHECK_EQ(copied, 0);
+  }
   Started s(rig);
   CHECK(s.ok);
   // The PMFW fills the driver table with the metrics: every 16-bit field reads 65 (degrees C).
@@ -272,6 +331,24 @@ void test_sensors() {
   degrees = 71;
   CHECK(rig.smu->read_sensor(fw::MetricsSensor::EdgeTemperature, &value, true) == SmuStatus::Ok);   // forced
   CHECK_EQ(value, 71000);
+  // INFO SENSOR's copy of the whole table (17): the layout read_versions() chose, through the same cache; too small a buffer is refused.
+  {
+    uint8_t copy[512] = {};
+    uint32_t copied = 0;
+    fw::MetricsLayout layout = fw::MetricsLayout::None;
+    CHECK(rig.smu->copy_metrics(ByteView(copy, 4), &copied, &layout) == SmuStatus::InvalidArgument);
+    CHECK_EQ(copied, 0);
+    CHECK_EQ(transfers, 3);
+    CHECK(rig.smu->copy_metrics(ByteView(copy, sizeof(copy)), &copied, &layout) == SmuStatus::Ok);
+    CHECK_EQ(transfers, 3);   // within 1 ms of the forced read: the cached copy
+    CHECK(copied > 2 && copied <= sizeof(copy));
+    CHECK(layout == fw::MetricsLayout::SiennaV1 || layout == fw::MetricsLayout::SiennaV2 || layout == fw::MetricsLayout::SiennaV3);
+    CHECK_EQ(copy[0], 71);
+    degrees = 72;
+    CHECK(rig.smu->copy_metrics(ByteView(copy, sizeof(copy)), &copied, &layout, true) == SmuStatus::Ok);
+    CHECK_EQ(transfers, 4);
+    CHECK_EQ(copy[copied - 2], 72);
+  }
   // A refused transfer is reported, and the probe gets "unknown".
   rig.respond(sw::Message::TransferTableSmu2Dram, 0xFF);
   rig.time.advance(1000);
@@ -388,6 +465,7 @@ int main() {
   test_fw_device();
   test_start_and_dpm();
   test_apu_power_up();
+  test_video_power();
   test_sensors();
   test_gfxoff_votes();
   test_gfxoff_threads();

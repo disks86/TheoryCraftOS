@@ -33,6 +33,8 @@ namespace {
 constexpr uint32_t kF32One = 0x3F800000u, kF32NegZero = 0x80000000u, kAllOnes = 0xFFFFFFFFu;
 constexpr uint32_t kF32Half = 0x3F000000u, kF32Quarter = 0x3E800000u, kF32InvTwoPi = 0x3E22F983u, kF32TwoPi = 0x40C90FDBu;
 constexpr uint32_t kF32Neg2Pow23 = 0xCB000000u;
+constexpr uint32_t kF32Unorm8Scale = 0x437F0000u;   // 255.0f
+constexpr uint32_t kMaxColourTargets = 8;
 // sin(u) = u * (c0 + c1 u^2 + ... + c7 u^14), ck = (-1)^k / (2k + 1)!: the Taylor series, accurate to 1e-6 for |u| <= pi.
 constexpr uint32_t kSinCoefficients[8] = {0x3F800000u, 0xBE2AAAABu, 0x3C088889u, 0xB9500D01u, 0x3638EF1Du, 0xB2D7322Bu, 0x2F309231u, 0xAB573F9Fu};
 
@@ -71,9 +73,17 @@ struct PartSpec {
   bool present = false;
   BitSet set = BitSet::kMain;
   uint32_t variant = 0;
-  UscValue values[12];
+  static constexpr uint32_t kMaxValues = 20;   // the most free fields of a variant the backend emits (smp_extabc: 18)
+  UscValue values[kMaxValues];
   uint32_t count = 0;
-  void add(UscValue v) { values[count++] = v; }
+  bool overflow = false;                       // a value past kMaxValues was dropped: the group is not encoded
+  void add(UscValue v) {
+    if (count >= kMaxValues) [[unlikely]] {
+      overflow = true;
+      return;
+    }
+    values[count++] = v;
+  }
 };
 
 struct Spec {
@@ -197,6 +207,7 @@ bool fits(uint8_t field, uint32_t value) { return bits_needed(value) <= usc_fiel
     const PartSpec& part = spec.phase[p];
     if (!part.present) continue;
     g->phase_present[p] = true;
+    if (part.overflow) [[unlikely]] return false;
     if (usc_pack(part.set, part.variant, ArrayView<const UscValue>(part.values, part.count), &g->phases[p]) != UscStatus::Ok) [[unlikely]]
       return false;
   }
@@ -294,8 +305,9 @@ enum class Fail : uint8_t { None, Unsupported, TooLarge, OutOfMemory, Parse, Int
 
 class Translator {
  public:
-  Translator(allocators::IAllocator& allocator, const gcn::TgsiShader& program, const gpu::ShaderOptions& options, gpu::ShaderBinary& out)
-      : allocator_(allocator), p_(program), options_(options), out_(out), groups_(allocator) {}
+  Translator(allocators::IAllocator& allocator, const gcn::TgsiShader& program, const gpu::ShaderOptions& options, const UscColourFormat* formats,
+             gpu::ShaderBinary& out)
+      : allocator_(allocator), p_(program), options_(options), formats_(formats), out_(out), groups_(allocator) {}
 
   [[nodiscard]] gpu::ShaderError run();
 
@@ -351,6 +363,9 @@ class Translator {
   bool trunc(const Opnd& d, const Opnd& x);
   bool sign(const Opnd& d, const Opnd& x);
   bool uvsw(uint32_t address, const Opnd& value, bool last);
+  bool wdf();
+  // TEX / TXB / TXL: one SMP backend group, WDF, then the moves to the destination.
+  bool texture(const gcn::TgsiInst& inst);
   // Conditional execution (UscSemantics section 9): IF / UIF, ELSE, ENDIF on the execution-mask counter.
   bool branch_if(const gcn::TgsiSrc& src, bool integer);
   bool cnd(Cndinst instruction, Pcnd condition);
@@ -363,6 +378,7 @@ class Translator {
   allocators::IAllocator& allocator_;
   const gcn::TgsiShader& p_;
   const gpu::ShaderOptions& options_;
+  const UscColourFormat* formats_;   // kMaxColourTargets entries
   gpu::ShaderBinary& out_;
   List<UscGroup> groups_;
   Fail fail_ = Fail::None;
@@ -389,6 +405,10 @@ class Translator {
   uint32_t mask_register_ = kNone;
   uint32_t depth_ = 0;
   uint64_t else_seen_ = 0;
+  // Textures: the shared register of each sampled SAMP's state block (kNone when it is not sampled), the samplers sampled, the blocks.
+  uint32_t texture_base_[gcn::TgsiShader::kMaxSamplers] = {};
+  uint32_t samplers_used_ = 0;
+  uint32_t texture_first_ = kNone, texture_count_ = 0;
 };
 
 bool Translator::emit(const Spec& spec) {
@@ -1063,7 +1083,25 @@ bool Translator::layout() {
   }
   if (temporaries_ > kUscTemporaryRegisters) [[unlikely]] return fail(Fail::TooLarge, "more temporaries than a USC instance has");
   imm_base_ = 4 * p_.consts;
-  literal_base_ = imm_base_ + 4 * static_cast<uint32_t>(p_.immediates.count());
+  // A state block per sampled SAMP, in SAMP order, after the IMM rows; the literals after them.
+  for (uint32_t& b : texture_base_) b = kNone;
+  for (const gcn::TgsiInst& inst : p_.instructions) {
+    if (inst.op != TgsiOp::Tex && inst.op != TgsiOp::Txb && inst.op != TgsiOp::Txl) continue;
+    if (inst.sampler >= p_.samplers) [[unlikely]] {
+      line_ = inst.line;
+      return fail(Fail::Parse, "SAMP index past its declaration");
+    }
+    samplers_used_ |= 1u << inst.sampler;
+  }
+  uint32_t next = imm_base_ + 4 * static_cast<uint32_t>(p_.immediates.count());
+  for (uint32_t i = 0; i < gcn::TgsiShader::kMaxSamplers; ++i) {
+    if (!(samplers_used_ & (1u << i))) continue;
+    if (texture_first_ == kNone) texture_first_ = next;
+    texture_base_[i] = next;
+    next += usc_uniform::kTextureStateWords;
+    ++texture_count_;
+  }
+  literal_base_ = next;
   if (literal_base_ > kUscSharedRegisters) [[unlikely]] return fail(Fail::TooLarge, "more constants than the shared registers hold");
   return true;
 }
@@ -1094,14 +1132,106 @@ bool Translator::prologue() {
     any = true;
   }
   if (!any) return true;
-  Spec wdf;
-  wdf.kind = UscGroupKind::Control;
-  wdf.ctrlop = Ctrlop::kWdf;
-  wdf.miscctl = 0;   // data-return counter 0
-  wdf.phase[0].present = true;
-  wdf.phase[0].set = BitSet::kCtrl;
-  wdf.phase[0].variant = static_cast<uint32_t>(CtrlVariant::kWdf);
-  return emit(wdf);
+  return wdf();
+}
+
+// WDF on data-return counter 0: the instance waits until every FITR and SMP issued on it has written its registers.
+bool Translator::wdf() {
+  Spec s;
+  s.kind = UscGroupKind::Control;
+  s.ctrlop = Ctrlop::kWdf;
+  s.miscctl = 0;   // data-return counter 0
+  s.phase[0].present = true;
+  s.phase[0].set = BitSet::kCtrl;
+  s.phase[0].variant = static_cast<uint32_t>(CtrlVariant::kWdf);
+  return emit(s);
+}
+
+// TEX / TXB / TXL (UscSemantics section 10, SMP): S0 the image state (four shared registers), S1 the first of the coordinates (consecutive
+// temporaries: the target's coordinates, then the layer for an array), S2 the sampler state, S3 the LOD with PPLOD (TXB: a bias on the LOD the
+// TPU derives; TXL, and TEX in a vertex program: the LOD itself), S4 the first of four consecutive temporaries the channels return to on
+// data-return counter 0. WDF waits for them before the moves to the destination, which may be a source of the instruction.
+bool Translator::texture(const gcn::TgsiInst& inst) {
+  if (inst.sampler >= p_.samplers || texture_base_[inst.sampler] == kNone) [[unlikely]] return fail(Fail::Parse, "SAMP index past its declaration");
+  uint32_t coords = 2;
+  Dmn dmn = Dmn::k2d;
+  bool array = false;
+  switch (p_.sampler_target[inst.sampler]) {
+    case gcn::TgsiShader::kTarget1D: coords = 1; dmn = Dmn::k1d; break;
+    case gcn::TgsiShader::kTarget1DArray: coords = 1; dmn = Dmn::k1d; array = true; break;
+    case gcn::TgsiShader::kTarget2D: break;
+    case gcn::TgsiShader::kTarget2DArray: array = true; break;
+    case gcn::TgsiShader::kTarget3D: case gcn::TgsiShader::kTargetCube: coords = 3; dmn = Dmn::k3d; break;
+    case gcn::TgsiShader::kTargetCubeArray: coords = 3; dmn = Dmn::k3d; array = true; break;
+    default: return fail(Fail::Parse, "a texture target the parser does not name");
+  }
+  const uint32_t n = coords + (array ? 1u : 0u);
+  const bool explicit_lod = inst.op != TgsiOp::Tex;
+  if (explicit_lod && n == 4) [[unlikely]]
+    return fail(Fail::Unsupported, "TXB / TXL on a cube-map array (the LOD and the layer would both be .w)");
+  const Lodm lodm = inst.op == TgsiOp::Txb ? Lodm::kBias : (inst.op == TgsiOp::Txl || !p_.fragment) ? Lodm::kReplace : Lodm::kNormal;
+
+  Opnd coord[4];
+  for (uint32_t k = 0; k < n; ++k) coord[k] = scratch();
+  Opnd result[4];
+  for (uint32_t c = 0; c < 4; ++c) result[c] = scratch();
+  if (fail_ != Fail::None) return false;
+  for (uint32_t k = 0; k < n; ++k) {
+    Opnd a;
+    if (!fetch(inst.src[0], k, &a) || !mov(coord[k], a)) return false;
+  }
+  Opnd lod;
+  if (lodm != Lodm::kNormal) {
+    if (explicit_lod) {
+      if (!fetch(inst.src[0], 3, &lod)) return false;
+      lod = plain(lod);
+    } else {
+      lod = constant(0);   // 0.0f
+    }
+  }
+
+  Spec s;
+  PartSpec& be = s.phase[kUscPhaseBackend];
+  be.present = true;
+  be.set = BitSet::kBackend;
+  be.variant = static_cast<uint32_t>(array ? BackendVariant::kSmpExtabc : lodm != Lodm::kNormal ? BackendVariant::kSmpExta : BackendVariant::kSmpBrief);
+  be.add(usc_value(BackendField::kFcnorm, 1u));
+  be.add(usc_value(BackendField::kDrc, 0u));
+  be.add(usc_value(BackendField::kDmn, dmn));
+  be.add(usc_value(BackendField::kChan, 4u));
+  be.add(usc_value(BackendField::kLodm, lodm));
+  if (array || lodm != Lodm::kNormal) {
+    be.add(usc_value(BackendField::kPplod, lodm != Lodm::kNormal ? 1u : 0u));
+    be.add(usc_value(BackendField::kProj, 0u));
+    be.add(usc_value(BackendField::kSbmode, Sbmode::kNone));
+    be.add(usc_value(BackendField::kNncoords, 0u));
+    be.add(usc_value(BackendField::kSno, 0u));
+    be.add(usc_value(BackendField::kSoo, 0u));
+    be.add(usc_value(BackendField::kTao, 0u));
+  }
+  if (array) {
+    be.add(usc_value(BackendField::kF16, 0u));
+    be.add(usc_value(BackendField::kSwap, 0u));
+    be.add(usc_value(BackendField::kCachemodeSmpLdSt, 0u));
+    be.add(usc_value(BackendField::kSmpW, 0u));
+    be.add(usc_value(BackendField::kInteger, 0u));
+    be.add(usc_value(BackendField::kArray, 1u));
+  }
+  s.src[0] = make_reg(Regbank::kShared, texture_base_[inst.sampler] + usc_uniform::kImageStateWord);
+  s.src[1] = coord[0];
+  s.src[2] = make_reg(Regbank::kShared, texture_base_[inst.sampler] + usc_uniform::kSamplerStateWord);
+  s.src[3] = lodm != Lodm::kNormal ? lod : constant(0);
+  s.src[4] = result[0];
+  if (!emit(s) || !wdf()) return false;
+  const uint32_t mask = inst.dst.mask & 0xF;
+  for (uint32_t c = 0; c < 4; ++c) {
+    if (!(mask & (1u << c))) continue;
+    Opnd d;
+    if (!target(inst.dst, c, &d)) return false;
+    if (inst.dst.saturate) add(d, result[c], constant(kF32NegZero), true);
+    else mov(d, result[c]);
+  }
+  return fail_ == Fail::None;
 }
 
 bool Translator::epilogue() {
@@ -1141,21 +1271,54 @@ bool Translator::epilogue() {
     out_.metadata.target[usc_target::kVertexOutputs] = 4 + 4 * slots_ + (point_size_output_ != kNone ? 1 : 0);
     return true;
   }
-  // Fragment: COLOR[k] to target k (COLOR0 to every target with FS_COLOR0_WRITES_ALL_CBUFS), four F32 pixel outputs per target.
+  // Fragment: COLOR[k] to target k (COLOR0 to every target with FS_COLOR0_WRITES_ALL_CBUFS). The targets take the pixel output registers in
+  // order: four F32 values for an F32x4 target, one packed word for a U8888 target (pixel_output_base).
+  if (options_.color_targets > kMaxColourTargets) [[unlikely]] return fail(Fail::TooLarge, "more than eight colour targets");
+  uint32_t base[kMaxColourTargets] = {};
   uint32_t pixouts = 0;
+  uint32_t packed = 0;
+  for (uint32_t t = 0; t < options_.color_targets; ++t) {
+    base[t] = pixouts;
+    pixouts += formats_[t] == UscColourFormat::U8888 ? 1u : 4u;
+    packed |= formats_[t] == UscColourFormat::U8888 ? 1u << t : 0u;
+    out_.metadata.target[usc_target::kPixelOutputBases] |= (base[t] & 0xFu) << (4 * t);
+  }
+  out_.metadata.target[usc_target::kPixelOutputFormat] = packed;
+  if (pixouts > kPixelOutputRegisters) [[unlikely]] return fail(Fail::TooLarge, "more colour targets than eight pixel output registers hold");
   struct Move { uint32_t pixout; uint32_t reg; };
   Move moves[kPixelOutputRegisters];
   uint32_t n = 0;
+  // The packed words stay in the first scratch registers (one per U8888 target); each target's other temporaries are reused by the next.
+  uint32_t kept = 0;
+  uint32_t written = 0;   // pixel output registers written (kPixelOutputs)
   for (uint32_t i = 0; i < p_.outputs; ++i) {
     if (i == depth_output_) continue;
     const uint32_t k = p_.output_semantic_index[i];
     const bool all = p_.color0_writes_all_cbufs && k == 0;
     for (uint32_t t = 0; t < options_.color_targets; ++t) {
       if (!(all || t == k)) continue;
-      if (4 * t + 4 > kPixelOutputRegisters) [[unlikely]] return fail(Fail::TooLarge, "more colour targets than eight pixel output registers hold");
-      for (uint32_t c = 0; c < 4; ++c) moves[n++] = Move{4 * t + c, out_base_ + 4u * i + c};
       out_.metadata.color_outputs |= 1u << t;
-      if (4 * t + 4 > pixouts) pixouts = 4 * t + 4;
+      const uint32_t end = base[t] + (formats_[t] == UscColourFormat::U8888 ? 1u : 4u);
+      if (end > written) written = end;
+      if (formats_[t] == UscColourFormat::F32x4) {
+        for (uint32_t c = 0; c < 4; ++c) moves[n++] = Move{base[t] + c, out_base_ + 4u * i + c};
+        continue;
+      }
+      // U8888: each channel clamped to [0, 1] (max first, so that NaN becomes 0), scaled by 255 and rounded (x * 255 + 0.5, truncated by
+      // the U32 pack), shifted to bits 8c .. 8c + 7 and ORed into one word: red in the low byte.
+      scratch_used_ = kept;
+      const Opnd word = scratch();
+      kept = scratch_used_;
+      for (uint32_t c = 0; c < 4; ++c) {
+        const Opnd v = c == 0 ? word : scratch();
+        const Opnd colour = make_reg(Regbank::kTemp, out_base_ + 4u * i + c);
+        if (!minmax(v, colour, constant(0), TstType::kF32, true) || !minmax(v, v, constant(kF32One), TstType::kF32, false) ||
+            !mad(v, v, constant(kF32Unorm8Scale), constant(kF32Half)) || !pack(v, v, PckFormat::kU32))
+          return false;
+        if (c != 0 && (!shift(v, v, constant(8 * c), Shift2Op::kLsl) || !logical(word, word, v, LogicalOp::kOr))) return false;
+      }
+      if (fail_ != Fail::None) [[unlikely]] return false;
+      moves[n++] = Move{base[t], word.index};
     }
   }
   // The depth (OUT[POSITION].z) first: DEPTHF feeds W0 = IS4 = FTE = IS0 = S0 back to the ISP (UscSemantics section 10); it ends the
@@ -1182,7 +1345,7 @@ bool Translator::epilogue() {
     s.end = standalone && i + 1 == n;
     if (!emit(s)) return false;
   }
-  out_.metadata.target[usc_target::kPixelOutputs] = pixouts;
+  out_.metadata.target[usc_target::kPixelOutputs] = written;
   if (n == 0 && depth_output_ == kNone && standalone) {
     Spec s;
     s.kind = UscGroupKind::Control;
@@ -1222,7 +1385,8 @@ bool Translator::translate(const gcn::TgsiInst& inst) {
       if (depth_ != 0) [[unlikely]] return fail(Fail::Parse, "END inside an IF block");
       return true;
     case TgsiOp::Tex: case TgsiOp::Txb: case TgsiOp::Txl:
-      return fail(Fail::Unsupported, "texture sampling is not translated yet");
+      if ((inst.dst.mask & 0xF) == 0) return true;
+      return texture(inst);
     case TgsiOp::Kill: case TgsiOp::KillIf:
       return fail(Fail::Unsupported, "KILL is not translated yet");
     case TgsiOp::If: case TgsiOp::Uif:
@@ -1428,7 +1592,7 @@ bool Translator::finish() {
                              : (slot_[i] == kNone ? gpu::ShaderLink::kNoLocation : static_cast<uint16_t>(slot_[i]));
   }
   m.attributes_used = p_.fragment ? 0 : attributes_;
-  m.samplers_used = 0;
+  m.samplers_used = samplers_used_;
   m.constant_rows = constant_rows_;
   m.discards = false;
   m.writes_depth = depth_output_ != kNone;
@@ -1457,6 +1621,15 @@ bool Translator::finish() {
       if (!out_.uniforms.push_back(u)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
     }
   }
+  for (uint32_t i = 0; i < gcn::TgsiShader::kMaxSamplers; ++i) {
+    if (texture_base_[i] == kNone) continue;
+    for (uint32_t w = 0; w < usc_uniform::kTextureStateWords; ++w) {
+      gpu::ShaderUniform u;
+      u.kind = gpu::ShaderUniform::Kind::Target;
+      u.bits = usc_uniform::texture_word(i, w);
+      if (!out_.uniforms.push_back(u)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+    }
+  }
   for (uint32_t i = 0; i < literal_count_; ++i) {
     gpu::ShaderUniform u;
     u.kind = gpu::ShaderUniform::Kind::Literal;
@@ -1473,9 +1646,10 @@ bool Translator::finish() {
   m.target[usc_target::kVaryingSlots] = slots_;
   m.target[usc_target::kCoefficients] = p_.fragment && slots_ != 0 ? 4 * (1 + 4 * slots_) : 0;
   m.target[usc_target::kCoefficientW] = p_.fragment && perspective_ ? 0 : kNone;
-  m.target[usc_target::kPixelOutputFormat] = 0;
   m.target[usc_target::kGroups] = assembly.groups;
   m.target[usc_target::kDepthFeedback] = depth_output_ != kNone ? 1u : 0u;
+  m.target[usc_target::kTextureStateBase] = texture_first_;
+  m.target[usc_target::kTextureCount] = texture_count_;
   return true;
 }
 
@@ -1507,6 +1681,12 @@ gpu::ShaderError Translator::run() {
 }  // namespace
 
 gpu::ShaderError PvrRogueShaderBackend::compile(const gpu::ShaderSource& source, const gpu::ShaderOptions& options, gpu::ShaderBinary& out) const {
+  constexpr UscColourFormat kAllF32[kMaxColourTargets] = {};
+  return compile_for_targets(source, options, ArrayView<const UscColourFormat>(kAllF32, kMaxColourTargets), out);
+}
+
+gpu::ShaderError PvrRogueShaderBackend::compile_for_targets(const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
+                                                            ArrayView<const UscColourFormat> formats, gpu::ShaderBinary& out) const {
   out.message = "";
   out.line = 0;
   out.metadata = gpu::ShaderMetadata{};
@@ -1518,8 +1698,47 @@ gpu::ShaderError PvrRogueShaderBackend::compile(const gpu::ShaderSource& source,
   gpu::ShaderError error;
   const gcn::TgsiShader* program = gpu::shader_parsed_source(allocator_, source, storage, out, &error);
   if (!program) [[unlikely]] return error;
-  Translator translator(allocator_, *program, options, out);
+  UscColourFormat chosen[kMaxColourTargets] = {};
+  for (uint32_t t = 0; t < kMaxColourTargets; ++t) {
+    const UscColourFormat* f = formats.try_at(t);
+    if (f == nullptr) break;
+    if (*f != UscColourFormat::F32x4 && *f != UscColourFormat::U8888) [[unlikely]] {
+      out.message = "a colour target format the USC backend does not know";
+      return gpu::ShaderError::BadArgument;
+    }
+    chosen[t] = *f;
+  }
+  if (source.stage == gpu::ShaderBackendStage::Fragment && formats.size() < options.color_targets && options.color_targets <= kMaxColourTargets)
+      [[unlikely]] {
+    out.message = "fewer colour target formats than colour targets";
+    return gpu::ShaderError::BadArgument;
+  }
+  Translator translator(allocator_, *program, options, chosen, out);
   return translator.run();
+}
+
+bool usc_build_end_of_tile(uint32_t targets, uint32_t first_shared, ByteBuffer& code) {
+  code.clear();
+  if (targets == 0 || targets > kMaxColourTargets || first_shared > kUscSharedRegisters - 2 * targets) [[unlikely]] return false;
+  UscGroup groups[kMaxColourTargets];
+  for (uint32_t t = 0; t < targets; ++t) {
+    const bool last = t + 1 == targets;
+    Spec s;
+    PartSpec& be = s.phase[kUscPhaseBackend];
+    be.present = true;
+    be.set = BitSet::kBackend;
+    be.variant = static_cast<uint32_t>(BackendVariant::kEmitpix);
+    be.add(usc_value(BackendField::kFreep, last ? 1u : 0u));
+    s.src[0] = make_reg(Regbank::kShared, first_shared + 2 * t);       // PBE state word 0
+    s.src[2] = make_reg(Regbank::kShared, first_shared + 2 * t + 1);   // PBE state word 1
+    s.end = last;
+    if (!build_group(s, &groups[t])) [[unlikely]] return false;
+    groups[t].iss = UscPart{};   // EMITPIX reads its two sources directly: no internal source selector
+  }
+  uint8_t bytes[kMaxColourTargets * kUscMaxGroupBytes + 2 * kUscIcacheAlign] = {};
+  UscAssembly assembly;
+  if (usc_assemble(ArrayView<const UscGroup>(groups, targets), ArrayView<uint8_t>(bytes), &assembly) != UscStatus::Ok) [[unlikely]] return false;
+  return code.append(ConstByteView(bytes, assembly.bytes));
 }
 
 }  // namespace hardware::pvr_rogue

@@ -30,7 +30,9 @@
 // Uniform registers (16-bit units): a vertex program's convention block is 6n + 5 halves for n attributes (the prolog's base addresses,
 // clamps, base vertex/instance and draw id), a fragment program's is 16 halves (spilled render-target heap, blend constants, root
 // table); CONST[i].c follows at kAgxTargetConstantBase + 8i + 2c. Texture SAMP/SVIEW i uses texture state register i and sampler state
-// register i (loaded by the USC Texture and Sampler records).
+// register i (loaded by the USC Texture and Sampler records). Array textures (1D/2D/cube arrays) need the layer count of their view
+// (cubes for a cube array: the descriptor's depth field + 1) in a 32-bit uniform after the constants: the layer coordinate is rounded to
+// nearest even, negative values and NaN go to 0, and it is clamped to count - 1, as GL and Vulkan define the layer of an array lookup.
 //
 // Register allocation: r0 (r0l is the nesting counter, set to 0 at entry when the program branches) and r1 are never allocated; the
 // fixed registers of the convention are reserved, a block of scratch registers serves the lowering of each instruction, and the TGSI
@@ -68,6 +70,8 @@ enum AgxShaderTarget : uint32_t {
   kAgxTargetInputComponents = 12,       // fragment: two bits per input i at 2i: the coefficient registers it has, minus one
   kAgxTargetSystemValues = 13,          // vertex: bit 0 vertex id, bit 1 instance id; fragment: bit 0 position, bit 1 face
   kAgxTargetWritesDepth = 14,           // fragment: r2 holds the depth
+  kAgxTargetLayerCountBase = 15,        // the uniform half of SAMP[0]'s layer count (32-bit; SAMP[i] at + 2i), or kAgxNoSlot
+  kAgxTargetArraySamplers = 16,         // bit i: SAMP[i] is sampled as an array texture and needs its layer count uniform
 };
 inline constexpr uint32_t kAgxNoSlot = 0xFFFFFFFFu;
 inline constexpr uint32_t kAgxFragmentUniformHalves = 16;
@@ -123,22 +127,56 @@ struct AgxEpilogTarget {
   uint8_t write_mask = 0xF;      // the pipeline's colour write mask
   AgxTargetNumbers numbers = AgxTargetNumbers::Unorm;
   AgxBlend blend;
+  // Integer targets: the API format's channel widths and signedness. A channel narrower than 32 bits is clamped to its range before the
+  // store (Mesa's software clamp: st_tile into an 8- or 16-bit integer render format keeps the low bits, so 300 in R8_UINT would read
+  // back as 44, and the API asks for 255).
+  bool integer_signed = false;
+  uint8_t channel_bits[4] = {32, 32, 32, 32};
 };
 
 struct AgxEpilogKey {
   const AgxTilebufferLayout* layout = nullptr;
   AgxEpilogTarget targets[kAgxMaxRenderTargets];
   const gpu::ShaderMetadata* fragment = nullptr;   // the main program's metadata (colours, sample mask, depth)
+  // The sampler state register holding agx_txf_sampler(), for reading spilled targets back (blending, partial write masks); kAgxNoSlot
+  // when the program has none (then such a read is refused).
+  uint32_t txf_sampler_state = kAgxNoSlot;
 };
 
 // Appends the epilog for `key` to `code` and ends the program. A target is replaced (write mask honoured), or blended with what the
 // tilebuffer holds (read back with ld_tile, the blend constants from the convention's uniforms u4, u6, u8, u10). A partial write mask
 // on a render format without per-channel masks (RGB10A2, RG11B10F, RGB9E5) is a read-modify-write of the whole pixel. With several
 // samples per pixel, a target that reads the tilebuffer is read, blended and written one sample at a time (each sample has its own
-// destination). Unsupported: a spilled target (it needs image stores through the PBE descriptors), integer render formats below 32
-// bits (the software clamp of Mesa's store). `*general_halves` gets the registers the epilog uses, to merge with the main program's
-// count.
-[[nodiscard]] gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, uint32_t* general_halves, const char** message);
+// destination). Integer targets with channels narrower than 32 bits are clamped to the channel's range (unsigned [0, 2^b - 1], signed
+// [-2^(b-1), 2^(b-1) - 1]) before the store; an 8- or 16-bit integer render format needs Integer numbers and channels that fit it.
+// A spilled target (AgxSpilledTarget.hpp) is written with imgw through its PBE in the spilled-target heap at u0, at every covered sample
+// (the input coverage, less the samples the program discarded) of a pixel inside the image; it is read back through its texture
+// descriptor (sampler state `txf_sampler_state`) where a tilebuffer target would be read with ld_tile, one sample at a time. Samples
+// that the depth or stencil test rejects are still written to a spilled target (as in Mesa: the image write does not see the test).
+// `*general_halves` gets the registers the epilog uses, to merge with the main program's count; `*spilled` (when given) the targets
+// written to memory (the Fragment shader word's tag write disable must then be clear even when no tilebuffer target is written).
+[[nodiscard]] gpu::ShaderError agx_fragment_epilog(const AgxEpilogKey& key, ByteBuffer& code, uint32_t* general_halves, const char** message,
+                                                   uint32_t* spilled = nullptr);
+
+// What the linked fragment program (main program and epilog) does to the tilebuffer and memory (Mesa's agx_shader_info, merged over the
+// program and its epilog), which decides the pass type, tag write disable and triangle merging of Fragment control 2 and the early Z
+// test of the USC Fragment properties, as Mesa's linker decides them.
+struct AgxFragmentFacts {
+  bool writes_tilebuffer = false;    // an st_tile of a colour target
+  bool writes_memory = false;        // a spilled target's imgw (or the program's own stores)
+  bool writes_sample_mask = false;   // discards, or writes depth (zs_emit uses the same mechanism)
+  bool reads_tilebuffer = false;     // blending or a partial write mask on a tilebuffer target (ld_tile)
+  bool writes_depth = false;
+  // The fragment program has no effect on the tilebuffer: the hardware may skip it (Mesa then also leaves out the Fragment shader word).
+  bool tag_write_disable() const { return !(writes_tilebuffer | writes_memory | writes_sample_mask); }
+  cs::PassType pass_type() const;
+  // USC Fragment properties: early Z testing unless the program writes the sample mask (Agx.md 11.2).
+  bool early_z() const { return !writes_sample_mask; }
+};
+
+// The facts of the fragment program the epilog for `key` completes (the targets it stores, reads back and writes to memory, the
+// program's discards and depth). Invalid for a key agx_fragment_epilog refuses.
+[[nodiscard]] Status agx_fragment_facts(const AgxEpilogKey& key, AgxFragmentFacts* out);
 
 // ------------------------------------------------------------------------------------------------------------------- varying linkage
 

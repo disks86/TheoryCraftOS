@@ -229,7 +229,11 @@ AmdR600AsmStatus AmdR600Assembler::track_stack(AmdR600CfOp op, uint32_t pop_coun
   bool opens = false;
   bool opened_non_wqm_push = false;
   // Pops first (a POP_PUSH pops, then pushes).
-  uint32_t pops = pop_count;
+  // Only the POP forms leave the construct in program order. The POP_COUNT of JUMP, ELSE, LOOP_BREAK and LOOP_CONTINUE applies when
+  // the jump is taken (the code after them is still inside the construct), so it does not change the static nesting.
+  const bool static_pop = op == AmdR600CfOp::Pop || op == AmdR600CfOp::PopJump || op == AmdR600CfOp::PopPush ||
+                          op == AmdR600CfOp::PopPushElse;
+  uint32_t pops = static_pop ? pop_count : 0;
   if (op == AmdR600CfOp::AluPopAfter) pops = 1;
   if (op == AmdR600CfOp::AluPop2After) pops = 2;
   if (op == AmdR600CfOp::Pop && pops == 0) pops = 1;
@@ -364,29 +368,36 @@ AmdR600AsmStatus AmdR600Assembler::alu_group(ArrayView<const AmdR600AluInstr> gr
   return place_group(group, true);
 }
 
-AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> group, bool allow_split) {
-  if (group.size() == 0 || group.size() > 5) [[unlikely]] return fail(AmdR600AsmStatus::BadSlot);
+AmdR600AsmStatus AmdR600Assembler::check_group(ArrayView<const AmdR600AluInstr> group) const {
+  if (status_ != AmdR600AsmStatus::Ok) [[unlikely]] return status_;
+  GroupPlan plan{};
+  return plan_group(group, &plan);
+}
+
+// Steps 1 to 6 of placing a group (everything that depends on the group alone, not on the clause): pure.
+AmdR600AsmStatus AmdR600Assembler::plan_group(ArrayView<const AmdR600AluInstr> group, GroupPlan* plan) const {
+  if (group.size() == 0 || group.size() > 5) [[unlikely]] return AmdR600AsmStatus::BadSlot;
   // 1. Each instruction on its own.
   bool any_rel_read = false, any_ar_index = false, writes_rel = false, kills = false;
   for (const AmdR600AluInstr& in : group) {
-    if (static_cast<uint32_t>(in.op) >= kAluOpCount) [[unlikely]] return fail(AmdR600AsmStatus::BadOperand);
+    if (static_cast<uint32_t>(in.op) >= kAluOpCount) [[unlikely]] return AmdR600AsmStatus::BadOperand;
     const AmdR600AluOpInfo& info = alu_op_info(in.op);
-    if (alu_op_slots(in.op, generation_) == AmdR600Slots::None) [[unlikely]] return fail(AmdR600AsmStatus::NotOnThisChip);
+    if (alu_op_slots(in.op, generation_) == AmdR600Slots::None) [[unlikely]] return AmdR600AsmStatus::NotOnThisChip;
     if (in.dst_gpr >= kGprCount || in.dst_chan > 3 || in.omod > 3 || in.pred_sel > 3 || in.pred_sel == 1 || in.index_mode > kIndexLoop)
         [[unlikely]] {
-      return fail(AmdR600AsmStatus::BadOperand);
+      return AmdR600AsmStatus::BadOperand;
     }
     if (info.sources == 3 && (in.omod != 0 || !in.write || in.update_pred || in.update_execute_mask)) [[unlikely]] {
-      return fail(AmdR600AsmStatus::BadOperand);   // the three-source form has none of these fields
+      return AmdR600AsmStatus::BadOperand;   // the three-source form has none of these fields
     }
     bool rel = in.dst_rel;
     for (uint32_t i = 0; i < info.sources; ++i) {
-      if (!valid_source(in.src[i], info.sources == 3)) [[unlikely]] return fail(AmdR600AsmStatus::BadOperand);
+      if (!valid_source(in.src[i], info.sources == 3)) [[unlikely]] return AmdR600AsmStatus::BadOperand;
       rel |= in.src[i].rel;
       any_rel_read |= in.src[i].rel;
     }
     if (rel) {
-      if (r7xx() && in.index_mode != kIndexArX) [[unlikely]] return fail(AmdR600AsmStatus::NotOnThisChip);
+      if (r7xx() && in.index_mode != kIndexArX) [[unlikely]] return AmdR600AsmStatus::NotOnThisChip;
       any_ar_index |= in.index_mode != kIndexLoop;   // the loop index needs no AR load
     }
     writes_rel |= in.dst_rel && in.write;
@@ -412,19 +423,19 @@ AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> 
       if (!(used & vec)) slot = static_cast<int8_t>(in.dst_chan);
       else if (!(used & 0x10)) slot = static_cast<int8_t>(kTransSlot);
     }
-    if (slot < 0) [[unlikely]] return fail(AmdR600AsmStatus::SlotTaken);
+    if (slot < 0) [[unlikely]] return AmdR600AsmStatus::SlotTaken;
     slot_of[i] = slot;
     used = static_cast<uint8_t>(used | (1u << slot));
   }
   if (reductions) {
     // 11.10: a reduction occupies all four vector slots with four copies of the same instruction.
-    if (reductions != 4 || (used & 0xF) != 0xF) [[unlikely]] return fail(AmdR600AsmStatus::BadSlot);
+    if (reductions != 4 || (used & 0xF) != 0xF) [[unlikely]] return AmdR600AsmStatus::BadSlot;
     AmdR600AluOp op = AmdR600AluOp::AluNop;
     for (uint32_t i = 0; i < group.size(); ++i) {
       if (slot_of[i] == static_cast<int8_t>(kTransSlot)) continue;
       if (op == AmdR600AluOp::AluNop) op = group[i].op;
       if (group[i].op != op || alu_op_slots(group[i].op, generation_) != AmdR600Slots::Reduction) [[unlikely]] {
-        return fail(AmdR600AsmStatus::BadSlot);
+        return AmdR600AsmStatus::BadSlot;
       }
     }
   }
@@ -444,13 +455,12 @@ AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> 
       uint32_t found = literal_count;
       for (uint32_t j = 0; j < literal_count; ++j) found = (found == literal_count && literals[j] == in.src[k].literal) ? j : found;
       if (found == literal_count) {
-        if (literal_count == 4) [[unlikely]] return fail(AmdR600AsmStatus::TooManyLiterals);
+        if (literal_count == 4) [[unlikely]] return AmdR600AsmStatus::TooManyLiterals;
         literals[literal_count++] = in.src[k].literal;
       }
       literal_chan[s][k] = found;
     }
   }
-  const uint32_t literal_words = (literal_count + 1) & ~1u;
 
   // 4. Constant reads: R6xx at most 4 distinct (constant, channel), R7xx at most 2 distinct (constant, channel pair).
   {
@@ -469,7 +479,7 @@ AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> 
         if (!seen) keys[key_count++] = key;
       }
     }
-    if (key_count > (r7xx() ? 2u : 4u)) [[unlikely]] return fail(AmdR600AsmStatus::ConstantReads);
+    if (key_count > (r7xx() ? 2u : 4u)) [[unlikely]] return AmdR600AsmStatus::ConstantReads;
   }
 
   // 5. PV/PS: only from a slot the previous group of the same clause wrote.
@@ -531,8 +541,65 @@ AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> 
     } search{};
     for (uint32_t s = 0; s < 5; ++s) search.instr[s] = at[s] < 0 ? nullptr : &group[static_cast<uint32_t>(at[s])];
     search.swizzle = swizzle;
-    if (!search.run(0)) [[unlikely]] return fail(AmdR600AsmStatus::BankSwizzle);
+    if (!search.run(0)) [[unlikely]] return AmdR600AsmStatus::BankSwizzle;
   }
+
+  // Group-alone kcache fit: the distinct constant lines must fit two sets of up to two consecutive lines in one bank each.
+  {
+    uint32_t lines[15];
+    uint32_t line_count = 0;
+    for (uint32_t s = 0; s < 5; ++s) {
+      if (at[s] < 0) continue;
+      const AmdR600AluInstr& in = group[static_cast<uint32_t>(at[s])];
+      for (uint32_t k = 0; k < alu_op_info(in.op).sources; ++k) {
+        if (!is_kcache(in.src[k])) continue;
+        const uint32_t key = (static_cast<uint32_t>(in.src[k].bank) << 16) | (in.src[k].index / 16u);
+        bool seen = false;
+        for (uint32_t j = 0; j < line_count; ++j) seen |= lines[j] == key;
+        if (!seen) lines[line_count++] = key;
+      }
+    }
+    // Two sets: either at most two lines, or pairs of consecutive lines of one bank.
+    uint32_t sets = 0;
+    bool taken[15] = {};
+    for (uint32_t i = 0; i < line_count; ++i) {
+      if (taken[i]) continue;
+      taken[i] = true;
+      ++sets;
+      for (uint32_t j = 0; j < line_count; ++j) {
+        if (!taken[j] && (lines[j] == lines[i] + 1 || lines[j] + 1 == lines[i])) {
+          taken[j] = true;
+          break;
+        }
+      }
+    }
+    if (sets > 2) [[unlikely]] return AmdR600AsmStatus::KcacheLines;
+  }
+
+  for (uint32_t s = 0; s < 5; ++s) plan->at[s] = at[s];
+  plan->used = used;
+  for (uint32_t j = 0; j < 4; ++j) plan->literals[j] = literals[j];
+  plan->literal_count = literal_count;
+  for (uint32_t s = 0; s < 5; ++s)
+    for (uint32_t k = 0; k < 3; ++k) plan->literal_chan[s][k] = literal_chan[s][k];
+  for (uint32_t s = 0; s < 5; ++s) plan->swizzle[s] = swizzle[s];
+  plan->any_ar_index = any_ar_index;
+  plan->writes_rel = writes_rel;
+  plan->kills = kills;
+  plan->uses_previous = uses_previous;
+  return AmdR600AsmStatus::Ok;
+}
+
+AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> group, bool allow_split) {
+  GroupPlan plan{};
+  const AmdR600AsmStatus planned = plan_group(group, &plan);
+  if (planned != AmdR600AsmStatus::Ok) [[unlikely]] return fail(planned);
+  const int8_t* at = plan.at;
+  const uint8_t used = plan.used;
+  const uint32_t* literals = plan.literals;
+  const uint32_t literal_count = plan.literal_count;
+  const uint32_t literal_words = (literal_count + 1) & ~1u;
+  const bool any_ar_index = plan.any_ar_index, writes_rel = plan.writes_rel, kills = plan.kills, uses_previous = plan.uses_previous;
 
   // 7. The clause: open one if needed, then fit the kcache lines and the size, splitting once if allowed.
   if (alu_cf_ < 0) {
@@ -602,7 +669,7 @@ AmdR600AsmStatus AmdR600Assembler::place_group(ArrayView<const AmdR600AluInstr> 
         bool last = true;
         for (uint32_t t = s + 1; t < 5; ++t) last &= at[t] < 0;
         AmdR600AluEncoded e{};
-        if (!encode_alu(generation_, in, sel, literal_chan[s], swizzle[s], last, &e)) [[unlikely]] {
+        if (!encode_alu(generation_, in, sel, plan.literal_chan[s], plan.swizzle[s], last, &e)) [[unlikely]] {
           return fail(AmdR600AsmStatus::BadOperand);
         }
         const uint32_t word0 = static_cast<uint32_t>(alu_words_.count());

@@ -39,15 +39,50 @@ bool version_matches(Display display, AmdDisplayVersion version) {
   return false;
 }
 
+// The DisplayCore map of the chip's display, or false (no display, or not the version 1.3 gives).
+bool display_map_identity(const Identity& identity, uint32_t external_revision, amd_display::AmdDisplayIdentity* out) {
+  const ChipInfo& info = chip_info(identity.chip);
+  if (info.display == Display::kNone) return false;
+  *out = amd_display::amd_display_identify_by_family(static_cast<uint16_t>(info.family), static_cast<uint8_t>(external_revision),
+                                                     identity.device);
+  return version_matches(info.display, out->version);
+}
+
 }  // namespace
+
+bool legacy_vga_registers(driver::IRegisterSpace& registers, const Identity& identity, uint32_t external_revision, LegacyVgaRegisters* out) {
+  *out = LegacyVgaRegisters{};
+  amd_display::AmdDisplayIdentity display;
+  if (!display_map_identity(identity, external_revision, &display)) [[unlikely]] return false;
+  const amd_display::AmdDisplayRegisterMap map(registers, amd_display::amd_display_register_table(display.version),
+                                               amd_display::amd_display_default_segments(display));
+  uint64_t d1vga = 0;
+  if (!map.offset(amd_display::AmdDisplayReg::DVgaControl, 1, &d1vga)) [[unlikely]] return false;
+  constexpr uint64_t kBelow = uint64_t{kVgaRenderControlBelowD1Vga} * 4;
+  if (d1vga < kBelow || d1vga > registers.length() || registers.length() - d1vga < 4) [[unlikely]] return false;
+  out->hdp_control = d1vga - uint64_t{kVgaHdpControlBelowD1Vga} * 4;
+  out->render_control = d1vga - kBelow;
+  return true;
+}
+
+VgaReleaseStatus release_legacy_vga(driver::IRegisterSpace& registers, const Identity& identity, uint32_t external_revision) {
+  if (chip_info(identity.chip).display == Display::kNone) return VgaReleaseStatus::kNoDisplay;
+  LegacyVgaRegisters at;
+  if (!legacy_vga_registers(registers, identity, external_revision, &at)) [[unlikely]] return VgaReleaseStatus::kUnknownDisplay;
+  const uint32_t hdp = registers.read32(at.hdp_control);
+  if (hdp == 0xFFFFFFFFu) [[unlikely]] return VgaReleaseStatus::kDeviceLost;
+  if ((hdp & kVgaMemoryDisable) == 0) registers.write32(at.hdp_control, hdp | kVgaMemoryDisable);
+  const uint32_t render = registers.read32(at.render_control);
+  if (render == 0xFFFFFFFFu) [[unlikely]] return VgaReleaseStatus::kDeviceLost;
+  if ((render & kVgaVstatusCntlMask) != 0) registers.write32(at.render_control, render & ~kVgaVstatusCntlMask);
+  return VgaReleaseStatus::kOk;
+}
 
 void read_pre_os_display(driver::IRegisterSpace& registers, const Identity& identity, uint32_t external_revision, PreOsDisplay* out) {
   *out = PreOsDisplay{};
-  const ChipInfo& info = chip_info(identity.chip);
-  if (info.display == Display::kNone) return;
-  const amd_display::AmdDisplayIdentity display = amd_display::amd_display_identify_by_family(
-      static_cast<uint16_t>(info.family), static_cast<uint8_t>(external_revision), identity.device);
-  if (!version_matches(info.display, display.version)) [[unlikely]] return;
+  if (chip_info(identity.chip).display == Display::kNone) return;
+  amd_display::AmdDisplayIdentity display;
+  if (!display_map_identity(identity, external_revision, &display)) [[unlikely]] return;
   amd_display::AmdDisplayRegisterMap map(registers, amd_display::amd_display_register_table(display.version),
                                          amd_display::amd_display_default_segments(display));
   // DisplayCore numbers the D<n>VGA_CONTROL registers from 1 (D1VGA_CONTROL is instance 1).

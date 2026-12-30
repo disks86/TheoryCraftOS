@@ -99,7 +99,8 @@ uint64_t pci_bar_bytes(const IPciBus& bus, PciAddress address, uint8_t bar) {
   return bytes;
 }
 
-AmdNavi4xDevice::AmdNavi4xDevice(const driver::DriverBindContext& context) : context_(context) {
+AmdNavi4xDevice::AmdNavi4xDevice(const driver::DriverBindContext& context, VideoClientFactory video)
+    : context_(context), video_factory_(video) {
   (void)name_.assign("AMD Navi 4x GPU");
   (void)status_.assign("not started");
 }
@@ -264,7 +265,18 @@ bool AmdNavi4xDevice::bring_up() {
   engines_ = UniquePointer<AmdNavi4xEngines>::make(*services.allocator, *mmio_, *core_, *doorbells_, *aperture_, *services.allocator,
                                                    static_cast<IIhBusMaster&>(*this));
   if (!engines_) [[unlikely]] return fail(StartError::kOutOfMemory);
+  // H6b: the upper video interface, made once; without memory for it the GPU runs without video_codec().
+  if (video_factory_ != nullptr && !video_client_ && services.time != nullptr) {
+    VideoCodecFacts video;
+    video.has_gpu = true;
+    video.gpu = context_.pci_device.address;
+    video.vram_bytes = facts_.vram_bytes;
+    video_client_ = video_factory_(*services.allocator, *services.time, video);
+  }
+  if (video_client_) engines_->set_video_client(video_client_.get());
   EngineInputs inputs;
+  inputs.video_mapper = services.registers;
+  inputs.aperture_physical = facts_.aperture_physical;
   inputs.firmware = facts_.firmware;
   inputs.gc = facts_.gc;
   inputs.mp0 = facts_.mp0;
@@ -276,7 +288,49 @@ bool AmdNavi4xDevice::bring_up() {
   inputs.doorbell_bar_bytes = facts_.doorbell_bar_bytes;
   inputs.gc_info = facts_.gc_info;
   inputs.table = table_.get();
-  const EngineStep step = engines_->start(inputs, *services.firmware, engine_config_, &report_);
+  {
+    // 18 step 15: the VCN instances the harvest table turns off (every one when VCN and JPEG are both harvested).
+    amd_core::PciIdentity identity;
+    identity.vendor = amd_core::kAmdVendorId;
+    identity.device = context_.pci_device.device_id;
+    identity.revision = facts_.pci_revision;
+    const amd_core::HarvestState harvest = amd_core::discovery_harvest(*table_, identity);
+    inputs.vcn_harvest = harvest.vcn_jpeg_disabled ? uint16_t{0xFFFF} : harvest.vcn;
+  }
+  // What the video BIOS says about the board (read again: a reset may have posted another image): the BIOS scratch base the BACO exit
+  // clears, the boot clocks of the DPM-off clocks, and the memory ECC that decides the RAS coverage.
+  EngineConfig config = engine_config_;
+  board_ = VbiosBoardFacts();
+  if (vbios_ && vbios_->valid()) {
+    const uint32_t scratch4 = mmio_->read_word(vbios_->scratch_base() + 4);
+    board_ = read_vbios_board_facts(vbios_->image(), scratch4);
+    inputs.bios_scratch0 = vbios_->scratch_base();
+  }
+  inputs.ras_ta.dynamic_boot_config = board_.dynamic_boot_config;
+  inputs.ras_ta.default_ecc_enabled = board_.memory_ecc_default_on;
+  inputs.ras_ta.vram_type = board_.gddr6 ? static_cast<uint8_t>(amd_core::uapi::drm::kAmdgpuVramTypeGddr6) : 0;
+  static_assert(kVbiosBootClocks == kDpmClocks, "the board facts give one boot clock per DPM clock");
+  for (uint32_t i = 0; i < kDpmClocks; ++i) inputs.boot_mhz[i] = board_.boot_mhz[i];
+  // 15.8: the blocks RAS covers come from the PSP or the video BIOS flags. Memory ECC (umc_info) covers UMC and DF, so the UMC counters
+  // and the ATHUB fatal-error event follow it; a board without ECC memory has neither (status file: the block mapping is amdgpu's).
+  config.ras = engine_config_.ras && board_.memory_ecc_capable;
+  config.ras_df = config.ras;
+  // FirmwarePspSmu 8.12: the PSP's runtime database at video memory size - 1 MiB decides SCPM (the PSP then delivers the power-play
+  // table) and, with GDDR6 memory and a training area in the discovery table, the memory training of the PSP load (8.11).
+  training_ = MemoryTrainingPlan();
+  if (config.load == FirmwareLoad::kPsp) {
+    AmdNavi4xVramAccess vram(*core_, aperture_, facts_.vram_bytes);
+    MemoryTrainingFacts training;
+    training.mp0 = facts_.mp0;
+    training.vram_bytes = facts_.vram_bytes;
+    training.gddr6 = board_.gddr6;
+    training.table = table_.get();
+    if (!plan_memory_training(vram, *services.allocator, training, &training_)) [[unlikely]] return fail(StartError::kOutOfMemory);
+    config.scpm = engine_config_.scpm || training_.database.decision.scpm_enabled;
+    inputs.memory_training = training_.run();
+    inputs.training_area = training_.area;
+  }
+  const EngineStep step = engines_->start(inputs, *services.firmware, config, &report_);
   if (step != EngineStep::kNone) [[unlikely]] {
     if (step == EngineStep::kNoFirmware) {
       return fail(StartError::kNoFirmware, report_.name.empty() ? "unnamed image" : report_.name.c_str());
@@ -350,6 +404,7 @@ bool AmdNavi4xDevice::map_bars() {
   // The Resizable BAR control gives the current size without touching the BAR; the sizing probe only where there is none.
   amd_core::AmdCorePciFunction function(bus, address);
   const Optional<uint64_t> resized = function.rebar_size();
+  facts_.aperture_physical = aperture_base;
   facts_.aperture_bytes = resized.has_value() ? resized.value() : pci_bar_bytes(bus, address, kFrameBufferBar);
   if (facts_.aperture_bytes == 0) [[unlikely]] return fail(StartError::kNoFrameBufferBar);
   facts_.aperture_mapped = facts_.aperture_bytes < kApertureMapMaxBytes ? facts_.aperture_bytes : kApertureMapMaxBytes;
@@ -475,6 +530,37 @@ bool AmdNavi4xDevice::suspend() {
   return true;
 }
 
+bool AmdNavi4xDevice::runtime_pm_available() const {
+  kernel::ScopedMutex guard(lifecycle_);
+  return started_ && engines_ && engines_->runtime_pm_available();
+}
+
+bool AmdNavi4xDevice::runtime_suspend(bool audio) {
+  kernel::ScopedMutex guard(lifecycle_);
+  if (!started_ || !engines_ || !engines_->runtime_pm_available()) [[unlikely]] return false;
+  const EngineStep step = engines_->runtime_suspend(audio, &report_);
+  if (step != EngineStep::kNone) [[unlikely]] {
+    // The blocks may be down already (the SMU refused BACO): resume() brings them back as from S3.
+    (void)status_.assign(engines_->suspended() ? "suspended (BACO refused)" : "runtime suspend failed");
+    return false;
+  }
+  (void)status_.assign(audio ? "runtime suspended (BACO armed for D3)" : "runtime suspended (BACO)");
+  return true;
+}
+
+bool AmdNavi4xDevice::runtime_resume() {
+  kernel::ScopedMutex guard(lifecycle_);
+  if (!started_ || !engines_ || !engines_->runtime_suspended()) [[unlikely]] return false;
+  const EngineStep step = engines_->runtime_resume(&report_);
+  if (step != EngineStep::kNone) [[unlikely]] {
+    (void)status_.assign("runtime resume failed");
+    return false;
+  }
+  ++facts_.vram_lost;   // the suspend path takes video memory as lost (BACO without MACO loses it)
+  (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
+  return true;
+}
+
 int32_t AmdNavi4xDevice::temperature_millicelsius() {
   kernel::ScopedMutex guard(lifecycle_);
   AmdNavi4xSmu* smu = engines_ && engines_->running() ? engines_->smu() : nullptr;
@@ -494,6 +580,16 @@ bool AmdNavi4xDevice::resume() {
   facts_.vram_bytes = uint64_t{mib} << 20;
   facts_.silicon_revision = silicon_revision_from_strap(strap);
   facts_.external_revision = external_revision(facts_.chip, facts_.silicon_revision);
+  if (engines_ && engines_->runtime_suspended()) {
+    // A system sleep taken while in BACO: the chip comes out of BACO and the blocks come back as from runtime suspend.
+    if (engines_->runtime_resume(&report_) != EngineStep::kNone) [[unlikely]] {
+      (void)status_.assign("resume failed");
+      return false;
+    }
+    ++facts_.vram_lost;
+    (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
+    return true;
+  }
   if (engines_ && engines_->suspended()) {
     // 15.5: the engines make the S3 check of 7.1 themselves before anything else.
     const EngineStep step = engines_->resume(&report_);

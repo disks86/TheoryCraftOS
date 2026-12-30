@@ -36,6 +36,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -64,6 +65,8 @@ class FakeNvTegraEngine final : public hardware::driver::IRegisterSpace {
   bool boot_rom_pass = true;
   bool safety_ram_stuck = false;
   bool dead = false;
+  // The engine behind an IOMMU: its DMA addresses are IOVAs, turned into bus addresses here (an untranslatable one returns false). Unset: bus addresses.
+  std::function<bool(uint64_t iova, uint64_t* bus)> translate;
 
   // What happened.
   std::vector<uint8_t> imem, dmem;
@@ -138,8 +141,12 @@ class FakeNvTegraEngine final : public hardware::driver::IRegisterSpace {
     if (((command >> 8) & 7) != 6) violations.push_back("DMATRFCMD size " + hex(command));
     if (((command >> 12) & 7) != 1) violations.push_back("DMATRFCMD ctx " + hex(command));
     const bool to_imem = (command & 0x10) != 0;
-    const uint64_t address = (uint64_t{reg(0x1110)} << 8) + reg(0x111c);
+    uint64_t address = (uint64_t{reg(0x1110)} << 8) + reg(0x111c);
     const uint32_t at = reg(0x1114);
+    if (translate && !translate(address, &address)) {
+      violations.push_back("DMA at an IOVA the IOMMU does not map: " + hex((uint64_t{reg(0x1110)} << 8) + reg(0x111c)));
+      return;
+    }
     if (!arena_.device_range_ok(address, 256)) {
       violations.push_back("DMA outside the image at " + hex(address));
       return;

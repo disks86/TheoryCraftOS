@@ -23,13 +23,16 @@
 // through the AmdgpuCore NBIF 6.3 layout.
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <string>
+#include <vector>
 #include "DmaArena.hpp"
 #include "FakeAmdNavi4xBoard.hpp"
 #include "FakeAmdNavi4xEngines.hpp"
 #include "FakeAmdNavi4xVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVideoCodec.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
 
 using namespace hardware::amd_navi4x;
@@ -375,6 +378,7 @@ void test_registration() {
     DriverHost host(registry, board.services(arena));
     hardware::driver::IDriverInstance* instance = host.bind_pci(board.pci.info);
     CHECK(instance && host.count() == 1 && instance->probe() != nullptr && strcmp(instance->status(), kProbeOnly) == 0);
+    CHECK(instance && instance->video_codec() == nullptr);   // identification only: no bring-up, no video interface
     CHECK(host.suspend_all() == 1 && host.resume_all() == 1 && host.count() == 1);
     // The device is lost while asleep: resume fails and the host drops it.
     CHECK(host.suspend_all() == 1);
@@ -489,6 +493,9 @@ void test_bringup() {
     CHECK(device.engines() && device.engines()->running() && device.engines()->gfx_ring() && device.engines()->compute_rings() == 4);
     CHECK(machine.all_errors().empty() && machine.psp->ring_alive);
     CHECK(device.probe() != nullptr && device.temperature_millicelsius() == 45000);   // the SMU metrics table (15.7)
+    // A video BIOS without umc_info: no memory ECC, so no RAS coverage (15.8); the BIOS scratch base makes runtime PM possible.
+    CHECK(!device.board().memory_ecc_capable && !device.engines()->config().ras && !device.engines()->config().ras_df);
+    CHECK(device.board().boot_mhz[0] == 2500 && device.runtime_pm_available());
     CHECK(drivertest::navi4x_set_metric(*machine.smu, "SmuMetrics.AvgTemperature[0]", 61));
     board.gpu.time.advance(2000);   // past the 1 ms the metrics table is kept
     CHECK(device.temperature_millicelsius() == 61000);
@@ -516,6 +523,202 @@ void test_bringup() {
     CHECK(strcmp(device.status(), "stopped") == 0 && device.engines() == nullptr && device.probe() == nullptr);
   }
   CHECK(arena.live_heap_allocations() == heap && arena.live_device_allocations() == device_memory);
+}
+
+// H6b through the device: the registration's factory makes the upper video interface with the first bring-up; it is the instance's
+// video_codec() from then on, its sessions run on the CPU while the card has no video engines running (no vcn_5_0_0.bin here), and
+// everything it holds goes back with the device. Without a factory (an instance built directly) there is none, nor for a probe.
+void test_video_codec() {
+  FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+  board.put_discovery(drivertest::make_navi4x_discovery());
+  board.put_vram(0, drivertest::make_navi4x_vbios());
+  drivertest::arm_navi4x_bringup(board.gpu);
+  drivertest::FakeNavi4xFirmwareSource firmware;
+  drivertest::put_navi4x_firmware(firmware);
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations(), device_memory = arena.live_device_allocations();
+  {
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context, &create_amd_navi4x_video_codec);
+    CHECK(device.video_codec() == nullptr);   // not before the bring-up
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(device.start() && device.error() == StartError::kNone);
+    hardware::IVideoCodecDevice* video = device.video_codec();
+    CHECK(video != nullptr);
+    if (video != nullptr) {
+      CHECK(strcmp(video->name(), "AMD Navi 4x video (VCN 5.0)") == 0 && video->initialize());
+      hardware::PciAddress where;
+      CHECK(video->gpu_location(&where) && where.bus == board.pci.info.address.bus && where.device == board.pci.info.address.device);
+      CHECK(video->gpu_memory_bytes() == device.facts().vram_bytes);
+      CHECK(video->info().hardware_engine && video->info().accelerated_decode_codecs == 0);
+      auto* codec = static_cast<AmdNavi4xVideoCodec*>(device.video_client());
+      CHECK(codec->state() == VideoCodecState::kDown);   // the engines run without video (no file): never brought up
+      hardware::DecoderConfig c;
+      c.codec = hardware::VideoCodec::H264;
+      c.output = hardware::PixelFormat::I420;
+      UniquePointer<hardware::IVideoDecoder> session = video->create_decoder(c);
+      CHECK(static_cast<bool>(session) && codec->sessions() == 1);
+      // Across a sleep the interface stays the same object.
+      CHECK(device.suspend());
+      machine.restart_mes();
+      CHECK(device.resume() && device.video_codec() == video);
+      session.reset();
+      CHECK(codec->sessions() == 0);
+    }
+    device.stop();
+    CHECK(device.video_codec() == video);   // kept for the life of the instance
+  }
+  CHECK(arena.live_heap_allocations() == heap && arena.live_device_allocations() == device_memory);
+  {
+    FakeNavi4xBoard fresh(0x7550, 0xC0, 64ull << 20);
+    fresh.put_discovery(drivertest::make_navi4x_discovery());
+    fresh.put_vram(0, drivertest::make_navi4x_vbios());
+    drivertest::arm_navi4x_bringup(fresh.gpu);
+    hardware::driver::DriverBindContext context = fresh.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    drivertest::FakeNavi4xMachine machine(fresh.gpu, fresh.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(fresh.aperture);
+    CHECK(device.start() && device.video_codec() == nullptr);
+    device.stop();
+  }
+}
+
+// 15.4 / 15.8 through the device: the video BIOS board facts (ECC, boot clocks) decide the RAS coverage and the SMU's boot clocks; BACO
+// runtime suspend and resume, and a system resume taken while in BACO.
+void test_board_and_runtime_pm() {
+  using Message = hardware::amd_fw::swsmu::Message;
+  FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+  board.put_discovery(drivertest::make_navi4x_discovery());
+  board.put_vram(0, drivertest::make_navi4x_board_vbios(drivertest::kNavi4xFwCapDynamicBootCfg, true, true));
+  drivertest::arm_navi4x_bringup(board.gpu);
+  drivertest::FakeNavi4xFirmwareSource firmware;
+  drivertest::put_navi4x_firmware(firmware);
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations(), device_memory = arena.live_device_allocations();
+  {
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(!device.runtime_pm_available() && !device.runtime_suspend(false) && !device.runtime_resume());   // not started
+    CHECK(device.start());
+    if (device.error() != StartError::kNone) printf("  bring-up: %s\n", device.status());
+    const VbiosBoardFacts& f = device.board();
+    CHECK(f.memory_ecc_capable && f.memory_ecc_default_on && f.dynamic_boot_config && f.gddr6 && !f.sram_ecc);
+    CHECK(f.boot_mhz[1] == 1200 && f.boot_mhz[3] == 1800 && f.boot_mhz[6] == 900);
+    // FirmwarePspSmu 8.12: no runtime database (video memory reads 0 there), so training is wanted on this GDDR6 board, but the
+    // discovery binary has no reserved-memory table: no area, no training; SCPM stays off.
+    const MemoryTrainingPlan& training = device.memory_training();
+    CHECK(training.status == TrainingPlanStatus::kNoArea && training.area_status == TrainingAreaStatus::kNoTable);
+    CHECK(training.database.source == RuntimeDbSource::kRead && training.database.offset == (16384ull << 20) - 0x100000);
+    CHECK(training.database.decision.memory_training && !training.database.decision.scpm_enabled && !device.engines()->config().scpm);
+    CHECK(machine.psp->trainings.empty() && board.mm_reads >= 0x10000 / 4);
+    // Memory ECC: RAS covers UMC and DF.
+    CHECK(device.engines()->config().ras && device.engines()->config().ras_df);
+    CHECK(device.runtime_pm_available());
+    const uint32_t lost = device.facts().vram_lost;
+    CHECK(device.runtime_suspend(false) && strcmp(device.status(), "runtime suspended (BACO)") == 0);
+    CHECK(device.engines()->runtime_suspended() && device.temperature_millicelsius() == -1 && !device.runtime_pm_available());
+    CHECK(machine.smu->arguments_of(Message::EnterBaco) == std::vector<uint32_t>({2}));
+    CHECK(!device.runtime_suspend(false));
+    machine.restart_mes();
+    CHECK(device.runtime_resume() && strcmp(device.status(), "running (interrupts polled)") == 0 && device.engines()->running());
+    CHECK(machine.all_errors().empty() && machine.smu->count(Message::ExitBaco) == 1 && device.facts().vram_lost == lost + 1);
+    CHECK(!device.runtime_resume());
+    // With audio, then a system sleep while in BACO: suspend() has nothing left to do, resume() leaves BACO.
+    CHECK(device.runtime_suspend(true) && strcmp(device.status(), "runtime suspended (BACO armed for D3)") == 0);
+    CHECK(device.suspend());
+    machine.restart_mes();
+    CHECK(device.resume() && device.engines()->running() && !device.engines()->runtime_suspended());
+    CHECK(machine.smu->arguments_of(Message::ArmD3) == std::vector<uint32_t>({2, 3}) && machine.all_errors().empty());
+    device.stop();
+  }
+  CHECK(arena.live_heap_allocations() == heap && arena.live_device_allocations() == device_memory);
+}
+
+// FirmwarePspSmu 8.11 / 8.12 through the device: the runtime database at video memory size - 1 MiB (SCPM, the two-stage training bit),
+// the training area from the discovery reserved-memory table, the long training of the cold start and the short one of a resume (the
+// cached data written back through MM_DATA first), and a database that asks for no training.
+void test_memory_training() {
+  const uint64_t vram = 16384ull << 20;
+  const uint64_t area = vram - (32ull << 20);
+  const uint64_t bist = hardware::amd_fw::kTrainingBistBytes;
+  // The database: cookie, version, two entries (boot configuration, SCPM status), their bodies at 0x100 and 0x108.
+  const auto database = [](uint32_t boot_config, uint32_t scpm) {
+    std::vector<uint8_t> db(0x110, 0);
+    const auto put16 = [&](size_t at, uint32_t v) { db[at] = static_cast<uint8_t>(v), db[at + 1] = static_cast<uint8_t>(v >> 8); };
+    const auto put32 = [&](size_t at, uint32_t v) { put16(at, v & 0xFFFF), put16(at + 2, v >> 16); };
+    put16(0, 0x0ED5), put16(2, 0x0100), put16(4, 2);
+    put32(8, 5), put16(12, 0x100), put16(14, 8);
+    put32(16, 6), put16(20, 0x108), put16(22, 4);
+    put32(0x100, boot_config), put32(0x108, scpm);
+    return db;
+  };
+  std::vector<uint8_t> trained(0x1000);
+  for (size_t i = 0; i < trained.size(); ++i) trained[i] = static_cast<uint8_t>(i * 3 + 1);
+  for (int run = 0; run < 2; ++run) {
+    const bool wanted = run == 0;
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery(1, 12, true, drivertest::make_navi4x_reserved({{3, 0x100000, vram - (8ull << 20)},
+                                                                                                         {8, 0x100000, area}})));
+    board.put_vram(0, drivertest::make_navi4x_board_vbios(drivertest::kNavi4xFwCapDynamicBootCfg, true, true));
+    // Two-stage DRAM training asked for (run 0) or not (run 1); SCPM status 1 (enabled) in both.
+    board.put_vram(vram - 0x100000, database(wanted ? hardware::amd_fw::kBootCfgTwoStageDramTraining : 0, 1));
+    drivertest::arm_navi4x_bringup(board.gpu);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    drivertest::DmaArena arena(192ull << 20);
+    const uint64_t heap = arena.live_heap_allocations(), device_memory = arena.live_device_allocations();
+    {
+      hardware::driver::DriverBindContext context = board.context(arena);
+      context.services.firmware = &firmware;
+      AmdNavi4xDevice device(context);
+      drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+      machine.attach_smu(board.aperture);
+      std::vector<uint8_t> at_short;
+      machine.psp->on_training = [&](const drivertest::FakeNavi4xPsp::Training& t) {
+        if (t.long_train) {
+          board.aperture.fill(0, bist, 0xEE);   // the BIST
+          board.put_vram(t.offset + 0x8000, trained);
+        } else {
+          for (uint64_t i = 0; i < 0x1000; i += 4) {
+            const uint32_t w = board.peek_vram_word(t.offset + 0x8000 + i);
+            for (int k = 0; k < 4; ++k) at_short.push_back(static_cast<uint8_t>(w >> (8 * k)));
+          }
+        }
+      };
+      board.aperture.fill(0x100000, bist - 0x100000, 0x11);   // below the VBIOS copy's first MiB: a pattern the BIST destroys
+      CHECK(device.start());
+      if (device.error() != StartError::kNone) printf("  bring-up: %s\n", device.status());
+      const MemoryTrainingPlan& plan = device.memory_training();
+      CHECK(plan.database.source == RuntimeDbSource::kRead && plan.database.decision.scpm_enabled && plan.database.decision.scpm_status == 1);
+      CHECK(plan.database.decision.boot_config_valid && plan.area_status == TrainingAreaStatus::kFound && plan.area.offset == area);
+      CHECK(device.engines() && device.engines()->config().scpm);   // SCPM: the PSP delivers the power-play table
+      CHECK(machine.all_errors().empty());
+      if (wanted) {
+        CHECK(plan.run() && machine.psp->trainings.size() == 1 && machine.psp->trainings[0].long_train && machine.psp->trainings[0].offset == area);
+        const std::vector<uint8_t> low = board.aperture.snapshot(0x100000, bist - 0x100000);
+        CHECK(!low.empty() && std::all_of(low.begin(), low.end(), [](uint8_t v) { return v == 0x11; }));   // written back
+        CHECK(device.engines()->psp()->training_cache_valid());
+        // Resume: the cache back to the area through MM_DATA, then a short training.
+        board.put_vram(area + 0x8000, std::vector<uint8_t>(0x1000, 0));
+        const uint64_t mm_writes = board.mm_writes;
+        CHECK(device.suspend());
+        machine.restart_mes();
+        CHECK(device.resume() && device.engines()->running());
+        CHECK(machine.psp->trainings.size() == 2 && !machine.psp->trainings[1].long_train && at_short == trained);
+        CHECK(board.mm_writes - mm_writes == 0x1000 / 4);
+      } else {
+        CHECK(plan.status == TrainingPlanStatus::kOff && machine.psp->trainings.empty() && !device.engines()->psp()->training_cache_valid());
+      }
+      device.stop();
+    }
+    CHECK(arena.live_heap_allocations() == heap && arena.live_device_allocations() == device_memory);
+  }
 }
 
 // 7.1 / 15.4 at start: a card whose security OS is alive is reset through the SMU (debug message 2), posted by ASIC_Init from its video
@@ -688,6 +891,9 @@ int main() {
   test_registration();
   test_doorbell_aperture();
   test_bringup();
+  test_video_codec();
+  test_board_and_runtime_pm();
+  test_memory_training();
   test_bringup_missing_firmware();
   test_reset_at_start();
   test_virtual_function();

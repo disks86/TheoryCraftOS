@@ -50,7 +50,9 @@ struct Navi2xIdentity {
   SmuioSequences smuio_sequences = SmuioSequences::kUnknown;
   ResetMethod reset = ResetMethod::kBacoOrMode1;
   GcBases gc_bases;
+  uint32_t smuio_segment0 = 0;      // the VBIOS ROM port (AtomBios.md 5.2: ROM_INDEX / ROM_DATA)
   uint32_t smuio_segment1 = 0;
+  uint32_t nbio_segment5 = 0;       // REGS_ROM_OFFSET_CTRL (AtomBios.md 5.2); 0 where the table lists no sixth segment
   // Segment bases of the memory blocks (9.3, 9.4): MMHUB 0-2 (0 where the table lists no such segment), HDP 0 and ATHUB 0 (ATHUB 0 when
   // the table does not list the block: its gating step is then skipped).
   uint32_t mmhub_bases[3] = {};
@@ -60,7 +62,12 @@ struct Navi2xIdentity {
   uint32_t sdma_instances = 0;
   uint32_t vcn_instances = 0;       // after harvest and the quirk
   uint32_t vcn_harvest_mask = 0;    // bit per instance
+  uint32_t vcn_present_mask = 0;    // bit per instance: listed in the table and not harvested (13: instance 0 alone decodes AV1)
   bool vcn1_quirk_applied = false;
+  // The VCN segment bases of each instance (4.2: 0 0x7800, 1 0x7E00 on every chip; taken from the table) and the codec-disable fuse of
+  // the discovery VCN_INFO table (amd_core::kVcnFuse*, 0 where the table has none).
+  uint32_t vcn_bases[2][2] = {};
+  uint32_t vcn_codec_disable[2] = {};
   uint32_t display_pipes = 0;       // 0: no display block listed (a headless part)
   uint32_t clock_upper_word = 0, clock_lower_word = 0;
 };

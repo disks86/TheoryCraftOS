@@ -31,6 +31,7 @@
 // reset by one thread at a time (the GT's bring-up or reset path).
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpCommands.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpTopology.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemContext.hpp"
@@ -182,7 +183,7 @@ XeLpImageCheckResult check_register_state(const XeLpEngine& engine, ArrayView<co
 constexpr uint32_t csb_mmio_offset(uint32_t index) { return index < 6 ? 0x370u + 8 * index : index < 12 ? 0x3c0u + 8 * (index - 6) : 0u; }
 inline constexpr uint32_t kCsbEntries = 12;
 inline constexpr uint32_t kCsbStatusPageDword = 0x10, kCsbWritePointerDword = 0x2f;
-inline constexpr uint32_t kPreemptDword = 0x32, kSequenceDword = 0x40;
+// kPreemptDword and kSequenceDword (the global status page's preempt flag and sequence) are IntelXeLpCommands.hpp's.
 inline constexpr uint32_t kCsbIdleId = 0x7ff;
 
 // ---------------------------------------------------------------- scheduling (10.7)

@@ -40,9 +40,13 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVideoDecode.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPreVoltaBackend.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/Optional.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware::nv_kepler {
@@ -126,6 +130,20 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   // Section 12: the display device while the device runs and its display came up (null otherwise: no outputs in the VBIOS, a failed
   // bring-up, or a suspended device). It is destroyed by stop() and suspend(): callers must not keep it across them.
   IGraphicsProcessingUnit* display() override;
+  // The SM 3.0 / SM 3.5 compiler of the chip (NvKeplerShaders.hpp: the ShaderIsa unit's NvIsaPreVoltaBackend for its generation) while
+  // the device runs, null otherwise. The backend is made at the first successful start and lives as long as the instance, so a pointer
+  // taken while the device ran stays valid across stop() and suspend() (compile() keeps no state and touches no hardware).
+  gpu::IShaderBackend* shader_backend() override;
+  // H3: the 3D device (NvKeplerGraphicsDevice) while the device runs with PGRAPH's context firmware, is not suspended and the 3D device
+  // came up; null otherwise. Its present() copies into the display's framebuffer (the scanout area at the display's pitch), refreshed
+  // here on every call. It is made after the bring-up and destroyed before the device tears down (the device's teardown hook) and by
+  // stop(); suspend() saves its VRAM and resume() writes it back. Not on the AArch64 image (NvKeplerGraphicsDevice.hpp).
+  graphics::IGraphicsDevice* graphics_device() override;
+  // L3: H.264 decode on the VP5 engines (NvKeplerVideoDecode.hpp) while the device runs with all three video falcons (NVIDIA's firmware)
+  // and its decode core opened; null otherwise. The core gets the top of the device's VRAM range (a quarter, at most 256 MiB, at least
+  // 32 MiB; the 3D device the rest) and is opened after every start and resume, and closed before stop() and suspend() take the lock
+  // (sessions start again at their next IDR picture). The codec device lives as long as the instance; sessions keep the core alive.
+  IVideoCodecDevice* video_codec() override;
 
   uint64_t vram_bytes() const override;
   // Degrees Celsius x 1000, -1 without a usable sensor. Services a polled device first.
@@ -147,6 +165,12 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   void release_locked();
   void set_status(const char* text);
   void poll_locked();
+  void start_graphics_locked();
+  void plan_video_locked();
+  void open_video();
+  void close_video();
+  void update_present_surface_locked();
+  static void on_device_teardown(void* context);
   static bool on_interrupt(void* context);
   static void on_work(void* context);
 
@@ -160,6 +184,15 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   driver::IRegisterSpace* bar0_ = nullptr;   // set before the line is attached, cleared after it is detached
   Optional<NvKeplerMappedWindows> windows_;
   UniquePointer<NvKeplerDevice> device_;
+#if defined(NVK_GRAPHICS_DEVICE)
+  UniquePointer<NvKeplerGraphicsDevice> graphics_;   // (uses device_; always reset before it)
+#endif
+  Optional<nv_isa::NvIsaPreVoltaBackend> backend_;
+  SharedPointer<NvKeplerVdCore> video_core_;          // made at the first start; opened and closed without the lock held
+  UniquePointer<NvKeplerVideoCodec> video_codec_;
+  NvKeplerVdConfig video_config_;
+  uint64_t graphics_vram_start_ = 0, graphics_vram_bytes_ = 0;   // 0 bytes: the 3D device's default range
+  bool video_planned_ = false;
   Optional<NvKeplerPciMsi> msi_;
   INvKeplerMessageTarget* messages_ = nullptr;   // programmed: cleared on stop
   driver::DeferredWork work_;

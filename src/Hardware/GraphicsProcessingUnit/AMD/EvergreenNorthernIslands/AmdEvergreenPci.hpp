@@ -69,11 +69,11 @@ class AmdEvergreenPciFunction final : public IAmdEvergreenPciFunction, public IA
 
   // 15.3 steps 3 and 4.
   bool clear_bus_master() override { return set_bus_master(false); }
-  bool config_reset() override;
+  [[nodiscard]] bool config_reset() override;
 
   // The PCIe Device Control register's max read request size (15.5).
-  bool max_read_request(uint32_t* bytes) override;
-  bool set_max_read_request(uint32_t bytes) override;
+  [[nodiscard]] bool max_read_request(uint32_t* bytes) override;
+  [[nodiscard]] bool set_max_read_request(uint32_t bytes) override;
 
   // 15.4: whether the function has a PCIe capability, and the link speeds its upstream bridge supports (Link Capabilities max speed:
   // 2 is 5 GT/s, 3 or more 8 GT/s). Without a bridge found the speeds stay false (gen 2 is then left alone).
@@ -91,7 +91,7 @@ class AmdEvergreenPciFunction final : public IAmdEvergreenPciFunction, public IA
   uint32_t read32(uint16_t offset) const { return bus_.read32(address_, offset); }
   void write32(uint16_t offset, uint32_t value) const { bus_.write32(address_, offset, value); }
   void write_command(uint32_t command_bits);
-  bool find_upstream_bridge(PciAddress* out) const;
+  [[nodiscard]] bool find_upstream_bridge(PciAddress* out) const;
 
   const IPciBus& bus_;
   PciAddress address_;

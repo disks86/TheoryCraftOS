@@ -55,6 +55,11 @@ void NvTuringIrq::stop() {
   for (uint32_t vector = 0; vector < kNvTuringIntrVectors; ++vector) {
     if (__atomic_load_n(&slots_[vector].fast, __ATOMIC_ACQUIRE) != nullptr) remove(vector);
   }
+  for (uint32_t bit = 0; bit < 32; ++bit) {
+    if (__atomic_load_n(&pmc_slots_[bit].fast, __ATOMIC_ACQUIRE) != nullptr) remove_pmc(bit);
+  }
+  __atomic_store_n(&pmc_, uint8_t{0}, __ATOMIC_RELEASE);
+  __atomic_store_n(&pmc_pending_, 0u, __ATOMIC_RELAXED);
   nv_turing_vector_tree_arm(bar0_, false);
   if (target_ != nullptr) target_->clear_message();
   if (lines_ != nullptr) lines_->detach(line_, &NvTuringIrq::interrupt_entry, this);
@@ -97,20 +102,64 @@ void NvTuringIrq::remove(uint32_t vector) {
   __atomic_store_n(&slot.context, static_cast<void*>(nullptr), __ATOMIC_RELAXED);
 }
 
-bool NvTuringIrq::handle(uint32_t vector) {
-  if (vector >= kNvTuringIntrVectors) [[unlikely]] return false;
-  Slot& slot = slots_[vector];
+bool NvTuringIrq::use_pmc(const NvTuringChip& chip) {
+  if (!chip.turing() || delivery() == NvTuringDelivery::Stopped) [[unlikely]] return false;
+  if (pmc_used()) return true;
+  pmc_chip_ = chip;
+  __atomic_store_n(&pmc_, uint8_t{1}, __ATOMIC_RELEASE);   // published after the chip: a walk that sees the flag sees the chip
+  return true;
+}
+
+bool NvTuringIrq::pmc_registered(uint32_t bit) const {
+  return bit < 32 && __atomic_load_n(&pmc_slots_[bit].fast, __ATOMIC_ACQUIRE) != nullptr;
+}
+
+bool NvTuringIrq::add_pmc(uint32_t bit, NvTuringVectorRoutine fast, NvTuringVectorWork work, void* context) {
+  if (bit >= 32 || fast == nullptr || !pmc_used() || delivery() == NvTuringDelivery::Stopped) [[unlikely]] return false;
+  Slot& slot = pmc_slots_[bit];
+  if (__atomic_load_n(&slot.fast, __ATOMIC_ACQUIRE) != nullptr) [[unlikely]] return false;
+  __atomic_store_n(&slot.context, context, __ATOMIC_RELAXED);
+  __atomic_store_n(&slot.work, work, __ATOMIC_RELAXED);
+  __atomic_store_n(&slot.fast, fast, __ATOMIC_RELEASE);
+  return nv_turing_pmc_intr_enable(pmc_chip_, bar0_, NvTuringPmcTree::Stall, 1u << bit, true);
+}
+
+void NvTuringIrq::remove_pmc(uint32_t bit) {
+  if (bit >= 32) [[unlikely]] return;
+  Slot& slot = pmc_slots_[bit];
+  if (__atomic_load_n(&slot.fast, __ATOMIC_ACQUIRE) == nullptr) return;
+  (void)nv_turing_pmc_intr_enable(pmc_chip_, bar0_, NvTuringPmcTree::Stall, 1u << bit, false);
+  __atomic_store_n(&slot.fast, static_cast<NvTuringVectorRoutine>(nullptr), __ATOMIC_SEQ_CST);
+  __atomic_store_n(&slot.work, static_cast<NvTuringVectorWork>(nullptr), __ATOMIC_SEQ_CST);
+  wait_quiet();
+  __atomic_fetch_and(&pmc_pending_, ~(1u << bit), __ATOMIC_ACQ_REL);
+  __atomic_store_n(&slot.context, static_cast<void*>(nullptr), __ATOMIC_RELAXED);
+}
+
+// Runs one slot's fast routine with the counter that remove() waits on; marks its work due in `*pending` bit `index & 31`.
+bool NvTuringIrq::run_slot(Slot& slot, uint32_t* pending, uint32_t index) {
   __atomic_fetch_add(&fast_running_, 1u, __ATOMIC_SEQ_CST);
   const NvTuringVectorRoutine fast = __atomic_load_n(&slot.fast, __ATOMIC_SEQ_CST);
   bool known = false;
   if (fast != nullptr) {
-    known = fast(__atomic_load_n(&slot.context, __ATOMIC_RELAXED), vector);
+    known = fast(__atomic_load_n(&slot.context, __ATOMIC_RELAXED), index);
     if (known && __atomic_load_n(&slot.work, __ATOMIC_SEQ_CST) != nullptr) {
-      __atomic_fetch_or(&pending_[vector >> 5], 1u << (vector & 31), __ATOMIC_ACQ_REL);
+      __atomic_fetch_or(pending, 1u << (index & 31), __ATOMIC_ACQ_REL);
     }
   }
   __atomic_fetch_sub(&fast_running_, 1u, __ATOMIC_ACQ_REL);
   return known;
+}
+
+bool NvTuringIrq::handle(uint32_t vector) {
+  if (vector >= kNvTuringIntrVectors) [[unlikely]] return false;
+  return run_slot(slots_[vector], &pending_[vector >> 5], vector);
+}
+
+bool NvTuringIrq::handle(NvTuringPmcTree tree, uint32_t bit) {
+  if (tree != NvTuringPmcTree::Stall || bit == 0) [[unlikely]] return false;
+  const uint32_t index = static_cast<uint32_t>(__builtin_ctz(bit));
+  return run_slot(pmc_slots_[index], &pmc_pending_, index);
 }
 
 bool NvTuringIrq::service() {
@@ -118,16 +167,24 @@ bool NvTuringIrq::service() {
   // One walk at a time: a second core (an interrupt during a poll) leaves the tree to the walk in progress, which re-arms it at the end.
   if (__atomic_exchange_n(&walking_, 1u, __ATOMIC_ACQUIRE) != 0) return true;
   NvTuringVectorReport report;
-  const bool any = nv_turing_service_vectors(bar0_, *this, &report);
+  bool any = nv_turing_service_vectors(bar0_, *this, &report);
+  bool gone = report.device_gone;
+  NvTuringPmcReport pmc;
+  if (!gone && pmc_used()) {
+    // 14.1: on Turing without GSP-RM the unit-level sources (FIFO, ...) come through the PMC stall tree.
+    any |= nv_turing_service_pmc(pmc_chip_, bar0_, NvTuringPmcTree::Stall, *this, &pmc);
+    gone |= pmc.device_gone;
+  }
   __atomic_store_n(&walking_, 0u, __ATOMIC_RELEASE);
-  if (report.device_gone) [[unlikely]] {
+  if (gone) [[unlikely]] {
     __atomic_store_n(&device_gone_, true, __ATOMIC_RELAXED);
     return false;
   }
   if (!any) return false;
   __atomic_fetch_add(&interrupts_, 1u, __ATOMIC_RELAXED);
   if (report.unknown != 0) __atomic_fetch_add(&unknown_, uint64_t{report.unknown}, __ATOMIC_RELAXED);
-  bool due = false;
+  if (pmc.disabled != 0) __atomic_fetch_add(&unknown_pmc_, uint64_t(__builtin_popcount(pmc.disabled)), __ATOMIC_RELAXED);
+  bool due = __atomic_load_n(&pmc_pending_, __ATOMIC_ACQUIRE) != 0;
   for (const uint32_t& word : pending_) due |= __atomic_load_n(&word, __ATOMIC_ACQUIRE) != 0;
   if (due) work_.signal();
   return true;
@@ -143,6 +200,11 @@ void NvTuringIrq::run_work() {
       const NvTuringVectorWork work = __atomic_load_n(&slots_[vector].work, __ATOMIC_SEQ_CST);
       if (work != nullptr) work(__atomic_load_n(&slots_[vector].context, __ATOMIC_RELAXED), vector);
     }
+  }
+  for (uint32_t bits = __atomic_exchange_n(&pmc_pending_, 0u, __ATOMIC_ACQ_REL); bits != 0; bits &= bits - 1) {
+    const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+    const NvTuringVectorWork work = __atomic_load_n(&pmc_slots_[bit].work, __ATOMIC_SEQ_CST);
+    if (work != nullptr) work(__atomic_load_n(&pmc_slots_[bit].context, __ATOMIC_RELAXED), bit);
   }
   __atomic_fetch_sub(&work_running_, 1u, __ATOMIC_ACQ_REL);
 }

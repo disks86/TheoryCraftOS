@@ -36,7 +36,8 @@ inline constexpr uint32_t kUconfigRegIndexFeature = 26;
 // VGT_PRIMITIVE_TYPE (index 1) and VGT_INDEX_TYPE (index 2): through SET_UCONFIG_REG_INDEX when the ME feature version has it, else a plain
 // SET_UCONFIG_REG. Index types: 0 16-bit, 1 32-bit, 2 8-bit.
 void emit_primitive_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t primitive_type);
-void emit_index_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t index_type);
+// `disable_instance_packing` sets VGT_INDEX_TYPE.DISABLE_INSTANCE_PACKING [14] (the section 16 rule below decides it).
+void emit_index_type(AmdCorePm4Writer& w, uint32_t me_feature, uint32_t index_type, bool disable_instance_packing = false);
 // SET_UCONFIG_REG_INDEX itself (a user-config register, index 0 to 15).
 void emit_set_uconfig_reg_index(AmdCorePm4Writer& w, const pipe::PipeReg& reg, uint32_t index, uint32_t value);
 
@@ -95,5 +96,24 @@ void emit_event_write_sample(AmdCorePm4Writer& w, uint32_t event_type, uint32_t 
 
 // VGT_DRAW_PAYLOAD_CNTL: EN_VRS_RATE always set on GFX10.3 (11.7: turning it off and on costs a context roll).
 uint32_t vgt_draw_payload_cntl(bool prim_payload, bool reg_rt_index, bool draw_viewport);
+
+// --- draw-time workarounds of section 16 (every GFX10.3 chip) ---------------------------------------------------------------------------
+// 10.1 / 16: the primitive-restart state changed between two draws and no context register was written between them: the second draw
+// needs an EVENT_WRITE of SQ_NON_EVENT (event index 0) before it, or the restart update is lost.
+bool primitive_restart_needs_sq_non_event(bool restart_state_changed, bool context_register_written);
+void emit_sq_non_event(AmdCorePm4Writer& w);
+// 16 (PAL waDisableInstancePacking): an instanced (more than one instance) or indirect draw of an adjacency primitive type
+// (LINELIST_ADJ, LINESTRIP_ADJ, TRILIST_ADJ, TRISTRIP_ADJ) while a pipeline-statistics query is active gets instance packing turned off.
+bool is_adjacency_primitive(uint32_t primitive_type);
+bool draw_disables_instance_packing(bool query_active, uint32_t primitive_type, uint32_t instances, bool indirect);
+// 16 (PAL waLegacyGsCutModeFlush): switching from one legacy-GS pipeline to another whose VGT_GS_MODE.CUT_MODE differs needs a VGT_FLUSH
+// event before the new pipeline. NGG pipelines are not legacy GS (their transition rule is ngg_transition_needs_vgt_flush).
+bool legacy_gs_cut_mode_needs_vgt_flush(bool from_legacy_gs, uint32_t from_cut_mode, bool to_legacy_gs, uint32_t to_cut_mode);
+// 16 (PAL waCmaskImageSyncs): with CP microcode older than 28 an image with CMASK is allocated in whole page-table fragments
+// (`fragment_bytes`, a power of two), so a ranged ACQUIRE_MEM over it stays mapped. Empty when the padded size overflows or the fragment
+// size is not a power of two; `bytes` unchanged on newer microcode or without CMASK.
+inline constexpr uint32_t kCmaskImageSyncMicrocode = 28;
+[[nodiscard]] Optional<uint64_t> cmask_image_allocation_bytes(uint64_t bytes, bool has_cmask, uint32_t cp_microcode_version,
+                                                              uint64_t fragment_bytes);
 
 }  // namespace hardware::amd_navi2x

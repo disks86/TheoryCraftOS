@@ -45,6 +45,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRing.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiMaster.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiMemory.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiSubchannels.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/RangeAllocator.hpp"
@@ -107,8 +108,6 @@ constexpr uint32_t nvf_push_immediate(uint32_t subc, uint32_t method, uint32_t d
 constexpr uint32_t nvf_push_increase_once(uint32_t subc, uint32_t method, uint32_t count) {
   return 0xa0000000u | (count << 16) | (subc << 13) | (method >> 2);
 }
-// The subchannels nouveau and Mesa use on Fermi (10.6).
-inline constexpr uint32_t kNvfSubc3d = 0, kNvfSubcCompute = 1, kNvfSubcM2mf = 2, kNvfSubc2d = 3, kNvfSubcCopy = 4, kNvfSubcSoftware = 7;
 // SET_OBJECT data (10.6): class in bits 15:0, engine in bits 20:16 (0x1f = software).
 constexpr uint32_t nvf_set_object_data(uint32_t cls, uint32_t engine) { return (cls & 0xffff) | ((engine & 0x1f) << 16); }
 
@@ -164,6 +163,7 @@ struct NvFermiChannelConfig {
   uint32_t push_bytes = 0x10000;    // the kernel's push buffer of the channel, a multiple of 4 KiB
   bool software_object = true;      // the channel gets the software object of 10.9
   bool graph = false;               // NvFermiDevice gives the channel a PGRAPH context (11.2); NvFermiFifo ignores it
+  uint8_t engines = 0;              // NvFermiDevice gives it copy/video engine contexts (13.3; bit 1 << NvFermiFalconId); NvFermiFifo ignores it
 };
 
 // One GPFIFO submission: user push-buffer segments (in the channel's address space) followed by the kernel's words (copied into the

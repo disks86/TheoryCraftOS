@@ -155,6 +155,12 @@ const char* engine_firmware(NvTegraEngineKind kind, NvTegraSoc soc) {
 NvTegraEngine::~NvTegraEngine() {
   kernel::ScopedMutex guard(mutex_);
   if (powered_) power_down();
+  firmware_mapping_.reset();
+  if (attached_) {
+    const driver::PlatformReference* iommu = config_.device->reference(driver::PlatformReferenceKind::Iommu, StringView());
+    if (iommu) config_.shared->detach(*iommu);
+    attached_ = false;
+  }
 }
 
 bool NvTegraEngine::falcon_engine() const { return config_.kind != NvTegraEngineKind::Gr2d && config_.kind != NvTegraEngineKind::Gr3d; }
@@ -167,6 +173,11 @@ bool NvTegraEngine::initialize(const Config& config) {
   config_ = config;
   if (falcon_engine() && !config.registers) [[unlikely]] return false;
   if (!config.soc->wide()) config_.stream_id = kStreamIdBypass;   // stream IDs exist from Tegra186 (HW06) on
+  // 9.1: the engine joins the shared domain through its `iommus` master. One that has none, or sits behind another IOMMU, stays outside and sees bus
+  // addresses (as without an IOMMU).
+  const driver::PlatformReference* iommu = config.device->reference(driver::PlatformReferenceKind::Iommu, StringView());
+  attached_ = config.shared && config.shared->ready() && iommu && config.shared->attach(*iommu);
+  if (!attached_) config_.shared = nullptr;
   initialized_ = true;
   (void)status_.assign("off");
   return true;
@@ -181,6 +192,7 @@ NvTegraEngineClient NvTegraEngine::client() {
   client.stream_id_offset = r::kThiStreamId0;
   client.fallback_stream_id = config_.stream_id;
   client.syncpoint_base = !falcon_engine();   // gr2d and gr3d request their syncpoint with a base; the Falcon engines do not
+  client.shared_domain = attached_;
   client.engine = this;
   return client;
 }
@@ -442,14 +454,24 @@ int NvTegraEngine::load_firmware() {
   }
   // 7.5 "Load": the whole file in contiguous device memory the engine reaches, kept for the engine's lifetime.
   const driver::DmaZone zone = config_.soc->dma_bits <= 32 || !config_.soc->wide() ? driver::DmaZone::Below4G : driver::DmaZone::Anywhere;
+  // In the shared domain the image is a kernel allocation, so it goes into the carveout (9.1), on an IOMMU page.
+  NvTegraIovaRange* carveout = config_.shared ? &config_.shared->region(NvTegraIovaSpace::Region::Carveout) : nullptr;
+  const uint64_t alignment = carveout && carveout->page_bytes() > 4096 ? carveout->page_bytes() : 4096;
   driver::DmaBuffer buffer;
-  if (!buffer.allocate(*config_.allocator, image.load_bytes, 4096, zone)) [[unlikely]] {
+  if (!buffer.allocate(*config_.allocator, image.load_bytes, alignment, zone)) [[unlikely]] {
     fail("out of memory for the firmware");
     return E::kEnomem;
   }
   buffer.view().first(bytes.size()).copy_from(bytes.view());
   buffer.clean();
+  NvTegraIovaMapping mapping;
+  if (carveout && !mapping.map(*carveout, buffer.bus(), buffer.size(), kIommuRead)) [[unlikely]] {
+    fail("no room in the IOMMU carveout for the firmware");
+    return E::kEnomem;
+  }
+  firmware_mapping_.reset();
   firmware_ = static_cast<driver::DmaBuffer&&>(buffer);
+  firmware_mapping_ = static_cast<NvTegraIovaMapping&&>(mapping);
   image_ = image;
   __atomic_store_n(&loaded_, true, __ATOMIC_RELEASE);
   return 0;
@@ -504,12 +526,12 @@ int NvTegraEngine::boot() {
     }
   }
   NvTegraFalcon falcon(registers, *config_.time);
-  NvTegraFalconStatus status = falcon.boot(firmware_.bus(), image_, riscv());
+  NvTegraFalconStatus status = falcon.boot(image_iova(), image_, riscv());
   if (status != NvTegraFalconStatus::Ok) [[unlikely]] return falcon_error("boot", status);
   // 8.3: old VIC firmware is told where its FCE lies.
   if (image_.fce_present) {
     falcon.execute_method(r::kVicSetFceUcodeSize, image_.fce_size);
-    falcon.execute_method(r::kVicSetFceUcodeOffset, static_cast<uint32_t>((firmware_.bus() + image_.fce_data_offset) >> 8));
+    falcon.execute_method(r::kVicSetFceUcodeOffset, static_cast<uint32_t>((image_iova() + image_.fce_data_offset) >> 8));
     status = falcon.wait_idle(false);
     if (status != NvTegraFalconStatus::Ok) [[unlikely]] return falcon_error("FCE", status);
   }

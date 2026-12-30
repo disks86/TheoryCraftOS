@@ -176,11 +176,38 @@ NvTuringGspResult NvTuringGsp::start(NvTuringIrq& irq) {
     if (!needs_reset()) device_.reset();
     return result;
   }
+  start_host();
   return result;
+}
+
+void NvTuringGsp::start_host() {
+  NvTuringGspHostSetup host;
+  host.chip = setup_.chip;
+  host.bar0 = setup_.bar0;
+  host.time = setup_.time;
+  host.allocator = setup_.allocator;
+  host.client = &device_->client();
+  host.internal = device_->internal();
+  host.info = &device_->info().static_info;
+  host.channels = &device_->channels();
+  host_result_ = host_.start(host);
+  video_result_ = NvTuringFifoStatus::Unsupported;
+  if (video_ != nullptr && host_.running()) video_result_ = video_->start(host_);
+}
+
+void NvTuringGsp::stop_host() {
+  if (video_ != nullptr) video_->stop();   // the NVDEC channel is the host's: it goes first
+  host_.stop();
+}
+
+void NvTuringGsp::abandon_host() {
+  if (video_ != nullptr) video_->abandon();
+  host_.abandon();
 }
 
 NvTuringGspResult NvTuringGsp::stop() {
   NvTuringGspResult result;
+  stop_host();   // GspRm.md 15.1: the family's channels go before the unload
   detach();
   if (!device_) return result;
   if (device_->running()) {
@@ -198,12 +225,14 @@ NvTuringGspResult NvTuringGsp::suspend() {
     return result;
   }
   NvTuringIrq* irq = irq_;
+  stop_host();
   detach();
   result.power = device_->suspend(*this);
   if (!result.power.ok()) [[unlikely]] {
     result.status = S::Power;
-    // 15.2: a failure before the unload message leaves GSP-RM running; its interrupt is needed again.
+    // 15.2: a failure before the unload message leaves GSP-RM running; its interrupt and the channels are needed again.
     if (device_->running() && irq != nullptr && !attach(*irq)) result.status = S::NoVector;
+    if (device_->running()) start_host();
   }
   return result;
 }
@@ -219,11 +248,22 @@ NvTuringGspResult NvTuringGsp::resume(NvTuringIrq& irq) {
     result.status = S::Power;
     return result;
   }
-  if (!attach(irq)) [[unlikely]] result.status = S::NoVector;
+  if (!attach(irq)) [[unlikely]] {
+    result.status = S::NoVector;
+    return result;
+  }
+  start_host();
   return result;
 }
 
+NvTuringGsp::~NvTuringGsp() {
+  if (running()) stop_host();
+  else abandon_host();
+  detach();
+}
+
 void NvTuringGsp::discard() {
+  abandon_host();
   detach();
   if (device_ && !device_->running()) device_.reset();
 }
@@ -262,8 +302,9 @@ void NvTuringGsp::work(void* context, uint32_t) {
 
 void NvTuringGsp::on_notification(const nv_gsp::NvGspRoutedEvent&) { __atomic_fetch_add(&notifications_, 1, __ATOMIC_RELAXED); }
 
-void NvTuringGsp::on_channel_error(uint32_t, const nv_gsp::NvGspRcTriggered&) {
+void NvTuringGsp::on_channel_error(uint32_t channel, const nv_gsp::NvGspRcTriggered&) {
   __atomic_fetch_add(&channel_errors_, 1, __ATOMIC_RELAXED);
+  (void)host_.channel_error(channel);   // the device's table marked it dead; the host stops using it (destroy_channel frees it)
 }
 
 void NvTuringGsp::on_mmu_fault_queued() { __atomic_fetch_add(&mmu_faults_, 1, __ATOMIC_RELAXED); }

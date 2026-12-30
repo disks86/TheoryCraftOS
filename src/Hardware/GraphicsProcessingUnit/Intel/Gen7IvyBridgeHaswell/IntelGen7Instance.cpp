@@ -292,6 +292,54 @@ IGraphicsProcessingUnit* IntelGen7Instance::display() {
   return part ? part->device() : nullptr;
 }
 
+graphics::IGraphicsDevice* IntelGen7Instance::graphics_device() { return running() && graphics_ && graphics_->ready() ? graphics_.get() : nullptr; }
+
+IGraphicsProcessingUnit* IntelGen7Instance::display_of(void* context) { return static_cast<IntelGen7Instance*>(context)->display(); }
+
+// The 3D device after the GT (and the display it presents to). A failure leaves the GT and the display running.
+void IntelGen7Instance::start_graphics() {
+  graphics_error_ = Gen7GdFailure::None;
+  if (!graphics_wanted_ || !device_) return;
+  graphics_ = UniquePointer<IntelGen7GraphicsDevice>::make(*context_.services.allocator, *context_.services.allocator, *device_);
+  if (!graphics_) [[unlikely]] {
+    graphics_error_ = Gen7GdFailure::OutOfMemory;
+    return;
+  }
+  if (!graphics_->initialize()) [[unlikely]] {
+    graphics_error_ = graphics_->failure();
+    graphics_ = UniquePointer<IntelGen7GraphicsDevice>();
+    return;
+  }
+  graphics_->set_display_source(&display_of, this);
+}
+
+void IntelGen7Instance::stop_graphics() {
+  if (graphics_) graphics_->shutdown();
+  graphics_ = UniquePointer<IntelGen7GraphicsDevice>();
+}
+
+IVideoCodecDevice* IntelGen7Instance::video_codec() { return running() && video_ && video_->ready() ? video_.get() : nullptr; }
+
+// The video device after the GT. A failure leaves everything else running.
+void IntelGen7Instance::start_video() {
+  video_error_ = Gen7VideoFailure::None;
+  if (!video_wanted_ || !device_) return;
+  video_ = UniquePointer<IntelGen7VideoDevice>::make(*context_.services.allocator, *context_.services.allocator, *device_, gt_options_.bit6_swizzle);
+  if (!video_) [[unlikely]] {
+    video_error_ = Gen7VideoFailure::OutOfMemory;
+    return;
+  }
+  if (!video_->initialize()) [[unlikely]] {
+    video_error_ = video_->failure();
+    video_ = UniquePointer<IntelGen7VideoDevice>();
+  }
+}
+
+void IntelGen7Instance::stop_video() {
+  if (video_) video_->shutdown();
+  video_ = UniquePointer<IntelGen7VideoDevice>();
+}
+
 void IntelGen7Instance::ticker_main(void* context) {
   IntelGen7Instance* self = static_cast<IntelGen7Instance*>(context);
   driver::ITimeSource& time = *self->context_.services.time;
@@ -370,6 +418,8 @@ bool IntelGen7Instance::start() {
   (void)work_.start("intel-gen7", &on_work, this);   // false: tick_once() pumps it
   seen_full_resets_ = 0;
   start_display();
+  start_graphics();
+  start_video();
   __atomic_store_n(&ticker_stop_, false, __ATOMIC_RELEASE);
   ticker_ = ticker_wanted_ ? kernel::spawn(&ticker_main, this, "intel-gen7-tick") : nullptr;
   __atomic_store_n(&running_, true, __ATOMIC_RELEASE);
@@ -381,6 +431,8 @@ bool IntelGen7Instance::start() {
 void IntelGen7Instance::stop() {
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
   stop_ticker();
+  stop_video();      // while the GT still runs
+  stop_graphics();
   stop_display();   // while the deferred work and the line still run the GT's half
   detach_interrupt();
   work_.stop();
@@ -398,6 +450,8 @@ void IntelGen7Instance::stop() {
 bool IntelGen7Instance::suspend() {
   if (!running() || !device_) [[unlikely]] return false;
   stop_ticker();
+  if (graphics_) graphics_->suspend();   // a submit in progress finishes first; later ones are refused until resume
+  if (video_) video_->suspend();         // the same for a picture in progress
   // DisplayLegacy 15.7 before the GT's (the display's interrupts go first; the GT then owns the tree).
   if (IntelGen7Display* part = display_part()) {
     const Gen7DisplayError e = part->suspend();
@@ -406,6 +460,8 @@ bool IntelGen7Instance::suspend() {
       append(status_text_, &used, "suspend failed: display: ");
       append(status_text_, &used, gen7_display_error_name(e));
       status_ = status_text_;
+      if (graphics_) graphics_->resume();
+      if (video_) video_->resume();
       __atomic_store_n(&ticker_stop_, false, __ATOMIC_RELEASE);
       ticker_ = ticker_wanted_ ? kernel::spawn(&ticker_main, this, "intel-gen7-tick") : nullptr;
       return false;
@@ -418,6 +474,8 @@ bool IntelGen7Instance::suspend() {
     append(status_text_, &used, intel_mem::mem_status_name(st));
     status_ = status_text_;
     if (IntelGen7Display* part = display_part()) (void)part->resume();   // the GT stays up: the display comes back as it was
+    if (graphics_) graphics_->resume();
+    if (video_) video_->resume();
     __atomic_store_n(&ticker_stop_, false, __ATOMIC_RELEASE);
     ticker_ = ticker_wanted_ ? kernel::spawn(&ticker_main, this, "intel-gen7-tick") : nullptr;
     return false;
@@ -448,6 +506,8 @@ bool IntelGen7Instance::resume() {
   // The display after the GT (whose section 14 reset cleared the display sets as well).
   bool shown = true;
   if (IntelGen7Display* part = display_part()) shown = part->resume() == Gen7DisplayError::None;
+  if (graphics_) graphics_->resume();
+  if (video_) video_->resume();
   __atomic_store_n(&ticker_stop_, false, __ATOMIC_RELEASE);
   ticker_ = ticker_wanted_ ? kernel::spawn(&ticker_main, this, "intel-gen7-tick") : nullptr;
   status_ = attached ? (shown ? "running" : "running (display resume failed)")

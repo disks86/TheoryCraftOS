@@ -139,4 +139,22 @@ struct NibbleInput {
 };
 [[nodiscard]] Optional<uint64_t> metadata_nibble_address(const NibbleInput& input);
 
+// 1D thin tiled surfaces of one sample and one slice (SouthernSeaIslands.md 9.8 and 9.9): 8 x 8 micro tiles in row order, the base
+// aligned to the 256-byte pipe interleave. Pitch and height are aligned to 8, then the pitch grows by 8 until a slice is a multiple of
+// 256 bytes.
+struct Tiled1dLayout {
+  uint32_t pitch = 0, height = 0;   // elements
+  uint32_t bits_per_element = 0;
+  uint64_t slice_bytes = 0;
+};
+inline constexpr uint32_t kTiledBaseAlignment = 256;
+// Empty for a zero size, more than 2^14 elements a side, or an element size other than 8, 16, 32, 64 or 128 bits.
+[[nodiscard]] Optional<Tiled1dLayout> tiled_1d_thin_layout(uint32_t width, uint32_t height, uint32_t bits_per_element);
+// The element index (0 to 63) of (x, y) inside its 8 x 8 micro tile for a thin micro-tile type (9.9's table); empty for the thick type,
+// a rotated 128-bit surface (not in the table) or an element size the table does not have.
+[[nodiscard]] Optional<uint32_t> micro_tile_thin_index(MicroTileMode mode, uint32_t bits_per_element, uint32_t x, uint32_t y);
+// The byte offset of element (x, y) from the surface base: ((y / 8) * (pitch / 8) + x / 8) * micro tile bytes + index * bpp / 8. Empty
+// when (x, y) is outside the aligned surface or the micro-tile type has no thin index.
+[[nodiscard]] Optional<uint64_t> tiled_1d_thin_offset(const Tiled1dLayout& layout, MicroTileMode mode, uint32_t x, uint32_t y);
+
 }  // namespace hardware::amd_polaris

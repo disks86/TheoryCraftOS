@@ -40,6 +40,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFifoInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChannel.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFifoIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
 #include "Utility/CacheLine.hpp"
 
@@ -48,7 +49,7 @@ namespace hardware::nv_turing {
 // Reason bits of NvTuringRunlistFault::reasons.
 inline constexpr uint32_t kNvTuringRlCtxswTimeout = 1u << 0;            // bits 0-2: a context switch timed out (recover the TSG)
 inline constexpr uint32_t kNvTuringRlBadTsg = 1u << 1;                  // bit 12: a malformed TSG entry (recover the runlist)
-inline constexpr uint32_t kNvTuringRlFatalPbdma = 1u << 2;              // a PBDMA hit a bit of the fatal mask (recover its channel)
+inline constexpr uint32_t kNvTuringRlFatalPbdma = 1u << 2;              // a PBDMA hit a bit of the fatal mask or CTXNOTVALID (recover its channel)
 inline constexpr uint32_t kNvTuringRlPbdmaError = 1u << 3;              // a PBDMA error outside the fatal mask (reported, acknowledged)
 inline constexpr uint32_t kNvTuringRlTsgPreemptComplete = 1u << 4;      // bit 8 (informational: preempts are polled at +0x098)
 inline constexpr uint32_t kNvTuringRlRunlistPreemptComplete = 1u << 5;  // bit 9 (informational)
@@ -95,9 +96,10 @@ class NvTuringRunlistIrq final {
   // Registers the vector of every runlist of `fifo` with `irq` (runlists sharing a vector share one registration). Unsupported on a chip
   // without runlist blocks (Turing) or a GSP-owned one; BadArgument for a FIFO that is not ready, one already attached, or a runlist whose
   // vector is above the 256 of the tree; Failed when `irq` refuses a vector (stopped, or the vector is someone else's). All or nothing:
-  // on failure every vector registered so far is removed again. `irq`, `bar0` and `events` must outlive the attachment.
+  // on failure every vector registered so far is removed again. `lookup` (may be null) gives the TSG of a CTXNOTVALID channel so its
+  // preempt starts before the interrupt is cleared (14.2 step 2). `irq`, `bar0`, `events` and `lookup` must outlive the attachment.
   [[nodiscard]] NvTuringFifoStatus attach(const NvTuringFifo& fifo, NvTuringIrq& irq, driver::IRegisterSpace& bar0,
-                                          INvTuringRunlistEvents& events);
+                                          INvTuringRunlistEvents& events, const INvTuringChannelLookup* lookup = nullptr);
   // Removes every vector (and waits until no routine of them runs). The mailboxes are dropped.
   void detach();
   bool attached() const { return irq_ != nullptr; }
@@ -138,6 +140,7 @@ class NvTuringRunlistIrq final {
   NvTuringIrq* irq_ = nullptr;
   driver::IRegisterSpace* bar0_ = nullptr;
   INvTuringRunlistEvents* events_ = nullptr;
+  const INvTuringChannelLookup* lookup_ = nullptr;
   uint32_t count_ = 0;
   uint32_t vectors_[kNvTuringMaxRunlists] = {};   // the distinct vectors registered
   uint32_t vector_count_ = 0;

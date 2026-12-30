@@ -276,6 +276,8 @@ class FakeNv50Board final : public hardware::driver::IRegisterSpaceSource, publi
     v |= (bar0.peek(0x9100) & bar0.peek(0x9140)) ? 1u << 20 : 0;
     v |= ((bar0.peek(0xe054) & bar0.peek(0xe050)) | (bar0.peek(0xe074) & bar0.peek(0xe070))) ? 1u << 21 : 0;
     v |= (bar0.peek(0x1100) & bar0.peek(0x1140)) ? 1u << 28 : 0;
+    // The display (12): an EVO1 channel error or awaken in 0x610020, a vblank, supervisor or VBIOS request in 0x610024.
+    v |= ((bar0.peek(0x610020) & 0x001f001fu) | (bar0.peek(0x610024) & 0x17cu)) ? 1u << 26 : 0;
     return v;
   }
 

@@ -198,7 +198,7 @@ MemStatus framebuffer_layout(const XeLpFbRequest& request, XeLpFbLayout* out) {
     } else {
       plane.pitch = kClearColorPitch;
       plane.offset = align_up(end, kCcsLineBytes);
-      plane.bytes = kClearColorBytes;
+      plane.bytes = kFbClearColorBytes;
     }
     end = plane.offset + plane.bytes;
   }
@@ -225,7 +225,7 @@ MemStatus check_framebuffer(const XeLpFbRequest& request, const XeLpFbLayout& la
       need[i] = uint64_t{plane.pitch} * (main_rows(p.plane[pp.main_of]) / kYTileRows);
     } else {
       if (plane.pitch == 0 || (plane.pitch % kClearColorPitch) != 0 || (plane.offset % kCcsLineBytes) != 0) [[unlikely]] return MemStatus::Invalid;
-      need[i] = kClearColorBytes;
+      need[i] = kFbClearColorBytes;
     }
     if (need[i] > buffer_bytes || plane.offset > buffer_bytes - need[i]) [[unlikely]] return MemStatus::Invalid;
   }
@@ -242,7 +242,7 @@ MemStatus check_framebuffer(const XeLpFbRequest& request, const XeLpFbLayout& la
 // ---------------------------------------------------------------- clear colour
 
 bool write_clear_color(ArrayView<uint8_t> block, const XeLpClearColor& c) {
-  if (block.size() < kClearColorBytes) [[unlikely]] return false;
+  if (block.size() < kFbClearColorBytes) [[unlikely]] return false;
   const uint32_t dwords[8] = {c.raw[0],
                               c.raw[1],
                               c.raw[2],
@@ -258,7 +258,7 @@ bool write_clear_color(ArrayView<uint8_t> block, const XeLpClearColor& c) {
 }
 
 bool read_clear_color(ArrayView<const uint8_t> block, XeLpClearColor* out) {
-  if (out == nullptr || block.size() < kClearColorBytes) [[unlikely]] return false;
+  if (out == nullptr || block.size() < kFbClearColorBytes) [[unlikely]] return false;
   uint32_t d[8] = {};
   for (uint32_t i = 0; i < 8; ++i) {
     for (uint32_t b = 0; b < 4; ++b) d[i] |= uint32_t{block[4 * i + b]} << (8 * b);

@@ -37,6 +37,8 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplayEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEarly.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEngines.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisGraphicsDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisScreen.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/Optional.hpp"
@@ -71,6 +73,7 @@ struct DeviceOptions {
   bool engines = true;                  // false: identification and the probe only (the device is left as the firmware set it up)
   bool aspm = true;                     // 7.1 step 2: "only if the platform allows ASPM"
   bool interrupts = true;               // false: the IH is polled
+  bool graphics = true;                 // the 3D device over the graphics ring (graphics_device(); not on AArch64)
   Optional<uint64_t> msi_destination;   // the APIC ID messages go to (default: core 0's)
   EngineConfig engine;                  // the parts of the engine configuration the device does not fill in (num_kcq, gating, ...)
 };
@@ -93,6 +96,13 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
+  // The screen (AmdPolarisScreen) once the display engine runs and a connected monitor lit (null when headless: no monitor at the
+  // start, no display engine, or an SR-IOV virtual function).
+  IGraphicsProcessingUnit* display() override { return started_ && screen_ ? screen_.get() : nullptr; }
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  // The 3D device once the engines run (null without them, with DeviceOptions::graphics false, or when it did not initialise).
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
@@ -103,7 +113,6 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   AmdPolarisAccess* access() { return access_ ? access_.get() : nullptr; }
   AmdPolarisEngines* engines() { return engines_ ? engines_.get() : nullptr; }
   // The display engine once the engines run (null before, and on Topaz); started() says whether it came up, display_status() why not.
-  // (IDriverInstance::display(), the IGraphicsProcessingUnit adapter over it, is not offered yet: status file, K1.)
   AmdPolarisDisplayEngine* display_engine() { return display_ ? display_.get() : nullptr; }
   DisplayEngineStatus display_status() const { return display_status_; }
   // The display interrupts after the device's own handling: hot-plug and HPD RX are acknowledged and re-armed by the display engine
@@ -129,6 +138,8 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   void release();
   void publish(bool running);
   void start_display(bool resume);
+  void start_graphics();
+  void start_screen();
   static void on_display_interrupt(void* context, const DisplayInterrupt& interrupt);
   static bool on_interrupt(void* context);
   static void on_work(void* context);
@@ -148,11 +159,18 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   UniquePointer<AmdPolarisEngines> engines_;
   UniquePointer<AmdPolarisDisplayVbios> display_vbios_;
   UniquePointer<AmdPolarisDisplayEngine> display_;
+  UniquePointer<AmdPolarisScreen> screen_;
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  UniquePointer<AmdPolarisDeviceQueue> graphics_queue_;
+  UniquePointer<AmdPolarisGraphicsDevice> graphics_;
+#endif
   DisplayEngineStatus display_status_ = DisplayEngineStatus::NotStarted;
   void (*display_listener_)(void*, const DisplayInterrupt&, bool) = nullptr;
   void* display_listener_context_ = nullptr;
   DeviceFacts facts_;
   GfxConfig gfx_;
+  uint64_t kernel_vram_offset_ = 0;   // where the unit's own VRAM block starts (the scan-out area ends there)
+  uint64_t vram_bus_base_ = 0;        // the VRAM window on the bus (BAR 0, or the APU carve-out)
   uint32_t saved_command_ = 0;
   bool command_saved_ = false;
   Optional<PciMsi> msi_;

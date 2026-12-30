@@ -29,9 +29,11 @@
 #include "DmaArena.hpp"
 #include "FakeAmdAtomImage.hpp"
 #include "FakeAmdPolarisDce.hpp"
+#include "FakeAmdPolarisDisplayBoard.hpp"
 #include "FakeAmdPolarisGpu.hpp"
 #include "FakeAmdPolarisSink.hpp"
 #include "FakeDriverTime.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomConstants.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplayEngine.hpp"
 
@@ -49,215 +51,9 @@ static std::atomic<int> g_failed{0};
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
 #define CHECK_EQ(a, b) do { const uint64_t va = (a), vb = (b); if (va != vb) { printf("FAILED line %d: %s = 0x%llx, expected 0x%llx\n", __LINE__, #a, (unsigned long long)va, (unsigned long long)vb); ++g_failed; } } while (0)
 
+using namespace fakepolaris_display;
+
 namespace {
-
-// --- the synthetic video BIOS
-
-// Record registers of each command table (dword indices; not display registers of these versions).
-constexpr uint32_t kGatingRecord = 0x3B0;       // EnableDispPowerGating: 1 dword
-constexpr uint32_t kTransmitterRecord = 0x3B4;  // UNIPHYTransmitterControl: 4
-constexpr uint32_t kDceClockRecord = 0x3BC;     // SetDCEClock: 2
-constexpr uint32_t kDtdRecord = 0x3C0;          // SetCRTC_UsingDTDTiming: 6
-constexpr uint32_t kCrtcRecord = 0x3C8;         // EnableCRTC: 1
-constexpr uint32_t kPixelRecord = 0x3CC;        // SetPixelClock: 4
-constexpr uint32_t kI2cRecord = 0x3D0;          // ProcessI2cChannelTransaction: 2
-constexpr uint32_t kAuxRecord = 0x3D4;          // ProcessAuxChannelTransaction: 2
-
-std::vector<uint8_t> recorder(uint32_t base, uint32_t dwords, bool write_back = false, uint32_t answer = 0) {
-  using namespace amdatomtest;
-  std::vector<uint8_t> code;
-  for (uint32_t i = 0; i < dwords; ++i) {
-    const uint32_t r = base + i;
-    code.insert(code.end(), {static_cast<uint8_t>(kMove + kDReg), attr(kSPs), lo(r), hi(r), static_cast<uint8_t>(i)});
-  }
-  if (write_back) {
-    code.insert(code.end(), {static_cast<uint8_t>(kMove + kDPs), attr(kSImm), 0, lo(answer), hi(answer), static_cast<uint8_t>(answer >> 16),
-                             static_cast<uint8_t>(answer >> 24)});
-  }
-  code.push_back(kEot);
-  return code;
-}
-
-struct Path {
-  uint16_t tag;         // ATOM_DEVICE_*_SUPPORT
-  uint16_t connector;   // connector object id
-  uint16_t encoder;     // encoder object id
-  uint8_t hpd_gpio = 0; // 0: no HPD record
-  uint8_t ddc = 0;      // 0: no I2C record
-};
-
-// ATOM_DEVICE bits, connector and encoder object ids (ObjectID.h).
-constexpr uint16_t kDfp1 = 0x0008, kDfp2 = 0x0080, kDfp3 = 0x0200, kDfp4 = 0x0400, kCrt1 = 0x0001, kLcd1 = 0x0002;
-constexpr uint16_t kConnDp = 0x3113, kConnHdmi = 0x310C, kConnDviD = 0x3103, kConnVga = 0x3105, kConnEdp = 0x3114, kConnLvds = 0x310E;
-constexpr uint16_t kUniphyA = 0x211E, kUniphyD = 0x2220, kUniphyE = 0x2121, kDac1 = 0x2115, kTravis = 0x2123;
-// GPIO_Pin_LUT ids of HPD1..HPD6 in the synthetic table.
-constexpr uint8_t kHpdGpio[6] = {0x40, 0x41, 0x42, 0x43, 0x44, 0x45};
-
-struct Board {
-  std::vector<Path> paths;
-  bool firmware_info = true;
-  bool object_header = true;
-  bool pin_lut = true;
-  uint16_t refclk_10khz = 2700;
-  uint32_t dispclk_10khz = 60000;
-  bool failing_transmitter = false;
-  bool failing_gating = false;
-  bool failing_crtc = false;
-};
-
-Board standard_board() {
-  Board b;
-  b.paths = {
-      {kDfp1, kConnDp, kUniphyA, kHpdGpio[0], 0x90},      // DP on UNIPHY A, HPD1
-      {kDfp2, kConnHdmi, kUniphyD, kHpdGpio[2], 0x91},    // HDMI on UNIPHY1 link B (transmitter D), HPD3
-      {kDfp3, kConnDviD, kUniphyE, kHpdGpio[4], 0x92},    // DVI-D on UNIPHY2 link A (transmitter E), HPD5
-      {kCrt1, kConnVga, kDac1, 0, 0x93},                  // VGA on the DAC: not driven by the unit
-      {kDfp4, 0x3213, kTravis, kHpdGpio[1], 0x94},        // DP through an external bridge: not driven
-  };
-  return b;
-}
-
-void put16(std::vector<uint8_t>& t, uint32_t at, uint32_t v) {
-  t.at(at) = static_cast<uint8_t>(v);
-  t.at(at + 1) = static_cast<uint8_t>(v >> 8);
-}
-
-// Object_Header crev 3 (AtomBios.md 12.2): header, then the path, encoder and connector tables, records after them.
-std::vector<uint8_t> object_header(const Board& b) {
-  std::vector<uint8_t> t(0x800, 0);
-  uint16_t support = 0;
-  for (const Path& p : b.paths) support |= p.tag;
-  put16(t, 0x04, support);
-  put16(t, 0x06, 0x300);   // connectors
-  put16(t, 0x08, 0);       // no routers
-  put16(t, 0x0A, 0x200);   // encoders
-  put16(t, 0x0E, 0x020);   // paths
-  t[0x20] = static_cast<uint8_t>(b.paths.size());
-  uint32_t at = 0x24;
-  for (const Path& p : b.paths) {
-    put16(t, at, p.tag);
-    put16(t, at + 2, 10);
-    put16(t, at + 4, p.connector);
-    put16(t, at + 6, 0x1100);
-    put16(t, at + 8, p.encoder);
-    at += 10;
-  }
-  // Encoders, each with an empty record list at 0x2F0.
-  std::vector<uint16_t> encoders;
-  for (const Path& p : b.paths) {
-    bool seen = false;
-    for (const uint16_t e : encoders) seen |= e == p.encoder;
-    if (!seen) encoders.push_back(p.encoder);
-  }
-  t[0x200] = static_cast<uint8_t>(encoders.size());
-  for (size_t i = 0; i < encoders.size(); ++i) {
-    put16(t, 0x204 + 8 * static_cast<uint32_t>(i), encoders[i]);
-    put16(t, 0x208 + 8 * static_cast<uint32_t>(i), 0x2F0);
-  }
-  t[0x2F0] = 0xFF;
-  t[0x2F1] = 2;
-  // Connectors with their I2C and HPD records.
-  t[0x300] = static_cast<uint8_t>(b.paths.size());
-  uint32_t record = 0x500;
-  for (size_t i = 0; i < b.paths.size(); ++i) {
-    const Path& p = b.paths[i];
-    put16(t, 0x304 + 8 * static_cast<uint32_t>(i), p.connector);
-    put16(t, 0x308 + 8 * static_cast<uint32_t>(i), record);
-    if (p.ddc != 0) {
-      t[record] = 1; t[record + 1] = 4; t[record + 2] = p.ddc; t[record + 3] = 0;
-      record += 4;
-    }
-    if (p.hpd_gpio != 0) {
-      t[record] = 2; t[record + 1] = 4; t[record + 2] = p.hpd_gpio; t[record + 3] = 1;
-      record += 4;
-    }
-    t[record] = 0xFF;
-    t[record + 1] = 2;
-    record += 2;
-  }
-  return std::vector<uint8_t>(t.begin() + 4, t.end());
-}
-
-std::vector<uint8_t> pin_lut() {
-  // HPD1..6 on DC_GPIO_HPD_A bits 0, 8, 16, 24, 26, 28; one HPD-like id on another register (no HPD).
-  std::vector<uint8_t> b;
-  const uint8_t shifts[6] = {0, 8, 16, 24, 26, 28};
-  for (uint32_t i = 0; i < 6; ++i) b.insert(b.end(), {static_cast<uint8_t>(kDcGpioHpdA), static_cast<uint8_t>(kDcGpioHpdA >> 8), shifts[i], kHpdGpio[i]});
-  b.insert(b.end(), {0x34, 0x12, 0, 0x4F});
-  return b;
-}
-
-std::vector<uint8_t> board_bios(const Board& o, uint32_t* object_at = nullptr, uint32_t* object_bytes = nullptr) {
-  using namespace amdatomtest;
-  ImageBuilder b;
-  if (o.firmware_info) {
-    // FirmwareInfo 2.2: ulDefaultDispEngineClkFreq at 0x28, usCoreReferenceClock at 0x52 (table offsets; the body starts after the header).
-    std::vector<uint8_t> firmware(0x60 - 4, 0);
-    for (uint32_t i = 0; i < 4; ++i) firmware[0x28 - 4 + i] = static_cast<uint8_t>(o.dispclk_10khz >> (8 * i));
-    firmware[0x52 - 4] = static_cast<uint8_t>(o.refclk_10khz);
-    firmware[0x53 - 4] = static_cast<uint8_t>(o.refclk_10khz >> 8);
-    b.data(atomdata::kFirmwareInfo, firmware, 2, 2);
-  }
-  if (o.object_header) {
-    const std::vector<uint8_t> body = object_header(o);
-    const uint32_t at = b.data(atomdata::kObject_Header, body, 1, 3);
-    if (object_at != nullptr) *object_at = at;
-    if (object_bytes != nullptr) *object_bytes = static_cast<uint32_t>(body.size() + 4);
-  }
-  if (o.pin_lut) b.data(atomdata::kGPIO_Pin_LUT, pin_lut());
-  const std::vector<uint8_t> fail = {0};   // opcode 0: the interpreter's InvalidOpcode
-  b.command(atomcmd::kEnableDispPowerGating, o.failing_gating ? fail : recorder(kGatingRecord, 1), 0, 4, 2, 1);
-  b.command(atomcmd::kUNIPHYTransmitterControl, o.failing_transmitter ? fail : recorder(kTransmitterRecord, 4), 0, 16, 1, 6);
-  b.command(atomcmd::kSetPixelClock, recorder(kPixelRecord, 4), 0, 16, 1, 7);
-  b.command(atomcmd::kSetDCEClock, recorder(kDceClockRecord, 2, true, 60000), 0, 16, 2, 1);
-  b.command(atomcmd::kSetCRTC_UsingDTDTiming, recorder(kDtdRecord, 6), 0, 24, 1, 3);
-  b.command(atomcmd::kEnableCRTC, o.failing_crtc ? fail : recorder(kCrtcRecord, 1), 0, 4, 1, 1);
-  // The channel tables: the I2C table reports HW_ASSISTED_I2C_STATUS_SUCCESS (ucStatus, byte 1, = 1); the AUX table answers an ACK with
-  // no data (ucReplyStatus and ucDataOutLen, bytes 5 and 6, = 0) after recording its parameters.
-  b.command(atomcmd::kProcessI2cChannelTransaction, recorder(kI2cRecord, 2, true, 0x100), 0, 8, 1, 1);
-  {
-    using namespace amdatomtest;
-    std::vector<uint8_t> aux = recorder(kAuxRecord, 2);
-    aux.pop_back();
-    aux.insert(aux.end(), {static_cast<uint8_t>(kMove + kDPs), attr(kSImm), 1, 0, 0, 0, 0});
-    aux.push_back(kEot);
-    b.command(atomcmd::kProcessAuxChannelTransaction, aux, 0, 8, 1, 2);
-  }
-  return b.build();
-}
-
-disp::AmdDisplayIdentity identity_of(Chip chip) {
-  const ChipInfo& info = chip_info(chip);
-  return disp::amd_display_identify_by_family(static_cast<uint16_t>(family(info)), static_cast<uint8_t>(external_revision(chip, 0)), 0x67DF);
-}
-
-struct Rig {
-  explicit Rig(const Board& board = standard_board(), Chip chip = Chip::Polaris10, int64_t ext_rev = -1)
-      : info(chip_info(chip)), gpu(info.apu), access(gpu, time, info), bios(arena, access, time, nullptr, PciAddress{0, 0, 0}),
-        vbios(bios, access), dce(gpu, identity_of(chip)),
-        engine(allocator, info, ext_rev < 0 ? external_revision(chip, 0) : static_cast<uint32_t>(ext_rev), 0x67DF, dce, time, bios, vbios),
-        image(board_bios(board)) {}
-  bool open() { return bios.use_image(ConstByteView(image.data(), image.size())) == BiosStatus::Done; }
-  uint32_t at(R reg, uint32_t instance = 0) { return gpu.peek(dce.index(reg, instance)); }
-  void set(R reg, uint32_t instance, uint32_t value) { gpu.poke(dce.index(reg, instance), value); }
-  std::vector<uint32_t> writes(R reg, uint32_t instance = 0) { return gpu.writes_to(dce.index(reg, instance)); }
-  // The byte `offset` of the parameters the table with record `base` was last called with.
-  uint8_t byte(uint32_t base, uint32_t offset) { return static_cast<uint8_t>(gpu.peek(base + offset / 4) >> (8 * (offset % 4))); }
-
-  const ChipInfo& info;
-  drivertest::FakeDriverTime time;
-  drivertest::DmaArena arena;
-  fakepolaris::TestAllocator allocator;
-  FakeAmdPolarisGpu gpu;
-  AmdPolarisAccess access;
-  AmdPolarisBios bios;
-  AmdPolarisDisplayVbios vbios;
-  FakeAmdPolarisDce dce;
-  AmdPolarisDisplayEngine engine;
-  std::vector<uint8_t> image;
-};
-
-// --- helpers
 
 void test_helpers() {
   // UNIPHY A..G: ids 0x1E (A, B), 0x20 (C, D), 0x21 (E, F), 0x25 (G, no link B); type 2; enum 1 link A, enum 2 link B.
@@ -1012,6 +808,592 @@ void test_edid_threads() {
   CHECK_EQ(failures.load(), 0);
 }
 
+// --- the output path (AtomBios.md 12.8, 12.10, 12.11, 15.3; DisplayCore.md 12.7, 12.12)
+
+namespace atomc = amd_atom::legacy;
+using amd_atom::AtomConnectorType;
+using fakepolaris::FakeAmdPolarisSink;
+
+// The action byte (byte 1) of every call of a table whose record starts at `record` (DIGxEncoderControl crev 5, TransmitterControl
+// crev 6: both carry the action in byte 1 of dword 0).
+std::vector<uint8_t> actions(Rig& rig, uint32_t record) {
+  std::vector<uint8_t> out;
+  for (const uint32_t v : rig.gpu.writes_to(record)) out.push_back(static_cast<uint8_t>(v >> 8));
+  return out;
+}
+bool has(const std::vector<uint8_t>& list, uint32_t value) {
+  for (const uint8_t v : list) {
+    if (v == value) return true;
+  }
+  return false;
+}
+uint32_t scratch(Rig& rig, uint32_t n) { return rig.gpu.peek(rig.bios.plan().scratch_base + n); }
+
+DisplayOutputMode mode_1080p() {
+  DisplayOutputMode m;
+  m.timing = cea_1080p();
+  m.pixel_clock_khz = 148500;
+  return m;
+}
+
+DisplayConnector connector_of(AtomConnectorType type, bool dual_link = false) {
+  DisplayConnector c;
+  c.type = type;
+  c.uniphy = true;
+  c.dual_link = dual_link;
+  return c;
+}
+
+void test_output_helpers() {
+  using AT = AtomConnectorType;
+  OutputSignal s = OutputSignal::Dvi;
+  CHECK(output_signal(connector_of(AT::DisplayPort), 594000, &s) == ES::Done && s == OutputSignal::DisplayPort);
+  CHECK(output_signal(connector_of(AT::Edp), 138500, &s) == ES::Done && s == OutputSignal::Edp);
+  CHECK(output_signal(connector_of(AT::HdmiA), 148500, &s) == ES::Done && s == OutputSignal::Dvi);
+  CHECK(output_signal(connector_of(AT::HdmiA), 165000, &s) == ES::Done && s == OutputSignal::Dvi);
+  CHECK(output_signal(connector_of(AT::HdmiA), 165001, &s) == ES::NotSupported);   // HDMI mode (above 165 MHz) is not offered
+  CHECK(output_signal(connector_of(AT::DviD), 268500, &s) == ES::NotSupported);    // a single-link connector
+  CHECK(output_signal(connector_of(AT::DviD, true), 268500, &s) == ES::Done && s == OutputSignal::DviDualLink);
+  CHECK(output_signal(connector_of(AT::DviI, true), 330000, &s) == ES::Done && s == OutputSignal::DviDualLink);
+  CHECK(output_signal(connector_of(AT::DviI, true), 330001, &s) == ES::NotSupported);
+  CHECK(output_signal(connector_of(AT::Lvds), 70000, &s) == ES::NotSupported);
+  CHECK(output_signal(connector_of(AT::Vga), 70000, &s) == ES::NotSupported);
+  CHECK(output_signal(connector_of(AT::DisplayPort), 0, &s) == ES::BadArgument);
+  DisplayConnector bridge = connector_of(AT::DisplayPort);
+  bridge.uniphy = false;
+  CHECK(output_signal(bridge, 148500, &s) == ES::NotSupported);
+  for (const OutputSignal v : {OutputSignal::DisplayPort, OutputSignal::Edp, OutputSignal::Dvi, OutputSignal::DviDualLink}) {
+    CHECK(output_signal_name(v)[0] != 'u');
+  }
+
+  // PLLs: DCE 11.2 / 11.22 the DP DTO and the combo PHY PLLs; DCE 10 / 11.0 DCPLL and PPLL1, PPLL2.
+  uint8_t pll = 0;
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce112, OutputSignal::DisplayPort, 4, 0, &pll) && pll == atomc::ATOM_DP_DTO);
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce1122, OutputSignal::Edp, 0, 0, &pll) && pll == atomc::ATOM_DP_DTO);
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce112, OutputSignal::Dvi, 0, 0, &pll) && pll == atomc::ATOM_COMBOPHY_PLL0);
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce112, OutputSignal::DviDualLink, 5, ~0u, &pll) && pll == atomc::ATOM_COMBOPHY_PLL5);
+  CHECK(!output_pll(disp::AmdDisplayVersion::Dce112, OutputSignal::Dvi, 6, 0, &pll));   // UNIPHY G: no combo PHY PLL listed
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce100, OutputSignal::DisplayPort, 0, ~0u, &pll) && pll == atomc::ATOM_DCPLL);
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce110, OutputSignal::Dvi, 3, 0, &pll) && pll == atomc::ATOM_PPLL1);
+  CHECK(output_pll(disp::AmdDisplayVersion::Dce100, OutputSignal::Dvi, 3, 1u << atomc::ATOM_PPLL1, &pll) && pll == atomc::ATOM_PPLL2);
+  CHECK(!output_pll(disp::AmdDisplayVersion::Dce100, OutputSignal::Dvi, 3, (1u << atomc::ATOM_PPLL1) | (1u << atomc::ATOM_PPLL2), &pll));
+
+  // DP link settings: 12.8's choice first, then 12.12's order.
+  amd_atom::AtomDpLinkConfig links[kDpLinkSettings];
+  const ArrayView<amd_atom::AtomDpLinkConfig> view(links, kDpLinkSettings);
+  uint32_t n = dp_link_candidates(148500, 8, 540000, 4, view);
+  CHECK_EQ(n, 3);
+  CHECK(links[0].rate_khz == 162000 && links[0].lanes == 4);
+  CHECK(links[1].rate_khz == 540000 && links[1].lanes == 1);
+  CHECK(links[2].rate_khz == 270000 && links[2].lanes == 2);
+  n = dp_link_candidates(148500, 8, 270000, 2, view);   // a two-lane HBR sink
+  CHECK_EQ(n, 1);
+  CHECK(links[0].rate_khz == 270000 && links[0].lanes == 2);
+  n = dp_link_candidates(297000, 8, 810000, 4, view);   // HBR3 sinks are driven at HBR2 at most
+  CHECK_EQ(n, 1);
+  CHECK(links[0].rate_khz == 270000 && links[0].lanes == 4);
+  n = dp_link_candidates(25175, 8, 540000, 4, view);   // every setting carries VGA
+  CHECK_EQ(n, 1);   // 1xRBR first: the last entry of 12.12's order
+  CHECK(links[0].rate_khz == 162000 && links[0].lanes == 1);
+  CHECK_EQ(dp_link_candidates(594000, 8, 540000, 4, view), 1);   // 4K60: 4xHBR2 only (4 x 540000 x 8 / 24 = 720000)
+  CHECK(links[0].rate_khz == 540000 && links[0].lanes == 4);
+  CHECK_EQ(dp_link_candidates(800000, 8, 540000, 4, view), 0);
+  CHECK_EQ(dp_link_candidates(148500, 8, 540000, 4, ArrayView<amd_atom::AtomDpLinkConfig>(links, 2)), 2);
+  CHECK_EQ(dp_link_candidates(148500, 8, 540000, 4, ArrayView<amd_atom::AtomDpLinkConfig>()), 0);
+
+  uint8_t index = 0;
+  CHECK(device_index_of(kDfp1, &index) && index == atomc::ATOM_DEVICE_DFP1_INDEX);
+  CHECK(device_index_of(kDfp3, &index) && index == atomc::ATOM_DEVICE_DFP3_INDEX);
+  CHECK(device_index_of(kLcd1, &index) && index == atomc::ATOM_DEVICE_LCD1_INDEX);
+  CHECK(!device_index_of(0, &index));
+  CHECK(!device_index_of(kDfp1 | kDfp2, &index));
+  CHECK(!device_index_of(0x1000, &index));   // beyond DFP5
+}
+
+// A DP 1.2 receiver: HBR2, four lanes, enhanced framing, no TPS3; the link trains once the swing reaches `swing`.
+void dp_sink(FakeAmdPolarisSink& sink, uint8_t swing = 1) {
+  sink.set_receiver(0x12, 0x14, 0x84);
+  sink.training = true;
+  sink.needed_swing = swing;
+}
+
+void test_output_dp() {
+  Rig rig;
+  FakeAmdPolarisSink sink;
+  dp_sink(sink);
+  rig.engine.set_channel_tables(&sink);
+  CHECK(rig.open());
+  DisplayOutputState state;
+  CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0xF400000000ull)) == ES::NotStarted);
+  CHECK(rig.engine.output_state(0, &state) == ES::NotStarted);
+  CHECK(rig.engine.start() == ES::Done);
+  rig.gpu.clear_log();
+  CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0xF400000000ull)) == ES::Done);
+  CHECK(rig.engine.output_state(0, &state) == ES::Done);
+  CHECK(state.active);
+  CHECK_EQ(state.crtc, 0);
+  CHECK(state.signal == OutputSignal::DisplayPort);
+  CHECK_EQ(state.pll, atomc::ATOM_DP_DTO);
+  CHECK_EQ(state.lanes, 4);
+  CHECK_EQ(state.link_rate_khz, 162000);
+  CHECK_EQ(state.lane_set & 0x3, 1);
+  CHECK_EQ(state.training_attempts, 1);
+  CHECK_EQ(state.panel_mode, atomc::DP_PANEL_MODE_EXTERNAL_DP_MODE);
+  CHECK_EQ(state.dpcd_revision, 0x12);
+  CHECK_EQ(rig.engine.active_crtcs(), 1);
+  // SetPixelClock crev 7: 1485000 x 100 Hz, the DP DTO, UNIPHY, DP mode, CRTC 0.
+  CHECK_EQ(rig.gpu.peek(kPixelRecord), 1485000);
+  CHECK_EQ(rig.byte(kPixelRecord, 4), atomc::ATOM_DP_DTO);
+  CHECK_EQ(rig.byte(kPixelRecord, 5), atomc::ENCODER_OBJECT_ID_INTERNAL_UNIPHY);
+  CHECK_EQ(rig.byte(kPixelRecord, 6), atomc::ATOM_ENCODER_MODE_DP);
+  CHECK_EQ(rig.byte(kPixelRecord, 8), 0);
+  // No spread-spectrum call on DCE 11.2.
+  CHECK(rig.gpu.writes_to(kSsRecord).empty());
+  // SelectCRTC_Source crev 3: CRTC 0 to DIG1 in DP mode, 8 bpc.
+  uint8_t bpc = 0;
+  CHECK(amd_atom::bpc_code(8, &bpc));
+  CHECK_EQ(rig.byte(kSelectRecord, 0), 0);
+  CHECK_EQ(rig.byte(kSelectRecord, 1), atomc::ASIC_INT_DIG1_ENCODER_ID);
+  CHECK_EQ(rig.byte(kSelectRecord, 2), atomc::ATOM_ENCODER_MODE_DP);
+  CHECK_EQ(rig.byte(kSelectRecord, 3), bpc);
+  // DIGxEncoderControl crev 5 in the order of 12.10 and 12.8.
+  const std::vector<uint8_t> dig = actions(rig, kDigRecord);
+  const std::vector<uint8_t> expected = {
+      atomc::ATOM_ENCODER_CMD_SETUP, atomc::ATOM_ENCODER_CMD_SETUP_PANEL_MODE, atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_START,
+      atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN1, atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN2,
+      atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_COMPLETE, atomc::ATOM_ENCODER_CMD_DP_VIDEO_ON};
+  CHECK(dig == expected);
+  // The stream setup (the first call): DIG 0, DP, 4 lanes, 148500 / 10, 8 bpc, 162000 / 27000.
+  const std::vector<uint32_t> dig0 = rig.gpu.writes_to(kDigRecord), dig1 = rig.gpu.writes_to(kDigRecord + 1),
+                              dig2 = rig.gpu.writes_to(kDigRecord + 2);
+  CHECK(!dig0.empty() && !dig1.empty() && !dig2.empty());
+  if (!dig0.empty() && !dig1.empty() && !dig2.empty()) {
+    CHECK_EQ(dig0[0], 0x04000F00u);   // ucDigId 0, SETUP, DP, 4 lanes
+    CHECK_EQ(dig1[0], 14850);
+    CHECK_EQ(dig2[0] & 0xFFFF, (6u << 8) | bpc);
+  }
+  // The transmitter: ENABLE at 162000 / 10 on 4 lanes, then SETUP_VSEMPH (lane set 0, then the requested swing 1).
+  const std::vector<uint8_t> tx = actions(rig, kTransmitterRecord);
+  CHECK(!tx.empty() && tx[0] == atomc::ATOM_TRANSMITTER_ACTION_ENABLE);
+  CHECK(has(tx, atomc::ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH));
+  const std::vector<uint32_t> tx0 = rig.gpu.writes_to(kTransmitterRecord), tx1 = rig.gpu.writes_to(kTransmitterRecord + 1);
+  if (!tx0.empty() && !tx1.empty()) {
+    CHECK_EQ(tx0[0] >> 24, 4);
+    CHECK_EQ(tx1[0], 16200);
+    CHECK_EQ((tx0.back() >> 16) & 0xFF, 1);   // the last lane set: swing 1
+  }
+  // The sink: RBR, four lanes with enhanced framing, the pattern off after training, D0.
+  CHECK_EQ(sink.dpcd[0x100], 0x06);
+  CHECK_EQ(sink.dpcd[0x101], 0x84);
+  CHECK_EQ(sink.dpcd[0x102], 0);
+  CHECK_EQ(sink.dpcd[0x600], 1);
+  // The connection bits of DFP1.
+  CHECK((scratch(rig, 0) & atomc::ATOM_S0_DFP1) != 0);
+  CHECK((scratch(rig, 3) & atomc::ATOM_S3_DFP1_ACTIVE) != 0);
+
+  // Refusals: lit already, a CRTC in use, a CRTC beyond the part, a connector that does not exist, a clock of 0.
+  rig.gpu.clear_log();
+  CHECK(rig.engine.enable_output(0, 1, mode_1080p(), surface_1080p(0x100000)) == ES::BadArgument);
+  CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::BadArgument);
+  CHECK(rig.engine.enable_output(1, 6, mode_1080p(), surface_1080p(0x100000)) == ES::BadArgument);
+  CHECK(rig.engine.enable_output(9, 1, mode_1080p(), surface_1080p(0x100000)) == ES::BadArgument);
+  DisplayOutputMode zero = mode_1080p();
+  zero.pixel_clock_khz = 0;
+  CHECK(rig.engine.enable_output(1, 1, zero, surface_1080p(0x100000)) == ES::BadArgument);
+  CHECK(rig.gpu.writes().empty());
+  CHECK(rig.engine.output_state(9, &state) == ES::BadArgument);
+  CHECK(rig.engine.disable_output(1) == ES::BadArgument);
+
+  // Disabled: VIDEO_OFF, the sink to D3, transmitter DISABLE, the scan-out off, the device no longer active (still connected: HPD1
+  // reads plugged).
+  rig.set(R::DcHpdIntStatus, 0, 1u << 4);
+  rig.gpu.clear_log();
+  CHECK(rig.engine.disable_output(0) == ES::Done);
+  CHECK(actions(rig, kDigRecord) == std::vector<uint8_t>{atomc::ATOM_ENCODER_CMD_DP_VIDEO_OFF});
+  CHECK(actions(rig, kTransmitterRecord) == std::vector<uint8_t>{atomc::ATOM_TRANSMITTER_ACTION_DISABLE});
+  CHECK_EQ(sink.dpcd[0x600], 2);
+  CHECK_EQ(rig.engine.active_crtcs(), 0);
+  CHECK((scratch(rig, 3) & atomc::ATOM_S3_DFP1_ACTIVE) == 0);
+  CHECK((scratch(rig, 0) & atomc::ATOM_S0_DFP1) != 0);
+  CHECK(rig.engine.output_state(0, &state) == ES::Done);
+  CHECK(!state.active);
+  CHECK(rig.engine.disable_output(0) == ES::BadArgument);
+
+  // A CRTC another scan-out holds.
+  CHECK(rig.engine.program_scanout(2, cea_1080p(), surface_1080p(0x100000)) == ES::Done);
+  CHECK(rig.engine.enable_output(0, 2, mode_1080p(), surface_1080p(0x100000)) == ES::BadArgument);
+  CHECK(rig.engine.disable_scanout(2) == ES::Done);
+
+  // Lit again, then stop(): the disable sequence runs first.
+  CHECK(rig.engine.enable_output(0, 3, mode_1080p(), surface_1080p(0x100000)) == ES::Done);
+  rig.gpu.clear_log();
+  rig.engine.stop();
+  CHECK(has(actions(rig, kDigRecord), atomc::ATOM_ENCODER_CMD_DP_VIDEO_OFF));
+  CHECK(has(actions(rig, kTransmitterRecord), atomc::ATOM_TRANSMITTER_ACTION_DISABLE));
+  CHECK_EQ(rig.engine.active_crtcs(), 0);
+  CHECK(rig.engine.start() == ES::Done);
+  CHECK(rig.engine.output_state(0, &state) == ES::Done);
+  CHECK(!state.active);
+}
+
+void test_output_dp_training() {
+  {
+    // The sink cannot recover the clock on four lanes: 12.12's fallback to one lane of HBR2 after a 50 ms wait.
+    Rig rig;
+    FakeAmdPolarisSink sink;
+    dp_sink(sink, 0);
+    sink.max_lanes = 1;
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    const uint64_t before = rig.time.now_us();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Done);
+    CHECK(rig.time.now_us() - before >= kDpRetryDelayStepUs);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    CHECK_EQ(state.training_attempts, 2);
+    CHECK_EQ(state.lanes, 1);
+    CHECK_EQ(state.link_rate_khz, 540000);
+    CHECK_EQ(sink.dpcd[0x100], 0x14);
+    CHECK_EQ(sink.dpcd[0x101] & 0x1F, 1);
+  }
+  {
+    // A link that never trains: three settings carry the stream, so three attempts; then nothing stays lit.
+    Rig rig;
+    FakeAmdPolarisSink sink;
+    dp_sink(sink, 0);
+    sink.eq_fails = true;
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.gpu.clear_log();
+    const uint64_t before = rig.time.now_us();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+    CHECK(rig.time.now_us() - before >= 3 * kDpRetryDelayStepUs);   // 50 + 100 ms
+    uint32_t starts = 0;
+    for (const uint8_t a : actions(rig, kDigRecord)) starts += a == atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_START;
+    CHECK_EQ(starts, 3);
+    CHECK(!has(actions(rig, kDigRecord), atomc::ATOM_ENCODER_CMD_DP_VIDEO_ON));
+    const std::vector<uint8_t> tx = actions(rig, kTransmitterRecord);
+    CHECK(!tx.empty() && tx.back() == atomc::ATOM_TRANSMITTER_ACTION_DISABLE);
+    CHECK_EQ(rig.engine.active_crtcs(), 0);
+    CHECK_EQ(rig.at(R::GrphEnable, 0) & 1, 0);
+    CHECK((scratch(rig, 3) & atomc::ATOM_S3_DFP1_ACTIVE) == 0);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    CHECK(!state.active);
+  }
+  {
+    // A sink that does not answer: Failed before any clock or CRTC is touched.
+    Rig rig;
+    FakeAmdPolarisSink sink;
+    dp_sink(sink);
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    sink.always(0x90, FakeAmdPolarisSink::Reply::Nack);
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+    CHECK(rig.gpu.writes_to(kPixelRecord).empty());
+    CHECK(rig.gpu.writes_to(kDtdRecord).empty());
+    CHECK_EQ(rig.engine.active_crtcs(), 0);
+    sink.clear(0x90);
+    // A mode no link carries.
+    DisplayOutputMode big = mode_1080p();
+    big.pixel_clock_khz = 900000;
+    CHECK(rig.engine.enable_output(0, 0, big, surface_1080p(0x100000)) == ES::NotSupported);
+    CHECK(rig.gpu.writes_to(kPixelRecord).empty());
+    // A DP 1.2 sink with TPS3 trains with pattern 3.
+    sink.dpcd[0x002] = 0xC4;
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Done);
+    CHECK(has(actions(rig, kDigRecord), atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN3));
+    CHECK(!has(actions(rig, kDigRecord), atomc::ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN2));
+  }
+}
+
+void test_output_tmds() {
+  {
+    // Tonga (DCE 10): HDMI in DVI mode on UNIPHY D with PPLL1, spread spectrum off first; DVI on UNIPHY E takes PPLL2.
+    Rig rig(standard_board(), Chip::Tonga);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Done);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(1, &state) == ES::Done);
+    CHECK(state.signal == OutputSignal::Dvi);
+    CHECK_EQ(state.pll, atomc::ATOM_PPLL1);
+    CHECK_EQ(state.lanes, 4);
+    CHECK_EQ(state.training_attempts, 0);
+    // EnableSpreadSpectrumOnPPLL crev 3 with the disable action (ucEnable, byte 3, 0) on P1PLL (type byte 2: the PLL select 0).
+    CHECK_EQ(rig.gpu.writes_to(kSsRecord).size(), 1);
+    CHECK_EQ(rig.byte(kSsRecord, 3), 0);
+    CHECK_EQ(rig.byte(kSsRecord, 2) & 0x0C, 0);
+    CHECK_EQ(rig.byte(kPixelRecord, 4), atomc::ATOM_PPLL1);
+    CHECK_EQ(rig.byte(kPixelRecord, 5), atomc::ENCODER_OBJECT_ID_INTERNAL_UNIPHY1);
+    CHECK_EQ(rig.byte(kPixelRecord, 6), atomc::ATOM_ENCODER_MODE_DVI);
+    CHECK_EQ(rig.byte(kPixelRecord, 7) & atomc::PIXEL_CLOCK_V7_MISC_DVI_DUALLINK_EN, 0);   // single link
+    // DIG 3 (D): SETUP only (no DP commands), DVI mode, 4 lanes.
+    CHECK(actions(rig, kDigRecord) == std::vector<uint8_t>{atomc::ATOM_ENCODER_CMD_SETUP});
+    CHECK_EQ(rig.gpu.peek(kDigRecord), 0x04020F03u);
+    CHECK_EQ(rig.byte(kSelectRecord, 1), amd_atom::asic_dig_encoder_id(3));   // ASIC_INT_DIG4_ENCODER_ID
+    CHECK(actions(rig, kTransmitterRecord) == std::vector<uint8_t>{atomc::ATOM_TRANSMITTER_ACTION_ENABLE});
+    CHECK_EQ(rig.gpu.peek(kTransmitterRecord + 1), 14850);   // the TMDS clock / 10
+    CHECK((scratch(rig, 3) & atomc::ATOM_S3_DFP2_ACTIVE) != 0);
+    CHECK(rig.engine.enable_output(2, 1, mode_1080p(), surface_1080p(0x900000)) == ES::Done);
+    CHECK(rig.engine.output_state(2, &state) == ES::Done);
+    CHECK_EQ(state.pll, atomc::ATOM_PPLL2);
+    // DP on Tonga: the DCPLL.
+    FakeAmdPolarisSink sink;
+    dp_sink(sink, 0);
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.engine.enable_output(0, 2, mode_1080p(), surface_1080p(0x1100000)) == ES::Done);
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    CHECK_EQ(state.pll, atomc::ATOM_DCPLL);
+    // Both PLLs held: a third TMDS stream has none (after the HDMI output goes, PPLL1 is free again).
+    CHECK(rig.engine.disable_output(1) == ES::Done);
+    CHECK(rig.engine.enable_output(1, 3, mode_1080p(), surface_1080p(0x100000)) == ES::Done);
+    CHECK(rig.engine.output_state(1, &state) == ES::Done);
+    CHECK_EQ(state.pll, atomc::ATOM_PPLL1);
+    // DVI-D single link above 165 MHz: refused before anything is written.
+    CHECK(rig.engine.disable_output(2) == ES::Done);
+    DisplayOutputMode fast = mode_1080p();
+    fast.pixel_clock_khz = 268500;
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(2, 1, fast, surface_1080p(0x100000)) == ES::NotSupported);
+    CHECK(rig.gpu.writes().empty());
+  }
+  {
+    // Polaris: dual-link DVI-D on UNIPHY E at 268.5 MHz: the combo PHY PLL 4, eight lanes, the dual-link bit of SetPixelClock.
+    Board b;
+    b.paths = {{kDfp1, 0x3104, kUniphyE, kHpdGpio[0], 0x90}};
+    Rig rig(b);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    DisplayOutputMode fast = mode_1080p();
+    fast.pixel_clock_khz = 268500;
+    CHECK(rig.engine.enable_output(0, 0, fast, surface_1080p(0x100000)) == ES::Done);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    CHECK(state.signal == OutputSignal::DviDualLink);
+    CHECK_EQ(state.pll, atomc::ATOM_COMBOPHY_PLL0 + 4);
+    CHECK_EQ(state.lanes, 8);
+    CHECK_EQ(rig.byte(kPixelRecord, 7) & atomc::PIXEL_CLOCK_V7_MISC_DVI_DUALLINK_EN, atomc::PIXEL_CLOCK_V7_MISC_DVI_DUALLINK_EN);
+    CHECK_EQ(rig.gpu.peek(kDigRecord) >> 24, 8);
+    CHECK(rig.gpu.writes_to(kSsRecord).empty());
+  }
+}
+
+void test_output_failures() {
+  const auto lit_nothing = [](Rig& rig) {
+    CHECK_EQ(rig.engine.active_crtcs(), 0);
+    CHECK_EQ(rig.at(R::GrphEnable, 0) & 1, 0);
+    CHECK((scratch(rig, 3) & atomc::ATOM_S3_DFP2_ACTIVE) == 0);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(1, &state) == ES::Done);
+    CHECK(!state.active);
+  };
+  {
+    Board b = standard_board();
+    b.failing_pixel = true;
+    Rig rig(b);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+    CHECK(rig.gpu.writes_to(kSelectRecord).empty());
+    lit_nothing(rig);
+  }
+  {
+    Board b = standard_board();
+    b.failing_select = true;
+    Rig rig(b);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+    CHECK(rig.gpu.writes_to(kDtdRecord).empty());
+    lit_nothing(rig);
+  }
+  {
+    // The encoder table fails: the scan-out that was lit is turned off again, the transmitter disabled.
+    Board b = standard_board();
+    b.failing_dig = true;
+    Rig rig(b);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+    CHECK(!rig.gpu.writes_to(kDtdRecord).empty());
+    CHECK(has(actions(rig, kTransmitterRecord), atomc::ATOM_TRANSMITTER_ACTION_DISABLE));
+    lit_nothing(rig);
+  }
+  {
+    // A bad timing: refused by the scan-out after the clock was set; nothing left lit.
+    Rig rig;
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    DisplayOutputMode bad = mode_1080p();
+    bad.timing.h_active = 2300;
+    CHECK(rig.engine.enable_output(1, 0, bad, surface_1080p(0x100000)) == ES::BadArgument);
+    lit_nothing(rig);
+    // An output on a connector of a stopped engine.
+    rig.engine.stop();
+    CHECK(rig.engine.enable_output(1, 0, mode_1080p(), surface_1080p(0x100000)) == ES::NotStarted);
+    CHECK(rig.engine.disable_output(1) == ES::NotStarted);
+  }
+}
+
+void test_output_edp() {
+  Board b;
+  b.paths = {{kLcd1, kConnEdp, kUniphyA, kHpdGpio[0], 0x90}, {kDfp1, kConnHdmi, kUniphyD, kHpdGpio[1], 0x91}};
+  {
+    // Carrizo: the panel powered (POWER_ON, HPD1 asserted), internal DP2 mode, the DCPLL, the backlight at full after VIDEO_ON.
+    Rig rig(b, Chip::Carrizo);
+    FakeAmdPolarisSink sink;
+    sink.set_receiver(0x12, 0x0A, 0x82, 0x01);
+    sink.training = true;
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.set(R::DcHpdIntStatus, 0, 1u << 4);
+    rig.gpu.clear_log();
+    DisplayOutputMode panel = mode_1080p();
+    panel.pixel_clock_khz = 138500;
+    CHECK(rig.engine.enable_output(0, 0, panel, surface_1080p(0x100000)) == ES::Done);
+    DisplayOutputState state;
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    CHECK(state.signal == OutputSignal::Edp);
+    CHECK_EQ(state.pll, atomc::ATOM_DCPLL);
+    CHECK_EQ(state.panel_mode, atomc::DP_PANEL_MODE_INTERNAL_DP2_MODE);
+    CHECK_EQ(state.backlight, disp::kAmdBacklightFull);
+    CHECK_EQ(sink.dpcd[0x10A], 1);   // EDP_CONFIGURATION_SET
+    const std::vector<uint8_t> tx = actions(rig, kTransmitterRecord);
+    CHECK(!tx.empty() && tx[0] == atomc::ATOM_TRANSMITTER_ACTION_POWER_ON);
+    uint32_t power_ons = 0;
+    for (const uint8_t a : tx) power_ons += a == atomc::ATOM_TRANSMITTER_ACTION_POWER_ON;
+    CHECK_EQ(power_ons, 1);
+    CHECK(!rig.writes(R::BlPwmCntl).empty());
+    CHECK((scratch(rig, 3) & atomc::ATOM_S3_LCD1_ACTIVE) != 0);
+    // The user dims the panel to half; disabled: the level saved, the backlight off, the panel powered off last.
+    uint32_t half = 0;
+    {
+      // The level the panel reports after the PWM's duty is set to half of its period.
+      rig.set(R::BlPwmCntl, 0, (rig.at(R::BlPwmCntl) & ~0xFFFFu) | 0x8000u);
+    }
+    rig.gpu.clear_log();
+    CHECK(rig.engine.disable_output(0) == ES::Done);
+    const std::vector<uint8_t> off = actions(rig, kTransmitterRecord);
+    CHECK(!off.empty() && off.back() == atomc::ATOM_TRANSMITTER_ACTION_POWER_OFF);
+    CHECK(!rig.writes(R::BlPwmCntl).empty());
+    CHECK((scratch(rig, 3) & atomc::ATOM_S3_LCD1_ACTIVE) == 0);
+    // Lit again: the saved level comes back rather than full scale.
+    CHECK(rig.engine.enable_output(0, 0, panel, surface_1080p(0x100000)) == ES::Done);
+    CHECK(rig.engine.output_state(0, &state) == ES::Done);
+    half = state.backlight;
+    CHECK(half != 0 && half < disp::kAmdBacklightFull);
+    CHECK(rig.engine.disable_output(0) == ES::Done);
+  }
+  {
+    // The panel never asserts HPD: Timeout after 300 ms, the panel powered off again, nothing lit.
+    Rig rig(b, Chip::Carrizo);
+    FakeAmdPolarisSink sink;
+    sink.set_receiver(0x12, 0x0A, 0x82);
+    rig.engine.set_channel_tables(&sink);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.gpu.clear_log();
+    const uint64_t before = rig.time.now_us();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Timeout);
+    CHECK(rig.time.now_us() - before >= 300000);
+    const std::vector<uint8_t> tx = actions(rig, kTransmitterRecord);
+    CHECK(!tx.empty() && tx.back() == atomc::ATOM_TRANSMITTER_ACTION_POWER_OFF);
+    CHECK(rig.gpu.writes_to(kPixelRecord).empty());
+    CHECK(sink.log().empty());
+    CHECK_EQ(rig.engine.active_crtcs(), 0);
+  }
+  {
+    // An LVDS panel (on a crev 5 transmitter table: crev 6 has no LVDS DIG mode): no DIG power-up is documented for it.
+    Board lvds;
+    lvds.transmitter_crev = 5;
+    lvds.paths = {{kLcd1, kConnLvds, kUniphyA, kHpdGpio[0], 0}};
+    Rig rig(lvds, Chip::Carrizo);
+    CHECK(rig.open());
+    CHECK(rig.engine.start() == ES::Done);
+    rig.gpu.clear_log();
+    CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::NotSupported);
+    CHECK(rig.gpu.writes().empty());
+  }
+}
+
+// The receiver capabilities come from the sink: every bit flip of the revision, rate and lane bytes either lights a link the bytes allow
+// or is refused with nothing left lit.
+void test_output_caps_flips() {
+  Rig rig;
+  FakeAmdPolarisSink sink;
+  dp_sink(sink, 0);
+  rig.engine.set_channel_tables(&sink);
+  CHECK(rig.open());
+  CHECK(rig.engine.start() == ES::Done);
+  const uint8_t base[3] = {0x12, 0x14, 0x84};
+  for (uint32_t byte = 0; byte < 3; ++byte) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      sink.set_receiver(base[0], base[1], base[2]);
+      sink.dpcd[byte] = static_cast<uint8_t>(base[byte] ^ (1u << bit));
+      const ES s = rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000));
+      DisplayOutputState state;
+      CHECK(rig.engine.output_state(0, &state) == ES::Done);
+      if (s == ES::Done) {
+        const uint32_t max_rate = amd_atom::dp_link_rate_khz(sink.dpcd[1]);
+        CHECK(state.active);
+        CHECK(state.link_rate_khz <= max_rate && state.link_rate_khz <= 540000);
+        CHECK(state.lanes != 0 && state.lanes <= (sink.dpcd[2] & 0x1F));
+        CHECK(rig.engine.disable_output(0) == ES::Done);
+      } else {
+        CHECK(s == ES::NotSupported || s == ES::Failed);
+        CHECK(!state.active);
+        CHECK_EQ(rig.engine.active_crtcs(), 0);
+      }
+    }
+  }
+  // A DPCD shorter than the capability block (the read runs off the sink's array): refused.
+  sink.dpcd.assign(8, 0);
+  CHECK(rig.engine.enable_output(0, 0, mode_1080p(), surface_1080p(0x100000)) == ES::Failed);
+  CHECK_EQ(rig.engine.active_crtcs(), 0);
+}
+
+// Two outputs lit and turned off over and over on their own threads while a third handles hot plugs and reads the states.
+void test_output_threads() {
+  Rig rig;
+  FakeAmdPolarisSink sink;
+  dp_sink(sink);
+  rig.engine.set_channel_tables(&sink);
+  CHECK(rig.open());
+  CHECK(rig.engine.start() == ES::Done);
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  for (uint32_t n = 0; n < 3; ++n) {
+    threads.emplace_back([&rig, &failures, n] {
+      for (uint32_t i = 0; i < 20; ++i) {
+        if (n < 2) {
+          const uint32_t connector = n == 0 ? 0 : 1;
+          failures += rig.engine.enable_output(connector, n, mode_1080p(), surface_1080p(0x100000 + 0x800000 * n)) != ES::Done;
+          DisplayOutputState state;
+          failures += rig.engine.output_state(connector, &state) != ES::Done || !state.active || state.crtc != n;
+          failures += rig.engine.disable_output(connector) != ES::Done;
+        } else {
+          bool connected = false;
+          failures += rig.engine.handle_hotplug(4, &connected) != ES::Done;
+          DisplayOutputState state;
+          failures += rig.engine.output_state(0, &state) != ES::Done;
+        }
+      }
+    });
+  }
+  for (std::thread& t : threads) t.join();
+  CHECK_EQ(failures.load(), 0);
+  CHECK_EQ(rig.engine.active_crtcs(), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1029,6 +1411,14 @@ int main() {
   test_threads();
   test_edid();
   test_edid_threads();
+  test_output_helpers();
+  test_output_dp();
+  test_output_dp_training();
+  test_output_tmds();
+  test_output_failures();
+  test_output_edp();
+  test_output_caps_flips();
+  test_output_threads();
   if (g_failed != 0) {
     printf("AmdPolarisDisplayEngineTest: %d failed\n", g_failed.load());
     return 1;

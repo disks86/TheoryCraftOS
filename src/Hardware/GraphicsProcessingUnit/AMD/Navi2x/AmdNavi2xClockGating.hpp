@@ -99,6 +99,8 @@ class AmdNavi2xSdmaGating {
   AmdNavi2xSdmaGating(amd_core::AmdCoreMmio& mmio, const Navi2xIdentity& identity, uint32_t cg_flags, uint32_t firmware_version)
       : mmio_(mmio), id_(identity), flags_(cg_flags), firmware_(firmware_version) {}
 
+  void set_firmware_version(uint32_t version) { firmware_ = version; }
+
   // Every instance of the chip. Enabling a feature the flags or the firmware do not allow writes nothing and answers kNotSupported;
   // disabling always writes (it is safe on every firmware).
   [[nodiscard]] SdmaGatingStatus set_clock_gating(bool enable);

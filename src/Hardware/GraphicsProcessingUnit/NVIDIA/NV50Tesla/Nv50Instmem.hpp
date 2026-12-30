@@ -56,6 +56,9 @@ class INv50VramWindows {
   virtual ByteView pramin() = 0;
   // The whole BAR3 aperture. Empty if it is not mapped.
   virtual ByteView bar3() = 0;
+  // The BAR1 aperture (the framebuffer window, 9.4) from its first byte, as far as the owner can map it; the display draws its scanout
+  // through it (12). Empty when there is none (the default: an owner without a display).
+  virtual ByteView bar1() { return ByteView(); }
 
  protected:
   constexpr INv50VramWindows() = default;

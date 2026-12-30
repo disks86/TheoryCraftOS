@@ -51,9 +51,10 @@ Optional<HeapId> heap_of(uint64_t address, uint64_t bytes) {
   return {};
 }
 
-bool PvrRogueAddressSpace::initialize(bool below_4g) {
+bool PvrRogueAddressSpace::initialize(bool below_4g, bool entry_parity) {
   shutdown();
   below_4g_ = below_4g;
+  entry_parity_ = entry_parity;
   if (!catalogue_.allocate(allocator_, kTableBytes, kTableBytes, below_4g ? driver::DmaZone::Below4G : driver::DmaZone::Anywhere)) [[unlikely]] return false;
   if (catalogue_.bus() >= kGpuAddressLimit) [[unlikely]] {
     catalogue_.release();
@@ -150,7 +151,8 @@ PvrRogueAddressSpace::Result PvrRogueAddressSpace::map(uint64_t address, uint64_
       for (uint64_t undo = 0; undo < done; undo += kGpuPage) store_leaf(address + undo, 0);
       return Result::OutOfMemory;
     }
-    store_leaf(address + done, pt_entry(physical + done, flags));
+    const uint64_t leaf = pt_entry(physical + done, flags);
+    store_leaf(address + done, entry_parity_ ? (leaf | pte_parity(address + done, physical + done)) : leaf);
   }
   return Result::Done;
 }
@@ -173,9 +175,11 @@ uint32_t PvrRogueAddressSpace::take_flush_flags() {
   return kMmuCachePt | kMmuCacheTlb | kMmuCacheInterrupt | (changed & (kMmuCachePd | kMmuCachePc));
 }
 
-bool firmware_heap_layout(FirmwareProcessor processor, FirmwareHeapLayout* out) {
+bool firmware_heap_layout(FirmwareProcessor processor, FirmwareHeapLayout* out, bool volcanic) {
+  if (volcanic && processor == FirmwareProcessor::Mips) [[unlikely]] return false;
   FirmwareHeapLayout heap;
   heap.processor = processor;
+  heap.volcanic = volcanic;
   switch (processor) {
     case FirmwareProcessor::Meta:
     case FirmwareProcessor::RiscV:
@@ -201,7 +205,9 @@ uint32_t firmware_address(const FirmwareHeapLayout& heap, uint64_t offset, bool 
       const uint32_t address = static_cast<uint32_t>(offset + 0x10000000u);
       return cached ? address : (address | 0x80000000u | 0x60000000u);
     }
-    case FirmwareProcessor::RiscV: return static_cast<uint32_t>(offset) | ((cached ? 6u : 13u) << 28);
+    case FirmwareProcessor::RiscV:
+      if (heap.volcanic) return static_cast<uint32_t>(offset) | ((cached ? 12u : 4u) << 28);
+      return static_cast<uint32_t>(offset) | ((cached ? 6u : 13u) << 28);
     case FirmwareProcessor::Mips: return static_cast<uint32_t>(offset & (heap.size - 1)) | kMipsHeapVirtual;
     case FirmwareProcessor::None: break;
   }

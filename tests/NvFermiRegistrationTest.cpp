@@ -25,6 +25,7 @@
 #include "FakeNvFermiGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiRegistration.hpp"
+#include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
 
 using namespace hardware;
 using namespace hardware::nv_fermi;
@@ -79,12 +80,22 @@ void bound_through_host() {
   // The driving tier: BAR1's start lent, the instance BAR mapped; no MSI in a host test (no APIC id), so the device polls.
   CHECK(StringView(instance->status()).starts_with("running: PFIFO and channels (polled)"));
   CHECK((board.pci.command() & 0x6) == 0x6);
-  CHECK(board.mapper.maps == 1);
+  // Two maps: the instance BAR, and the scanout part of BAR1 after the USERD array (which this board's mapper refuses: no display).
+  CHECK(board.mapper.maps == 2);
   IGpuProbe* probe = instance->probe();
   CHECK(probe != nullptr);
   if (probe == nullptr) return;
   CHECK(probe->vram_bytes() == nvfermitest::kVramBytes && probe->temperature_millicelsius() == 48000);
   CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
+  // No video engines (no NVIDIA video firmware on this board): no video decoder either.
+  CHECK(instance->video_codec() == nullptr);
+  // The SM 2.x compiler of the chip (11.5) while the device runs.
+  hardware::gpu::IShaderBackend* backend = instance->shader_backend();
+  CHECK(backend != nullptr);
+  if (backend != nullptr) {
+    CHECK(StringView(backend->name()) == StringView("NVIDIA SM 2.x (Fermi)"));
+    CHECK(backend->supports(hardware::gpu::ShaderBackendStage::Vertex) && backend->supports(hardware::gpu::ShaderBackendStage::Fragment));
+  }
   // The sequence of 7.1 steps 1, 3 and 4: engines on, both interrupt trees disarmed, PBUS, PTIMER from the 27 MHz crystal.
   CHECK(board.bar0.regs.peek(0x000200) == 0xffffffffu && board.bar0.regs.peek(0x000644) == 0);
   CHECK(board.bar0.regs.wrote_in_order({{0x000200, 0xffffffffu}, {0x001100, 0xffffffffu}, {0x001140, 0x0000000e}}));
@@ -99,6 +110,7 @@ void bound_through_host() {
   // the devinit state is lost) and starts it again. Without a VBIOS the resume fails.
   CHECK(instance->suspend());
   CHECK(instance->probe() == nullptr && StringView(instance->status()) == StringView("suspended"));
+  CHECK(instance->shader_backend() == nullptr);
   CHECK(board.bar0.regs.peek(0x000140) == 0 && board.bar0.regs.peek(0x002140) == 0);
   CHECK(!instance->resume() && StringView(instance->status()).starts_with("not posted: no VBIOS"));
   CHECK(instance->probe() == nullptr && board.pci.command() == 0);

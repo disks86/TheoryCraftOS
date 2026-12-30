@@ -346,6 +346,64 @@ void device_recovery() {
   CHECK(b.fecs.violations.empty());
 }
 
+// NvKeplerDevice::retire_channel: a channel whose preempt hangs while PGRAPH is stuck on it is recovered (PGRAPH reset, which ends the
+// hang, and started again) and then destroyed; one whose preempt never finishes stays, with Timeout.
+void device_retire() {
+  nvktest::FakeNvKeplerBoard b(0xe4, 0x1180);
+  NvKeplerDeviceConfig c;
+  c.allocator = &b.arena;
+  c.bar0 = &b.bar0;
+  c.time = &b.time;
+  c.windows = &b.vram;
+  c.firmware = &b.firmware;
+  c.bar1_bytes = nvktest::kBoardBar1Bytes;
+  c.bar2_bytes = nvktest::kBoardBar2Bytes;
+  c.pci_device = 0x1180;
+  NvKeplerDevice dev(c);
+  CHECK(dev.start() == NvKeplerStatus::Ok && dev.graphics_contexts());
+  if (!dev.fifo() || !dev.instmem()) return;
+  NvKeplerVm vm(b.arena, *dev.instmem(), nullptr);
+  CHECK(vm.initialize() == NvKeplerStatus::Ok);
+  NvKeplerChannel e(*dev.fifo(), vm), f(*dev.fifo(), vm), g(*dev.fifo(), vm);
+  CHECK(e.create(on(0)) == NvKeplerStatus::Ok && f.create(on(0)) == NvKeplerStatus::Ok && g.create(on(0)) == NvKeplerStatus::Ok);
+  const uint32_t starts = b.fecs.starts;
+  // PGRAPH hangs on E: a preempt stays pending until PGRAPH is reset (PMC_ENABLE bit 12 cleared), which also empties ENGINE_STATUS.
+  bool hung = true, stuck_for_good = false;
+  b.bar0.define(0x002634).on_write([&](uint64_t v) { b.bar0.poke(0x002634, (hung || stuck_for_good) ? (v | 0x00100000) : v); });
+  b.bar0.define(0x000200).on_write([&](uint64_t v) {
+    if ((v & 0x1000) == 0) {
+      hung = false;
+      b.bar0.poke(0x002640, 0);
+    }
+  });
+  b.bar0.poke(0x002640, kBusy | e.id());
+  NvKeplerDeviceCounters before = dev.counters();
+  CHECK(dev.retire_channel(e) == NvKeplerStatus::Ok);
+  NvKeplerDeviceCounters k = dev.counters();
+  CHECK(!e.live() && !hung && k.recoveries == before.recoveries + 1 && k.engine_resets == before.engine_resets + 1);
+  CHECK(k.gr_restarts == before.gr_restarts + 1 && b.fecs.starts == starts + 1 && dev.graphics_contexts());
+  CHECK(dev.fifo()->runlist_count(0) == 2 && !dev.fifo()->faulted(f.id()));
+  // A channel that destroys normally is not recovered.
+  before = dev.counters();
+  CHECK(dev.retire_channel(f) == NvKeplerStatus::Ok && !f.live() && dev.counters().recoveries == before.recoveries);
+  CHECK(dev.retire_channel(f) == NvKeplerStatus::Ok);   // already gone
+  // A preempt that never finishes, whatever is reset: recovered, still not gone, Timeout; its memory stays with it.
+  stuck_for_good = true;
+  b.bar0.poke(0x002640, kBusy | g.id());
+  before = dev.counters();
+  CHECK(dev.retire_channel(g) == NvKeplerStatus::Timeout);
+  CHECK(g.live() && dev.fifo()->faulted(g.id()) && dev.counters().recoveries == before.recoveries + 1);
+  stuck_for_good = false;
+  b.bar0.poke(0x002634, 0);
+  CHECK(g.destroy() == NvKeplerStatus::Ok);
+  b.bar0.define(0x002634).on_write([](uint64_t) {});
+  b.bar0.define(0x000200).on_write([](uint64_t) {});
+  vm.shutdown();
+  dev.stop();
+  CHECK(b.untouched());
+  CHECK(b.fecs.violations.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -355,5 +413,6 @@ int main() {
   ctxsw_timeout();
   bar_rebind();
   device_recovery();
+  device_retire();
   return nvktest::report("NvKeplerRecoveryTest");
 }

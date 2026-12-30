@@ -461,6 +461,21 @@ void test_params_time_vm_gem(const Combo& combo) {
     CHECK(f.call(uapi::kVmBind, b) == Status::Ok && !vm->vm().translate(0x1000000000ull).has_value());
     // GEM_CLOSE: the VM keeps the pages it maps.
     CHECK(f.file.gem_close(1) == Status::Ok && f.file.gem_close(1) == Status::NotFound && vm->vm().translate(0x100010c000ull).has_value());
+    // The VM lets an object go once no page of it is mapped: still mapped at 0x1000100000 (16 pages) and 0x1000200000 (one page).
+    CHECK(vm->kept_objects() == 1);
+    // Cut a hole into the middle of the single-page range (two ranges remain), then take both parts and the other range away.
+    b = vm_bind_block(1, 1, 32, rig.user.add(bind_op(vm::kBindUnbind, 0, 0, 0x4000, 0x1000104000ull)));
+    CHECK(f.call(uapi::kVmBind, b) == Status::Ok && vm->kept_objects() == 1 && vm->vm().translate(0x1000100000ull).has_value() &&
+          !vm->vm().translate(0x1000104000ull).has_value() && vm->vm().translate(0x1000108000ull).has_value());
+    b = vm_bind_block(1, 1, 32, rig.user.add(bind_op(vm::kBindUnbind, 0, 0, 0x10000, 0x1000100000ull)));
+    CHECK(f.call(uapi::kVmBind, b) == Status::Ok && vm->kept_objects() == 1);
+    // A bind of another object over the last range replaces it: the closed object is freed.
+    const uint64_t device_before = rig.arena.live_device_allocations();
+    object = SharedPointer<AgxGemObject>();
+    b = vm_bind_block(1, 1, 32, rig.user.add(bind_op(vm::kBindRead, 2, 0, 0x4000, 0x1000200000ull)));
+    CHECK(f.call(uapi::kVmBind, b) == Status::Ok && vm->kept_objects() == 1 && rig.arena.live_device_allocations() < device_before);
+    b = vm_bind_block(1, 1, 32, rig.user.add(bind_op(vm::kBindUnbind, 0, 0, 0x4000, 0x1000200000ull)));
+    CHECK(f.call(uapi::kVmBind, b) == Status::Ok && vm->kept_objects() == 0);
     d = id_block(2);
     CHECK(f.call(uapi::kVmDestroy, d) == Status::Ok && f.call(uapi::kVmDestroy, d) == Status::NotFound);
     vm = SharedPointer<AgxUserVm>();

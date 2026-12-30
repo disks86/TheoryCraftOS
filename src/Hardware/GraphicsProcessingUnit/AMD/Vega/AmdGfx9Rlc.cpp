@@ -322,6 +322,7 @@ RlcResumeResult AmdGfx9Rlc::resume(const RlcResumeParams& params) {
   gc_.update(kRlcSpmMcCntl, kRlcSpmMcCntl_RlcSpmVmid.mask(), kRlcSpmMcCntl_RlcSpmVmid.place(kRlcSpmVmid));
   // Step 10.
   gc_.rlc_start(!chip_info(chip).apu);
+  if (params.debug_rlc) result.debug_rlc_build = gc_.program_rlc_debug_build();
   return result;
 }
 

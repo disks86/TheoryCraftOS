@@ -80,6 +80,7 @@ struct InterruptsSetup {
   bool apu = false;
   bool psp_loads_firmware = true;
   uint32_t sdma_instances = 2;
+  bool power_sources = false;   // 15.6: also the THM, ROM_SMUIO CTF and MP1 sources (add_power_sources)
 };
 
 enum class InterruptsStatus : uint8_t {

@@ -24,7 +24,8 @@
 //   decoding is on is counted (`bar_writes_while_decoding`, a sizing probe must switch decoding off). An optional Resizable BAR
 //   capability for BAR 0 at 0x100. `dead` makes every read all ones.
 // - The register BAR is FakeNavi4xGpu's model (made-up segment bases); MM_INDEX / MM_INDEX_HI / MM_DATA (fixed words 0, 6, 1) are
-//   modelled over `vram_words`, the part of video memory beyond the CPU-visible aperture that the test fills (the discovery binary).
+//   modelled over `vram_words`, the part of video memory beyond the CPU-visible aperture that the test fills (the discovery binary, the
+//   PSP runtime database); MM_DATA writes land there too (the training data a resume restores).
 // - The doorbell BAR is a 4 KiB RegisterModel; the frame-buffer BAR a FakeNavi4xVram of `aperture_bytes`.
 // - FakeNavi4xSpaces lends the three windows through IRegisterSpaceSource and records every open().
 // - make_navi4x_discovery() builds an IP discovery binary (tests/FakeAmdCoreDiscovery.hpp, written from AmdgpuCore.IpBlocks.md) that
@@ -180,8 +181,31 @@ class FakeNavi4xSpaces final : public hardware::driver::IRegisterSpaceSource {
   std::mutex mutex_;
 };
 
-// The IP versions of section 1 and the made-up bases of FakeNavi4xGpu, as a discovery binary. `gc` is the graphics core version.
-inline std::vector<uint8_t> make_navi4x_discovery(uint8_t gc_minor_revision = 1, uint8_t gc_major = 12, bool with_mp1 = true) {
+// A reserved-memory table (AmdgpuCore.IpBlocks.md mem_reserved_info_table_v1_0, header and the listed entries) for
+// make_navi4x_discovery: each region {id, size, start}.
+struct Navi4xReservedRegion {
+  uint32_t id;
+  uint64_t size, start;
+};
+inline std::vector<uint8_t> make_navi4x_reserved(const std::vector<Navi4xReservedRegion>& regions) {
+  std::vector<uint8_t> t(0x10 + 20 * regions.size(), 0);
+  amdcoretest::DiscoveryBuilder::put32(t, 0, hardware::amd_core::kMemReservedSignature);
+  amdcoretest::DiscoveryBuilder::put32(t, 4, hardware::amd_core::kMemReservedVersion);
+  amdcoretest::DiscoveryBuilder::put32(t, 8, static_cast<uint32_t>(t.size()));
+  amdcoretest::DiscoveryBuilder::put32(t, 0x0C, static_cast<uint32_t>(regions.size()));
+  for (size_t i = 0; i < regions.size(); ++i) {
+    const size_t at = 0x10 + 20 * i;
+    amdcoretest::DiscoveryBuilder::put32(t, at, regions[i].id);
+    amdcoretest::DiscoveryBuilder::put64(t, at + 4, regions[i].size);
+    amdcoretest::DiscoveryBuilder::put64(t, at + 12, regions[i].start);
+  }
+  return t;
+}
+
+// The IP versions of section 1 and the made-up bases of FakeNavi4xGpu, as a discovery binary. `gc` is the graphics core version;
+// `reserved` an optional reserved-memory table (make_navi4x_reserved).
+inline std::vector<uint8_t> make_navi4x_discovery(uint8_t gc_minor_revision = 1, uint8_t gc_major = 12, bool with_mp1 = true,
+                                                  const std::vector<uint8_t>& reserved = {}) {
   using hardware::amd_core::Ip;
   using hardware::amd_core::kIpHardwareId;
   const auto hw = [](Ip ip) { return kIpHardwareId[static_cast<uint32_t>(ip)]; };
@@ -216,6 +240,7 @@ inline std::vector<uint8_t> make_navi4x_discovery(uint8_t gc_minor_revision = 1,
   b.gc = amdcoretest::DiscoveryBuilder::gc_table(1, 1, 100,
                                                  {{0x0C, 4}, {0x10, 4}, {0x14, 0}, {0x18, 4}, {0x1C, 16}, {0x20, 1536}, {0x38, 32},
                                                   {0x3C, 16}, {0x40, 32}, {0x44, 64}, {0x48, 1}, {0x4C, 2}});
+  b.reserved = reserved;
   return b.build();
 }
 
@@ -238,13 +263,20 @@ class FakeNavi4xBoard {
     vram_bytes_ = uint64_t{vram_mib} << 20;
     gpu.regs.define(kWordMmIndex * 4);
     gpu.regs.define(kWordMmIndexHi * 4);
-    gpu.regs.define(kWordMmData * 4).on_read([this](uint64_t) -> uint64_t {
-      const uint64_t offset = (gpu.regs.peek(kWordMmIndex * 4) & 0x7FFFFFFFu) | (gpu.regs.peek(kWordMmIndexHi * 4) << 31);
-      std::lock_guard<std::mutex> guard(vram_mutex_);
-      ++mm_reads;
-      auto found = vram_words_.find(offset);
-      return found == vram_words_.end() ? 0 : found->second;
-    });
+    gpu.regs.define(kWordMmData * 4)
+        .on_read([this](uint64_t) -> uint64_t {
+          const uint64_t offset = mm_offset();
+          std::lock_guard<std::mutex> guard(vram_mutex_);
+          ++mm_reads;
+          auto found = vram_words_.find(offset);
+          return found == vram_words_.end() ? 0 : found->second;
+        })
+        .on_write([this](uint64_t value) {
+          const uint64_t offset = mm_offset();
+          std::lock_guard<std::mutex> guard(vram_mutex_);
+          ++mm_writes;
+          vram_words_[offset] = static_cast<uint32_t>(value);
+        });
     // Silicon revision 1 in STRAP_ATI_REV_ID_DEV0_F0 [27:24].
     gpu.regs.poke(gpu.at(hardware::amd_navi4x::reg::kRccStrap0RccDev0Epf0Strap0), 0x01000000u | device);
   }
@@ -262,6 +294,12 @@ class FakeNavi4xBoard {
         vram_words_[at] = word;
       }
     }
+  }
+  // A word beyond the aperture as the MM_INDEX model holds it (0 where nothing was written).
+  uint32_t peek_vram_word(uint64_t offset) {
+    std::lock_guard<std::mutex> guard(vram_mutex_);
+    auto found = vram_words_.find(offset);
+    return found == vram_words_.end() ? 0 : found->second;
   }
   // The discovery binary at the default place, 64 KiB below the top of video memory.
   void put_discovery(const std::vector<uint8_t>& binary) { put_vram(vram_bytes_ - 0x10000, binary); }
@@ -287,9 +325,11 @@ class FakeNavi4xBoard {
   RegisterModel doorbells;
   FakeNavi4xVram aperture;
   FakeNavi4xSpaces spaces;
-  uint64_t mm_reads = 0;
+  uint64_t mm_reads = 0, mm_writes = 0;
 
  private:
+  uint64_t mm_offset() { return (gpu.regs.peek(kWordMmIndex * 4) & 0x7FFFFFFFu) | (gpu.regs.peek(kWordMmIndexHi * 4) << 31); }
+
   std::mutex vram_mutex_;
   std::map<uint64_t, uint32_t> vram_words_;
   uint64_t vram_bytes_ = 0;

@@ -89,7 +89,7 @@ class AmdNavi4xSdmaRing {
  public:
   // The write-back page that follows the ring (byte offsets).
   static constexpr uint64_t kRptrOffset = 0x00, kWptrShadowOffset = 0x08, kTestSlotOffset = 0x20, kFenceOffset = 0x40,
-                            kTrailingFenceOffset = 0x60, kIbOffset = 0x100;
+                            kTrailingFenceOffset = 0x60, kTableFenceOffset = 0x80, kIbOffset = 0x100;
   static constexpr uint32_t kIbDwords = 8;
   static constexpr uint32_t kTestValue = 0xDEADBEEF, kTestSeed = 0xCAFEDEAD;
 
@@ -121,6 +121,13 @@ class AmdNavi4xSdmaRing {
   // pointer, then pads and commits as submit() does. kBadConfig for no words, kFull (nothing written or committed) when they and the
   // padding do not fit.
   [[nodiscard]] SdmaStatus submit_words(ArrayView<const uint32_t> packets);
+  // Puts `packets` (as submit_words) and a FENCE of the next table sequence number to the write-back slot kTableFenceOffset on the ring,
+  // commits, and waits (device time-out) until the engine has written that fence, so every packet before it has completed (the page
+  // table updates of 9.2). While the ring has no room the call waits for it, up to the device time-out (then kFull, nothing committed).
+  // kBadConfig for no packets or more than the ring can ever hold with the fence and the padding; kTimeout when the fence never came.
+  [[nodiscard]] SdmaStatus submit_fenced(ArrayView<const uint32_t> packets);
+  // The largest `packets` submit_fenced() can take on this ring (0 before initialize()).
+  uint32_t max_fenced_dwords() const;
 
   // 10.7: the slot set to 0xCAFEDEAD, a one-dword literal write of 0xDEADBEEF, the slot polled (device time-out).
   [[nodiscard]] SdmaStatus ring_test();
@@ -145,6 +152,8 @@ class AmdNavi4xSdmaRing {
   uint64_t ring_bytes() const { return uint64_t{dwords_} * 4; }
   uint32_t room() const;
   [[nodiscard]] SdmaStatus commit(amd_core::AmdCoreSdmaWriter& writer);
+  // submit_fenced's placement under the lock: kFull when there is no room now.
+  [[nodiscard]] SdmaStatus place_fenced(ArrayView<const uint32_t> packets, uint32_t* sequence);
   uint32_t load32(uint64_t offset) const;
   void store32(uint64_t offset, uint32_t value);
   [[nodiscard]] bool wait_word(uint64_t offset, uint32_t value);
@@ -157,7 +166,7 @@ class AmdNavi4xSdmaRing {
   kernel::Mutex lock_;
   driver::DmaBuffer memory_;
   uint64_t gpu_address_ = 0, first_page_ = 0, pages_ = 0, wptr_ = 0;
-  uint32_t dwords_ = 0, fence_sequence_ = 0, trailing_sequence_ = 0;
+  uint32_t dwords_ = 0, fence_sequence_ = 0, trailing_sequence_ = 0, table_sequence_ = 0;
   bool mapped_ = false, started_ = false;
 };
 

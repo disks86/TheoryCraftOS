@@ -30,16 +30,34 @@
 //   6. on a discrete chip BAR 0 is grown to cover VRAM (Resizable BAR, `rebar` option); on an APU the carve-out address is read from the
 //      MMHUB (GCMC_VM_FB_OFFSET << 24); the CPU's VRAM window is mapped up to kApertureMapMaxBytes.
 //
-// The GC bring-up itself (AmdNavi3xGcInit through AmdCore's sequencer) needs the PSP and SMU firmware path, the IH ring and the GART
-// memory, which the instance does not yet assemble (status file, N1): until then the instance offers probe() only and leaves the GC as
-// the firmware set it up. The temperature needs the SMU metrics table: temperature_millicelsius() answers -1 ("unknown").
+//   7. the video BIOS (AmdNavi3xVbios: the VRAM copy, the expansion ROM BAR, the SMUIO ROM port), its BIOS scratch base and board table;
+//      no image is not a failure (facts().vbios says why); then the reset host (AmdNavi3xResetHost) and the POST (AmdNavi3xPost) over it;
+//   8. on a discrete chip, 7.2 step 6: whether the PSP bootloader has already run (MP0_SMN_C2PMSG_81), i.e. the chip needs a reset before
+//      the driver's init (facts().reset_needed);
+//   9. with InstanceOptions::bring_up, the POST of a GPU the boot firmware did not post (AmdgpuCore.md 7.5 rule 5), then the device
+//      bring-up of AmdNavi3xBringUp (COMMON, GMC, IH, PSP, SMU, GC, SDMA, MES) over the CPU's byte view of the VRAM window (vram_cpu()),
+//      with the reset host and the POST for the 7.2 step 6 reset. A missing firmware file fails start() cleanly (contract 12);
+//  10. with the bring-up running, the render node's INFO answers (info(): AmdNavi3xInfoDevice over AmdNavi3xInfoHost, Navi3x.md 17.1):
+//      attached at the end of start() and resume(), detached before stop(), suspend() and a failed start. Without the bring-up info()
+//      answers as a device without running engines (runtime_resume: ENODEV).
+//
+// bring_up is off by default for now: no display, recovery ladder or user-space interface sits on top of it yet (status file N1b-2), and
+// the VRAM the boot firmware still scans out of is not known to the instance (reserved_vram_bytes must cover it, 9.2 step 4), so turning
+// it on by default could overwrite the boot framebuffer. Without it the instance offers probe() only and leaves the GC as the firmware set
+// it up. The temperature needs the SMU metrics table: temperature_millicelsius() answers -1 ("unknown").
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscoveryLoad.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePci.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xBars.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xInfoDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xInfoHost.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPost.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xResetHost.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/FixedString.hpp"
@@ -68,6 +86,7 @@ enum class StartError : uint8_t {
   kNoNbio,         // the discovery table lacks the NBIO block, or its model is not one of 1.1
   kVram,           // no VRAM size, or no CPU window onto it
   kMapAperture,
+  kBringUp,        // the device bring-up failed (bring_up() says where), or it cannot run (no CPU view of VRAM, no firmware source)
 };
 const char* start_error_name(StartError error);
 
@@ -87,14 +106,27 @@ struct DeviceFacts {
   amd_core::PciStatus resize_status = amd_core::PciStatus::kOk;
   VramWindow window;
   uint64_t aperture_mapped = 0;
+  bool reset_checked = false;         // 7.2 step 6 was answered (discrete chips)
+  bool reset_needed = false;          // the PSP bootloader has run: a reset before init
+  // The video BIOS (AmdNavi3xVbios): where it came from, or why there is none. Not having one does not fail start(): the SMU then uses
+  // the PMFW's own board table and the reset writes no engine-hung flag.
+  VbiosError vbios = VbiosError::kNoImage;
+  amd_atom::AtomSource vbios_source = amd_atom::AtomSource::Atrm;
+  uint32_t vbios_bytes = 0;
+  uint32_t bios_scratch_base = 0;
+  bool vbios_needs_post = false;      // BIOS_SCRATCH_7 says the GPU was not posted (AtomBios.md 7.4)
+  PostStatus post = PostStatus::kNotRun;   // the POST of start() with the bring-up (AmdgpuCore.md 7.5 rule 5)
 };
 
 struct InstanceOptions {
   bool rebar = true;          // grow BAR 0 to cover VRAM (AmdgpuCore 4.1)
   bool passthrough = false;   // an APU passed through to a guest: VRAM through BAR 0
+  bool bring_up = false;      // run AmdNavi3xBringUp in start() (see the header comment for why it is off by default)
+  uint64_t reserved_vram_bytes = 0;   // VRAM from offset 0 the boot firmware still uses (scan-out), kept out of the kernel's use
+  bool vbios = true;          // fetch the video BIOS in start() (AmdNavi3xVbios)
 };
 
-class AmdNavi3xInstance final : public driver::IDriverInstance, public IGpuProbe {
+class AmdNavi3xInstance final : public driver::IDriverInstance, public IGpuProbe, private IIhBusMaster {
  public:
   explicit AmdNavi3xInstance(const driver::DriverBindContext& context, const InstanceOptions& options = InstanceOptions());
   AmdNavi3xInstance(const AmdNavi3xInstance&) = delete;
@@ -120,6 +152,18 @@ class AmdNavi3xInstance final : public driver::IDriverInstance, public IGpuProbe
   driver::IRegisterSpace* registers() { return registers_; }
   driver::IRegisterSpace* doorbells() { return doorbells_; }
   driver::IRegisterSpace* aperture() { return aperture_; }
+  // The CPU's bytes of the VRAM window (empty when the window was lent by the host as a register space, which has no byte view).
+  ByteView vram_cpu() const { return vram_cpu_; }
+  AmdNavi3xBringUp* bring_up() { return bring_up_.get(); }
+  const AmdNavi3xVbios* vbios() const { return vbios_ && vbios_->present() ? vbios_.get() : nullptr; }
+  // The IResetHost handed to the bring-up (7.2 step 6) and to later resets; null before start() or on an APU.
+  AmdNavi3xResetHost* reset_host() { return reset_host_.get(); }
+  // The POST over the video BIOS (AmdgpuCore.md 7.5), handed to the bring-up for its reset; null before start().
+  AmdNavi3xPost* post() { return post_.get(); }
+  // The INFO answers of the render node (attached while the bring-up runs).
+  AmdNavi3xInfoDevice& info() { return info_; }
+  // Resumes after which the GART table's reset magic was gone (VRAM lost, 15.4).
+  uint32_t vram_lost_count() const { return vram_lost_; }
 
  private:
   [[nodiscard]] bool fail(StartError error, const char* detail = nullptr);
@@ -129,11 +173,18 @@ class AmdNavi3xInstance final : public driver::IDriverInstance, public IGpuProbe
   [[nodiscard]] bool identify();
   [[nodiscard]] bool read_facts();
   [[nodiscard]] bool map_vram();
+  void check_reset();
+  [[nodiscard]] bool fetch_vbios();
+  [[nodiscard]] bool make_reset_host();
+  [[nodiscard]] bool start_bring_up();
+  [[nodiscard]] bool attach_info();
+  void detach_info();
+  [[nodiscard]] bool enable_bus_mastering() override;   // IIhBusMaster (14.3)
 
   driver::DriverBindContext context_;
   InstanceOptions options_;
   FixedString<64> name_;
-  FixedString<96> status_;
+  FixedString<160> status_;
   StartError error_ = StartError::kNone;
   bool started_ = false;
   bool decode_switched_on_ = false, master_switched_on_ = false;
@@ -146,6 +197,14 @@ class AmdNavi3xInstance final : public driver::IDriverInstance, public IGpuProbe
   UniquePointer<amd_core::DiscoveryTable> table_;
   UniquePointer<ByteBuffer> binary_;
   DeviceFacts facts_;
+  ByteView vram_cpu_;
+  UniquePointer<AmdNavi3xVbios> vbios_;
+  UniquePointer<AmdNavi3xResetHost> reset_host_;
+  UniquePointer<AmdNavi3xPost> post_;
+  UniquePointer<AmdNavi3xBringUp> bring_up_;
+  UniquePointer<AmdNavi3xInfoHost> info_host_;
+  AmdNavi3xInfoDevice info_;
+  uint32_t vram_lost_ = 0;
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_navi3x(const driver::DriverBindContext& context);

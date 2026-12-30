@@ -336,6 +336,8 @@ void test_scheduler_maxwell() {
   CHECK(sched.create_tsg(0, 0x20, {}) == NvMaxwellStatus::InUse);
   CHECK(sched.create_tsg(1, 0x21, {}) == NvMaxwellStatus::BadArgument);
   CHECK(sched.create_tsg(0, 0x21, {0, 3}) == NvMaxwellStatus::BadArgument);
+  CHECK(sched.create_tsg(0, 0x21, {128, 4}) == NvMaxwellStatus::BadArgument);    // 10.2: the scale field is bits 15:14
+  CHECK(sched.create_tsg(0, 0x21, {128, 0xf}) == NvMaxwellStatus::BadArgument);
   CHECK(sched.create_tsg(0, 512, {}) == NvMaxwellStatus::BadArgument);
   Channel b(chip, 4, 0), c(chip, 5, 0);
   CHECK(sched.open_channel(bar0, time, b.desc, 0x20u, 0) == NvMaxwellStatus::Ok);

@@ -215,6 +215,8 @@ AmdR600AsicStatus AmdR600Asic::allocate() {
         !gtt_space_.reset(kPage, layout.gtt_size - kPage)) [[unlikely]] {   // GTT offset 0 is never handed out (0 means "none")
       return fail(AmdR600AsicStep::Allocate, AmdR600AsicStatus::OutOfMemory);
     }
+    vram_space_bytes_ = layout.vram_size - config_.reserved_vram;
+    gtt_space_bytes_ = layout.gtt_size - kPage;
   }
   allocated_ = true;
   // 7.1 step 9: the page table, 8 bytes per GTT page, where the CPU can write it through BAR 0.
@@ -296,6 +298,18 @@ void AmdR600Asic::release_vram(uint64_t mc) {
   (void)vram_space_.release(mc - map_.layout.vram_start);
 }
 
+uint64_t AmdR600Asic::vram_usage() const {
+  kernel::ScopedMutex guard(space_lock_);
+  if (vram_space_bytes_ == 0) return 0;
+  return config_.reserved_vram + (vram_space_bytes_ - vram_space_.free_bytes());
+}
+
+uint64_t AmdR600Asic::gtt_usage() const {
+  kernel::ScopedMutex guard(space_lock_);
+  if (gtt_space_bytes_ == 0) return 0;
+  return gtt_space_bytes_ - gtt_space_.free_bytes();
+}
+
 void AmdR600Asic::release_memory() {
   if (config_.pm) config_.pm->release();   // it may hold a view of the SMC image
   if (config_.uvd) config_.uvd->clear();
@@ -313,6 +327,8 @@ void AmdR600Asic::release_memory() {
   scratch_mc_ = table_mc_ = 0;
   microcode_.clear();
   allocated_ = false;
+  kernel::ScopedMutex guard(space_lock_);
+  vram_space_bytes_ = gtt_space_bytes_ = 0;
 }
 
 // --- 7.2
@@ -527,6 +543,7 @@ AmdR600AsicStatus AmdR600Asic::resume() {
 
 AmdR600AsicStatus AmdR600Asic::recover() {
   if (!running_ || suspended_) [[unlikely]] return AmdR600AsicStatus::NotRunning;
+  __atomic_fetch_add(&reset_count_, 1u, __ATOMIC_RELAXED);
   const AmdR600Chip& chip = mmio_.chip();
   AmdR600ResetMask mask = detect_hang(mmio_);
   if (!engines_hung(mask)) {   // the fence path decided on a lockup the status bits no longer show: reset the command engines

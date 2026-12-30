@@ -39,4 +39,14 @@ class IAmdR600PowerManagement {
   ~IAmdR600PowerManagement() = default;
 };
 
+// The clocks the chip runs now (section 17 CURRENT_GPU_SCLK/MCLK), in 10 kHz units; false when nothing can say (DPM does not run).
+class IAmdR600ClockReadout {
+ public:
+  [[nodiscard]] virtual bool current_clocks(uint32_t* sclk, uint32_t* mclk) = 0;
+
+ protected:
+  IAmdR600ClockReadout() = default;
+  ~IAmdR600ClockReadout() = default;
+};
+
 }  // namespace hardware::amd_r600

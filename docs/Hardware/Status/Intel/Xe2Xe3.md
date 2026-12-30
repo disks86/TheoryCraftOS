@@ -5,11 +5,11 @@ the wave 2 family unit for Intel graphics IP 20, 30 and 35 with their media IP. 
 [docs/Hardware/Intel/Xe2Xe3.md](../../Intel/Xe2Xe3.md) and its companions, and is built on the wave 1 units MemoryAndSubmission
 (`IntelMem`: forcewake wells, `GMD_ID` decode), GuCHuC (`IntelUc`), DisplaySkylakeAndLater and ExecutionUnitIsa; XeHPG (same wave) is
 read as a document only. It is built for the x86-64 and AArch64 images (`arch: x86_64 aarch64`: the integrated parts are x86 only,
-Battlemage and Crescent Island cards also sit in Arm machines). It has no registration line yet: the PCI registration and the upper
-interfaces (M items) come after the GT bring-up they depend on. **It has never run on hardware**, and no QEMU machine has an Intel GPU:
+Battlemage and Crescent Island cards also sit in Arm machines). It registers as `intel-xe2` (`register:` line of `Driver.unit`,
+`IntelXe2Registration.cpp`); it is not in `Units.list` yet (integrator). **It has never run on hardware**, and no QEMU machine has an Intel GPU:
 everything is checked against register models written from the document.
 
-State: implementation pass 6 of 6 (the last of this wave). Pass 1 wrote the checklist below and did A1 to A6, B1, B2, B5, C3, C4, C6 and E1, E2 (the
+State: after wave 2 implementation pass 6 of 6 (the last of this wave). The paragraphs below follow the passes in order. Pass 1 wrote the checklist below and did A1 to A6, B1, B2, B5, C3, C4, C6 and E1, E2 (the
 generated register header, identification, register access, forcewake, the pcode mailbox, clocks, topology fuses with the steering
 targets, the compute slice assignment, local and stolen memory). Pass 2 did B3, B4, E3, E9, E10, F1 and F7 (MCR steering, saved
 register lists and whitelist slots, the GGTT, PAT, MOCS, the generated packet tables of the Commands companion with the MI,
@@ -87,6 +87,99 @@ Implementation pass 6 of the second series: J5 is done. `IntelXe2Ras` publishes 
 the threshold-crossed events and gpu_health, and carries out the Crescent Island path of 14.5.6 (recovery policy, upstream-port AER,
 the PCIe error handlers, page offlining). `WedgeRecovery` gained the cold-reset and no-recovery forms. The unit check passes (43
 sources, 0 warnings on both architectures, 34 tests).
+
+Wave 2 implementation pass 1: the GuC submission backend (`IntelXe2Submission`, the core of F9) and F4 are done. Exec queues are
+contexts in GGTT memory registered with each GT's GuC through IntelUc's `UcSubmission` at their first job, with the descriptor of the
+status page, the image from the class's golden image (or the skeleton), the workaround batch, the sequence buffer and the first ring
+content with the start-of-context state of 11.2 (G1 is now emitted into contexts). Jobs are written into the ring in the forms of 10.6,
+the tail into the image, and SCHED_CONTEXT sent; completion is read from the sequence buffer on the user interrupt or by polling. The
+backend implements `IXe2GtClient`: golden images per class during the GuC's first load (default-image job, switch-out by a second
+context, copy into the ADS), the migration queue on the first copy engine, the driver's 5 s job timeout and the GuC's reset and CAT
+notifications (ban, preempting disable, failed jobs, deregistration, memory released at its completion), kill, GT reset with
+resubmission from the oldest unfinished job, wedging. `IntelXe2Vram`, the device-memory allocator, is the `IXe2VramReserver` of page
+offlining. The unit check passes (45 sources, 0 warnings on both architectures, 36 tests).
+
+Wave 2 implementation pass 2: K4 and M2 are done, and most of M1. `IntelXe2Stack` joins the device with the submission backend: it is
+the GTs' `IXe2GtClient` and builds the backend at a GT's first call (the primary GT's golden recording inside probe()), telling it
+each GT's fused engines, indirect ring state and preemption mode as that GT comes up (`IntelXe2Submission::set_gt_config`); it is the
+backend's `IXe2SubmissionHost` (CT channel, GuC interface version, WOPCM floor, workaround target) and turns `request_gt_reset` into
+`IntelXe2Gt::request_reset` on the GT's worker (K4); it builds each GT's migration VM before its create_migration (9.8), routes engine
+interrupts to the backend, and tells a lost power state from the GGTT (`state_lost`). `IntelXe2Instance` and
+`IntelXe2Registration.cpp` are the PCI side of 7.1 steps 1 to 3 (the 1.2 matches, BAR sizing, decoding and bus mastering, BAR 0
+through `driver_register_space`, one MSI vector on x86-64) with `probe()`. IntelXe2StackTest runs the whole bring-up with the real
+backend recording the golden images of all five classes through the engine model, jobs on both GTs, a requested GT reset, suspend and
+resume, a lost power state, and context-memory exhaustion at every seventh allocation; IntelXe2InstanceTest drives the registry and
+host with a PCI model. The device now calls `IXe2GtClient::release_memory` after its GTs are down and before it drops the GGTT and
+its own `IntelXe2UcGgtt`, so the backend's context memory is given back while that memory manager still exists. The unit check passes
+(48 sources, 0 warnings on both architectures, 38 tests).
+
+Wave 2 implementation pass 3: the backend has multi-queue groups and parallel queues, so only `IIntelMemXeBackend` is left of F9.
+A parallel queue (`Xe2QueueDesc::width` 2 to 10, video decode and enhancement only, 1.5) is a parent and width - 1 children on the
+next logical instances, each with its own context buffer and ring, registered once with REGISTER_CONTEXT_MULTI_LRC; each job is one
+work item in the parent's work queue (IntelUc's `UcWorkQueue`) with every ring tail, and the contexts meet at the semaphores of the
+parent's parallel scratch area (`emit_parallel_job`, IntelXe2Jobs.hpp; the protocol is the unit's own, see the gaps). A multi-queue
+group (Xe3P copy and compute, 10.8) is a primary, registered with REGISTER_CONTEXT_MULTI_QUEUE and its context group page, and up to
+63 secondaries that join it by `Xe2QueueDesc::group_primary` (same GT, class, placement and VM): each secondary's entry (descriptor
+with its priority in bits 10:9) is written into the page and synced with MULTI_QUEUE_CONTEXT_CGP_SYNC before its first scheduling,
+which names the primary; removing a secondary clears its entry and syncs; a secondary's job timeout, a CGP error or a failed sync
+bans the whole group (`Xe2BanCause::GroupGone` for the members); a GT reset registers the primary again and syncs every entry.
+`set_group_priority` changes a position's priority. The engine model runs work items, groups and blocking `MI_SEMAPHORE_WAIT`s.
+The unit check passes (48 sources, 0 warnings on both architectures, 38 tests).
+
+Wave 2 implementation pass 4: `IntelXe2XeBackend` is IntelMem's `IIntelMemXeBackend` over `IntelXe2Submission`, `IntelXe2PageTable`
+and `IntelXe2Vram` (IntelXe2XeBackend.hpp/.cpp). Objects live in system memory (zeroed DMA chunks of up to 2 MiB, mapped with 2 MiB
+pages where aligned) or in local memory (power-of-two `IntelXe2Vram` blocks cleared by the GPU: clear jobs of the migration queue
+built in the new batch slots of `IntelXe2Migrate`, the clear a dependency of every bind of the object); placement tries local memory
+first, then system memory; a full region gives back purgeable unmapped objects; deferred backing takes memory at the first map or
+prefetch. VMs own an `IntelXe2PageTable` (scratch or faulting empty entries) and an ASID; fault mode is refused. Binds check
+everything that can fail (objects, memory, userptr pins through `IXe2UserProcesses`) before touching the page tables, keep per-VM
+records, cut records on unmaps (a cut 2 MiB page: the record is unmapped whole and its outer parts mapped again), invalidate the
+TLB range through `IXe2VmTlb` (`Xe2GucVmTlb` over `IntelXe2Tlb`) before the removed memory may go, and undo a failed job from a
+snapshot of the records it reached (the VM is banned only if putting them back fails). Exec queues map onto `Xe2QueueDesc`; jobs and
+binds run in order per queue lane, wait for their fences, defer when the ring is full, and an unmap waits for the exec jobs submitted
+before it (not in long-running mode, where the queue has no job timeout either: `Xe2QueueDesc::long_running`). Request fences are
+signalled from the new `IXe2JobListener` of `IntelXe2Submission`; user fences of binds and of `user_fence_after` are written into the
+process, those of exec jobs by the GPU; madvise's `invalidate_range` zaps whole records, which are mapped again at the next exec;
+`repin_userptrs` pins changed ranges again. IntelXe2XeBackendTest checks it against the GuC and engine models, the page walker and a
+process model, through `IntelMemXeFile`'s ioctls too, with memory failing at every allocation of a cutting bind and four threads.
+The unit check passes (49 sources, 0 warnings on both architectures, 39 tests).
+
+Wave 2 implementation pass 5: G5 is done. `generate_structures.py` turns the Structures companion into `IntelXe2StructureTables.hpp`
+(59 Xe2 structures and 19 enumerations, the 4 + 2 of Xe3 and 6 + 2 of Xe3P that differ, the Xe2 and Xe3 ray-tracing structures).
+`IntelXe2Xe3State` writes the state of 11.3 and 11.4 from the packet and structure tables, whole or nothing: `3DSTATE_COARSE_PIXEL`,
+the five `_2` state pointers, `3DSTATE_URB_MEMORY`, `MI_SEMAPHORE_WAIT_64`, `COMPUTE_WALKER_2` and `EXECUTE_INDIRECT_DISPATCH_2` with
+`COMPUTE_WALKER_BODY_2`, `INTERFACE_DESCRIPTOR_DATA_2` and `POSTSYNC_DATA_2`, the shared-local-memory, preferred-size, barrier and
+dispatch-size encodings of each generation, `3DSTATE_PUSH_CONSTANT_ALLOC_*`, `SAMPLER_STATE` per generation and
+`SAMPLER_STATE_EXTENDED`, `BLEND_STATE_ENTRY` per generation, `RT_DISPATCH_GLOBALS` in both layouts, `3DSTATE_3D_MODE` (masked fields
+and the Xe3P KSP1 bit), `3DSTATE_TBIMR_TILE_PASS_INFO` (Xe3P poly triggers) and the dispatch changes of the redefined shader states
+(mesh/task SIMD8 gone on Xe3, VS SIMD32 on Xe3P); `IntelXe2RenderState` gained the Xe3P register count of `3DSTATE_PS`'s second
+kernel (`ShaderState::PsKsp1`). IntelXe2Xe3StateTest checks hand-computed dwords, every short buffer and every refusal. The unit check
+passes (50 sources, 0 warnings on both architectures, 40 tests).
+
+Wave 2 implementation pass 6: L2 is done (every 16.1 and 16.2 identifier checked against where its section carries it out), and
+more of M1. `IntelXe2Services` (IntelXe2Services.hpp/.cpp) is the SoC-level part of 7.1 steps 17 and 21 on top of a probed device:
+the remapper, PMT, device UID and MERT, the flash, the I2C controller (interrupt reset, the master with the clock counts the firmware
+left, the interrupt enable; no counts or no DesignWare controller leave the bus off) and one worker that runs the runtime-survivability
+request of a CSC error, the MERT wedge and the AMC alert (until now `IntelXe2Survivability::process_pending` was never called). The
+stack makes it after probe(), routes GFX_MSTR_IRQ bits 12 and 13 to it, suspends it after the GTs and resumes it before them (15.3),
+and makes the local-memory allocator of a running discrete part. `nvm_options` reads only the platform now, so the flash can be offered
+in boot survivability with FDO mode. The PCI command bits moved to IntelXe2Platform.hpp (they were defined twice). The unit check
+passes (51 sources, 0 warnings on both architectures, 41 tests).
+
+Independent review after wave 2 pass 6: the unit check (`--clean`) passes. More than 60 register offsets, fields, constants and
+sequence steps of 6.2, 6.5, 9.2, 9.7, 14.1 to 14.4, 14.5.2, 15.1, 15.2, 15.4 and 15.5 were compared with the code and agree. No file
+outside the unit's folder, its `IntelXe2` tests and fakes, and this status file has been changed. Every threaded test of the unit was
+built with `-fsanitize=thread` (by hand, in `build/hosttmp/xe2-tsan/review`). Two races were found and fixed:
+`IntelXe2Submission` read a GT's `Optional<UcSubmission>` and its `stopped` flag without `mutex_` from the worker (`process()`,
+`poll()`), the GuC event paths and the kick path, while `ensure_submission` emplaced it under `mutex_`. An object whose `init` failed
+could be seen in the short time before it was reset. Those paths now test an atomic `ready` flag, set only after a successful `init`,
+and `stopped` is read and written atomically. `FakeIntelXe2Engine` now reads and writes aligned dwords atomically, as the driver's
+`UcSharedDwords` does. After the fixes all 41 tests pass under ThreadSanitizer, including IntelXe2XeBackendTest and
+IntelXe2SubmissionTest, which had not been run under it before. The unit is still not complete: G6, H1, I1 to I3, K3, K7, M1 and M3 to
+M5 are unticked, and the document describes them. One correction to the gap "Thermal and monitoring": the Registers companion does
+give the layout of power-setup sub-commands 4 and 5 (`POWER_SETUP_I1_WATTS` bit 31, `POWER_SETUP_I1_SHIFT` 6, data bits 15:0). It does
+not say what the value means, and it gives no layouts for the package and PSYS power limits (sub-commands 6 to 9), the thermal reads
+(0x25) or the fused P0/Pn of 0x6E.
 
 ## Checklist
 
@@ -202,9 +295,11 @@ and listed in `Driver.unit`.
       indirect context and workaround batch pages; the sequence-number buffer.
 - [x] F3 Context image (10.3): the `MI_LOAD_REGISTER_IMM` skeletons of every class, the values at creation, the memory-interrupt and
       queue-timestamp positions, the context descriptor, the first ring content (and the state-cache-fix property).
-- [ ] F4 Workaround batch and default image (10.4), with the RMW job of `MI_MATH` and workaround 14019789679. Pass 4: both batches
-      are built and tested (`write_wa_batch`, `emit_default_image_job`, `emit_explicit_3d_state`). Still to come: running the job on
-      each class's first engine and keeping the image as the class's golden one, which needs the submission backend (F9).
+- [x] F4 Workaround batch and default image (10.4), with the RMW job of `MI_MATH` and workaround 14019789679. (Both batches in
+      `IntelXe2Context`/`IntelXe2Jobs`; `IntelXe2Submission::record_golden_contexts` runs the default-image job on each class's first
+      engine during the GuC's first load, switches it out with an empty job on a second context, copies the saved status page and
+      image into the ADS's golden slot of the class (`golden_written`) and keeps it: later contexts of the class start from it.
+      IntelXe2SubmissionTest checks the ADS bytes, the switch-out marker of the engine model and the reuse.)
 - [x] F5 Indirect ring state page (10.5) and when it may be used.
 - [x] F6 Per-job ring contents (10.6) for render/compute, video, copy/GSC, migration jobs, the fake watchdog.
 - [x] F7 Copy-engine commands (10.7): `XY_FAST_COLOR_BLT`, `XY_FAST_COPY_BLT` (Y-type bits), `MEM_COPY` mode choice, `MEM_SET`,
@@ -214,7 +309,17 @@ and listed in `Driver.unit`.
       IntelXe2ContextTest and IntelXe2WorkaroundsTest. Group registration and the queue-list sync of GuCHuC.md 10.8 are IntelUc's
       `UcSubmission` calls, made by the F9 backend.)
 - [ ] F9 GuC submission backend over `IntelUc` (context registration, tail updates, sequence numbers, user interrupts, bans), and the
-      `IIntelMemXeBackend` of `IntelMem` (objects, VMs, exec queues, jobs).
+      `IIntelMemXeBackend` of `IntelMem` (objects, VMs, exec queues, jobs). Wave 2 pass 1: the submission backend is written and
+      tested (`IntelXe2Submission`: registration, policies, tail updates, sequence numbers, user interrupts and polling, job timeout,
+      bans, kill, GT reset and resubmission, wedging, golden images, the migration queue, the start-of-context state in each ring), and
+      the device-memory allocator (`IntelXe2Vram`, also the `IXe2VramReserver` of J5's page offlining). Wave 2 pass 3: multi-queue
+      groups (registration with the group page, entry syncs, removal, group priorities, group bans, reset) and parallel queues
+      (REGISTER_CONTEXT_MULTI_LRC, work items, the semaphore meeting points, reset) are in the backend, tested in
+      IntelXe2SubmissionTest. Wave 2 pass 4: `IIntelMemXeBackend` over it (`IntelXe2XeBackend`, see the state above; tested in
+      IntelXe2XeBackendTest). Still to come: moving backed memory between regions (prefetch to the other region and eviction under
+      pressure return `-EOPNOTSUPP` / `-ENOSPC`), bind-time decompression (`-EOPNOTSUPP`), the hang-replay queue property
+      (`-EOPNOTSUPP`), page-fault mode VMs (`-EINVAL`, needs the GuC page-fault handler), and the backend's creation by the
+      registration (M1/M4: `IXe2UserProcesses` needs request R7).
 
 ### G. Rendering and compute (11)
 
@@ -229,10 +334,15 @@ and listed in `Driver.unit`.
 - [x] G3 `RESOURCE_BARRIER` encoding and Mesa's selection rules (workaround 18037648410). (`IntelXe2RenderState`)
 - [x] G4 VRT register blocks (11.6), URB limits (11.5), prefetch padding. (`IntelXe2RenderState`; the field positions are checked
       against the generated xe3 packets.)
-- [ ] G5 Xe3 and Xe3P state differences (11.3, 11.4). Rework pass 4: the context-start parts are done with G1 (`CHICKEN_RASTER_2`
+- [x] G5 Xe3 and Xe3P state differences (11.3, 11.4). Rework pass 4: the context-start parts with G1 (`CHICKEN_RASTER_2`
       cleared, `3DSTATE_BTD` 64-bit RT structures and the Xe3P mid-thread preemption bit, `STATE_COMPUTE_MODE` VRT enable, `CFE_STATE`
-      dynamic stack IDs, `STATE_BASE_ADDRESS` base-address disable). Still to come: `3DSTATE_COARSE_PIXEL`, the `_2` state pointers,
-      `COMPUTE_WALKER_2`, `3DSTATE_URB_MEMORY`, `MI_SEMAPHORE_WAIT_64` and the redefined shader and sampler state.
+      dynamic stack IDs, `STATE_BASE_ADDRESS` base-address disable). Wave 2 pass 5: the rest in `IntelXe2Xe3State` over the generated
+      `IntelXe2StructureTables.hpp` (`generate_structures.py`): `3DSTATE_COARSE_PIXEL`, the `_2` state pointers, `3DSTATE_URB_MEMORY`,
+      `MI_SEMAPHORE_WAIT_64`, `COMPUTE_WALKER_2`/`EXECUTE_INDIRECT_DISPATCH_2` with their body, descriptor and post-sync structures and
+      the SLM, barrier and dispatch-size encodings, the Xe3P push-constant packets, `SAMPLER_STATE` (and `SAMPLER_STATE_EXTENDED`) and
+      `BLEND_STATE_ENTRY` per generation, `RT_DISPATCH_GLOBALS` in both layouts, `3DSTATE_3D_MODE` and `3DSTATE_TBIMR_TILE_PASS_INFO`,
+      the shader-state differences (VRT fields of G4, `3DSTATE_PS` KSP1 registers, mesh/task SIMD8, VS SIMD32). Tested in
+      IntelXe2Xe3StateTest and IntelXe2RenderStateTest. See the gaps "Xe3 SLM encoding" and "Xe3/Xe3P state: choices".
 - [ ] G6 `graphics_device()`: an `IGraphicsDevice` over the engines with the ExecutionUnitIsa backend.
 
 ### H. Display (12)
@@ -283,9 +393,14 @@ and listed in `Driver.unit`.
 - [ ] K3 Suspend and resume (15.3), runtime suspend. Rework pass 1: the GT and device parts of system suspend and resume without a
       power loss (GuC stopped and reloaded, power gating, `CG_DIS_CNTLBUS`, the restart sequence, interrupts). Still to come: the
       GGTT restore after D3cold (the device refuses that resume and is re-probed), runtime suspend, memory eviction with F9.
-- [ ] K4 GT reset and hang recovery (15.4), wedging. Pass 5: step 3 (`gt_full_reset`, `GDRST` bit 0, 5 ms). Rework pass 1: steps 1
+- [x] K4 GT reset and hang recovery (15.4), wedging. Pass 5: step 3 (`gt_full_reset`, `GDRST` bit 0, 5 ms). Rework pass 1: steps 1
       to 5 through `IntelXe2Gt` (`reset()`, and the GuC's reset requests on the GT's worker) and wedging of a GT whose reset fails.
-      Still to come: engine hang detection and the per-context reset of the GuC backend (F9).
+      Still to come: engine hang detection and the per-context reset of the GuC backend (F9). Wave 2 pass 1: the backend's half is
+      written (`IntelXe2Submission`: the 5 s job timeout, CONTEXT_RESET_NOTIFICATION and CAT errors ban the queue, the preempting
+      disable, failed jobs and deregistration; `stop_scheduling`/`guc_restarted` resubmit from the oldest unfinished job and drop the
+      banned queues; `wedged` fails everything). Wave 2 pass 2: `IntelXe2Stack::request_gt_reset` asks `IntelXe2Gt::request_reset`,
+      which runs `reset()` on the GT's worker (any context: an atomic and a signal); IntelXe2StackTest resets the primary GT that way
+      with live queues, sees the contexts registered again and a job complete after it.
 - [x] K5 Function-level reset through the driver (15.5). (`function_level_reset`, against the FLR model.)
 - [x] K6 Survivability mode (15.6). (`IntelXe2Survivability`: the boot check of 7.1 step 5 with the decision of 15.6, what may run
       in each state, the change to runtime survivability from a CSC error (`IXe2HwErrorSink`) or a Crescent Island RAS report, the
@@ -300,16 +415,36 @@ and listed in `Driver.unit`.
 
 - [x] L1 Generated workaround, tuning and whitelist tables from Xe2Xe3.Workarounds.md with their conditions, evaluated per GT and engine
       into the lists of B4.
-- [ ] L2 Device-level workarounds (16.1) and the sequence workarounds of 16.2 not covered by their sections. Pass 3: the predicates
+- [x] L2 Device-level workarounds (16.1) and the sequence workarounds of 16.2 not covered by their sections. Pass 3: the predicates
       (`IntelXe2Quirks`: device workarounds 15015404425, 22019338487 display, 14022085890, 14026539277, the Crescent Island MERT ones;
-      GT workarounds of both GTs by graphics or media version and stepping) and the sequences of C5, C7, E7, E11. Still to come: the
-      rest of the sequences with their sections (D2 to D4, F4, K1). Rework pass 4: the Mesa (user-space) table of the Workarounds
-      companion is generated and evaluated per platform and stepping (`IntelXe2MesaWorkarounds`), used by G1.
+      GT workarounds of both GTs by graphics or media version and stepping) and the sequences of C5, C7, E7, E11. Rework pass 4: the
+      Mesa (user-space) table of the Workarounds companion is generated and evaluated per platform and stepping
+      (`IntelXe2MesaWorkarounds`), used by G1. Wave 2 pass 6: checked row by row that every identifier of 16.1 and 16.2 is carried out
+      where its section puts it: 15015404425 (B1, `IntelXe2Mmio`), 14022085890 (K1), 14026539277 (C7), 14018094691 (D4), 22019338487
+      (E3, K1, E11), 16023588340 (C7, E11), 14019789679 (F4), 16023105232 and 14025941587 (C5), 14025883347 (D3), 14025515070 (D2 and
+      F5), 14020316580 (K2), 16029380221 (E7), 14027054324 (I4), 14019821291 (E2), the GuC flags of 8.2 (D2). The three that act on the
+      MERT performance counters (14026633728, 14026746987, 14026779378) have their predicates here and act inside I3's MERT OA stream;
+      the display variant of 22019338487 acts inside the display unit (H1). Neither has a sequence of its own outside those items.
 
 ### M. Upper interfaces and registration
 
 - [ ] M1 `IntelXe2Registration.cpp`: the PCI matches of A2, the factory, the instance (start, stop, suspend, resume, status).
-- [ ] M2 `probe()` (`IGpuProbe`): name, VRAM, temperature.
+      Wave 2 pass 2: done for the registration (one match per 1.2 row, Crescent Island by ID alone; the factory refuses missing
+      services, Mesa's 0xE215, other classes and the forced-only parts, R5), the instance (`IntelXe2Instance`: 7.1 steps 1 to 3, BAR
+      sizing with decoding off, the stack, MSI on x86-64 or polled, status texts, everything given back on failure, suspend/resume
+      with the power-loss check and the re-probe of 15.3) and the submission backend with the migration VMs (`IntelXe2Stack`).
+      Wave 2 pass 6: `IntelXe2Services` (7.1 steps 17 and 21) joins the SoC remapper, Battlemage PMT telemetry, the Crescent Island
+      UID and MERT, the flash and the I2C controller with its DesignWare master to the stack, in survivability mode as 15.6 allows;
+      the stack routes the MERT and I2C sources to it, and its worker carries out the thread halves that nothing ran before (a CSC
+      error's runtime survivability, the MERT wedge, the AMC alert), held back across suspend; the stack makes `IntelXe2Vram` over
+      the probed local memory of a running discrete part (tested in IntelXe2ServicesTest, IntelXe2StackTest, IntelXe2InstanceTest).
+      Still to come: `IntelXe2Memirq` (MSI-X), `IntelXe2EuStall`, `IntelXe2Ras` with the system controller (bit 11 is still counted:
+      no `UcSysctrl` is made yet) and `IntelXe2PciRecovery` in the stack, the GSC proxy, KCR, CSC HECI and display sources, and
+      handing the flash, the I2C bus and the PMT headers to the OS (no storage, I2C-bus or PMT class interface for them in the
+      shared layer: integration request R9).
+- [x] M2 `probe()` (`IGpuProbe`): name, VRAM, temperature. (`IntelXe2Probe`: the product name per platform, usable local memory on
+      discrete parts and stolen memory on integrated ones, 0 in survivability mode; the temperature is -1 because the pcode replies
+      that carry it are not in the document: gap "Thermal and monitoring", K7.)
 - [ ] M3 `display()` / `panel()` through the display unit.
 - [ ] M4 `shader_backend()` (ExecutionUnitIsa) and `graphics_device()` (G6).
 - [ ] M5 The xe user interface (17) through `IntelMem`'s `IntelMemXeDevice` with this unit's backend.
@@ -324,6 +459,8 @@ and listed in `Driver.unit`.
       `tests/FakeIntelXe2PageWalker.hpp` (9.3, with its own assumptions block). Pass 5 added the GuC status, boot hash, idle-flow and
       `GDRST` model of each GT (8.3) and the FLR registers (15.5), and the separate flash model `tests/FakeIntelXe2Nvm.hpp` (15.8).
       Implementation pass 5 made replicated registers optionally masked (for the EU stall pointers, 13.3) and counts their writes.
+      Wave 2 pass 2 added `tests/FakeIntelXe2Pci.hpp` (the function's configuration space: command register, 64-bit BARs that
+      size as 6.2.5.1 says, no capabilities, writes recorded, BAR writes with decoding on counted as violations).
 
 ## Parts
 
@@ -353,11 +490,14 @@ and listed in `Driver.unit`.
 | Workarounds companion, 16 | `generate_workarounds.py`, `IntelXe2WorkaroundTables.hpp` (81 rules), `IntelXe2Workarounds.hpp/.cpp` | IntelXe2WorkaroundsTest (threads, applied against the steering model) | complete; device-level sequences with their sections (L2) |
 | 10.2, 10.3, 10.5 contexts; 10.4 workaround batch | `IntelXe2Context.hpp/.cpp` | IntelXe2ContextTest | complete |
 | 10.6 job forms; 10.4 default-image job | `IntelXe2Jobs.hpp/.cpp` | IntelXe2ContextTest (steering model for replicated reads) | complete; submitting them is F9 |
+| 10, 15.3, 15.4 GuC submission backend; 10.4 golden images | `IntelXe2Submission.hpp/.cpp` over IntelUc's `UcSubmission` | IntelXe2SubmissionTest (the GuC CT model with `FakeIntelXe2Engine.hpp`, a GuC scheduler and command-streamer model: registration dwords, image ring fields, first ring content, every class on both GTs, user fences, ring wrap and NoSpace, job timeout, reset notification and CAT error, kill, GT reset and resubmission, wedging, golden images in the ADS, the migration queue, failure paths with GGTT exhaustion, four threads with the worker; parallel queues: the registration, the exact work item, the meeting points, the children's exact ring content, work-queue wrap, a hung child, GT reset with stale meeting points, refusals and GGTT exhaustion at each allocation; multi-queue groups on Nova Lake P: registration and group page, entry syncs, removal and reuse of a position, priorities, refused policies, a hung secondary banning the group, the CGP error, GT reset resync, an unanswered sync; four threads over a group and a parallel queue) | queues of every kind complete; `IIntelMemXeBackend` to come |
+| 14.5.6 step 6 and 9.1: device-memory allocator | `IntelXe2Vram.hpp/.cpp` | IntelXe2VramTest (alignment, splitting and merging, a size that is not a power of two, refused frees, reserved pages and `ras_offline_page` over it, every bookkeeping allocation failure, a random workload against a page map, threads) | complete |
 | 8.1 to 8.5 firmware | `IntelXe2Firmware.hpp/.cpp`, `IntelXe2GtRegisters` in `IntelXe2Mmio.hpp` | IntelXe2FirmwareTest (threads) | complete; one `UcGuc` per GT is D6 |
 | 14.5.1 to 14.5.4 hardware errors | `IntelXe2HwError.hpp/.cpp` | IntelXe2HwErrorTest (threads) | complete against the register model |
 | 15.2 RC6 and power gating, 15.4 step 3, 15.5 FLR | `IntelXe2Power.hpp/.cpp` | IntelXe2PowerTest | complete against the register model |
 | 15.8 on-card flash | `IntelXe2Nvm.hpp/.cpp` | IntelXe2NvmTest (threads, bit flips of the descriptor) | complete against the flash model |
 | 15.6 survivability | `IntelXe2Survivability.hpp/.cpp` | IntelXe2SurvivabilityTest (threads) | complete against the pcode model |
+| 7.1 steps 17 and 21: the SoC-level services joined to the device | `IntelXe2Services.hpp/.cpp` | IntelXe2ServicesTest (threads) | complete against the register models; OS registration R9 |
 | 15.9 I2C and AMC | `IntelXe2I2c.hpp/.cpp` (over `Bus/I2c/DesignWareI2c`) | IntelXe2I2cTest (threads, truncation and bit flips of the reply, a DesignWare model) | complete against the register model; bus speed R2 |
 | 15.1 frequency (device side) | `IntelXe2Frequency.hpp/.cpp` | IntelXe2FrequencyTest | complete |
 | 15.1 SLPC limits and caps, 9.7 flush cap | `IntelXe2GtFrequency.hpp/.cpp` | IntelXe2GtFrequencyTest (threads, SLPC model), IntelXe2GtTest (real UcSlpc over the CT model: parameters 6 and 7, limits kept over a reset and a resume) | complete |
@@ -374,17 +514,26 @@ and listed in `Driver.unit`.
 | 14.6 memory-based interrupts | `IntelXe2Memirq.hpp/.cpp` over IntelUc's `UcMemirq` | IntelXe2MemirqTest (host-memory GGTT, the context image written by `IntelXe2Context`, four handling threads, allocation failure) | complete against the page model |
 | 13.3 EU stall sampling | `IntelXe2EuStall.hpp/.cpp` | IntelXe2EuStallTest (every bit flip and every truncated length of both layouts, the steering model per Xe-core with masked registers, wrap and full areas, overflow, reset, handshake timeouts, two readers against a producer thread) | complete against the register model; the user-space stream is M5 |
 | 14.5.5 RAS counters, 14.5.6 Crescent Island path | `IntelXe2Ras.hpp/.cpp` over `IntelXe2HwError` and IntelUc's `UcSysctrl` | IntelXe2RasTest (every truncated prefix and bit flip of a request, exact attribute bytes and every short buffer, both backends, every controller status, short replies, a silent controller, events, the recovery policy with survivability, AER, the PCIe handlers, page offlining; six threads on one controller, readers and a clearer against a counting thread) | complete against the mailbox model; the netlink family and sysfs file are R3 |
+| 7.1 with the backend; K4's GT-reset request; 15.3 power-loss check | `IntelXe2Stack.hpp/.cpp` | IntelXe2StackTest (device and both GuC models with the engine model: golden images of five classes recorded by the real backend, the migration queue, jobs on both GTs, a requested GT reset, suspend/resume, a lost GGTT, context memory failing at every seventh allocation) | complete for the backend and the VMs; the other parts are M1 |
+| 3.14 registration, 4.1 probe, 7.1 steps 1 to 3 | `IntelXe2Instance.hpp/.cpp`, `IntelXe2Registration.cpp` | IntelXe2InstanceTest (registry and host, `tests/FakeIntelXe2Pci.hpp`: every 1.2 ID, refusals, BAR sizing, a dead device, survivability, missing BAR 0) | complete; MSI not reachable on the host (see gaps) |
+| 11.3, 11.4 Xe3/Xe3P state; Structures companion | `generate_structures.py`, `IntelXe2StructureTables.hpp`, `IntelXe2Xe3State.hpp/.cpp` | IntelXe2Xe3StateTest (hand-computed dwords of every packet and structure, every short buffer, every refusal; the generated tables against companion rows) | complete |
+| 17.2 xe backend: objects, VMs, binds, queues, jobs, fences | `IntelXe2XeBackend.hpp/.cpp`, batch slots in `IntelXe2Migrate`, `IXe2JobListener` and long-running queues in `IntelXe2Submission` | IntelXe2XeBackendTest (GuC and engine models, page walker, process and TLB models; every refusal, local-memory clears from the batch slots, purging, a cutting unmap, the unmap barrier, user fences, userptr repinning, madvise zaps, memory failing at every allocation of a bind, the path through `IntelMemXeFile`, four threads with the worker) | complete except region migration, decompression, hang replay and fault mode (F9) |
 | everything else | | | not started (checklist) |
 
 ## Never run on hardware
 
 Nothing of this unit has run on an Intel GPU, and no QEMU machine models one. Every part is checked against register models written
-from the document. No kernel image reaches the unit yet: it has no registration line until M1, and it is not in `Units.list`.
+from the document. No kernel image reaches the unit yet: it has its registration line, but it is not in `Units.list`.
 
 ## Open gaps
 
 | Gap | Cause |
 |---|---|
+| Parallel meeting protocol | 10.2 and GuCHuC.md 10.4 give the parallel scratch area's go dword (+128) and the children's join cache lines (+192 + 64 (i - 1)) and who writes them, not the commands. The unit's protocol (IntelXe2Jobs.hpp): each child writes the job's number into its join dword and waits for go; the parent waits for every join, writes go, runs its batch, then waits for each child's done dword (byte 8 of its line, written by the child's post-sync `MI_FLUSH_DW` after its batch) before its fence, sequence number and interrupt. Start and end use separate dwords because a finished child may already announce the next job before the parent has seen it finish. Registration clears the area; the backend then sets every point to the number before the oldest pending job, so a job run again after a reset meets afresh. How Linux encodes it was not looked up. |
+| Parallel placement | The document says the children run on "the next" engines; the unit puts child i on logical instance k + i of the parent's instance k and accepts a parent mask only where every child's instance exists (no mask: every instance that fits). Rings are at most 16 KiB (the work item's 11-bit qword tails). |
+| Removed group positions | GuCHuC.md 10.8 does not say when the GuC stops reading a position that a sync removed. A removed secondary's context memory is kept, parked in the primary (at most 64), until the group itself is deregistered. |
+| Group bans | A secondary cannot be preempted or reset alone (only the primary has a GuC id), so its job timeout bans the whole group; NOTIFY_MULTI_QUEUE_CGP_CONTEXT_ERROR names only the primary and bans the whole group too. |
+| Primary priority after registration | IntelUc's `group_update` refuses position 0, so the primary's own group priority can only be set before its first job (`set_group_priority` returns BadArgument after). Changing it later would need a group-page rewrite of position 0 in GuCHuC; not asked for yet. |
 | Migration VM layout | 9.8 fixes the identity map (256 GiB) and the 48 reserved tables but not where the rest sits. The unit maps the reserved tables themselves at 1 GiB (so the update batch writes them through the VM with `MI_STORE_DATA_IMM`, the batch itself running from the GGTT), a zeroed 8 KiB CCS source at 1 GiB + 1 MiB, and the window the tables map at 2 GiB, split into source (20 tables), destination (20) and CCS data (8). Where Linux keeps them was not looked up. |
 | Migration identity map pages | 9.8 says "1 GiB (or 2 MiB) entries" without the rule; the unit maps with the largest pages that fit (1 GiB, then 2 MiB, then smaller for a size that is not 2 MiB aligned). The tables live in system memory (`DmaBuffer`), not in local memory. |
 | CCS clear | 9.8 allows "a CCS copy from a zeroed source or, with the indirect access type, a write of zeros"; the unit always copies from its zeroed direct source to the indirect destination (the form 10.7 gives). |
@@ -430,7 +579,7 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | Restart order | 7.2's last paragraph puts MOCS, the engine lists and the compute slices between the upload and the start of the firmware. IntelUc uploads and starts in one call, so the unit programs them before the upload (still before the start, which is what the rule protects). |
 | L2FLUSH_OPT, PXP | GuCHuC.md leaves the ADS's `L2FLUSH_OPT` and PXP control to the family; Xe2Xe3.md does not name them, so both are off. |
 | Order of 7.2 step 1 | The GuC object is made after the fuses are read (step 2): its `UcPlatform` needs the number of compute engines. Nothing reads the WOPCM layout earlier. |
-| Device bring-up: steps the unit does not run | Step 1's PCI enable and bus mastering, step 3's BAR mapping and step 19's handler installation are the registration's (M1, not written); step 8's display probe is the display unit's (H1: only the version expected for the platform is recorded); step 16 probes the regions but the memory managers are the backend's (F9); step 17 runs the error scan only (SoC remapper and system controller are J5/J7); step 21's NVM, I2C, late binding, OA and display are started by M1 and their items. The GGTT is set up before the GTs' early init (step 13 before 11): it needs nothing from them. |
+| Device bring-up: steps the unit does not run | Step 1's PCI enable and bus mastering, step 3's BAR mapping and step 19's handler installation are the registration's (M1, not written); step 8's display probe is the display unit's (H1: only the version expected for the platform is recorded); step 16 probes the regions but the memory managers are the backend's (F9); step 17's error scan is the device's and its SoC remapper, telemetry, UID and MERT are `IntelXe2Services`' (made by the stack after probe(); the system controller is still J5's, not made); step 21's NVM and I2C are `IntelXe2Services`', late binding, OA and display their items'. The GGTT is set up before the GTs' early init (step 13 before 11): it needs nothing from them. |
 | Stolen memory errors | A stolen-memory probe that fails (invalid WOPCM code, base out of range, does not fit BAR 2) leaves the device without stolen memory, as 9.1 allows; an invalid WOPCM code still fails the GGTT step, since the GuC's floor is unknown then. |
 | Resume after D3cold | The GGTT entries are lost with power and the unit keeps no copy of them; `IntelXe2Device::resume(true)` refuses (DeviceStep::Ggtt) and the owner re-probes. Restoring in place is K3's, with the memory backend that owns the objects behind the entries. |
 | Survivability and removal | The FLR of 7.1 step 14 runs only for a device that was brought up, not in survivability mode (the device waits for a firmware flash) nor after a failed probe. |
@@ -455,11 +604,11 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | Survivability on a dead device | 15.6 enters the mode on boot status 4 or 7; an all-ones `PCODE_SCRATCH(0)` decodes as status 7. The unit fails the probe instead when the ready wait reports a dead mailbox (all-ones), and reads no scratch word. |
 | Survivability: I2C interrupt | 15.6 starts the I2C controller without its interrupt in boot survivability; for runtime survivability it says nothing, and the unit leaves the running interrupt on. |
 | Survivability: virtual function | 7.1 says steps 5 on are for a physical function; the unit neither waits for pcode nor enters the mode on a VF (15.6: "never on a virtual function"). |
-| I2C bus speed (request R2) | 15.9 asks for fast-mode plus (1 MHz). The shared `DesignWareI2c` takes 100 or 400 kHz only and computes its clock counts from the controller's input clock, which no source gives for this controller. Until R2, M1 (not written yet) is to run the bus in fast mode (400 kHz) with the counts the firmware left in the registers, passed as explicit `Config` counts (the host test drives `DesignWareI2c` at 400 kHz over `IntelXe2I2cRegisters`). Not tried on hardware. |
+| I2C bus speed (request R2) | 15.9 asks for fast-mode plus (1 MHz). The shared `DesignWareI2c` takes 100 or 400 kHz only and computes its clock counts from the controller's input clock, which no source gives for this controller. Until R2, `IntelXe2Services` runs the bus in fast mode (400 kHz) with the counts the firmware left in the registers, passed as explicit `Config` counts (the host test drives `DesignWareI2c` at 400 kHz over `IntelXe2I2cRegisters`). Not tried on hardware. |
 | I2C register facts from the Linux tree (facts only) | 15.9 says "standard DesignWare registers": the slave-address register (0x08), the SMBus interrupt status, mask and clear registers (0xC8, 0xCC, 0xD4) and the alert bit (10) are the DesignWare databook's offsets as Linux's `designware_i2c.h` names them; the disable wait (100 polls of 25 us, then the write goes ahead) is Linux's. |
 | AMC reply checks | 15.9 says the reply carries "the same 7-byte header"; like Linux the unit checks only that the header's length byte is not 0 and that the 4-byte message matches the request, then the error byte. A reason other than 1 to 5 is logged as unknown and does not wedge. The alert work runs from a thread (it waits 20 ms); INTx stays disabled until it ends. |
 | Ring-frequency table | 15.1 says to send the table at start-up. Linux sends it only on parts with an LLC, which no platform of this unit is (`has_llc` is not set for any of them), so on Linux pcode never receives it here. The unit follows the document; its result is reported, and an error is not fatal (Linux only warns). Data word f << 16 | f for each 50 MHz step (the ring ratio equals the GT ratio, a fact from the Linux tree). Not tried on hardware. |
-| Thermal and monitoring (K7) | 15.7 and 6.5 name the pcode commands (0x25 thermal info with sub-commands 0 to 2, 0x7C power setup, 0x7D fan speed) and the Registers companion their sub-command numbers, but neither gives the reply layouts (which bits of `PCODE_DATA0/1` hold which sensor, the power units, the CRI sentinel value). Not implemented; needs those layouts added to the document. |
+| Thermal and monitoring (K7) | 15.7 and 6.5 name the pcode commands (0x25 thermal info with sub-commands 0 to 2, 0x7C power setup, 0x7D fan speed) and the Registers companion their sub-command numbers, but neither gives the reply layouts (which bits of `PCODE_DATA0/1` hold which sensor, the power units, the CRI sentinel value). The one exception is the I1 limit of power-setup sub-commands 4 and 5 (bit 31 watts, shift 6, data bits 15:0), whose meaning is not given either. Not implemented; needs those layouts added to the document. |
 | Frequency drop wait | 9.7 says to wait for the actual frequency to drop to the cap but gives no bound; `IntelXe2GtFrequency::cap_max` waits 100 ms in 10 us steps, the bound GuCHuC.md gives for the same wait (`kSlpcL2FlushWaitUs`). On a time-out the cap is taken back and the flush runs uncapped (counted by `IntelXe2Flush`). |
 | User limits and the floor | 15.1 says to raise the minimum to at least 1200 MHz; it does not say what to do with a user request below it. `set_limits` refuses it (`OutOfRange`) rather than silently raising it. A change made during a cap is kept and reported `Deferred`. |
 | SLPC limits at start | UcSlpc reads SLPC's soft limits from the task state; a GuC that reports none (0) is taken to run at its capabilities, so the start-up rules put RPn and RP0 in force (the floor where it applies). |
@@ -473,6 +622,9 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | Crescent Island telemetry | The remapper's telemetry field exists on Crescent Island, but no source describes a PMT region there (19.3), so `IntelXe2Pmt` is Battlemage-only. |
 | MERT wait | 14.7 gives the 250 ms bound but not how to wait; `invalidate_lmtt` polls the generation the interrupt finishes in 10 us steps doubling to 1 ms (thread context). A caller that finds one outstanding joins it, as 14.7 says, even though that one was started before its own LMTT change (Linux does the same). After a time-out the invalidation stays outstanding until the interrupt finishes it. |
 | MERT error on a dead device | An all-ones error register is counted as a dead read: no write and no wedge (a vanished device is the owner's to detect). |
+| Services: I2C clock counts | 15.9 gives no input clock for the controller, so the services never compute counts: the four counts the firmware left in the DesignWare count registers are written back as they are, with the SDA hold register; a count of 0, above 16 bits, or a dead read leaves the bus off (`Xe2I2cBusState::NoCounts`; an alert is then still cleared and INTx re-enabled after a failed request). Not tried on hardware. |
+| Services: what runs in survivability mode | The remapper and telemetry, the I2C controller (without its interrupt in boot survivability) and, with FDO mode, the flash, as `IntelXe2Survivability::allowed` says; the device UID is read in either state (it is the SoC's); MERT only with the memory managers (it translates VF accesses, and no VF runs in the mode). The UID read when the high dword never repeats is not offered (`DeviceUidStatus::Inconsistent`). |
+| Services: a suspend during an alert | An AMC alert taken just before a suspend is not asked about while the controller is in D3hot; it stays pending and the worker asks after the resume (15.3 and 15.9 say nothing about the overlap). |
 | MERT wedge | 14.7 says to wedge "rebind and bus reset" for code 1 and unnamed codes; `IXe2WedgeSink` is thread context, so the interrupt records it and `process_pending()` declares it, once. |
 | Memirq for the GSC engine | 14.6's source list has no GSC engine. The unit gives it its 14.1 bit (31, word 0) with and without MSI-X and, with MSI-X, page 6 (its instance), so its page is counted in the page total. Not tried on hardware. |
 | Memirq and the PF's GuC | 14.6 gives the GuC its two addresses whenever the pages are used; IntelUc's `uc_guc_uses_memirq` says only a VF's GuC reports through memory (a PF with MSI-X keeps the GuC on vector 0's registers). The unit follows Xe2Xe3.md: `register_guc` gives both GuCs their slots and `handle` reports their bytes; the owner (C2) decides whether to call `register_guc`. |
@@ -481,10 +633,67 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | RAS netlink validation | Requests are parsed strictly, as generic netlink validates a new family: an attribute type the requests do not carry, a u32 of another size, or bytes after the last record reject the request (EINVAL). Strings in replies carry their terminating zero. Driver counters wider than 32 bits saturate at 0xFFFFFFFF in the u32 value attribute. |
 | RAS threshold events | 14.5.5 sends one event for "the first class of each component". A first class whose severity is informational or whose component is the reserved value 3 has no netlink node or error id: no event is sent for that component, and later classes of the same component are not used in its place (counted as dropped). |
 | PCIe error handling | 14.5.6 step 4's "MMIO enabled" step runs the recovery policy before it looks at the wedge mode, so in the mode "on any hang, no reset" a policy wedge or survivability change still happens, then the device is wedged with no recovery and disconnected. A failed PCI enable or re-probe in "slot reset" disconnects. |
-| Page offlining | 14.5.6 step 6 names the stolen GSM area; the unit treats every address of the tile above the usable memory (CCS area, DSM, GSM) as not reservable (secondary bus reset), rounds the address down to its 4 KiB page, and offlines nothing the allocator refuses. Only the decision is the driver's here: the VRAM allocator's reservation is `IXe2VramReserver`, implemented with the memory manager (F9). |
+| Submission: choices the document leaves open | A ring keeps 256 bytes free behind the oldest unfinished job; a queue's default policies are a 1 ms time slice and a 640 ms preemption timeout (the xe defaults; 10.5 gives no values); a virtual-engine queue (several logical instances) takes the memory-interrupt slots and the start-of-context engine base of its first engine; kill fails the queue's unfinished jobs once the GuC has disabled it; after a GT reset every unfinished job of a queue that was not banned runs again from the oldest one (15.4 step 5 says "resubmit or cancel"); a queue that cannot be registered again is torn down with the cause `Lost`. |
+| Submission: a ban during a pending disable | IntelUc's `UcSubmission` clears a context's pending-disable state when a reset notification bans it, so the disable's completion that follows is not matched and the context still reads enabled. The backend sends the disable once more (with the 1 us preemption timeout); if that is lost too, `UcSubmission`'s 5 s mode-change limit asks for a GT reset. See request R4. |
+| Device-memory allocator | The document fixes what is managed (9.1) and that an offlined page never returns (14.5.6); the binary buddy scheme, the 1 GiB largest block and the refusal to offline an allocated page (`ReserveFailed`) are this driver's. |
+| Page offlining | 14.5.6 step 6 names the stolen GSM area; the unit treats every address of the tile above the usable memory (CCS area, DSM, GSM) as not reservable (secondary bus reset), rounds the address down to its 4 KiB page, and offlines nothing the allocator refuses. Only the decision is the driver's here: the VRAM allocator's reservation is `IXe2VramReserver`, implemented by `IntelXe2Vram`. |
+| Polled operation | Without a message interrupt (no interrupt lines, no message line, or not x86-64: the AArch64 message address comes from the interrupt controller, which the services do not give) the instance runs the device polled: completions and GuC messages advance only in the backend's waits and `IntelXe2Stack::poll()`, which nothing calls periodically (no timer service in the shared layer; request R6). The host tests always take this path: `core_hardware_id` of the test kernel has no APIC id, so the MSI branch is compiled but never run. |
+| Forced probe | Crescent Island and Nova Lake P are matched by the registry but refused by the factory, as Linux binds them only when forced (1.2); the services carry no force list (request R5). |
+| Power loss detection | 15.3 says the GGTT is lost with D3cold but not how a driver learns that it happened; `IntelXe2Stack::state_lost` reads GGTT entry 0, which the unit always fills (scratch or a mapping, present bit set), and treats non-present or all-ones as lost. |
+| Probe memory on integrated parts | `IGpuProbe::vram_bytes` reports stolen memory on Lunar Lake, Panther Lake, Wildcat Lake and Nova Lake (they have no VRAM); 0 in survivability mode, where local memory is not probed. |
+| xe backend: choices and limits | Local memory is taken in power-of-two blocks (the buddy allocator's); a clear is up to 8 MiB per job (4 MiB with flat CCS) through 16 batch slots at most, a slot reused when its job has finished. Mapping a 2 MiB page and then unmapping part of it unmaps the whole record for a moment before its outer parts are mapped again: a GPU access to those parts in between faults (or reads scratch). A failed TLB invalidation keeps the removed memory until the VM is destroyed. madvise's new PAT index does not reach the backend (`invalidate_range` carries no attributes), so a zapped record is mapped again with its old PAT index (request R8). Userptr pins are taken from the calling process through `IXe2UserProcesses`, which nothing in the kernel implements yet (request R7). Long-running VMs neither wait for exec jobs before unmapping nor time their jobs out (as xe: such work is preempted by fences outside the driver). |
+| Xe3 SLM encoding | 11.3 says Xe3's interface descriptor uses the `SLM_ALLOCATION_SIZE_2` encoding, but the Structures companion gives Xe3's `INTERFACE_DESCRIPTOR_DATA` the 5-bit Xe2 encoding and defines `SLM_ALLOCATION_SIZE_2` (6 bits) in xe3p only; Mesa's xe3.xml agrees with the companion (fact checked in the reference tree, no code taken). `slm_size_encoding` uses the Xe2 encoding on Xe3 and the `_2` encoding on Xe3P. The 6-bit SLM field of Xe3P's `3DSTATE_MESH_SHADER`/`_TASK_SHADER` is typed `uint` in the companion with no encoding, so the unit does not fill it. |
+| Xe3/Xe3P state: choices | The document gives no alignment for `MI_SEMAPHORE_WAIT_64`'s address beyond its field (4 bytes); the unit asks 8 bytes for a 64-bit compare of memory. Post-sync destinations are asked to be aligned to what they write (8 for a timestamp, a qword or a qword atomic, else 4); the field itself has no alignment. `3DSTATE_URB_MEMORY`'s address has no stated alignment and is taken as given; a disabled packet must carry no other values. `MOCS` fields typed "nonzero" are refused at 0 where the structure writes. Push-constant sizes and offsets are raw field values (the companion gives no unit). Xe3P's `3DSTATE_3D_MODE` "enable register per thread for KSP1" bit has no mask field in the companion and is written without one. A packet absent from the Xe3P table is the Xe3 one (`3DSTATE_COARSE_PIXEL` on Xe3P). |
 | Physical function only | The unit drives the physical function; the "not on a VF" conditions of the workarounds are always true here. |
 
 ## Integration requests
+
+### R9: OS interfaces for the flash, the I2C bus and PMT telemetry
+
+- Needed by: `IntelXe2Services` (7.1 step 21: NVM, I2C; 14.7: PMT), M1.
+- What: a storage or MTD-style interface to register the flash regions (`IntelXe2Nvm` read/write/erase per region, 4 KiB erase
+  blocks), an I2C-bus registry to offer `IntelXe2Services::i2c_bus()` with the endpoint's client addresses to client drivers, and a
+  PMT class (telemetry and crash-log capability headers fed by `pmt_capability_headers()`, reads through `IntelXe2Pmt::read`).
+- Until then: the parts are probed, powered and handled (interrupts, the AMC alert, suspend), and reachable through
+  `IntelXe2Stack::services()`, but nothing outside the driver uses them.
+
+### R8: MemoryAndSubmission, pass madvise's attributes to `invalidate_range`
+
+- Needed by: `IntelXe2XeBackend::invalidate_range` (gap "xe backend: choices and limits").
+- What: `IIntelMemXeBackend::invalidate_range` (src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemXe.hpp) gets
+  the new attributes of the range (PAT index, preferred location, atomic mode), or a separate `set_range_attributes` call, so the
+  rebind at the next exec uses the PAT index madvise set and a preferred location can move the memory.
+- Until then: the range is zapped and rebound with the PAT index of its bind.
+
+### R7: the kernel's `IXe2UserProcesses`
+
+- Needed by: `IntelXe2XeBackend` (userptr binds, user fences of binds and of `user_fence_after`).
+- What: an implementation of `hardware::intel_xe2::IXe2UserProcesses` (IntelXe2XeBackend.hpp) in the process layer: a reference to
+  the calling process, an 8-byte write into its address space from a worker thread, pinning and unpinning the bus addresses of a
+  user range (pages kept resident), and a counter that changes whenever the process's mappings of pinned ranges change.
+- Until then: the backend is created only by the tests, where a process model stands in.
+
+### R6: a periodic poll (or a timer) for devices without interrupts, and the message address on AArch64
+
+- Needed by: `IntelXe2Instance` when it runs polled (gap "Polled operation").
+- What: either a timed `DeferredWork` (a period after which the routine runs although nobody signalled it), so the instance can call
+  `IntelXe2Stack::poll()` every few milliseconds, or `IInterruptLines::MessageLine` carrying the message address for the platform's
+  MSI controller (the GIC ITS doorbell on AArch64), so the instance can program MSI there as it does on x86-64.
+- Until then: on AArch64, and wherever no message line is handed out, completions advance only while somebody waits.
+
+### R5: a force-probe list in the driver services
+
+- Needed by: the factory in `IntelXe2Registration.cpp` (1.2: Crescent Island and Nova Lake P are bound only when the user forces it).
+- What: a way for the administrator to name PCI IDs that units may bind although they are marked as forced-only (Linux's
+  `force_probe` parameter), for example a `bool forced(uint16_t vendor, uint16_t device)` in `DriverServices`.
+- Until then: those parts are refused (`match_pci(..., force = false)`).
+
+### R4: GuCHuC, keep a disable's completion after a ban
+
+`UcSubmission::ban_locked` (src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcSubmission.cpp) clears `kUcCtxPendingDisable`, so a
+SCHED_CONTEXT_MODE_DONE with state 0 that arrives after a CONTEXT_RESET_NOTIFICATION for the same context leaves `kUcCtxEnabled` set and
+`deregister()` refuses the context. Asked: keep the pending-disable bit through a ban (or clear `kUcCtxEnabled` on a disable completion
+of a banned context). The Xe2 backend works without it by sending the disable again (gap "Submission: a ban during a pending disable").
 
 ### R3: the DRM RAS generic-netlink family and the gpu_health file
 
@@ -523,17 +732,19 @@ python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_registers.p
 ```
 
 Regenerate the tables with `generate_registers.py`, `generate_cache_tables.py`, `generate_commands.py`, `generate_workarounds.py`,
-`generate_surface_tables.py` and `generate_mesa_workarounds.py` (all run with
+`generate_surface_tables.py`, `generate_mesa_workarounds.py` and `generate_structures.py` (all run with
 `python3 -I` from any folder).
 
 Tests: IntelXe2PlatformTest, IntelXe2MmioTest (threads), IntelXe2PcodeTest (threads), IntelXe2TopologyTest, IntelXe2MemoryTest,
 IntelXe2SteeringTest (threads), IntelXe2CacheTest, IntelXe2GgttTest (threads), IntelXe2CommandsTest, IntelXe2GtSetupTest (threads),
 IntelXe2PageTableTest (threads), IntelXe2InterruptsTest (threads), IntelXe2WorkaroundsTest (threads), IntelXe2ContextTest,
 IntelXe2FirmwareTest (threads), IntelXe2HwErrorTest (threads), IntelXe2PowerTest, IntelXe2NvmTest (threads),
-IntelXe2SurvivabilityTest (threads), IntelXe2I2cTest (threads), IntelXe2FrequencyTest, IntelXe2GtFrequencyTest (threads), IntelXe2TlbTest (threads), IntelXe2UcTest
+IntelXe2SurvivabilityTest (threads), IntelXe2ServicesTest (the worker thread and four interrupt threads; also passes under `-fsanitize=thread`, built by hand in `build/hosttmp/xe2-tsan`), IntelXe2XeBackendTest (threads), IntelXe2I2cTest (threads), IntelXe2FrequencyTest, IntelXe2GtFrequencyTest (threads), IntelXe2TlbTest (threads), IntelXe2UcTest
 (threads), IntelXe2GtTest (a worker thread), IntelXe2DeviceTest, IntelXe2MigrateTest, IntelXe2RenderStateTest, IntelXe2SurfaceTest,
-IntelXe2ContextStartTest, IntelXe2SocTest (threads), IntelXe2MemirqTest (threads), IntelXe2EuStallTest, IntelXe2RasTest (threads; also
+IntelXe2ContextStartTest, IntelXe2Xe3StateTest, IntelXe2SocTest (threads), IntelXe2MemirqTest (threads), IntelXe2EuStallTest, IntelXe2SubmissionTest (threads
+and the completion worker), IntelXe2VramTest (threads), IntelXe2StackTest (the GTs' worker threads), IntelXe2InstanceTest,
+IntelXe2RasTest (threads; also
 passes under `-fsanitize=thread`, built by hand in `build/hosttmp/xe2-tsan`). The GT and device tests join `FakeIntelXe2Device` with GuCHuC's
 `FakeIntelUcGuc` and `FakeIntelUcCtGuc` through a routing register space in the test (`GMD_ID` read-only there). The device models are
-`tests/FakeIntelXe2Device.hpp`, `tests/FakeIntelXe2PageWalker.hpp` and `tests/FakeIntelXe2Nvm.hpp` (their assumptions are listed at
+`tests/FakeIntelXe2Device.hpp`, `tests/FakeIntelXe2PageWalker.hpp`, `tests/FakeIntelXe2Nvm.hpp`, `tests/FakeIntelXe2Engine.hpp` and `tests/FakeIntelXe2Pci.hpp` (their assumptions are listed at
 their tops).

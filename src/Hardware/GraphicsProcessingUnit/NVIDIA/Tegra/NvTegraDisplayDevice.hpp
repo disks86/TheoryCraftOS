@@ -38,6 +38,7 @@
 #include "Hardware/GraphicsProcessingUnit/FramebufferGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDisplayOutput.hpp"
 #include "Hardware/Monitor/IMonitorSource.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraIommu.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -63,6 +64,9 @@ class NvTegraDisplayDevice final : public FramebufferGpu, public IMonitorSource 
 
   // Before initialize(); false when the list is full.
   [[nodiscard]] bool add_output(INvTegraDisplayOutput& output);
+  // Before initialize(): the head is attached to the shared domain (9.1), so the framebuffer is mapped among the GEM objects and the output LUT in the
+  // carveout, and the head is given those addresses. `space` outlives the device.
+  void use_shared_domain(NvTegraIovaSpace* space);
 
   // --- IHardware
   const char* name() const override { return name_; }
@@ -104,9 +108,10 @@ class NvTegraDisplayDevice final : public FramebufferGpu, public IMonitorSource 
   // The output whose enable failed last (null: none did).
   INvTegraDisplayOutput* failed_output() const { return failed_output_; }
   const NvTegraSinkMode* mode(uint32_t connector, uint32_t index) const;
-  uint64_t framebuffer_address() const { return framebuffer_.bus(); }
+  // The addresses the head fetches from (IOVAs in the shared domain, else bus addresses).
+  uint64_t framebuffer_address() const { return framebuffer_map_.mapped() ? framebuffer_map_.iova() : framebuffer_.bus(); }
   uint32_t framebuffer_pitch() const { return fb_pitch_; }
-  uint64_t lut_address() const { return lut_.bus(); }
+  uint64_t lut_address() const { return lut_map_.mapped() ? lut_map_.iova() : lut_.bus(); }
   // Runs the connector service now (what present() does every 100 ms).
   void service();
 
@@ -148,6 +153,9 @@ class NvTegraDisplayDevice final : public FramebufferGpu, public IMonitorSource 
   NvTegraMode shown_mode_;
   driver::DmaBuffer framebuffer_;
   driver::DmaBuffer lut_;
+  NvTegraIovaSpace* shared_ = nullptr;
+  NvTegraIovaMapping framebuffer_map_;   // (after the buffers: unmapped before their memory goes)
+  NvTegraIovaMapping lut_map_;
   uint32_t fb_width_ = 0, fb_height_ = 0, fb_pitch_ = 0;
   uint64_t last_service_us_ = 0;
   NvTegraDisplayError error_ = NvTegraDisplayError::None;

@@ -118,6 +118,7 @@ struct DeviceFacts {
   uint64_t vram_bytes = 0;
   uint64_t aperture_bytes = 0;       // the whole of BAR 0
   uint64_t aperture_mapped = 0;      // the part mapped (min(BAR 0, kApertureMapMaxBytes))
+  uint64_t aperture_physical = 0;    // BAR 0's CPU physical address (the video sessions' work memory, H6b)
   uint64_t doorbell_bus = 0;         // BAR 2's bus address (for the self-ring aperture, section 4)
   uint64_t doorbell_bar_bytes = 0;
   uint64_t register_window = 0;      // bytes of BAR 5 mapped
@@ -132,7 +133,8 @@ struct DeviceFacts {
 
 class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe, private IIhBusMaster {
  public:
-  explicit AmdNavi4xDevice(const driver::DriverBindContext& context);
+  // `video`: how the upper video interface is made (the registration's create_amd_navi4x_video_codec); nullptr: no video_codec().
+  explicit AmdNavi4xDevice(const driver::DriverBindContext& context, VideoClientFactory video = nullptr);
   AmdNavi4xDevice(const AmdNavi4xDevice&) = delete;
   AmdNavi4xDevice& operator=(const AmdNavi4xDevice&) = delete;
 
@@ -143,7 +145,18 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   void stop() override;
   [[nodiscard]] bool suspend() override;   // 15.5 through the engines (an identification-only probe keeps no device state)
   [[nodiscard]] bool resume() override;
+  // Runtime power management (15.4 BACO): the engines down as for suspend(), then the chip off with the bus kept (BAMACO when the table
+  // allows it); `audio` arms the transition for the D3 entry instead (the HD-audio function is in use). False with the device unchanged
+  // when BACO is not usable (runtime_pm_available()). The shared driver layer has no runtime-PM hook yet (status file R6): these are the
+  // calls a power-management caller makes, and the tests do.
+  bool runtime_pm_available() const;
+  [[nodiscard]] bool runtime_suspend(bool audio);
+  [[nodiscard]] bool runtime_resume();
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
+  // H6b (contract 4.5): the video sessions, on the VCN 5.0 engine where its self-tests pass and on the CPU otherwise. Made with the first
+  // bring-up that has a factory and kept for the life of the instance (it lives on across suspend, resume and resets).
+  IVideoCodecDevice* video_codec() override { return video_client_ ? video_client_->codec_device() : nullptr; }
+  IAmdNavi4xVideoClient* video_client() { return video_client_ ? video_client_.get() : nullptr; }
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
@@ -166,6 +179,11 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   const EngineReport& bringup_report() const { return report_; }
   // Section 18 step 2: the video BIOS read before the bring-up (null for an identification-only probe).
   const AmdNavi4xVbios* vbios() const { return vbios_ ? vbios_.get() : nullptr; }
+  // The video BIOS facts the last bring-up used (boot clocks, ECC, memory kind).
+  const VbiosBoardFacts& board() const { return board_; }
+  // FirmwarePspSmu 8.11 / 8.12 as the last PSP bring-up decided them: the runtime database (SCPM, boot configuration), the training
+  // data area, and whether the PSP load trained the memory.
+  const MemoryTrainingPlan& memory_training() const { return training_; }
   // The configuration the next start() brings the engines up with (load path, ring sizes, clock gating).
   void set_engine_config(const EngineConfig& config) { engine_config_ = config; }
   bool interrupt_line() const { return line_attached_; }
@@ -212,8 +230,12 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   DeviceFacts facts_;
   EngineConfig engine_config_;
   EngineReport report_;
+  VideoClientFactory video_factory_ = nullptr;
+  UniquePointer<IAmdNavi4xVideoClient> video_client_;   // before engines_: the engines' video calls it until they are gone
   UniquePointer<AmdNavi4xEngines> engines_;
   UniquePointer<AmdNavi4xVbios> vbios_;
+  VbiosBoardFacts board_;
+  MemoryTrainingPlan training_;
   // Held by start, stop, suspend, resume, the probe's sensor read and every INFO query (AmdNavi4xInfo).
   mutable kernel::Mutex lifecycle_;
   AmdNavi4xInfo info_{*this};

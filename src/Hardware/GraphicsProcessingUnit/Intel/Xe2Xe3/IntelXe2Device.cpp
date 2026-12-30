@@ -77,6 +77,7 @@ IntelXe2Gt* IntelXe2Device::gt(Gt which) {
 void IntelXe2Device::drop_objects() {
   for (Optional<IntelXe2Gt>& g : gts_) g.reset();
   gt_count_ = 0;
+  uc_ggtt_ = nullptr;
   own_uc_ggtt_.reset();
   tlb_.reset();
   interrupts_.reset();
@@ -223,6 +224,7 @@ bool IntelXe2Device::probe(const Xe2PciInfo& pci) {
     own_uc_ggtt_.emplace(*ggtt_, *parts_.allocator, pat_indices(identity_.graphics_version()).write_back, &*tlb_, parts_.stolen);
     uc_ggtt = &*own_uc_ggtt_;
   }
+  uc_ggtt_ = uc_ggtt;
   interrupts_.emplace(*mmio_, *parts_.time, identity_.graphics_version(), graphics_ip_engines(identity_.graphics_version()) | media_engines,
                       p.pxp, options_.msix);
   for (uint32_t i = 0; i < gt_count_; ++i) {
@@ -282,6 +284,8 @@ void IntelXe2Device::teardown(uint32_t gts_inited, bool interrupts_reset) {
   for (uint32_t i = gts_inited; i-- > 0;) {
     if (gts_[i].has_value()) gts_[i]->fini();
   }
+  // The backend's contexts live in GGTT memory (the parts' or this device's IntelXe2UcGgtt): it lets go of them before both go.
+  if (parts_.client != nullptr) parts_.client->release_memory();
   if (interrupts_reset && interrupts_.has_value()) interrupts_->reset();
   drop_objects();
 }

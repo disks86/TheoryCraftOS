@@ -465,6 +465,46 @@ void test_load() {
   CHECK(m.ring_destroys == 2 && rig.device.live_buffers() == 0);
 }
 
+// The video engines' loads after the boot (VideoCodecs.md 7.7 step 13, Sequences 6.5): LOAD_IP_FW of VCN0_RAM / VCN1_RAM / JPEG_RAM with the
+// image's address and byte count, only while the PSP runs; the PSP's refusal reported; SET_MMHUB_ECO_SEC_LEVEL never sent.
+void test_video_loads() {
+  LoadRig rig;
+  hardware::amd_video::AmdVideoPsp& video = rig.psp;
+  // Not running: refused, nothing sent.
+  CHECK(!video.load_dpg_sram(0, 0x100000, 64) && rig.psp.last_video_status() == amd_fw::PspStatus::NoRing);
+  CHECK(!video.load_jpeg_dpg_sram(0, 0x100000, 40) && rig.psp.last_video_status() == amd_fw::PspStatus::NoRing);
+  PspBootReport report;
+  CHECK(rig.psp.start(rig.files.views(), config(), &report) == PspBootError::kNone);
+  FakeNavi4xPsp& m = rig.model();
+  const size_t before = m.commands.size();
+  CHECK(video.load_dpg_sram(0, 0x0000000123456000ull, 0x120) && rig.psp.last_video_status() == amd_fw::PspStatus::Ok);
+  CHECK(video.load_dpg_sram(1, 0x0000000123457000ull, 0x88));
+  CHECK(video.load_jpeg_dpg_sram(0, 0x0000000123458000ull, 40));
+  CHECK(m.commands.size() == before + 3);
+  if (m.commands.size() == before + 3) {
+    const auto& v0 = m.commands[before];
+    CHECK(v0.id == 6 && v0.body[0] == 0x23456000u && v0.body[1] == 0x1 && v0.body[2] == 0x120 && v0.body[3] == 0x31);
+    CHECK(m.commands[before + 1].body[3] == 0x32 && m.commands[before + 1].body[2] == 0x88);
+    CHECK(m.commands[before + 2].body[3] == 0x80 && m.commands[before + 2].body[0] == 0x23458000u && m.commands[before + 2].body[2] == 40);
+  }
+  // Bad arguments: no instance 2 of VCN, no JPEG instance 1, no empty image, no address 0; nothing sent.
+  CHECK(!video.load_dpg_sram(2, 0x100000, 64) && rig.psp.last_video_status() == amd_fw::PspStatus::BadArgument);
+  CHECK(!video.load_dpg_sram(0, 0x100000, 0) && !video.load_dpg_sram(0, 0, 64));
+  CHECK(!video.load_jpeg_dpg_sram(1, 0x100000, 40) && !video.load_jpeg_dpg_sram(0, 0x100000, 0));
+  CHECK(m.commands.size() == before + 3);
+  // The 5.3 security level is refused without a command.
+  CHECK(!video.set_mmhub_eco_security_level() && rig.psp.last_video_status() == amd_fw::PspStatus::NotSupported);
+  CHECK(m.commands.size() == before + 3);
+  // The PSP refuses the image: false, CommandFailed.
+  m.status_for = [](uint32_t id) { return id == 6 ? 0xFFFF0007u : 0u; };
+  CHECK(!video.load_dpg_sram(0, 0x100000, 64) && rig.psp.last_video_status() == amd_fw::PspStatus::CommandFailed);
+  m.status_for = [](uint32_t) { return 0u; };
+  // After a suspend the ring is gone: refused again.
+  CHECK(rig.psp.suspend() == PspBootError::kNone);
+  CHECK(!video.load_dpg_sram(0, 0x100000, 64) && rig.psp.last_video_status() == amd_fw::PspStatus::NoRing);
+  rig.psp.stop();
+}
+
 void test_load_v5_and_unified() {
   LoadRig rig(kMp0_5);
   PspBootReport report;
@@ -550,7 +590,307 @@ void test_load_failures() {
   }
 }
 
+// --- step 1: GDDR6 memory training (FirmwarePspSmu 8.11) -------------------------------------------------------------------------------------
+
+// Video memory as the training sees it: reads give a pattern of the offset (or what was written), every write is recorded.
+struct TrainingVram final : amd_fw::IAmdFwVramAccess {
+  struct Write {
+    uint64_t offset;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Write> writes;
+  std::vector<std::pair<uint64_t, uint64_t>> reads;
+  std::map<uint64_t, std::vector<uint8_t>> contents;   // offset -> bytes the PSP "wrote"
+  bool refuse_reads = false;
+  bool read_vram(uint64_t offset, ByteView out) override {
+    reads.push_back({offset, out.size()});
+    if (refuse_reads) return false;
+    auto found = contents.find(offset);
+    for (uint64_t i = 0; i < out.size(); ++i) {
+      out[i] = found != contents.end() && i < found->second.size() ? found->second[i] : static_cast<uint8_t>((offset + i) >> 12);
+    }
+    return true;
+  }
+  bool write_vram(uint64_t offset, ConstByteView in) override {
+    writes.push_back({offset, std::vector<uint8_t>(in.data(), in.data() + in.size())});
+    return true;
+  }
+};
+
+void test_training() {
+  const uint64_t area = (uint64_t{kVramMib} << 20) - (64ull << 20);
+  const uint64_t data = area + amd_fw::kGddr6TrainingDataOffset;
+  std::vector<uint8_t> trained(amd_fw::kGddr6TrainingDataBytes);
+  for (size_t i = 0; i < trained.size(); ++i) trained[i] = static_cast<uint8_t>(i ^ 0x5A);
+  {
+    // The load options follow the request (and need the VRAM access).
+    PspStartConfig c = config();
+    CHECK(!navi4x_psp_load_options(c).memory_training);
+    c.training.enabled = true;
+    CHECK(!navi4x_psp_load_options(c).memory_training);
+    TrainingVram vram;
+    c.training.vram = &vram;
+    CHECK(navi4x_psp_load_options(c).memory_training);
+  }
+  {
+    LoadRig rig;
+    TrainingVram vram;
+    FakeNavi4xPsp& m = rig.model();
+    m.on_training = [&](const FakeNavi4xPsp::Training& t) {
+      if (t.long_train) vram.contents[data] = trained;
+    };
+    PspStartConfig c = config();
+    c.training.enabled = true;
+    c.training.area_offset = area;
+    c.training.vram = &vram;
+    PspBootReport report;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kNone && m.errors.empty());
+    // Long training before the bootloader stages: the BIST range read, then written back whole, then the training data saved.
+    CHECK(m.trainings.size() == 1 && m.trainings[0].long_train && m.trainings[0].offset == area && m.stages.size() == 5);
+    CHECK(report.training_operations == (amd_fw::kTrainLong | amd_fw::kTrainSave) && report.training_status == amd_fw::PspStatus::Ok);
+    CHECK(vram.reads.size() == 2 && vram.reads[0] == std::make_pair(uint64_t{0}, amd_fw::kTrainingBistBytes) &&
+          vram.reads[1] == std::make_pair(data, amd_fw::kGddr6TrainingDataBytes));
+    CHECK(vram.writes.size() == 1 && vram.writes[0].offset == 0 && vram.writes[0].bytes.size() == amd_fw::kTrainingBistBytes &&
+          vram.writes[0].bytes[0x123456] == static_cast<uint8_t>(0x123456 >> 12));
+    CHECK(rig.psp.training_cache_valid() && rig.psp.training_cache().size() == trained.size() &&
+          memcmp(rig.psp.training_cache().data(), trained.data(), trained.size()) == 0);
+
+    // Resume: RESTORE (the cache written to the area) and SHORT.
+    CHECK(rig.psp.suspend() == PspBootError::kNone);
+    vram.writes.clear();
+    vram.reads.clear();
+    c.resume = true;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kNone);
+    CHECK(m.trainings.size() == 2 && !m.trainings[1].long_train && vram.reads.empty());
+    CHECK(vram.writes.size() == 1 && vram.writes[0].offset == data && vram.writes[0].bytes == trained);
+    CHECK(report.training_operations == (amd_fw::kTrainShort | amd_fw::kTrainRestore));
+
+    // A short training that fails: kLoad at the training step, the cache distrusted, so the next resume trains long again.
+    CHECK(rig.psp.suspend() == PspBootError::kNone);
+    m.training_status = 0x2;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kLoad);
+    CHECK(report.load.failed_step == amd_fw::PspLoadStep::Training && report.training_step == amd_fw::TrainingStep::Command &&
+          report.training_status == amd_fw::PspStatus::CommandFailed && !rig.psp.training_cache_valid());
+    m.training_status = 0;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kNone && m.trainings.back().long_train);
+    CHECK(report.training_operations == (amd_fw::kTrainLong | amd_fw::kTrainSave | amd_fw::kTrainRestore) && rig.psp.training_cache_valid());
+    // Stop forgets the cache: the next cold start trains long.
+    rig.psp.stop();
+    CHECK(!rig.psp.training_cache_valid() && rig.device.live_buffers() == 0);
+  }
+  {
+    // The BIST range cannot be read: the training stops before its command and the load fails at step 1.
+    LoadRig rig;
+    TrainingVram vram;
+    vram.refuse_reads = true;
+    PspStartConfig c = config();
+    c.training.enabled = true;
+    c.training.area_offset = area;
+    c.training.vram = &vram;
+    PspBootReport report;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kLoad && report.training_step == amd_fw::TrainingStep::BistSave);
+    CHECK(rig.model().trainings.empty() && rig.model().stages.empty() && vram.writes.empty());
+    rig.psp.stop();
+    CHECK(rig.device.live_buffers() == 0);
+  }
+  {
+    // An area that is not 1 MiB aligned: refused by the training's argument check, nothing read or written.
+    LoadRig rig;
+    TrainingVram vram;
+    PspStartConfig c = config();
+    c.training.enabled = true;
+    c.training.area_offset = area + 0x1000;
+    c.training.vram = &vram;
+    PspBootReport report;
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kLoad && report.training_step == amd_fw::TrainingStep::Arguments);
+    CHECK(vram.reads.empty() && vram.writes.empty() && rig.model().trainings.empty());
+    rig.psp.stop();
+  }
+  // Allocation failure at every point with training on (the cache, the BIST copy): an error each time, nothing kept; then success.
+  for (uint32_t n = 0;; ++n) {
+    LoadRig rig;
+    TrainingVram vram;
+    PspStartConfig c = config();
+    c.training.enabled = true;
+    c.training.area_offset = area;
+    c.training.vram = &vram;
+    const uint64_t device_before = rig.arena.live_device_allocations();
+    rig.arena.fail_after(n);
+    PspBootReport report;
+    const PspBootError error = rig.psp.start(rig.files.views(), c, &report);
+    rig.arena.clear_failures();
+    rig.psp.stop();
+    CHECK(rig.device.live_buffers() == 0 && rig.arena.live_device_allocations() == device_before);
+    if (error == PspBootError::kNone) {
+      CHECK(rig.model().trainings.size() == 1);
+      break;
+    }
+    CHECK(error == PspBootError::kNoMemory || error == PspBootError::kInit || error == PspBootError::kLoad);
+    if (n > 64) {
+      CHECK(false);
+      break;
+    }
+  }
+}
+
 }  // namespace
+
+// --- the RAS TA (15.8; FirmwarePspSmu.md 8.9) ----------------------------------------------------------------------------------------------
+
+// A v2 TA file (the same container layout as the `_sos` one: descriptors of type, version, offset, size): ASD, RAS, HDCP, DTM, each image
+// filled with its type number.
+std::vector<uint8_t> ta_file(bool with_ras) {
+  std::vector<drivertest::Navi4xPspImage> images = {{1, 0x40, 0x51}, {4, 0x40, 0x54}, {5, 0x40, 0x55}};
+  if (with_ras) images.push_back({3, 0x80, 0x53});
+  return drivertest::navi4x_sos_file(images);
+}
+
+RasTaConfig ras_config() {
+  RasTaConfig c;
+  c.enabled = true;
+  c.dynamic_boot_config = true;
+  c.default_ecc_enabled = true;
+  c.df = true;
+  c.active_umc_mask = 0xFF;
+  c.vram_type = 9;
+  return c;
+}
+
+// The TA side of the model: what the RAS TA saw, and what it answers.
+struct RasTaModel {
+  uint64_t shared = 0;
+  uint32_t session = 0;
+  uint8_t dgpu = 0xFF, vram_type = 0xFF;
+  uint32_t umc_mask = 0, image_first = 0, image_bytes = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> features;   // (block, error type) of each ENABLE_FEATURES
+  uint32_t gecc_get = 0, gecc_set = 0, gecc_set_value = 0xFFFF, unloads = 0;
+  uint32_t boot_config = 0;               // what BOOT_CFG Get answers (GECC off)
+  uint32_t init_status = 0;               // ras_status after LOAD_TA
+  uint32_t feature_status[2] = {0, 0};    // ras_status of the first and second ENABLE_FEATURES
+
+  void attach(LoadRig& rig) {
+    rig.model().on_command = [this, &rig](const FakeNavi4xPsp::Command& c, uint32_t* response) {
+      std::vector<std::string> errors;
+      if (c.id == 0x22) {   // BOOT_CFG: timestamp, sub-command, configuration, valid bits
+        if (c.body[1] == 2) {
+          ++gecc_get;
+          response[16] = boot_config;
+        } else if (c.body[1] == 1) {
+          ++gecc_set;
+          gecc_set_value = c.body[2];
+        }
+      } else if (c.id == 1 && c.body[2] == 0x80) {   // LOAD_TA of the 0x80-byte RAS image
+        const uint64_t image = uint64_t{c.body[0]} | uint64_t{c.body[1]} << 32;
+        shared = uint64_t{c.body[3]} | uint64_t{c.body[4]} << 32;
+        session = response[1];
+        image_bytes = c.body[2];
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rig.gart.map(image, 0x80, errors));
+        if (bytes) image_first = bytes[0];
+        uint8_t* b = reinterpret_cast<uint8_t*>(rig.gart.map(shared, 2064, errors));
+        if (b) {
+          dgpu = b[16 + 1];
+          umc_mask = uint32_t{b[24]} | uint32_t{b[25]} << 8 | uint32_t{b[26]} << 16 | uint32_t{b[27]} << 24;
+          vram_type = b[16 + 12];
+          b[8] = static_cast<uint8_t>(init_status);
+        }
+      } else if (c.id == 3 && session != 0 && c.body[0] == session) {   // INVOKE_CMD on the RAS session
+        uint8_t* b = reinterpret_cast<uint8_t*>(rig.gart.map(shared, 2064, errors));
+        if (b && c.body[1] == 0) {
+          const uint32_t block = uint32_t{b[16]}, type = uint32_t{b[20]};
+          b[8] = static_cast<uint8_t>(feature_status[features.size() < 2 ? features.size() : 1]);
+          features.push_back({block, type});
+        }
+      } else if (c.id == 2 && session != 0 && c.body[0] == session) {
+        ++unloads;
+      }
+    };
+  }
+};
+
+void test_ras_ta() {
+  const std::vector<uint8_t> with_ras = ta_file(true), without_ras = ta_file(false);
+  {
+    LoadRig rig;
+    RasTaModel ta;
+    ta.attach(rig);
+    PspFiles files = rig.files.views();
+    files.ta = view(with_ras);
+    PspStartConfig c = config();
+    c.ras = ras_config();
+    PspBootReport report;
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && rig.model().errors.empty());
+    CHECK(report.ras == RasTaState::kRunning && rig.psp.ras_ta() != nullptr);
+    // GECC: off now, ECC on by default with UMC RAS: enabled for the next boot.
+    CHECK(ta.gecc_get == 1 && ta.gecc_set == 1 && ta.gecc_set_value == 1 && report.gecc == amd_fw::GeccAction::Enable);
+    // LOAD_TA with the RAS image and the init flags of a discrete GPU.
+    CHECK(ta.image_bytes == 0x80 && ta.image_first == 3 && ta.dgpu == 1 && ta.umc_mask == 0xFF && ta.vram_type == 9);
+    // The UMC and DF uncorrectable-error features (block 0 and 8, error type 4).
+    CHECK(ta.features == (std::vector<std::pair<uint32_t, uint32_t>>{{0, 4}, {8, 4}}));
+    CHECK(report.ras_features == (kRasFeatureUmc | kRasFeatureDf) && rig.psp.ras_features() == report.ras_features);
+    // The loader still starts HDCP and DTM itself.
+    CHECK(report.load.tas_loaded >= 2);
+    // Suspend: the RAS TA unloaded first; resume starts it again (GECC already on: no Set).
+    CHECK(rig.psp.suspend() == PspBootError::kNone && ta.unloads == 1 && rig.psp.ras_ta() == nullptr && rig.psp.ras_features() == 0);
+    ta.boot_config = 1;
+    ta.features.clear();
+    c.resume = true;
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && report.ras == RasTaState::kRunning);
+    CHECK(ta.gecc_get == 2 && ta.gecc_set == 1 && report.gecc == amd_fw::GeccAction::None && ta.features.size() == 2);
+    rig.psp.stop();
+    CHECK(ta.unloads == 2 && rig.device.live_buffers() == 0);
+  }
+  {   // Not asked for, no TA file, no RAS image: nothing loaded, the load itself fine.
+    LoadRig rig;
+    RasTaModel ta;
+    ta.attach(rig);
+    PspFiles files = rig.files.views();
+    files.ta = view(with_ras);
+    PspBootReport report;
+    CHECK(rig.psp.start(files, config(), &report) == PspBootError::kNone && report.ras == RasTaState::kOff && ta.image_bytes == 0);
+    rig.psp.stop();
+    PspStartConfig c = config();
+    c.ras = ras_config();
+    CHECK(rig.psp.start(rig.files.views(), c, &report) == PspBootError::kNone && report.ras == RasTaState::kNoImage);
+    rig.psp.stop();
+    files.ta = view(without_ras);
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && report.ras == RasTaState::kNoImage && rig.psp.ras_ta() == nullptr);
+    CHECK(ta.gecc_get == 0);   // the GECC step belongs to the RAS TA bring-up
+  }
+  {   // No dynamic boot configuration: no BOOT_CFG at all. The TA refuses its init: unloaded, RAS without the TA, the load fine.
+    LoadRig rig;
+    RasTaModel ta;
+    ta.attach(rig);
+    ta.init_status = 1;
+    PspFiles files = rig.files.views();
+    files.ta = view(with_ras);
+    PspStartConfig c = config();
+    c.ras = ras_config();
+    c.ras.dynamic_boot_config = false;
+    PspBootReport report;
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && rig.psp.running());
+    CHECK(report.ras == RasTaState::kLoadFailed && report.ras_outcome.result == amd_fw::RasResult::TaStatus && ta.unloads == 1);
+    CHECK(ta.gecc_get == 0 && ta.gecc_set == 0 && rig.psp.ras_ta() == nullptr && rig.psp.ras_features() == 0);
+  }
+  {   // The DF feature refused: UMC alone; without DF coverage only UMC is asked for.
+    LoadRig rig;
+    RasTaModel ta;
+    ta.attach(rig);
+    ta.feature_status[1] = 1;
+    PspFiles files = rig.files.views();
+    files.ta = view(with_ras);
+    PspStartConfig c = config();
+    c.ras = ras_config();
+    PspBootReport report;
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && report.ras == RasTaState::kRunning);
+    CHECK(report.ras_features == kRasFeatureUmc && ta.features.size() == 2 && report.ras_outcome.result == amd_fw::RasResult::TaStatus);
+    CHECK(rig.psp.suspend() == PspBootError::kNone);
+    ta.features.clear();
+    ta.feature_status[1] = 0;
+    c.ras.df = false;
+    c.resume = true;
+    CHECK(rig.psp.start(files, c, &report) == PspBootError::kNone && report.ras_features == kRasFeatureUmc && ta.features.size() == 1);
+  }
+}
 
 int main() {
   test_segments_and_smn();
@@ -560,7 +900,10 @@ int main() {
   test_file_set();
   test_load();
   test_load_v5_and_unified();
+  test_video_loads();
   test_load_failures();
+  test_training();
+  test_ras_ta();
   if (g_failed) {
     printf("AmdNavi4xPspTest: %d failed\n", g_failed);
     return 1;

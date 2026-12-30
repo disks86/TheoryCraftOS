@@ -50,6 +50,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCompute.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDispatch.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFence.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
@@ -157,6 +158,7 @@ struct EngineContext {
   PciAddress address = {};
   const AmdSiFirmware* firmware = nullptr;
   IAmdSiDisplayStop* display = nullptr;
+  AmdSiDisplay* display_engine = nullptr;          // the display sources of 14.2 (vertical blank / line, page flip, HPD) go here
 };
 
 class AmdSiEngines {

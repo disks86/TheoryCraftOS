@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <deque>
 #include <map>
+#include <utility>
 #include <mutex>
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDdc.hpp"
@@ -70,6 +71,30 @@ class FakeAmdPolarisSink final : public hardware::amd_polaris::IPolarisChannelTa
 
   std::vector<uint8_t> edid = make_edid(1);
   std::vector<uint8_t> dpcd = std::vector<uint8_t>(0x3000, 0);
+  // A DP receiver's link training (DisplayPort standard DPCD 0x100..0x107 and 0x202..0x207), on when `training` is set: after each native
+  // write that touches 0x100..0x106, the lane status follows the source's pattern (DPCD 0x102 bits 1:0) and lane set (0x103..0x106):
+  // TPS1 gives CR_DONE on the active lanes once the voltage swing reaches `needed_swing`; TPS2 / TPS3 add channel EQ, symbol lock and
+  // inter-lane alignment unless `eq_fails`. Lanes from `max_lanes` on and link rate codes above `max_rate_code` never recover the clock.
+  // The adjust requests (0x206, 0x207) ask every lane for `needed_swing` with no pre-emphasis.
+  bool training = false;
+  uint8_t needed_swing = 0;
+  uint8_t max_lanes = 4;
+  uint8_t max_rate_code = 0x14;
+  bool eq_fails = false;
+  // Native writes by DPCD address, in order (each byte of a burst).
+  std::vector<std::pair<uint32_t, uint8_t>> dpcd_writes() {
+    std::lock_guard<std::mutex> g(mutex_);
+    return dpcd_writes_;
+  }
+  void set_receiver(uint8_t revision, uint8_t max_rate, uint8_t lanes_and_flags, uint8_t edp_cap = 0) {
+    std::lock_guard<std::mutex> g(mutex_);
+    dpcd[0x000] = revision;
+    dpcd[0x001] = max_rate;
+    dpcd[0x002] = lanes_and_flags;
+    dpcd[0x003] = 0x01;   // 0.5 % downspread supported
+    dpcd[0x00D] = edp_cap;
+    dpcd[0x00E] = 0;      // the default training intervals
+  }
   hardware::amd_atom::AtomError table_error = hardware::amd_atom::AtomError::None;
   hardware::amd_atom::AtomError i2c_error = hardware::amd_atom::AtomError::None;
 
@@ -146,7 +171,11 @@ class FakeAmdPolarisSink final : public hardware::amd_polaris::IPolarisChannelTa
         return done(reply, 0x10);
       }
       if (t.write) {
-        for (uint32_t i = 0; i < t.payload.size(); ++i) dpcd[t.address + i] = t.payload[i];
+        for (uint32_t i = 0; i < t.payload.size(); ++i) {
+          dpcd[t.address + i] = t.payload[i];
+          dpcd_writes_.push_back({t.address + i, t.payload[i]});
+        }
+        if (training && t.address <= 0x106 && t.address + t.payload.size() > 0x100) update_link_status();
       } else {
         uint32_t n = t.read_size;
         if (scripted && s.reply == Reply::ShortRead) n = s.value < n ? s.value : n;
@@ -216,6 +245,27 @@ class FakeAmdPolarisSink final : public hardware::amd_polaris::IPolarisChannelTa
   }
 
  private:
+  void update_link_status() {
+    const uint8_t pattern = dpcd[0x102] & 0x3;
+    const uint8_t lanes = dpcd[0x101] & 0x1F;
+    const uint8_t rate = dpcd[0x100];
+    uint8_t lane_status[4] = {};
+    for (uint32_t lane = 0; lane < 4 && lane < lanes; ++lane) {
+      const uint8_t swing = dpcd[0x103 + lane] & 0x3;
+      const bool cr = pattern != 0 && swing >= needed_swing && lane < max_lanes && rate <= max_rate_code;
+      const bool eq = cr && (pattern == 2 || pattern == 3) && !eq_fails;
+      lane_status[lane] = static_cast<uint8_t>((cr ? 0x1 : 0) | (eq ? 0x6 : 0));
+    }
+    bool all_eq = lanes != 0;
+    for (uint32_t lane = 0; lane < 4 && lane < lanes; ++lane) all_eq &= (lane_status[lane] & 0x7) == 0x7;
+    dpcd[0x202] = static_cast<uint8_t>(lane_status[0] | (lane_status[1] << 4));
+    dpcd[0x203] = static_cast<uint8_t>(lane_status[2] | (lane_status[3] << 4));
+    dpcd[0x204] = all_eq ? 0x01 : 0x00;
+    const uint8_t request = static_cast<uint8_t>(needed_swing & 0x3);
+    dpcd[0x206] = static_cast<uint8_t>(request | (request << 4));
+    dpcd[0x207] = dpcd[0x206];
+  }
+
   struct Channel {
     std::deque<Scripted> script;
     bool always = false;
@@ -256,6 +306,7 @@ class FakeAmdPolarisSink final : public hardware::amd_polaris::IPolarisChannelTa
   std::map<uint8_t, Channel> ddc_;
   std::vector<Tx> log_;
   std::vector<I2cMessage> i2c_log_;
+  std::vector<std::pair<uint32_t, uint8_t>> dpcd_writes_;
 };
 
 }  // namespace fakepolaris

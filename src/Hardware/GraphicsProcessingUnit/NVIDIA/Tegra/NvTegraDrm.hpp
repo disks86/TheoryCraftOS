@@ -30,8 +30,11 @@
 // register, its power) through NvTegraEngineClient; each client gets one host1x channel, shared by every context opened on it (as the reference
 // shares an engine's channel), taken at the first open.
 //
-// Memory: without an IOMMU (9.1) a buffer is one block of device memory and its IOVA is its bus address. The shared IOMMU domain, the carveout and the
-// per-process memory contexts of Tegra186+ are not here (status file).
+// Memory (9.1): a buffer is one block of device memory. Without an IOMMU its IOVA is its bus address, which must lie inside the host1x DMA mask. With the
+// shared domain (Config::shared) every GEM object is mapped there and a client attached to it (NvTegraEngineClient::shared_domain) sees the buffer at
+// that address. With memory contexts (Config::contexts, Tegra186+), a CHANNEL_OPEN of an engine that can isolate contexts (INvTegraEngine::
+// memory_contexts) takes the process's context device; CHANNEL_MAP then maps the buffer into that context's own domain and the channel's jobs run with
+// its stream ID (10.6). A mapping (and the context) stays mapped until the last job that uses it is done.
 //
 // Lock order: a file's mutex -> the device's mutex -> NvTegraHost1x (its own locks). Jobs in flight keep what they read (the copied gathers, the
 // buffers of their mappings, the engine's power) until their fence is done; a file reaps them on its next ioctl and waits for them when it closes.
@@ -43,6 +46,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFirewall.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraGem.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHost1x.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraIommu.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraUapi.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
@@ -92,6 +96,8 @@ class INvTegraEngine {
   // 0, or the negative errno of the engine's power-up.
   [[nodiscard]] virtual int get() = 0;
   virtual void put() = 0;
+  // Whether the engine (powered: get() succeeded) can run each process in its own memory context (9.1, 7.5).
+  virtual bool memory_contexts() const { return false; }
 
  protected:
   constexpr INvTegraEngine() = default;
@@ -109,6 +115,7 @@ struct NvTegraEngineClient {
   uint32_t fallback_stream_id = kStreamIdBypass;   // HW06+: the engine's own stream ID (no memory context)
   bool cache_coherent = false;                     // CHANNEL_OPEN's CACHE_COHERENT capability
   bool syncpoint_base = false;                     // legacy: the client's syncpoint has a base (HW01-05)
+  bool shared_domain = false;                      // its `iommus` master is attached to the shared domain (Config::shared): it sees buffers there
   INvTegraEngine* engine = nullptr;                // null: always powered
 };
 
@@ -126,6 +133,8 @@ class NvTegraDrmDevice {
     NvTegraHost1x* host1x = nullptr;   // started
     allocators::IAllocator* allocator = nullptr;
     driver::ITimeSource* time = nullptr;   // CLOCK_MONOTONIC for SYNCPOINT_WAIT's absolute timeouts
+    NvTegraIovaSpace* shared = nullptr;         // the shared domain (null: no IOMMU); outlives the device and every buffer
+    NvTegraMemoryContexts* contexts = nullptr;  // Tegra186+: the context devices (null: none)
   };
   static constexpr uint32_t kMaxClients = 16;
 
@@ -146,6 +155,7 @@ class NvTegraDrmDevice {
   allocators::IAllocator& allocator() { return *config_.allocator; }
   driver::ITimeSource& time() { return *config_.time; }
   const NvTegraSocInfo& soc() const { return *config_.host1x->soc(); }
+  NvTegraIovaSpace* shared_domain() const { return config_.shared && config_.shared->ready() ? config_.shared : nullptr; }
 
  private:
   friend class NvTegraDrmFile;
@@ -177,7 +187,8 @@ class NvTegraDrmDevice {
 
 class NvTegraDrmFile {
  public:
-  NvTegraDrmFile(NvTegraDrmDevice& device, INvTegraUserMemory& user, INvTegraSyncobjs* syncobjs = nullptr);
+  // `owner` names the process (its thread-group ID): the files of one process share its memory context.
+  NvTegraDrmFile(NvTegraDrmDevice& device, INvTegraUserMemory& user, INvTegraSyncobjs* syncobjs = nullptr, uint64_t owner = 0);
   ~NvTegraDrmFile() { close(); }
   NvTegraDrmFile(const NvTegraDrmFile&) = delete;
   NvTegraDrmFile& operator=(const NvTegraDrmFile&) = delete;
@@ -208,20 +219,24 @@ class NvTegraDrmFile {
     SharedPointer<NvTegraBuffer> buffer;
     uint64_t iova = 0, bytes = 0;
     uint32_t flags = 0;
+    SharedPointer<NvTegraContextMapping> context_mapping;   // set when the buffer is mapped into the context's memory context
   };
   struct Context {
     explicit Context(allocators::IAllocator& allocator) : mappings(allocator) {}
     uint32_t id = 0;
     NvTegraDrmDevice::ClientState* client = nullptr;
     List<Mapping> mappings;
+    SharedPointer<NvTegraMemoryContextLease> memory;   // the process's memory context (CHANNEL_OPEN of an isolating engine)
   };
   struct Job {
-    explicit Job(allocators::IAllocator& allocator) : buffers(allocator) {}
+    explicit Job(allocators::IAllocator& allocator) : buffers(allocator), context_mappings(allocator) {}
     NvTegraChannel* channel = nullptr;
     NvTegraJobHandle handle;
     uint64_t timeout_us = 0;
     driver::DmaBuffer gathers;                    // what the engine fetches (the copy the firewall checked)
     List<SharedPointer<NvTegraBuffer>> buffers;   // the buffers its relocations point into
+    List<SharedPointer<NvTegraContextMapping>> context_mappings;   // and their mappings in the memory context
+    SharedPointer<NvTegraMemoryContextLease> memory;               // the memory context it runs in
     NvTegraDrmDevice::ClientState* client = nullptr;
     bool powered = false;
   };
@@ -270,6 +285,7 @@ class NvTegraDrmFile {
   NvTegraDrmDevice& device_;
   INvTegraUserMemory& user_;
   INvTegraSyncobjs* syncobjs_;
+  uint64_t owner_;
   kernel::Mutex mutex_;
   List<Handle> handles_;
   List<UniquePointer<Context>> legacy_contexts_;

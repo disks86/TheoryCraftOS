@@ -19,6 +19,8 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xConfig.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGating.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xVbios.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPciFunction.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xWords.hpp"
@@ -82,15 +84,25 @@ void AmdNavi1xDevice::teardown() {
   // Reverse order of start(): the PSP's ring stopped and its TMR set-up taken down before the buffers it reads are given back, the
   // interrupt ring off before the write-back pages and the GTT go, the memory controller off before the memory it points at is given back.
   // A refusal of the PSP changes nothing here: the memory is given back either way, and the next start() resets a chip whose PSP runs.
-  // The engines go first: halted before the rings, the clear state and the write-back slots they read are given back.
+  // The engines go first: halted before the rings, the clear state and the write-back slots they read are given back. GFXOFF is
+  // disallowed before (15.4: no graphics MMIO while it may be active), the SMU stopped after them (its tables, the thermal alert and
+  // the MP1 interrupt); the power objects live until the interrupt ring is off, since the interrupt thread reaches them.
+  if (interrupts_) interrupts_->set_sink(nullptr);
+  if (power_) (void)power_->disallow_gfxoff();
+  facts_.gfxoff_allowed = false;
   stop_engines();
+  if (power_) power_->stop();
   if (psp_firmware_ && psp_active_) (void)psp_firmware_->suspend_firmware();
   psp_active_ = false;
   psp_firmware_ = UniquePointer<IAmdNavi1xPspFirmware>();
   psp_ = UniquePointer<AmdNavi1xPsp>();
-  fw_device_ = UniquePointer<AmdNavi1xFwDevice>();
   if (interrupts_) interrupts_->stop();
   interrupts_ = UniquePointer<AmdNavi1xInterrupts>();
+  power_ = UniquePointer<AmdNavi1xPower>();
+  smu_ = UniquePointer<AmdNavi1xSmu>();
+  fw_device_ = UniquePointer<AmdNavi1xFwDevice>();
+  vbios_image_ = amd_atom::AmdAtomImage();
+  vbios_ = UniquePointer<ByteBuffer>();
   writeback_ = UniquePointer<amd_core::AmdCoreWriteback>();
   if (writeback_buffer_.valid() && memory_) memory_->release(writeback_buffer_);
   writeback_buffer_ = amd_fw::GpuBuffer{};
@@ -188,6 +200,8 @@ bool AmdNavi1xDevice::bring_up_memory() {
   (void)services.registers->combine_writes(vram_bar, visible);   // uncached if refused: slower, never incoherent
   vram_cpu_ = view_of(region).first(visible);
   facts_.visible_vram_bytes = visible;
+  // AtomBios.md 7.1.1: the video BIOS, while its copy at the start of VRAM is untouched (before any buffer is placed there or a reset).
+  read_vbios();
 
   // 9.2 step 4: what the firmware left scanning out stays reserved (amd_core's rule; Navi 1x keeps no fixed 9 MiB).
   amd_core::StolenVramInput stolen_input;
@@ -247,16 +261,18 @@ bool AmdNavi1xDevice::bring_up_interrupts() {
   setup.apu = facts_.chip->apu;
   setup.psp_loads_firmware = firmware_->path() != LoadPath::kDirect;
   setup.sdma_instances = 2;   // every Navi 1x chip (7.1 step 1: Cyan Skillfish too)
+  setup.power_sources = !facts_.chip->apu;   // 15.6: THM, ROM_SMUIO CTF and the MP1 message (Cyan Skillfish has no thermal alert of 15.6)
   const InterruptsStatus status = interrupts_->start(setup);
   if (status == InterruptsStatus::kNoMemory) [[unlikely]] return fail("out of memory");
   if (status != InterruptsStatus::kOk) [[unlikely]] return fail("interrupt handler", interrupts_status_name(status));
+  interrupts_->set_sink(this);
   return true;
 }
 
 bool AmdNavi1xDevice::create_psp() {
   const driver::DriverServices& services = context_.services;
   if (!layout_[Block::kMp0].present) [[unlikely]] return fail("no PSP in the IP layout");
-  fw_device_ = UniquePointer<AmdNavi1xFwDevice>::make(*services.allocator, *gc_, *gmc_, layout_, memory_.get());
+  if (!fw_device_) fw_device_ = UniquePointer<AmdNavi1xFwDevice>::make(*services.allocator, *gc_, *gmc_, layout_, memory_.get());
   if (!fw_device_) [[unlikely]] return fail("out of memory");
   PspResult result = PspResult::kOk;
   psp_ = AmdNavi1xPsp::create(*services.allocator, *fw_device_, *services.time, fw_version(layout_[Block::kMp0].version), false, &result);
@@ -271,14 +287,33 @@ bool AmdNavi1xDevice::reset_running_chip() {
   const driver::DriverServices& services = context_.services;
   if (!create_psp()) [[unlikely]] return false;
   AmdNavi1xPciConfig pci(*services.pci, context_.pci_device.address, *services.time);
-  AmdNavi1xReset reset(*gc_, &pci, nullptr, psp_.get());
+  // 15.6: BACO is usable with the power-play table's BACO or MACO capability, the PX strap, and the BACO feature enabled in the firmware the
+  // previous driver left running. Without a video BIOS (or an SMU that answers) mode 1 is used.
   ResetInputs inputs;
   inputs.smu = true;   // mode 1 goes through the PSP on Navi 1x (its SMU has no Mode1Reset message)
   inputs.pci = true;
-  // BACO stays unchosen: whether it is usable comes from the power-play table's platform capabilities (15.6), which is not read here.
-  inputs.platform_baco = false;
+  AmdNavi1xSmu* smu = nullptr;
+  bool no_memory = false;
+  if (!facts_.chip->apu && vbios_ && create_smu(&no_memory)) {
+    smu = smu_.get();
+    VbiosPowerTables tables;
+    uint8_t pptable[smu::pptable::kBytes];
+    PowerTableInfo info;
+    const bool table = facts_.vbios_found && find_power_tables(vbios_image_, &tables) == PowerTableError::kNone &&
+                       build_pptable(facts_.chip->chip, tables, false, ByteView(pptable), &info) == PowerTableError::kNone;
+    inputs.platform_baco = table && platform_baco(info.platform_caps, gc_->read(kRccBifStrap0));
+    inputs.baco_feature_exists = true;   // the Navi10 back end has BACO (Navi1x.Smu.md section 2, bit 18)
+    uint64_t enabled = 0;
+    inputs.baco_feature_enabled = smu_->control().enabled_features(&enabled) == amd_fw::SmuStatus::Ok && ((enabled >> smu::feature::kBaco) & 1) != 0;
+  }
+  AmdNavi1xReset reset(*gc_, &pci, smu, psp_.get());
   ResetMethod method = choose_reset_method(*facts_.chip, inputs);
   ResetReport report = reset.reset(method, false);
+  if (method == ResetMethod::kBaco && report.status != ResetStatus::kOk) [[unlikely]] {
+    // 15.1: mode 1 when BACO fails.
+    method = ResetMethod::kMode1;
+    report = reset.reset(method, false);
+  }
   if (report.status == ResetStatus::kPspFailed) [[unlikely]] {
     // 15.1: the PCI reset is the last resort when the PSP refuses.
     method = ResetMethod::kPci;
@@ -363,6 +398,8 @@ void AmdNavi1xDevice::disable_clock_gating() {
 
 void AmdNavi1xDevice::stop_engines() {
   disable_clock_gating();   // un-gated while the engines and the RLC still run
+  video_ = UniquePointer<AmdNavi1xVideo>();   // JPEG and VCN stopped and powered down through the SMU, the doorbell range closed
+  facts_.video_running = false;
   sdma_ = UniquePointer<AmdNavi1xSdmaQueues>();   // the GART flush back on the direct path first (its destructor)
   if (gmc_) gmc_->set_kiq(nullptr, nullptr);
   gfx_ = UniquePointer<AmdNavi1xGfx>();
@@ -392,6 +429,33 @@ bool AmdNavi1xDevice::bring_up_sdma() {
   return true;
 }
 
+void AmdNavi1xDevice::bring_up_video() {
+  const driver::DriverServices& services = context_.services;
+  facts_.video_running = false;
+  if (power_ == nullptr) {
+    facts_.video.step = VideoStep::kPower;   // no SMU to power the blocks up
+    return;
+  }
+  video_ = UniquePointer<AmdNavi1xVideo>::make(*services.allocator, *registers_, *doorbells_, *services.time, *memory_, *power_);
+  if (!video_) [[unlikely]] {
+    facts_.video.step = VideoStep::kOutOfMemory;
+    return;
+  }
+  const BlockLayout& vcn = layout_[Block::kVcn];
+  VideoInputs inputs;
+  inputs.chip = facts_.chip;
+  inputs.vcn_present = vcn.present && vcn.base_count >= kVcnSegments;
+  for (uint32_t i = 0; i < kVcnSegments; ++i) inputs.vcn_bases[i] = vcn.base[i];
+  inputs.gb_addr_config = gc_->read(reg::gc::kGbAddrConfig);
+  inputs.psp_vcn_address = psp_firmware_ ? psp_firmware_->image_address(amd_fw::UcodeId::Vcn) : 0;
+  inputs.vcn_ucode_bytes = static_cast<uint32_t>(firmware_->vcn().size());
+  if (video_->start(inputs, &facts_.video) == VideoStep::kNone) {
+    facts_.video_running = true;
+    return;
+  }
+  video_ = UniquePointer<AmdNavi1xVideo>();
+}
+
 bool AmdNavi1xDevice::bring_up_graphics(bool* started) {
   *started = false;
   const driver::DriverServices& services = context_.services;
@@ -404,7 +468,7 @@ bool AmdNavi1xDevice::bring_up_graphics(bool* started) {
   setup.firmware = firmware_.get();
   setup.compute_rings = kKernelComputeRings;
   setup.with_spm = true;
-  setup.gfxoff_used = false;   // GFXOFF is the SMU's (15.6), which is not brought up
+  setup.gfxoff_used = power_ && power_->feature_enabled(smu::feature::kGfxoff);   // 15.4: the RLC-SMU handshake stays enabled for GFXOFF
   gfx_ = UniquePointer<AmdNavi1xGfx>::make(*services.allocator, *gc_, *gmc_, *memory_, *writeback_, *doorbells_);
   if (!gfx_) [[unlikely]] return fail("out of memory");
   facts_.graphics = gfx_->start(setup);
@@ -509,18 +573,31 @@ bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
   // 7.1 step 4: the interrupt handler (bare metal: before the PSP), then the PSP loads every image.
   if (!bring_up_interrupts()) [[unlikely]] return false;
   if (!load_firmware()) [[unlikely]] return false;
-  // 7.1 step 7 brings up the SMU next (15.6), which this unit does not drive yet; GFXOFF stays unused meanwhile. Then step 8: graphics.
+  // 7.1 step 7: the SMU (15.6). Then step 8: graphics.
+  if (!bring_up_power()) [[unlikely]] return false;
   bool graphics = false;
   if (!bring_up_graphics(&graphics)) [[unlikely]] return false;
   if (!bring_up_sdma()) [[unlikely]] return false;
-  // 7.1 step 5 (late): clock gating. The remaining late steps (SMU-owned power gating, display, video) are not driven.
+  // 13: VCN and JPEG (their power gating is the SMU's, their clock gating the engines' own start).
+  bring_up_video();
+  // 7.1 step 5 (late): clock gating; the SMU-owned power gating (ATHUB, VCN, JPEG) came up with the SMU features. Display is not driven.
   if (!enable_clock_gating()) [[unlikely]] return false;
+  // 7.1 step 12: GFXOFF allowed, the register side first (15.4), when the SMU enabled the feature and the graphics core runs.
+  if (graphics && power_ && power_->feature_enabled(smu::feature::kGfxoff)) {
+    gfx_power_gating(*gc_, true);
+    if (power_->allow_gfxoff() != amd_fw::SmuStatus::Ok) [[unlikely]] return fail("SMU", "AllowGfxOff refused");
+    facts_.gfxoff_allowed = true;
+  }
 
   name_.clear();
   if (!name_.append("AMD ") || !name_.append(facts_.chip->name) || !name_.append(" (RDNA)")) [[unlikely]] {
     (void)name_.assign(facts_.chip->name);
   }
-  (void)status_.assign(graphics ? kStatusGraphicsRunning : kStatusNoGcLayout);
+  if (facts_.power_running) {
+    (void)status_.assign(graphics ? (facts_.video_running ? kStatusGraphicsSmuVideoRunning : kStatusGraphicsAndSmuRunning) : kStatusSmuNoGcLayout);
+  } else {
+    (void)status_.assign(graphics ? kStatusGraphicsRunning : kStatusNoGcLayout);
+  }
   started_ = true;
   return true;
 }
@@ -533,8 +610,13 @@ void AmdNavi1xDevice::stop() {
 bool AmdNavi1xDevice::suspend() {
   // FirmwarePspSmu.md 7.2: the PSP's TAs, ASD and TMR set-up go down and its ring stops; then the interrupt ring stops and the hubs stop
   // translating, before the memory goes to sleep. resume() runs the sequence again (with the reset of 15.1 if the sOS stayed alive).
-  // SDMA and the graphics core first: their engines halted and their buffers given back (resume() brings them up again from the top).
+  // GFXOFF disallowed first (no graphics MMIO while it may be active); SDMA and the graphics core next: their engines halted and their
+  // buffers given back (resume() brings them up again from the top); then the SMU's tables and interrupts.
+  if (power_) (void)power_->disallow_gfxoff();
+  facts_.gfxoff_allowed = false;
   stop_engines();
+  if (power_) power_->stop();
+  facts_.power_running = false;
   bool psp_stopped = true;
   if (psp_firmware_ && psp_active_) {
     psp_stopped = psp_firmware_->suspend_firmware() == PspResult::kOk;
@@ -549,6 +631,80 @@ bool AmdNavi1xDevice::suspend() {
 bool AmdNavi1xDevice::resume() {
   // Power was lost: the memory controller and NBIO lost their state. Start over (the firmware is read again from the cache of the source).
   return start();
+}
+
+constexpr uint32_t kLegacyBiosScratch0 = 0x05C9;   // FirmwarePspSmu: BIOS_SCRATCH_0 on legacy images
+
+void AmdNavi1xDevice::on_interrupt(const IhClassified& event, const amd_core::IvEntry& iv) {
+  if (event.event != IhEvent::kThermal && event.event != IhEvent::kSmu) return;
+  AmdNavi1xPower* power = power_ ? power_.get() : nullptr;   // lives until the interrupt ring is off (teardown)
+  if (power != nullptr) (void)power->handle_interrupt(iv);
+}
+
+void AmdNavi1xDevice::read_vbios() {
+  facts_.vbios_found = false;
+  if (facts_.chip->apu) return;   // Cyan Skillfish: no power-play table (15.6); its image is not needed by this unit
+  const driver::DriverServices& services = context_.services;
+  vbios_ = UniquePointer<ByteBuffer>::make(*services.allocator, *services.allocator);
+  if (!vbios_) [[unlikely]] return;
+  const bool posted = gc_->read(reg::nbio::kRccDev0Epf0RccConfigMemsize) != 0;
+  const amd_atom::AtomFetchResult result = fetch_vbios(*registers_, vram_cpu_, layout_, posted, *vbios_, &vbios_image_);
+  facts_.vbios_found = result.ok();
+  facts_.vbios_source = static_cast<uint8_t>(result.source);
+}
+
+bool AmdNavi1xDevice::create_smu(bool* no_memory) {
+  *no_memory = false;
+  if (smu_) return true;
+  const driver::DriverServices& services = context_.services;
+  if (!fw_device_) fw_device_ = UniquePointer<AmdNavi1xFwDevice>::make(*services.allocator, *gc_, *gmc_, layout_, memory_.get());
+  if (!fw_device_) [[unlikely]] {
+    *no_memory = true;
+    return false;
+  }
+  if (!smu_setup(*fw_device_, *facts_.chip, context_.pci_device.device_id, layout_, &smu_setup_)) [[unlikely]] return false;
+  // BIOS_SCRATCH_0 from firmware_info (bios_scratch_reg_startaddr); the legacy 0x05C9 without an image.
+  uint32_t scratch0 = kLegacyBiosScratch0;
+  amd_atom::AtomFirmwareInfo info;
+  if (facts_.vbios_found && amd_atom::read_firmware_info(vbios_image_, &info) == amd_atom::AtomError::None && info.scratch_base != 0) {
+    scratch0 = info.scratch_base;
+  }
+  smu_ = UniquePointer<AmdNavi1xSmu>::make(*services.allocator, *fw_device_, *services.time, smu_setup_, scratch0);
+  *no_memory = !smu_;
+  return static_cast<bool>(smu_);
+}
+
+bool AmdNavi1xDevice::bring_up_power() {
+  facts_.power_running = false;
+  facts_.power = PowerReport{};
+  PowerSetup setup;
+  setup.pci_device = context_.pci_device.device_id;
+  setup.pci_revision = facts_.pci_revision;
+  setup.strap_revision = facts_.chip->apu ? 0 : strap_revision(gc_->read(reg::nbio::kRccDev0Epf0Strap0), false);
+  if (!facts_.chip->apu) {
+    // A discrete chip needs the power-play table of its video BIOS. Without one the SMU keeps the state the VBIOS left (boot clocks, no
+    // DPM, no GFXOFF): the status says so and the rest of section 7 runs.
+    if (!facts_.vbios_found) return true;
+    const PowerTableError found = find_power_tables(vbios_image_, &setup.tables);
+    if (found != PowerTableError::kNone) [[unlikely]] return fail("power-play table", power_table_error_name(found));
+    vbios_boot_clocks(vbios_image_, &setup.boot);
+  }
+  bool no_memory = false;
+  if (!create_smu(&no_memory)) [[unlikely]] return no_memory ? fail("out of memory") : fail("SMU", "no SMU for this MP1 version");
+  const driver::DriverServices& services = context_.services;
+  power_ = UniquePointer<AmdNavi1xPower>::make(*services.allocator, *fw_device_, *services.time, *smu_, smu_setup_, *facts_.chip);
+  if (!power_) [[unlikely]] return fail("out of memory");
+  const amd_fw::SmuStatus status = power_->start(setup, &facts_.power);
+  if (status != amd_fw::SmuStatus::Ok) [[unlikely]] {
+    FixedString<64> detail;
+    if (!detail.append(power_step_name(facts_.power.failed_step)) || !detail.append(": ") || !detail.append(amd_fw::smu_status_name(status)))
+        [[unlikely]] {
+      (void)detail.assign(power_step_name(facts_.power.failed_step));
+    }
+    return fail("SMU", detail.c_str());
+  }
+  facts_.power_running = true;
+  return true;
 }
 
 }  // namespace hardware::amd_navi1x

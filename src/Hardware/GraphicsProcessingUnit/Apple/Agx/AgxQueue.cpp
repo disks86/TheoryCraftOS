@@ -27,7 +27,7 @@ namespace I = fw::initdata;
 // --- AgxUserVm
 
 AgxUserVm::AgxUserVm(allocators::IAllocator& allocator, AgxGpu& gpu, AgxContextTable& contexts, uint32_t id)
-    : gpu_(gpu), contexts_(contexts), vm_(allocator, gpu.tlb(), gpu.chip().uat_oas, id), kept_(allocator), id_(id) {}
+    : gpu_(gpu), contexts_(contexts), vm_(allocator, gpu.tlb(), gpu.chip().uat_oas, id), mappings_(allocator), kept_(allocator), id_(id) {}
 
 AgxUserVm::~AgxUserVm() {
   (void)contexts_.forget(*this);   // no submit holds the VM any more (they keep references), so this is not Busy
@@ -47,17 +47,77 @@ Status AgxUserVm::bind(const AgxBindOp& op, const SharedPointer<AgxGemObject>& g
     if (!gem) [[unlikely]] return Status::NotFound;
     if (!gem->bindable_in(id_)) [[unlikely]] return Status::Invalid;
   }
-  const Status status = vm_.bind(unbinding ? ArrayView<const uint64_t>() : gem->pages(), op.flags, op.offset, op.range, op.addr);
-  if (status != Status::Ok || unbinding) return status;
   kernel::ScopedMutex guard(lock_);
-  for (const SharedPointer<AgxGemObject>& kept : kept_) {
-    if (kept.get() == gem.get()) return Status::Ok;
+  // Room for the new range and its object before anything changes, so that a mapping is never left without the reference that keeps its
+  // pages alive.
+  if (!unbinding && (!mappings_.reserve(mappings_.count() + 2) || !kept_.reserve(kept_.count() + 1))) [[unlikely]] return Status::OutOfMemory;
+  const Status status = vm_.bind(unbinding ? ArrayView<const uint64_t>() : gem->pages(), op.flags, op.offset, op.range, op.addr);
+  // An invalid request changes nothing. A successful bind or unbind leaves nothing of what the range mapped before. Any other failure may
+  // have left pages mapped (an unmap whose cache flush failed keeps them, AgxCacheFlush.hpp): then every reference is kept, the new
+  // object's too, so no mapped page outlives the object it belongs to.
+  if (status == Status::Invalid || status == Status::NotFound || (status != Status::Ok && unbinding)) return status;
+  if (status == Status::Ok) forget_locked(op.addr, op.addr + op.range);
+  if (unbinding) return status;
+  Mapping m;
+  m.start = op.addr;
+  m.end = op.addr + op.range;
+  m.gem = gem.get();
+  (void)mappings_.push_back(m);   // reserved above
+  for (Kept& k : kept_) {
+    if (k.gem.get() == gem.get()) {
+      ++k.ranges;
+      return status;
+    }
   }
-  if (!kept_.push_back(gem)) [[unlikely]] {
-    (void)vm_.bind(ArrayView<const uint64_t>(), vm::kBindUnbind, 0, op.range, op.addr);   // never map pages the VM does not keep alive
-    return Status::OutOfMemory;
+  Kept k;
+  k.gem = gem;
+  k.ranges = 1;
+  (void)kept_.push_back(util::move(k));   // reserved above
+  return status;
+}
+
+void AgxUserVm::count_locked(const AgxGemObject* gem, int64_t delta) {
+  for (uint64_t i = 0; i < kept_.count(); ++i) {
+    if (kept_[i].gem.get() != gem) continue;
+    kept_[i].ranges = static_cast<uint64_t>(static_cast<int64_t>(kept_[i].ranges) + delta);
+    if (kept_[i].ranges == 0) (void)kept_.remove_at(i);
+    return;
   }
-  return Status::Ok;
+}
+
+void AgxUserVm::forget_locked(uint64_t start, uint64_t end) {
+  for (uint64_t i = 0; i < mappings_.count();) {
+    const Mapping m = mappings_[i];
+    if (m.end <= start || m.start >= end) {
+      ++i;
+      continue;
+    }
+    const bool left = m.start < start, right = m.end > end;
+    if (left && right) {
+      // The range is cut out of the middle: two ranges map the object from now on. Without memory for the second the mapping stays whole,
+      // which keeps the object alive longer than needed, never shorter.
+      Mapping tail = m;
+      tail.start = end;
+      if (!mappings_.insert(i + 1, tail)) [[unlikely]] return;
+      mappings_[i].end = start;
+      count_locked(m.gem, 1);
+      i += 2;
+    } else if (left) {
+      mappings_[i].end = start;
+      ++i;
+    } else if (right) {
+      mappings_[i].start = end;
+      ++i;
+    } else {
+      (void)mappings_.remove_at(i);
+      count_locked(m.gem, -1);
+    }
+  }
+}
+
+uint32_t AgxUserVm::kept_objects() const {
+  kernel::ScopedMutex guard(lock_);
+  return static_cast<uint32_t>(kept_.count());
 }
 
 // --- AgxContextTable

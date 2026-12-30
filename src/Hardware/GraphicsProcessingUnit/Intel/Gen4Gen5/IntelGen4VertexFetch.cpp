@@ -146,8 +146,9 @@ MemStatus vertex_fetch_format(GenIndex gen, VertexBase base, uint32_t bits, uint
     out->integer = integer;
     return MemStatus::Ok;
   }
-  if (integer && components == 3 && bits != 32) {
-    // Three-component 8- and 16-bit integers: the four-component form, W ignored by the kernel.
+  if ((integer || (base == VertexBase::Float && bits == 16)) && components == 3 && bits != 32) {
+    // Three-component 8- and 16-bit integers and 16-bit floats (the VB column has no R8G8B8_UINT/SINT, R16G16B16_UINT/SINT or
+    // R16G16B16_FLOAT on these chips): the four-component form, read one component wider, its W replaced by the element's control.
     Name four;
     for (uint32_t c = 0; c < 4; ++c) {
       four.add(kChannels[c]);
@@ -158,8 +159,8 @@ MemStatus vertex_fetch_format(GenIndex gen, VertexBase base, uint32_t bits, uint
     if (wide != nullptr && wide->vertex != 0 && wide->vertex <= capability_level(gen)) {
       out->format = wide->code;
       out->components = 3;   // the fourth component is filled by the element's control, as for any three-component source
-      out->integer = true;
-      out->fixup = VertexFixup::Integer3To4;
+      out->integer = integer;
+      out->fixup = VertexFixup::Widen3To4;
       return MemStatus::Ok;
     }
   }
@@ -234,7 +235,27 @@ MemStatus emit_vertex_elements(GenIndex gen, const VertexElementsRequest& r, Int
     ok &= pack_attribute(gen, a, false, i, ArrayView<uint32_t>(elements[i]));
     ++i;
   }
-  if (r.system_values) {
+  if (r.system_values && r.system_from_buffer) {
+    const uint8_t vid = r.vertex_id_component, iid = r.instance_id_component;
+    // The vertex ID can only be the 32-bit source's one component; the two values cannot share one.
+    if ((vid != kNoComponent && vid != 0) || (iid != kNoComponent && iid > 3) || (vid == kNoComponent && iid == kNoComponent) || vid == iid) [[unlikely]]
+      return MemStatus::BadArgument;
+    uint32_t control[4] = {vc::kStore0, vc::kStore0, vc::kStore0, vc::kStore0};
+    if (vid != kNoComponent) control[vid] = vc::kStoreSrc;
+    if (iid != kNoComponent) control[iid] = vc::kStoreIid;
+    Packer p(ArrayView<uint32_t>(elements[i]), gen);
+    p.set(f::kVertexBufferIndex, r.system_buffer)
+        .flag(f::kValid, true)
+        .set(f::kSourceElementFormat, format::kR32Uint)
+        .set(f::kSourceElementOffset, r.system_offset)
+        .set(f::kComponent0Control, control[0])
+        .set(f::kComponent1Control, control[1])
+        .set(f::kComponent2Control, control[2])
+        .set(f::kComponent3Control, control[3])
+        .set(f::kDestinationElementOffset, i * 4u);
+    ok &= p.ok();
+    ++i;
+  } else if (r.system_values) {
     Packer p(ArrayView<uint32_t>(elements[i]), gen);
     p.set(f::kVertexBufferIndex, r.system_buffer)
         .flag(f::kValid, true)

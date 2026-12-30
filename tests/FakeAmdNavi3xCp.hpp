@@ -33,6 +33,11 @@ class FakeAmdNavi3xCp {
  public:
   FakeAmdNavi3xCp(RegisterModel& mmio, RegisterModel& doorbells, uint32_t doorbell_slot, ArrayView<uint32_t> ring, std::vector<uint32_t>& wb,
                   uint64_t wb_gpu, std::vector<uint32_t>& ib, uint64_t ib_gpu)
+      : FakeAmdNavi3xCp(mmio, doorbells, doorbell_slot, ring, ArrayView<uint32_t>(wb.data(), wb.size()), wb_gpu,
+                        ArrayView<uint32_t>(ib.data(), ib.size()), ib_gpu) {}
+  // Over memory the driver allocated itself (the write-back page and an IB area in its GTT memory).
+  FakeAmdNavi3xCp(RegisterModel& mmio, RegisterModel& doorbells, uint32_t doorbell_slot, ArrayView<uint32_t> ring, ArrayView<uint32_t> wb,
+                  uint64_t wb_gpu, ArrayView<uint32_t> ib, uint64_t ib_gpu)
       : mmio_(mmio), ring_(ring), wb_(wb), wb_gpu_(wb_gpu), ib_(ib), ib_gpu_(ib_gpu) {
     doorbells.define(uint64_t{doorbell_slot} * 4).width(8).on_write([this](uint64_t value) { run_ring(value); });
   }
@@ -128,7 +133,7 @@ class FakeAmdNavi3xCp {
         }
         const uint64_t base = (address - ib_gpu_) / 4;
         uint64_t done = 0;
-        while (done < size) done += execute(Stream{ArrayView<uint32_t>(ib_.data(), ib_.size()), base + done, false}, size - done);
+        while (done < size) done += execute(Stream{ib_, base + done, false}, size - done);
         break;
       }
       case 0x49: {   // RELEASE_MEM
@@ -148,9 +153,9 @@ class FakeAmdNavi3xCp {
 
   RegisterModel& mmio_;
   ArrayView<uint32_t> ring_;
-  std::vector<uint32_t>& wb_;
+  ArrayView<uint32_t> wb_;
   uint64_t wb_gpu_;
-  std::vector<uint32_t>& ib_;
+  ArrayView<uint32_t> ib_;
   uint64_t ib_gpu_;
   uint64_t rptr_ = 0;
   uint32_t rptr_slot_ = 0xFFFFFFFFu;

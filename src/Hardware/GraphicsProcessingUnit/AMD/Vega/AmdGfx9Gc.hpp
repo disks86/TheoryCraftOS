@@ -46,6 +46,7 @@ inline constexpr uint32_t kGrbmGfxIndexBroadcast = 0xE0000000u;
 inline constexpr uint64_t kUsualTimeoutUs = 100'000;          // the "usual timeout" of 6.3 / 7.7 (100 ms)
 inline constexpr uint64_t kCpSettleUs = 50;                  // 7.6, 7.7 step 10, 15.6
 inline constexpr uint32_t kAldebaranXnackMec = 98;           // 15.4 SQ config: MEC firmware version
+inline constexpr uint32_t kRlcDebugBuild = 0x108, kRlcDebugTimerInterval = 0x9C4, kRlcDebugIdleGap = 0x100;   // 16, debug RLC microcode
 
 enum class GcStatus : uint8_t {
   kOk,
@@ -195,6 +196,10 @@ class AmdGfx9Gc {
   [[nodiscard]] GcStatus rlc_stop(const GcConfig& config);
   // 7.7 step 10.
   void rlc_start(bool discrete);
+  // 16 (debug RLC microcode): when RLC_GPM_GENERAL_6 reads 0x108 (a debug RLC build), writes the values it expects,
+  // RLC_GPM_TIMER_INT_3 = 0x9C4 (a 100 us timer) and RLC_GPM_GENERAL_12 = 0x100 (the idle wptr / rptr gap), and returns true; any
+  // other build is left alone (false). Called after rlc_start only when the bring-up asks for it (the document's debug build option).
+  bool program_rlc_debug_build();
   void gui_idle_interrupts(bool enable);
   // 7.7 step 4.
   [[nodiscard]] GcStatus program_csb(uint64_t address, uint32_t bytes);

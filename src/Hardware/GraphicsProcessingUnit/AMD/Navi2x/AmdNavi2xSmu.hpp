@@ -37,6 +37,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuStart.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xGfxPower.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xUmc.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Optional.hpp"
@@ -189,6 +190,15 @@ class AmdNavi2xSmu final : public IGfxoffControl {
   [[nodiscard]] amd_fw::SmuStatus read_sensor(amd_fw::MetricsSensor sensor, uint32_t* value, bool force = false);
   // The edge temperature for IGpuProbe, or -1 when it cannot be read.
   int32_t temperature_millicelsius();
+  // 17 (INFO SENSOR): the whole metrics table through the same 1 ms cache, `bytes` its size and `layout` the layout read_versions() chose.
+  // InvalidArgument before start() or when `out` is smaller than the table; NotSupported when the firmware unit knows no layout.
+  [[nodiscard]] amd_fw::SmuStatus copy_metrics(ByteView out, uint32_t* bytes, amd_fw::MetricsLayout* layout, bool force = false);
+
+  // 9.7: the ECC information table (ECCINFO, EccInfoTable_t of the back end's interface header) moved into the driver table with
+  // TransferTableSmu2Dram, and each entry's MCA status and address copies stored in `out` in table order (instance 0 channel 0, instance
+  // 0 channel 1, ...). `channels` gets the number of entries stored (at most out.size()). NotSupported when the back end lists no such
+  // table or the firmware refuses the transfer (the register path of AmdNavi2xUmc is then used); InvalidArgument before start().
+  [[nodiscard]] amd_fw::SmuStatus read_ecc_info(ArrayView<UmcSmuChannel> out, uint32_t* channels);
 
   // --- 15.4 / 15.6 GFXOFF. The vote of the power-gating code (IGfxoffControl) and CPU-access holds: GFXOFF is allowed when the vote
   // allows it and no hold is active; AllowGfxOff / DisallowGfxOff are sent only when that changes. The first vote after start() sends.
@@ -197,6 +207,14 @@ class AmdNavi2xSmu final : public IGfxoffControl {
   [[nodiscard]] bool release_gfxoff();   // AllowGfxOff after the last hold if the vote allows it
   bool gfxoff_allowed() const;           // the state the SMU was last told
   uint32_t gfxoff_holds() const;
+
+  // --- 13, FirmwarePspSmu 13: power of the video engines through the SMU (before a VCN or JPEG start, after its stop).
+  // Discrete chips: PowerUpVcn / PowerDownVcn with 0x10000 x instance and PowerUpJpeg / PowerDownJpeg with 0, sent only while MM_DPM_PG
+  // is enabled (the feature is the messages' prerequisite; without it the PMFW keeps the engines powered and Ok is returned with nothing
+  // sent). APUs: the same messages with argument 0, always. NotSupported when the back end has no such message; InvalidArgument before
+  // start() or for an instance above 1. `sent` (may be null) says whether a message went out.
+  [[nodiscard]] amd_fw::SmuStatus set_vcn_power(uint32_t instance, bool on, bool* sent = nullptr);
+  [[nodiscard]] amd_fw::SmuStatus set_jpeg_power(bool on, bool* sent = nullptr);
 
   // --- 15.1 / FirmwarePspSmu 15.9, 15.10.
   [[nodiscard]] amd_fw::SmuStatus mode1_reset();
@@ -219,8 +237,11 @@ class AmdNavi2xSmu final : public IGfxoffControl {
     AmdNavi2xSmu& smu_;
   };
 
+  static constexpr uint32_t kEccTableMaxBytes = 1024;   // the largest EccInfoTable_t the companions list
+
   [[nodiscard]] amd_fw::SmuStatus run_start(const SmuStartInputs& inputs, bool resume, bool dpm_running, amd_fw::SwsmuStartReport* report);
   [[nodiscard]] bool apply_gfxoff_locked();
+  [[nodiscard]] amd_fw::SmuStatus send_video_power(amd_fw::swsmu::Message message, uint32_t argument, bool* sent);
   bool has_message(amd_fw::swsmu::Message message) const;
 
   amd_fw::IAmdFwDevice& device_;

@@ -245,4 +245,22 @@ class AmdNavi4xMode1 final : private amd_core::IMode1Platform {
   bool message_sent_ = false;
 };
 
+// --- what the bring-up takes from the video BIOS -------------------------------------------------------------------------------------------
+// The board facts the engines use (AtomBios.md 9.2, 9.3, 15.1; FirmwarePspSmu.md 15.3):
+//   - the boot clocks in MHz (10 kHz / 100) for the SMU's DPM-off clocks, in SmuConfig::boot_mhz order: GFXCLK and UCLK from firmware_info
+//     when it carries boot values (3.5 does not), SOCCLK, FCLK, VCLK0, DCLK0 and DCEFCLK from smu_info 4.0 (bootup_*_10khz);
+//   - memory ECC from umc_info (capable: UMC_CONFIG1 ENABLE_ECC_CAPABLE on 4.0; default-on: umc_config), SRAM ECC from the firmware
+//     capability (bit 9), the dynamic boot configuration capability (bit 17), and whether the memory is GDDR6 (umc_info, BIOS_SCRATCH_4).
+inline constexpr uint32_t kVbiosBootClocks = 7;
+struct VbiosBoardFacts {
+  uint32_t boot_mhz[kVbiosBootClocks] = {};
+  bool memory_ecc_capable = false, memory_ecc_default_on = false;
+  bool sram_ecc = false;
+  bool dynamic_boot_config = false;
+  bool gddr6 = false;
+};
+inline constexpr uint32_t kFirmwareCapDynamicBootConfig = 1u << 17;   // ATOM_FIRMWARE_CAP_DYNAMIC_BOOT_CFG_ENABLE (AtomBios.md 7.5)
+// Every table is optional and every field bounded by its table: what the image lacks stays 0 / false.
+VbiosBoardFacts read_vbios_board_facts(const amd_atom::AmdAtomImage& image, uint32_t bios_scratch4);
+
 }  // namespace hardware::amd_navi4x

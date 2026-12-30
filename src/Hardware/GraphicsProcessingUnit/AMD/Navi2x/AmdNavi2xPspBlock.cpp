@@ -57,4 +57,28 @@ void AmdNavi2xPspBlock::hw_fini() {
   status_ = psp_.suspend();
 }
 
+uint64_t AmdNavi2xPspBlock::vcn_tmr_address(uint32_t instance) const {
+  if (instance > 1 || !loaded_) [[unlikely]] return 0;
+  const amd_fw::UcodeId id = instance == 0 ? amd_fw::UcodeId::Vcn : amd_fw::UcodeId::Vcn1;
+  return report_.tmr_address[static_cast<uint32_t>(id)];
+}
+
+bool AmdNavi2xPspBlock::vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const {
+  const FirmwareVersion v = psp_.version(FwFile::kVcn);
+  if (!v.present) return false;
+  for (const amd_fw::PspUcode& u : psp_.ucodes()) {
+    if (u.id != amd_fw::UcodeId::Vcn && u.id != amd_fw::UcodeId::Vcn1) continue;
+    *ucode_bytes = u.size;
+    *ucode_version = v.version;
+    return true;
+  }
+  return false;
+}
+
+bool AmdNavi2xPspBlock::load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) {
+  if (instance > 1 || !loaded_ || address == 0 || bytes == 0) [[unlikely]] return false;
+  const amd_fw::PspFwType type = instance == 0 ? amd_fw::PspFwType::Vcn0Ram : amd_fw::PspFwType::Vcn1Ram;
+  return psp_.psp().load_ip_fw(address, bytes, static_cast<uint32_t>(type)) == amd_fw::PspStatus::Ok;
+}
+
 }  // namespace hardware::amd_navi2x

@@ -188,6 +188,18 @@ void test_vrt() {
   CHECK(!set_register_blocks(ArrayView<uint32_t>(gs.data(), gs.size()), ShaderState::Gs, G::Xe3, 6));
   CHECK(!set_register_blocks(ArrayView<uint32_t>(gs.data(), 7), ShaderState::Gs, G::Xe3, 1));
   CHECK(!set_register_blocks(ArrayView<uint32_t>(gs.data(), gs.size()), ShaderState::Vs, G::Xe3, 9));
+  // Xe3P's 3DSTATE_PS has a second register count for kernel start pointer 1; Xe3's has not.
+  namespace x3p = hardware::intel_xe2::cmd::xe3p;
+  CHECK(same(register_blocks_field(ShaderState::PsKsp1), x3p::pkt_3dstate_ps::kRegistersPerThreadForKsp1));
+  CHECK(same(register_blocks_field(ShaderState::Ps), x3p::pkt_3dstate_ps::kRegistersPerThread));
+  CHECK(same(register_blocks_field(ShaderState::Vs), x3p::pkt_3dstate_vs::kRegistersPerThread));
+  CHECK(same(register_blocks_field(ShaderState::Mesh), x3p::pkt_3dstate_mesh_shader::kRegistersPerThread));
+  CHECK(same(register_blocks_field(ShaderState::Task), x3p::pkt_3dstate_task_shader::kRegistersPerThread));
+  std::vector<uint32_t> ps(x3p::pkt_3dstate_ps::kLength, 0);
+  CHECK(set_register_blocks(ArrayView<uint32_t>(ps.data(), ps.size()), ShaderState::PsKsp1, G::Xe3P, 4));
+  CHECK(ps[10] == 4 && ps[3] == 0);
+  CHECK(!set_register_blocks(ArrayView<uint32_t>(ps.data(), ps.size()), ShaderState::PsKsp1, G::Xe3, 4));
+  CHECK(!set_register_blocks(ArrayView<uint32_t>(ps.data(), 10), ShaderState::PsKsp1, G::Xe3P, 4));
 }
 
 }  // namespace

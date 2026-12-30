@@ -83,7 +83,7 @@ int32_t decode_apu_temperature(uint32_t value) {
 }
 
 AmdSiSmc::AmdSiSmc(AmdSiRegisterAccess& access, Chip chip)
-    : access_(access), generation_(chip_info(chip).generation), apu_(chip_info(chip).apu) {}
+    : access_(access), generation_(chip_info(chip).generation), apu_(chip_info(chip).apu), ram_limit_(apu_ ? kSmcRamEndApu : 0) {}
 
 uint32_t AmdSiSmc::message_register() const { return generation_ == Generation::Gfx6 ? g6::kSmcMessage0 : g7::kSmcMessage0; }
 uint32_t AmdSiSmc::response_register() const { return generation_ == Generation::Gfx6 ? g6::kSmcResp0 : g7::kSmcResp0; }
@@ -105,8 +105,9 @@ SmcStatus AmdSiSmc::stop() {
 }
 
 SmcStatus AmdSiSmc::load(const AmdSiFirmwareImage& image) {
+  if (apu_) [[unlikely]] return SmcStatus::NotPresent;   // the APUs' SMU RAM limit stays as it is
   ram_limit_ = 0;
-  if (apu_ || !image.present() || image.kind() != FirmwareKind::Smc) [[unlikely]] return SmcStatus::NotPresent;
+  if (!image.present() || image.kind() != FirmwareKind::Smc) [[unlikely]] return SmcStatus::NotPresent;
   const ConstByteView payload = image.payload();
   const uint32_t start = image.smc_start();
   if ((payload.size() & 3) != 0 || (start & 3) != 0 || payload.size() > 0xFFFFFFFFull - start) [[unlikely]] return SmcStatus::BadImage;
@@ -174,13 +175,33 @@ SmcStatus AmdSiSmc::write_ram(uint32_t address, ConstByteView bytes) {
   return SmcStatus::Ok;
 }
 
+SmcStatus AmdSiSmc::write_ram_bytes(uint32_t address, ConstByteView bytes) {
+  if (address > ram_limit_ || bytes.size() > uint64_t{ram_limit_} - address) [[unlikely]] return SmcStatus::BadAddress;
+  if (bytes.empty()) return SmcStatus::Ok;
+  // Word by word: the limit is word aligned, so every word the range touches lies below it.
+  const uint32_t first = address & ~3u;
+  const uint64_t end = uint64_t{address} + bytes.size();
+  uint64_t taken = 0;
+  for (uint64_t at = first; at < end; at += 4) {
+    const uint32_t word_at = static_cast<uint32_t>(at);
+    uint32_t word = access_.smc_read(word_at);
+    for (uint32_t b = 0; b < 4; ++b) {
+      const uint64_t byte_at = at + b;
+      if (byte_at < address || byte_at >= end) continue;
+      const uint32_t shift = 24 - 8 * b;   // big-endian: byte 0 of a word is its most significant
+      word = (word & ~(0xFFu << shift)) | (uint32_t{bytes[taken++]} << shift);
+    }
+    access_.smc_write(word_at, word);
+  }
+  return SmcStatus::Ok;
+}
+
 SmcStatus AmdSiSmc::header_address(SmcHeaderField field, uint32_t* address) {
   if (generation_ != Generation::Gfx6) [[unlikely]] return SmcStatus::BadAddress;   // GFX7 uses SMU7_Firmware_Header (smu7_header_word)
   return read_ram_word(kSmcHeaderGfx6 + static_cast<uint32_t>(field), address);
 }
 
 SmcStatus AmdSiSmc::smu7_header_word(Smu7HeaderField field, uint32_t* value) {
-  if (apu_) [[unlikely]] return SmcStatus::NotPresent;
   if (generation_ != Generation::Gfx7) [[unlikely]] return SmcStatus::BadAddress;
   // The whole header must have been loaded, not only the word asked for: a truncated header is not a header.
   if (ram_limit_ < kSmcHeaderGfx7 || ram_limit_ - kSmcHeaderGfx7 < kSmu7HeaderBytes) [[unlikely]] return SmcStatus::BadAddress;

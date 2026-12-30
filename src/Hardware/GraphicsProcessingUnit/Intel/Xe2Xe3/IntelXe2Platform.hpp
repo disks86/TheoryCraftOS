@@ -39,6 +39,9 @@ const char* platform_name(Xe2Platform platform);   // "Lunar Lake", ...
 const char* platform_code(Xe2Platform platform);   // "LNL", ...
 
 inline constexpr uint16_t kIntelVendor = 0x8086;
+// Bits of the standard PCI command register: the device's own (IntelXe2Instance) and the I2C controller's PCI-style one (15.9).
+inline constexpr uint32_t kPciCommandMemory = 1u << 1, kPciCommandBusMaster = 1u << 2, kPciCommandIntxDisable = 1u << 10;
+inline constexpr uint32_t kPciCommandMaster = kPciCommandBusMaster;
 inline constexpr uint8_t kPciClassDisplay = 0x03, kPciSubclassVga = 0x00;
 
 struct Xe2PciId {

@@ -19,6 +19,7 @@
 // Registration of the Gen8 unit (DriverArchitecture.md 3.14): the PCI matches of docs/Hardware/Intel/Gen8Broadwell.md section 1 and the
 // factory.
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Display.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Instance.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Video.hpp"
 
@@ -52,6 +53,7 @@ UniquePointer<driver::IDriverInstance> create(const driver::DriverBindContext& c
   if (!instance) [[unlikely]] return nullptr;
   instance->set_display_factory(&gen8_make_display);   // section 12: the DisplayLegacy unit's display on this function
   instance->set_video_factory(&gen8_make_video);       // section 13: the video codec engines
+  instance->set_graphics_factory(&gen8_make_graphics); // section 11: the render engine as a 3D device
   return UniquePointer<driver::IDriverInstance>(static_cast<UniquePointer<IntelGen8Instance>&&>(instance));
 }
 

@@ -228,6 +228,21 @@ void init_fs() {
   broken.ppc_tpc_mask[1][1] = 0x1;   // TPC 2 of GPC1 in no PPC
   CHECK(nv_turing_gr_init_fs(chip(0x164), untouched, broken) == S::BadTopology);
   CHECK(nv_turing_gr_init_fs(chip(0x192), untouched, topo) == S::Unsupported);
+  // Counts a caller made up that would index past the arrays: refused before any write, by init_fs, ZCULL and the whole sequence.
+  {
+    NvTuringGrTopology bad[6] = {topo, topo, topo, topo, topo, topo};
+    bad[0].tpc_total = bad[0].sm_nr = 200;          // more SMs than the SM list holds
+    bad[1].sm_gpc[3] = 7;                           // an SM on a GPC the topology does not have
+    bad[2].sm_tpc[0] = 9;                           // an SM on a TPC past the GPC's count
+    bad[3].ppc_nr = 9;                              // more PPCs than the arrays hold
+    bad[4].tpc_nr[0] = 9;                           // more TPCs than the chip's maximum
+    bad[5].ppc_tpc_nr[0][0] = 3;                    // a PPC count that is not its mask's
+    for (const NvTuringGrTopology& b : bad) {
+      CHECK(nv_turing_gr_init_fs(chip(0x164), untouched, b) == S::BadTopology);
+      CHECK(nv_turing_gr_init_zcull(chip(0x164), untouched, b) == S::BadTopology);
+    }
+  }
+  CHECK(untouched.write_count() == 0);
 }
 
 void zcull() {
@@ -410,6 +425,11 @@ void init_turing() {
   missing = init;
   missing.firmware = &empty;
   CHECK(nv_turing_gr_init(chip(0x164), untouched, time, missing) == S::BadArgument);
+  NvTuringGrTopology wrong = *init.topology;
+  wrong.sm_gpc[0] = 6;   // an SM on a GPC the topology does not have: refused before step 2 writes anything
+  missing = init;
+  missing.topology = &wrong;
+  CHECK(nv_turing_gr_init(chip(0x164), untouched, time, missing) == S::BadTopology);
   CHECK(nv_turing_gr_init(chip(0x170), untouched, time, init) == S::Unsupported);
   CHECK(nv_turing_gr_init(chip(0x194), untouched, time, init) == S::Unsupported);
   CHECK(untouched.accesses().empty());

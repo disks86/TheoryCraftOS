@@ -30,10 +30,12 @@
 //     op 1 (bits 15:14) store their immediate at the address (bit 21 store-data-index: an offset in the per-process status page; else
 //     GGTT). MI_BATCH_BUFFER_START (0x31) runs the batch, whose PPGTT addresses equal the GGTT addresses (the driver's kernel address
 //     space maps client buffers so): inside it only MI_STORE_DWORD_IMM is executed, MI_BATCH_BUFFER_END (0x05000000) ends it; other
-//     commands are skipped by their length (MI as above, 2D and 3D bits 7:0 + 2).
+//     commands are skipped by their length (MI as above, 2D and 3D bits 7:0 + 2; PIPELINE_SELECT (0x6904) and 3DSTATE_VF_STATISTICS
+//     (0x780B) are one dword). A test's batch model (`set_batch_hook`) sees each batch first, with the engine's base.
 //  3. Afterwards HEAD = TAIL is saved into the image (the context save).
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <mutex>
 #include <vector>
 #include "FakeIntelSklBoard.hpp"
@@ -56,6 +58,13 @@ class FakeIntelSklRing {
     board_.set_executor([this](uint32_t base, uint64_t descriptor) { execute(base, descriptor); });
   }
   ~FakeIntelSklRing() { board_.set_executor(nullptr); }
+
+  // Called (under the model's lock) with the engine base and the GGTT address of every batch before its stores run.
+  using BatchHook = std::function<void(uint32_t base, uint64_t batch)>;
+  void set_batch_hook(BatchHook hook) {
+    std::lock_guard<std::mutex> g(m_);
+    hook_ = std::move(hook);
+  }
 
   std::vector<Record> records() const {
     std::lock_guard<std::mutex> g(m_);
@@ -86,7 +95,7 @@ class FakeIntelSklRing {
   }
 
   void run_batch(uint64_t address) {
-    for (uint32_t i = 0; i < 4096; ++i) {
+    for (uint32_t i = 0; i < (1u << 20); ++i) {
       uint32_t* h = at(address);
       if (!h) {
         fail("batch address unmapped");
@@ -97,7 +106,10 @@ class FakeIntelSklRing {
       const uint32_t op = (header >> 23) & 0x3F;
       const uint32_t type = header >> 29;
       // MI: as in the ring; 2D (type 2) and 3D/media (type 3): bits 7:0 + 2.
-      const uint32_t length = type == 0 ? (op < 0x10 ? 1 : op == 0x22 ? (header & 0xFF) + 2 : (header & 0x3F) + 2) : (header & 0xFF) + 2;
+      const uint32_t opcode = header >> 16;
+      const bool one_dword = type == 3 && (opcode == 0x6904u || opcode == 0x780Bu);
+      const uint32_t length = type == 0 ? (op < 0x10 ? 1 : op == 0x22 ? (header & 0xFF) + 2 : (header & 0x3F) + 2)
+                                        : one_dword ? 1 : (header & 0xFF) + 2;
       if (type == 0 && op == 0x20) {
         uint32_t* d = at(address, 16);
         if (d) store(d[1] | (uint64_t{d[2]} << 32), d[3]);
@@ -157,6 +169,7 @@ class FakeIntelSklRing {
         if (op == 0x31) {
           const uint64_t batch = dword(1) | (uint64_t{dword(2) & 0xFFFF} << 32);
           r.batches.push_back(batch);
+          if (hook_) hook_(base, batch);
           run_batch(batch);
         }
       } else if (type == 3) {
@@ -182,6 +195,7 @@ class FakeIntelSklRing {
   std::vector<Record> records_;
   uint32_t errors_ = 0;
   const char* first_error_ = "";
+  BatchHook hook_;
 };
 
 }  // namespace drivertest

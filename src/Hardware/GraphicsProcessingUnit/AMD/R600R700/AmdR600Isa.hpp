@@ -265,6 +265,10 @@ class AmdR600Assembler {
 
   // One ALU group (1 to 5 instructions, a reduction as its four copies). Joins the current ALU clause or starts one.
   [[nodiscard]] AmdR600AsmStatus alu_group(ArrayView<const AmdR600AluInstr> group);
+  // Whether alu_group() would take `group` as one group: the slot, literal, constant-read, bank-swizzle and (for the group alone)
+  // kcache rules, without the clause it would join. Pure: nothing is recorded, a refusal is not sticky. A compiler uses it to decide
+  // between one group and a split into smaller ones.
+  [[nodiscard]] AmdR600AsmStatus check_group(ArrayView<const AmdR600AluInstr> group) const;
   // Closes the current ALU clause and makes the next group start a clause of this kind.
   [[nodiscard]] AmdR600AsmStatus begin_alu_clause(AmdR600AluClauseKind kind, bool whole_quad_mode = false);
   // Loads the address register from a GPR channel in a group of its own (the per-chip instruction of 11.10).
@@ -315,7 +319,20 @@ class AmdR600Assembler {
     uint8_t addr[2];
   };
 
+  // What plan_group() works out for a group: the instruction of each slot, the literals, the bank swizzles and the facts the clause
+  // placement needs.
+  struct GroupPlan {
+    int8_t at[5];
+    uint8_t used;
+    uint32_t literals[4];
+    uint32_t literal_count;
+    uint32_t literal_chan[5][3];
+    uint8_t swizzle[5];
+    bool any_ar_index, writes_rel, kills, uses_previous;
+  };
+
   AmdR600AsmStatus fail(AmdR600AsmStatus status);
+  AmdR600AsmStatus plan_group(ArrayView<const AmdR600AluInstr> group, GroupPlan* plan) const;
   bool r7xx() const { return generation_ == AmdR600Generation::R7xx; }
   bool uses_mova_gpr() const;
   bool needs_rel_nop() const;

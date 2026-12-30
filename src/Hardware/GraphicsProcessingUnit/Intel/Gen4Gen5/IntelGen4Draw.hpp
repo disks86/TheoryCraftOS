@@ -41,8 +41,12 @@
 //     depth buffer (the null one without depth), constant colour, vertex buffers and elements, index buffer, 3DPRIMITIVE.
 // Every refusal leaves the batch writer as it was (the commands are written into a scratch writer first); the heap may have advanced.
 //
-// Limits of this version (status file): no user clip planes, no VertexID/InstanceID elements, no geometry decomposition (quads, quad
-// strips, polygons and line loops are converted by the caller), one colour target.
+// Vertex and instance IDs: the program's system-value element (IntelGen4Program::system_values) fetches the vertex ID from the caller's
+// identity buffer (DrawState::system_buffer) and stores the instance ID with control 6; instancing is 3DPRIMITIVE's instance count with
+// the caller's per-instance vertex buffers (VertexBuffer::per_instance, step rate).
+//
+// Limits of this version (status file): no user clip planes, no geometry decomposition (quads, quad strips, polygons and line loops are
+// converted by the caller).
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -94,12 +98,24 @@ class GpuHeap {
 enum class DrawClass : uint8_t { Triangles, Lines, Points };
 inline constexpr uint32_t kDrawClasses = 3;
 
+// The rasterizer state the clip kernel carries out (IntelGen4ClipKernel.hpp): depth clipping for every class; for triangles wireframe
+// with the culling the kernel then does, and the depth bias (its values are the draw's, DrawState::depth_bias).
+struct ProgramRaster {
+  bool depth_clip = true;
+  bool wireframe = false;
+  bool cull_front = false, cull_back = false;   // with wireframe
+  bool front_ccw = true;                        // with wireframe
+  bool depth_bias = false;
+  constexpr bool operator==(const ProgramRaster&) const = default;
+};
+
 struct ProgramDesc {
   const gpu::ShaderBinary* vertex = nullptr;     // compile_gen4_shader for the group, vertex stage
   const gpu::ShaderBinary* fragment = nullptr;   // fragment stage, compiled for the CC state the draws program (11.12.9 of the EU document)
   DrawClass primitive = DrawClass::Triangles;
   bool first_vertex_convention = false;          // provoking vertex: false = last (GL), true = first
   bool d3d_depth = false;                        // clip-space z from 0 to w (near plane z >= 0) instead of -w to w
+  ProgramRaster raster;                          // wireframe, culling and depth bias only with Triangles (BadArgument otherwise)
 };
 
 // The kernels of one pipeline and what the unit states take from them.
@@ -111,23 +127,36 @@ class IntelGen4Program {
   DrawClass primitive = DrawClass::Triangles;
   bool first_vertex_convention = false;
   bool d3d_depth = false;
+  ProgramRaster raster;
+  // The clip kernel reads the raster constants (wireframe or depth bias): the clip state's mode is "clip non-rejected" and its constant
+  // read takes clip_constant_registers from the CURBE's clip part.
+  bool clip_raster = false;
+  uint32_t clip_constant_registers = 0;
   uint32_t vs_offset = 0, fs_offset = 0, sf_offset = 0, clip_offset = 0;
   VsStateDesc vs;                      // the fields apply_vertex_kernel fills (pointer, constants and the rest per draw)
   WmStateDesc wm;                      // the fields apply_pixel_kernel fills
   uint32_t vue_slots = 3;              // VS output VUE
-  uint32_t vertex_elements = 0;        // elements the VS reads (IN[0] to IN[n - 1])
+  uint32_t vertex_elements = 0;        // elements the VS reads: the attributes, then the system-value element if any
+  uint32_t attribute_elements = 0;     // of them the attributes: element e is the vertex input IN[element_input[e]]
+  uint8_t element_input[kMaxVertexElements] = {};
+  // VertexID / InstanceID (11.5): the system-value element after the attributes, the components the kernel reads them from
+  // (kNoComponent: not read).
+  bool system_values = false;
+  uint8_t vertex_id_component = kNoComponent, instance_id_component = kNoComponent;
   uint32_t vs_constant_registers = 0;  // pushed registers (two vec4 rows each)
   uint32_t fs_constant_registers = 0;
   uint32_t vs_constant_rows = 0, fs_constant_rows = 0;   // rows the kernels read (the push constants must cover them)
   uint32_t texture_binding_base = 0;   // the pixel kernel's binding table entry of texture 0
+  uint32_t render_target_mask = 0;     // bit n: the pixel kernel writes colour target n (binding table entry n)
   uint32_t textures = 0;               // textures the pixel kernel samples (highest sampler + 1)
   uint32_t fs_setup_inputs = 0;        // the pixel kernel's interpolated inputs (the position's 1/W plane is input 0)
   uint32_t sf_grf = 0, sf_vertex_read_length = 0, sf_attribute_rows = 0;
   uint32_t clip_grf = 0, clip_vertex_read_length = 0;
 };
 
-// Builds the program image. BadArgument: binaries of another group or stage, or that do not link; Unsupported: a vertex kernel reading
-// VertexID/InstanceID; TooLarge: a VUE or setup output beyond 11.3's limits.
+// Builds the program image. BadArgument: binaries of another group or stage, or that do not link; Unsupported: a vertex kernel that wants
+// the vertex ID in a component other than 0 (only the 32-bit fetch's own component can hold it); TooLarge: a VUE or setup output beyond
+// 11.3's limits.
 [[nodiscard]] DrawStatus build_program(allocators::IAllocator& allocator, Group group, const ProgramDesc& desc, IntelGen4Program& out);
 
 // One texture of a draw.
@@ -142,7 +171,10 @@ struct DrawState {
   const IntelGen4Program* program = nullptr;
   uint32_t program_address = 0;        // GGTT address of the program image, 64-byte aligned
   bool has_color = true;
-  RenderSurfaceDesc color;             // role RenderTarget
+  RenderSurfaceDesc color;             // role RenderTarget: binding table entry 0
+  // Colour targets 1 .. n (11.12: the render targets first, one entry each, below the kernel's texture base): entry k + 1 is
+  // extra_colors[k]. Each carries its own blend enable and channel write disables (11.11: one blend function for all of them).
+  ArrayView<const RenderSurfaceDesc> extra_colors;
   DepthBufferDesc depth;               // present = false: the null depth buffer
   uint32_t fb_width = 1, fb_height = 1;
   SfViewportDesc viewport;             // matrix and scissor
@@ -153,12 +185,20 @@ struct DrawState {
   ArrayView<const uint32_t> vs_constants;   // vec4 rows (float bit patterns), CONST[0] first
   ArrayView<const uint32_t> fs_constants;
   ArrayView<const VertexBuffer> vertex_buffers;
-  ArrayView<const VertexAttribute> attributes;   // attribute i feeds IN[i]
+  ArrayView<const VertexAttribute> attributes;   // attribute i feeds vertex element i (IN[program->element_input[i]])
+  // The program's system-value element reads the vertex ID from this vertex buffer (one of vertex_buffers): an identity buffer whose dword
+  // at fetch index i holds i, covering every fetch index of the draw (pitch 4; pitch 0 when only the instance ID is read).
+  uint32_t system_buffer = 0;
   bool indexed = false;
   IndexBuffer index;
   Primitive primitive;                 // topology of the program's class
   ArrayView<const DrawTexture> textures;
   bool statistics = false;             // WM and CC statistics (an occlusion query runs)
+  // The depth bias of a program with ProgramRaster::depth_bias (graphics::DepthBias: unorm_bits 0 for a float depth format).
+  struct DepthBias {
+    float constant = 0, slope = 0, clamp = 0;
+    uint8_t unorm_bits = 0;
+  } depth_bias;
 };
 
 class IntelGen4DrawBuilder {
@@ -190,6 +230,8 @@ class IntelGen4DrawBuilder {
   }
   DrawStatus place_state(const DrawState& d, GpuHeap& heap, StateBases bases);
   DrawStatus place_surfaces(const DrawState& d, GpuHeap& heap, StateBases bases);
+  // The pixel binding table's size: the render targets, then the kernel's textures from its texture base.
+  static uint32_t binding_entries(const DrawState& d);
   DrawStatus emit_commands(const DrawState& d, StateBases bases, IntelMemCommandWriter& batch);
 
   Group group_;

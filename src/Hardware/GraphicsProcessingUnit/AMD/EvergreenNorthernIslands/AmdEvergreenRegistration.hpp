@@ -19,7 +19,10 @@
 // The driver instance of an Evergreen / Northern Islands / Trinity GPU (docs/Hardware/AMD/EvergreenNorthernIslands.md 18, steps 1 - 2):
 // one PCI pattern per device ID of section 1.2, the BARs mapped, the ATOM BIOS found (RadeonKmsCore's AmdRadeonBios over the expansion
 // ROM and, on IGPs, the aperture) and run for the post, then AmdEvergreenDevice's bring-up. The instance offers the probe interface
-// (chip, VRAM, temperature) while the device runs; display, rendering and video are later checklist items (status file).
+// (chip, VRAM, temperature) while the device runs, the shader compiler (shader_backend(), AmdEvergreenShaderBackend) and, on x86-64 and
+// RISC-V, the 3D device (graphics_device(): AmdEvergreenGraphicsDevice over AmdEvergreenGraphicsBackend, made at the first call and
+// destroyed before the device stops) and the display (display(): AmdEvergreenDisplayStack over the firmware frame buffer's area at the
+// start of VRAM; x86-64 only, where the ATOM interpreter is, R1). Video is a later checklist item (status file).
 #pragma once
 #include <stdint.h>
 #include "Hardware/Bus/Pci/PciMsi.hpp"
@@ -28,6 +31,9 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenDisplayStack.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenGraphicsBackend.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPci.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
@@ -43,6 +49,8 @@ inline constexpr uint64_t kRegisterApertureBytes = 128u << 10;
 // How much of the expansion ROM is copied: an image's length is a byte of 512-byte units (at most 255 * 512 bytes, PCI firmware
 // specification), so 128 KiB holds any one image.
 inline constexpr uint64_t kRomReadBytes = 128u << 10;
+// The scan-out area at the start of VRAM: 64 MiB holds a 4096 x 4096 XRGB8888 surface.
+inline constexpr uint64_t kScreenAreaBytes = 64u << 20;
 // The ATOM FirmwareInfo data table (index 4 of the master data table) and the fields read from it, 10 kHz units.
 inline constexpr uint32_t kAtomFirmwareInfoTable = 4;
 inline constexpr uint16_t kFirmwareInfoDefaultSclk = 0x08, kFirmwareInfoDefaultMclk = 0x0C, kFirmwareInfoReferenceClock = 0x52;
@@ -63,6 +71,9 @@ class AmdEvergreenPlatform final : public IAmdEvergreenPlatform, public amd_rade
   // The image found by has_atom_bios (empty without one) and the runner of its command tables (null where the interpreter is not linked).
   ConstByteView bios_image() override { return has_atom_bios() ? ConstByteView(image_.view()) : ConstByteView(); }
   amd_radeon::IAmdRadeonAtomRunner* atom_runner() override { return has_atom_bios() ? runner_.get() : nullptr; }
+  // The interpreter and its host, for the DCE4 ATOM AUX channel (null where the interpreter is not linked).
+  AtomBios* atom_bios() { return has_atom_bios() ? atom_.get() : nullptr; }
+  IAtomHost* atom_host() { return &atom_host_; }
 
   // IAmdRadeonBiosSources. ATRM and VFCT are ACPI objects this unit's bind context does not reach (status file, open gaps).
   bool atrm(ByteBuffer& out) override { (void)out; return false; }
@@ -106,9 +117,22 @@ class AmdEvergreenInstance final : public driver::IDriverInstance, public IGpuPr
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
+  // The display (H5, L3): built at start where it can be (null when it could not, display_status() says why), shown on the primary
+  // output; kept across suspend and resume.
+  IGraphicsProcessingUnit* display() override { return started_ ? display_.screen() : nullptr; }
+  DisplayStatus display_status() const { return display_status_; }
+  AmdEvergreenDisplayStack& display_stack() { return display_; }
 
   uint64_t vram_bytes() const override { return device_ ? device_->vram_bytes() : 0; }
   int32_t temperature_millicelsius() override;
+
+  // The shader compiler of the chip (valid while started).
+  gpu::IShaderBackend* shader_backend() override { return started_ ? shader_backend_.get() : nullptr; }
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  // The 3D device: made at the first call while the device runs (null if its memory cannot be had; not tried again until the next
+  // start), kept across suspend and resume (its buffers are system memory and the GART keeps their bindings), destroyed at stop.
+  graphics::IGraphicsDevice* graphics_device() override;
+#endif
 
   AmdEvergreenDevice* device() { return device_.get(); }
   AmdEvergreenPlatform* platform() { return platform_.get(); }
@@ -126,7 +150,9 @@ class AmdEvergreenInstance final : public driver::IDriverInstance, public IGpuPr
   void release();
   // 4, 14: the one interrupt as a message (RadeonKmsCore.md 14: every chip of this unit may use MSI: PCIe, and the IGPs are Palm or
   // later). True with `setup` given the line; false (polling) when the platform has no message lines or the function no MSI.
-  bool setup_message_interrupt(AmdEvergreenDeviceSetup& setup);
+  [[nodiscard]] bool setup_message_interrupt(AmdEvergreenDeviceSetup& setup);
+  // 18 step 15: the display over the area at the start of VRAM (up to the driver's window, at most kScreenAreaBytes).
+  void start_display(const PciBarInfo& vram, uint64_t window_offset);
 
   driver::DriverBindContext context_;
   AmdEvergreenChip chip_;
@@ -139,12 +165,21 @@ class AmdEvergreenInstance final : public driver::IDriverInstance, public IGpuPr
   UniquePointer<amd_radeon::AmdRadeonRegisterAccess> access_;
   UniquePointer<AmdEvergreenPlatform> platform_;
   UniquePointer<AmdEvergreenDevice> device_;
+  UniquePointer<AmdEvergreenShaderBackend> shader_backend_;
+#if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
+  void drop_graphics();
+  UniquePointer<AmdEvergreenGraphicsBackend> gd_backend_;
+  UniquePointer<AmdEvergreenGraphicsDevice> graphics_;
+  bool graphics_failed_ = false;
+#endif
   Optional<uint64_t> destination_;
   [[maybe_unused]] Optional<driver::IInterruptLines::MessageLine> message_;   // kept across starts: the platform's message lines are not given back
 #if defined(__x86_64__)
   UniquePointer<PciMsi> msi_;   // PciMsi.cpp is linked into the x86-64 image only (the other images have no message lines)
 #endif
   bool dma_claimed_ = false;
+  AmdEvergreenDisplayStack display_;
+  DisplayStatus display_status_ = DisplayStatus::NoRunner;
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_evergreen(const driver::DriverBindContext& context);

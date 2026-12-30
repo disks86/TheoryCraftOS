@@ -117,6 +117,9 @@ class FakeNvTegraHost1x final : public hardware::driver::IRegisterSpace {
 
   // --- test controls
   std::atomic<bool> auto_run{true};
+  // Told of every method that reaches an engine class (not the host class), under the model's lock, before an INCR_SYNCPT of that class counts: an
+  // engine model (FakeNvTegraNvdec.hpp) does its work here. Set before the channels run.
+  std::function<void(uint32_t channel, uint32_t cls, uint32_t offset, uint32_t value)> engine_method;
   std::atomic<bool> teardown_releases_mlocks{true};
   void poke_fifo(uint32_t address, uint32_t value) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
@@ -806,6 +809,7 @@ class FakeNvTegraHost1x final : public hardware::driver::IRegisterSpace {
       return Outcome::Done;
     }
     methods_.push_back(Method{ch, cls, offset, value});
+    if (engine_method) engine_method(ch, cls, offset, value);   // (an engine model runs its work before the job's increment below)
     if (offset == 0) {
       const uint32_t id = value & layout_.incr_index_mask;
       if (hung_.count(cls)) {

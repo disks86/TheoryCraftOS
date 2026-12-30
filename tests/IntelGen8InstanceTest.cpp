@@ -33,6 +33,7 @@
 #include "FakeIntelGen8Gpu.hpp"
 #include "FakeInterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/FramebufferGpu.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Instance.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Video.hpp"
 
@@ -708,7 +709,8 @@ void test_video() {
     CHECK(i->start());
     hardware::IVideoCodecDevice* video = i->video_codec();
     CHECK(video && video->can_decode(hardware::VideoCodec::Mpeg2) && video->can_decode(hardware::VideoCodec::H264) && video->can_decode(hardware::VideoCodec::Vc1) &&
-          !video->can_decode(hardware::VideoCodec::Vp8));
+          video->can_decode(hardware::VideoCodec::Mjpeg) && video->can_decode(hardware::VideoCodec::Vp8) &&
+          !video->can_decode(hardware::VideoCodec::Vp9));
     hardware::DecoderConfig config;
     config.codec = hardware::VideoCodec::Mpeg2;
     config.output = hardware::PixelFormat::I420;
@@ -721,6 +723,41 @@ void test_video() {
     i = UniquePointer<IntelGen8Instance>();
     CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == dma);
   }
+}
+
+// The 3D device (section 11): offered while the GT runs, through suspend and resume; gone after stop, with all its memory.
+void test_graphics() {
+  {
+    Board b;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    CHECK(i->start() && i->graphics_device() == nullptr);   // no factory: no 3D device
+    i->stop();
+  }
+  Board b;
+  const uint64_t heap = b.arena.live_heap_allocations(), dma = b.arena.live_device_allocations();
+  UniquePointer<IntelGen8Instance> i = b.make();
+  i->set_graphics_factory(&gen8_make_graphics);
+  CHECK(i->graphics_device() == nullptr);
+  CHECK(i->start());
+  graphics::IGraphicsDevice* device = i->graphics_device();
+  CHECK(device != nullptr && device == i->graphics_part());
+  if (!device) return;
+  const graphics::DeviceInfo info = device->info();
+  CHECK(info.accelerated && ::StringView(info.name) == ::StringView("Intel Broadwell graphics (Gen8)"));
+  graphics::IBuffer* buffer = device->create_buffer(256, graphics::kBufferVertex);
+  CHECK(buffer != nullptr);
+  graphics::ICommandBuffer* commands = device->create_command_buffer();
+  CHECK(commands != nullptr);
+  if (!commands) return;
+  commands->begin();
+  CHECK(device->submit(commands));   // nothing recorded: nothing to run
+  CHECK(i->suspend());
+  CHECK(!device->submit(commands));   // refused while suspended
+  CHECK(i->resume() && device->submit(commands) && i->graphics_device() == device);
+  i->stop();
+  CHECK(i->graphics_device() == nullptr && i->graphics_part() == nullptr);
+  i = UniquePointer<IntelGen8Instance>();
+  CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == dma);
 }
 
 }  // namespace
@@ -737,6 +774,7 @@ int main() {
   test_heartbeat();
   test_display();
   test_video();
+  test_graphics();
   if (g_failed) {
     printf("IntelGen8InstanceTest: %d failed\n", g_failed);
     return 1;

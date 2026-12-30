@@ -40,7 +40,7 @@ VramInfo read_vram_info(AmdEvergreenHardware& hw);
 // 6.3: the vertical blank of CRTC `crtc` (busy loop; gives up when the CRTC is absent, off, or its position stops moving).
 void wait_for_vblank(AmdEvergreenHardware& hw, uint32_t crtc);
 // 12.4: until the CRTC's frame counter changes, 1 us polls, usec_timeout. False on a time-out.
-bool wait_for_frame(AmdEvergreenHardware& hw, uint32_t crtc);
+[[nodiscard]] bool wait_for_frame(AmdEvergreenHardware& hw, uint32_t crtc);
 // The register offset of CRTC n (5.1, 12.1): 0, 0xC00, 0x9800, 0xA400, 0xB000, 0xBC00.
 uint32_t crtc_offset(uint32_t crtc);
 
@@ -68,6 +68,6 @@ struct McLayout {
 };
 // The whole of 9.2. Returns false when the MC did not become idle before the apertures were written (the kernel warns and goes on;
 // so does this, the result is for the log).
-bool mc_program(AmdEvergreenHardware& hw, const McLayout& layout);
+[[nodiscard]] bool mc_program(AmdEvergreenHardware& hw, const McLayout& layout);
 
 }  // namespace hardware::amd_evergreen

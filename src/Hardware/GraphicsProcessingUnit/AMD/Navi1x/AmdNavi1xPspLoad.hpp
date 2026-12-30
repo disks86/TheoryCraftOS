@@ -78,6 +78,9 @@ class AmdNavi1xPspLoad final : public IAmdNavi1xPspFirmware, private amd_fw::IPs
   [[nodiscard]] PspResult suspend_firmware() override { return psp_result_of(suspend()); }
   const char* failed_step() const override { return amd_fw::psp_load_step_name(report_.failed_step); }
   PspResult psp_result() const override { return psp_result_of(psp_status_); }
+  uint64_t image_address(amd_fw::UcodeId id) const override {
+    return report_.loaded.has(id) ? report_.tmr_address[static_cast<uint32_t>(id)] : 0;
+  }
 
   const amd_fw::PspLoadReport& report() const { return report_; }
   amd_fw::PspStatus psp_status() const { return psp_status_; }

@@ -17,6 +17,8 @@ source: PvrRogueFwImage.cpp
 source: PvrRoguePower.cpp
 source: PvrRogueVmContext.cpp
 source: PvrRogueStream.cpp
+source: PvrRogueStreamWriter.cpp
+source: PvrRogueRenderState.cpp
 source: PvrRogueCccb.cpp
 source: PvrRogueContext.cpp
 source: PvrRogueFreeList.cpp
@@ -37,6 +39,13 @@ source: PvrRogueFwServices.cpp
 source: PvrRogueZsBuffer.cpp
 source: PvrRogueVolcanic.cpp
 source: PvrRogueShaderBackend.cpp
+source: PvrRogueVolcanicFirmware.cpp
+source: PvrRogueVolcanicFwProtocol.cpp
+source: PvrRogueVolcanicFwInit.cpp
+source: PvrRogueVolcanicFwRuntime.cpp
+source: PvrRogueVolcanicFwImage.cpp
+source: PvrRogueVolcanicDevice.cpp
+source: PvrRogueGraphicsDevice.cpp
 
 test: PvrRogueDeviceInfoTest tests/PvrRogueDeviceInfoTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp
 test: PvrRogueFirmwareTest tests/PvrRogueFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmware.cpp
@@ -62,3 +71,9 @@ test: PvrRogueUscTest tests/PvrRogueUscTest.cpp tests/KernelStubs.cpp src/Hardwa
 test: PvrRogueFwServicesTest tests/PvrRogueFwServicesTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: PvrRogueVolcanicTest tests/PvrRogueVolcanicTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanic.cpp
 test: PvrRogueShaderBackendTest tests/PvrRogueShaderBackendTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueUsc.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueShaderBackend.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: PvrRogueVolcanicFirmwareTest tests/PvrRogueVolcanicFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmware.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanicFirmware.cpp
+test: PvrRogueVolcanicFwRuntimeTest tests/PvrRogueVolcanicFwRuntimeTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanic.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanicFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanicFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanicFwRuntime.cpp
+test: PvrRogueVolcanicDeviceTest tests/PvrRogueVolcanicDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: PvrRogueStreamWriterTest tests/PvrRogueStreamWriterTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStreamWriter.cpp
+test: PvrRogueRenderStateTest tests/PvrRogueRenderStateTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStreamWriter.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueRenderState.cpp
+test: PvrRogueGraphicsDeviceTest tests/PvrRogueGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

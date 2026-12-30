@@ -90,6 +90,10 @@ class NvFermiDisplayBios final : public nv_evo::INvEvoBios {
   [[nodiscard]] bool dp_drive_level(const nv_evo::NvEvoDpOutputKey& key, uint8_t post_cursor2, uint8_t swing, uint8_t pre_emphasis,
                                     nv_evo::NvEvoDpDriveLevel& out) const override;
 
+  // The hot-plug pin (HPD index 0 - 6, NvEvoHotplug::watch) of DCB connector `connector`, from the connector table; nothing when the
+  // connector has none (it is looked at on refresh only).
+  [[nodiscard]] Optional<uint32_t> hotplug_index(uint8_t connector) const;
+
   // For the owner and the tests.
   uint32_t heads() const { return heads_; }
   bool has_ied_table() const { return has_ied_; }

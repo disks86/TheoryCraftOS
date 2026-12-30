@@ -53,7 +53,7 @@ Optional<uint64_t> read_mes_mtime(AmdNavi3xGc& g) {
 
 uint32_t reference_clock_khz(uint32_t firmware_khz, bool apu) { return apu && firmware_khz == kApuNominalKhz ? kApuActualKhz : firmware_khz; }
 
-bool user_readable_register(const AmdNavi3xGc& g, uint32_t dword) {
+Optional<reg::Reg> user_readable_reg(const AmdNavi3xGc& g, uint32_t dword) {
   const reg::Reg allowed[] = {
       g.at<gc::GrbmStatus>(),        g.at<gc::GrbmStatus2>(),      g.at<gc::GrbmStatusSe0>(),     g.at<gc::GrbmStatusSe1>(),
       g.at<gc::GrbmStatusSe2>(),     g.at<gc::GrbmStatusSe3>(),    g.at<gc::Sdma0StatusReg>(),    g.at<gc::Sdma1StatusReg>(),
@@ -61,9 +61,12 @@ bool user_readable_register(const AmdNavi3xGc& g, uint32_t dword) {
       g.at<gc::CpCpfBusyStat>(),     g.at<gc::CpCpfStalledStat1>(), g.at<gc::CpCpfStatus>(),      g.at<gc::CpCpcBusyStat>(),
       g.at<gc::CpCpcStalledStat1>(), g.at<gc::CpCpcStatus>(),      g.at<gc::GbAddrConfig>(),
   };
-  bool found = false;
-  for (const reg::Reg r : allowed) found |= reg::gc_dword(r) == dword;
-  return found;
+  for (const reg::Reg r : allowed) {
+    if (reg::gc_dword(r) == dword) return r;
+  }
+  return {};
 }
+
+bool user_readable_register(const AmdNavi3xGc& g, uint32_t dword) { return user_readable_reg(g, dword).has_value(); }
 
 }  // namespace hardware::amd_navi3x

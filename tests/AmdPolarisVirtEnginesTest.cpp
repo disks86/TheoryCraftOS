@@ -34,6 +34,7 @@
 #include <vector>
 #include "FakeAmdPolarisBoard.hpp"
 #include "FakeAmdPolarisMailbox.hpp"
+#include "FakeAmdPolarisScene.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMessages.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisRegisters.hpp"
@@ -299,9 +300,94 @@ void test_not_virtual() {
   }
 }
 
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+// J1 in a virtual function: the 3D device's jobs (AmdPolarisDeviceQueue) carry the SR-IOV metadata of 10.9. Each job writes, before
+// CONTEXT_CONTROL, a zeroed vi_ce_ib_state through the CE (engine 2, destination 8, write-confirm) at the CE payload of the queue's
+// context-save area, and before its draw-engine IB a vi_de_ib_state through the PFP (engine 1) at the DE payload whose GDS backup
+// address is the CSA + 4096; the IB is preemptible (PRE_ENB). The chained-IB layouts (10 and 27 dwords) when the CE and PFP feature
+// versions are both at least 46 (the board's firmware), the plain ones (4 and 17) with an older CE.
+void test_graphics_jobs(Chip chip, bool old_ce) {
+  GuestBoard b(chip, kVirtualFunction);
+  if (old_ce) b.files.files[first_name(chip, Image::Ce)] = gfx_file(0x20, 0, 0);
+  CHECK(start(b));
+  if (!b.engines.running()) return;
+  const bool chained = pm4_metadata_chained(b.engines.firmware().ce().feature_version, b.engines.firmware().pfp().feature_version);
+  CHECK(chained == !old_ce);
+  {
+    AmdPolarisDeviceQueue queue(b.arena, b.engines);
+    GdChip gd_chip;
+    gd_chip.info = &chip_info(chip);
+    gd_chip.gfx = b.config.gfx;
+    gd_chip.raster = b.engines.constants().raster.first();
+    AmdPolarisGraphicsDevice device(b.arena, gd_chip, queue);
+    CHECK(device.initialize());
+    Scene scene(device);
+    CHECK(scene.ready());
+    b.cp.clear_draws();
+    for (uint32_t job = 0; job < 2; ++job) {
+      const bool submitted = scene.submit();
+      if (!submitted) printf("  submit: %s at line %u\n", gd_failure_name(device.failure()), device.last_submit_failure());
+      CHECK(submitted);
+    }
+    CHECK(scene.cleared());
+    CHECK_EQ(queue.jobs(), 2);
+    CHECK_EQ(b.cp.unknown_packets(), 0);
+    CHECK_EQ(b.cp.bad_addresses(), 0);
+    CHECK_EQ(b.cp.draws().size(), 4);
+    const std::vector<FakeAmdPolarisCp::MetadataWrite> meta = b.cp.metadata_writes();
+    CHECK_EQ(meta.size(), 4);   // CE then DE, for each job
+    const uint32_t ce_dwords = chained ? reg::vi_ce_ib_state_chained_ib::kDwords : reg::vi_ce_ib_state::kDwords;
+    const uint32_t de_dwords = chained ? reg::vi_de_ib_state_chained_ib::kDwords : reg::vi_de_ib_state::kDwords;
+    const uint32_t de_offset = (chained ? reg::vi_gfx_meta_data_chained_ib::kDePayload : reg::vi_gfx_meta_data::kDePayload) * 4;
+    const uint32_t backup_lo = chained ? reg::vi_de_ib_state_chained_ib::kGdsBackupAddrlo : reg::vi_de_ib_state::kGdsBackupAddrlo;
+    const uint32_t backup_hi = chained ? reg::vi_de_ib_state_chained_ib::kGdsBackupAddrhi : reg::vi_de_ib_state::kGdsBackupAddrhi;
+    for (size_t i = 0; i + 1 < meta.size(); i += 2) {
+      const FakeAmdPolarisCp::MetadataWrite& ce = meta[i];
+      const FakeAmdPolarisCp::MetadataWrite& de = meta[i + 1];
+      const uint64_t csa = ce.address;   // the CE payload is at offset 0
+      CHECK_EQ(ce.engine, 2);
+      CHECK_EQ(ce.confirm, 1);
+      CHECK_EQ(ce.values.size(), ce_dwords);
+      bool zero = true;
+      for (const uint32_t v : ce.values) zero = zero && v == 0;
+      CHECK(zero);
+      CHECK_EQ(csa & 4095, 0);
+      CHECK_EQ(de.engine, 1);
+      CHECK_EQ(de.confirm, 1);
+      CHECK_EQ(de.address, csa + de_offset);
+      CHECK_EQ(de.values.size(), de_dwords);
+      if (de.values.size() == de_dwords) {
+        CHECK_EQ(de.values[backup_lo], static_cast<uint32_t>(csa + kPm4CsaGdsBackupOffset));
+        CHECK_EQ(de.values[backup_hi], static_cast<uint32_t>((csa + kPm4CsaGdsBackupOffset) >> 32));
+        uint32_t others = 0;
+        for (uint32_t k = 0; k < de_dwords; ++k) others |= (k == backup_lo || k == backup_hi) ? 0 : de.values[k];
+        CHECK_EQ(others, 0);
+      }
+      // The metadata landed in the context-save area.
+      uint32_t stored = 0xFFFFFFFFu;
+      CHECK(b.cp.read_dword(de.address + uint64_t{backup_lo} * 4, &stored));
+      CHECK_EQ(stored, static_cast<uint32_t>(csa + kPm4CsaGdsBackupOffset));
+    }
+    if (meta.size() == 4) CHECK_EQ(meta[0].address, meta[2].address);   // one context-save area for the queue
+    for (const FakeAmdPolarisCp::IbRecord& ib : b.cp.ib_log()) {
+      CHECK(!ib.constant);
+      CHECK_EQ((ib.control >> 21) & 1, 1);   // PRE_ENB
+      CHECK_EQ((ib.control >> 24) & 0xF, 0);
+    }
+    CHECK_EQ(b.cp.ib_log().size(), 2);
+  }
+  b.engines.stop();
+  CHECK_EQ(b.arena.live_device_allocations(), 0);
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  test_graphics_jobs(Chip::Tonga, false);
+  test_graphics_jobs(Chip::Fiji, true);
+#endif
   test_guest_bring_up(Chip::Tonga);
   test_guest_bring_up(Chip::Fiji);
   test_silent_host();

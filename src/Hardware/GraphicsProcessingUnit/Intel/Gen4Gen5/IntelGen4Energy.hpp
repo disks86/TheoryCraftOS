@@ -123,11 +123,11 @@ class IntelGen4Energy {
   uint8_t weight(uint32_t point) const;
 
  private:
-  MemStatus sample_locked();
-  MemStatus chipset_locked(uint64_t* mw);
-  MemStatus dynamic_locked(uint64_t* mw);
-  MemStatus temperature_locked(int32_t* celsius);
-  MemStatus static_locked(uint64_t* mw);
+  [[nodiscard]] MemStatus sample_locked();
+  [[nodiscard]] MemStatus chipset_locked(uint64_t* mw);
+  [[nodiscard]] MemStatus dynamic_locked(uint64_t* mw);
+  [[nodiscard]] MemStatus temperature_locked(int32_t* celsius);
+  [[nodiscard]] MemStatus static_locked(uint64_t* mw);
 
   IntelGen4Mmio& mmio_;
   bool ironlake_;

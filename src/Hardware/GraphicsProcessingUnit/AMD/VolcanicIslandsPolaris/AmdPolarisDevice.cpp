@@ -83,7 +83,14 @@ void AmdPolarisDevice::publish(bool running) {
 void AmdPolarisDevice::release() {
   publish(false);
   detach_interrupt();
-  // The display first: it holds the BIOS's interpreter and scans out of memory the engines map.
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  // The 3D device before the engines whose GART and ring it uses.
+  graphics_ = UniquePointer<AmdPolarisGraphicsDevice>();
+  graphics_queue_ = UniquePointer<AmdPolarisDeviceQueue>();
+#endif
+  // The screen and the display first: the display holds the BIOS's interpreter and scans out of memory the engines map.
+  if (screen_) screen_->shutdown();
+  screen_ = UniquePointer<AmdPolarisScreen>();
   if (display_) display_->stop();
   display_ = UniquePointer<AmdPolarisDisplayEngine>();
   display_vbios_ = UniquePointer<AmdPolarisDisplayVbios>();
@@ -145,6 +152,7 @@ bool AmdPolarisDevice::start() {
   const uint64_t vram_window = facts_.vram_bytes < kVramWindowMaxBytes ? facts_.vram_bytes : kVramWindowMaxBytes;
   const uint64_t vram_base = info.apu ? apu_carveout_address(access_->read(reg::kMcVmFbOffset)) : services.pci->memory_bar(pci.address, kFramebufferBar);
   if (vram_base == 0 || vram_window == 0) [[unlikely]] return fail("no VRAM window");
+  vram_bus_base_ = vram_base;
   vram_ = driver::driver_register_space(services, vram_base, vram_window, vram_storage_);
   if (!vram_) [[unlikely]] return fail("cannot map VRAM");
   // The firmware files first (8.1): a machine without them is left untouched.
@@ -181,10 +189,30 @@ bool AmdPolarisDevice::start() {
     return false;
   }
   start_display(false);
+  start_graphics();
   publish(true);
   status_ = "running";
   started_ = true;
   return true;
+}
+
+void AmdPolarisDevice::start_graphics() {
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  if (!options_.graphics || !engines_ || !engines_->running() || engines_->gart() == nullptr) return;
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  graphics_queue_ = UniquePointer<AmdPolarisDeviceQueue>::make(allocator, allocator, *engines_);
+  if (!graphics_queue_) [[unlikely]] return;
+  GdChip chip;
+  chip.info = &chip_info(facts_.identity.chip);
+  chip.gfx = gfx_;
+  chip.raster = engines_->constants().raster.first();
+  graphics_ = UniquePointer<AmdPolarisGraphicsDevice>::make(allocator, allocator, chip, *graphics_queue_);
+  // Without it the instance still drives the display and the probe; graphics_device() stays null.
+  if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+    graphics_ = UniquePointer<AmdPolarisGraphicsDevice>();
+    graphics_queue_ = UniquePointer<AmdPolarisDeviceQueue>();
+  }
+#endif
 }
 
 bool AmdPolarisDevice::read_facts() {
@@ -303,6 +331,7 @@ bool AmdPolarisDevice::bring_up(bool resume) {
     status_ = "no VRAM for the GART table";
     return false;
   }
+  kernel_vram_offset_ = config.kernel_vram_offset;
   if (!engines_->start(config)) [[unlikely]] {
     status_ = engine_stage_name(engines_->stage());
     return false;
@@ -320,6 +349,7 @@ bool AmdPolarisDevice::suspend() {
   if (!started_ || !engines_) return true;   // the probe keeps nothing in the device
   // 15.7: every block's shutdown (7.6) with the MQDs and the GART table kept; then the common block.
   publish(false);
+  if (screen_) screen_->suspend();
   if (display_) display_->stop();   // 15.7: the display off before the engines it scans out through
   display_status_ = DisplayEngineStatus::NotStarted;
   engines_->suspend();
@@ -377,6 +407,32 @@ void AmdPolarisDevice::start_display(bool resume) {
   if (!display_) [[unlikely]] return;   // creation failed at the first start: the GPU stays headless
   // Not fatal: compute, copies and rendering do not need the display (the status says why it is off).
   display_status_ = display_->start(engines_->virtual_function());
+  // The screen, once handed out through display(), lives until stop(): the GPU pool keeps the pointer. After a resume whose display or
+  // monitor did not come back it stays dark (drawing goes to its shadow copy).
+  if (display_status_ != DisplayEngineStatus::Done) [[unlikely]] return;
+  if (resume) {
+    if (screen_) (void)screen_->resume();
+    return;
+  }
+  start_screen();
+}
+
+void AmdPolarisDevice::start_screen() {
+  // The scan-out area: VRAM from offset 0 (where the firmware frame buffer was) up to the unit's own block and the BIOS's reservations.
+  ScreenMemory memory;
+  memory.vram_offset = 0;
+  memory.bytes = scanout_area_bytes(kernel_vram_offset_, bios_ && bios_->ready() ? &bios_->plan() : nullptr);
+  memory.mc_address = facts_.fb.base;
+  memory.bus_address = vram_bus_base_;
+  memory.vram_bytes = facts_.vram_bytes;
+  memory.has_pci = true;
+  memory.pci = context_.pci_device.address;
+  if (memory.bytes == 0 || vram_ == nullptr) [[unlikely]] return;
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  screen_ = UniquePointer<AmdPolarisScreen>::make(allocator, allocator, *display_, *vram_, memory, name_.c_str());
+  if (!screen_) [[unlikely]] return;
+  // No connected monitor (or none that lights): headless; the probe stands in for the display.
+  if (!screen_->initialize()) screen_ = UniquePointer<AmdPolarisScreen>();
 }
 
 void AmdPolarisDevice::on_display_interrupt(void* context, const DisplayInterrupt& interrupt) {

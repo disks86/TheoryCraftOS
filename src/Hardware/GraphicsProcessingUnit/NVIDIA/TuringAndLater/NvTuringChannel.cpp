@@ -239,7 +239,7 @@ const NvTuringRunlistInfo* NvTuringFifo::runlist_of(NvTuringEngineKind kind, uin
 
 NvTuringFifoStatus NvTuringRunlist::init(const NvTuringFifo& fifo, const NvTuringRunlistInfo& runlist, mf::NvMemFifoRunlist::Buffer first,
                                          mf::NvMemFifoRunlist::Buffer second, ArrayView<NvTuringRunlistMember> members,
-                                         ArrayView<mf::NvMemFifoRunlistItem> scratch) {
+                                         ArrayView<mf::NvMemFifoRunlistItem> scratch, INvTuringVramSync* sync) {
   ready_ = false;
   if (!fifo.ready()) [[unlikely]] return S::BadArgument;
   bool known = false;
@@ -258,6 +258,7 @@ NvTuringFifoStatus NvTuringRunlist::init(const NvTuringFifo& fifo, const NvTurin
   buffers_[1] = second;
   members_ = members;
   scratch_ = scratch;
+  sync_ = sync;
   for (NvTuringRunlistMember& m : members_) m = NvTuringRunlistMember{};
   current_ = 1;
   count_ = 0;
@@ -343,7 +344,13 @@ NvTuringFifoStatus NvTuringRunlist::commit(driver::IRegisterSpace& bar0, driver:
   const mf::NvMemFifoRunlist::Buffer& buffer = buffers_[next];
   const Optional<uint32_t> written = mf::nvmf_runlist_write(mchip_, ArrayView<const mf::NvMemFifoRunlistItem>(scratch_.data(), n), buffer.view);
   if (!written.has_value()) [[unlikely]] return n * uint64_t{mchip_.runlist_entry_bytes} > buffer.view.size() ? S::NoRoom : S::BadArgument;
-  read_back(buffer.view, uint64_t{written.value()} * mchip_.runlist_entry_bytes);
+  const uint64_t bytes = uint64_t{written.value()} * mchip_.runlist_entry_bytes;
+  if (sync_ != nullptr) {
+    // A VRAM shadow: the list reaches VRAM through PRAMIN (whose own read-back is the flush of 10.6). An empty list writes nothing.
+    if (bytes != 0 && !sync_->vram_written(buffer.address, ConstByteView(buffer.view.data(), bytes))) [[unlikely]] return S::Dead;
+  } else {
+    read_back(buffer.view, bytes);
+  }
   mf::NvMemFifoRunlistTarget target;
   target.aperture = buffer.aperture;
   target.address = buffer.address;
@@ -392,6 +399,10 @@ NvTuringFifoStatus NvTuringChannel::check(const NvTuringFifo& fifo, const NvTuri
     return S::BadArgument;
   }
   if (c.space == nullptr || !c.space->pdb().has_value()) [[unlikely]] return S::BadArgument;
+  if ((c.ce_method_buffer & 0xfff) != 0 || c.ce_method_buffer >= kBit40 || (c.ce_method_buffer != 0 && c.kind == NvTuringChannelKind::Video))
+      [[unlikely]] {
+    return S::BadArgument;
+  }
   if (c.fence == nullptr || (c.fence_va & 3) != 0 || (c.fence_offset & 3) != 0 || c.fence->length() < 4 ||
       c.fence_offset > c.fence->length() - 4) [[unlikely]] {
     return S::BadArgument;
@@ -437,6 +448,10 @@ NvTuringFifoStatus NvTuringChannel::create(NvTuringFifo& fifo, NvTuringRunlist& 
   bool filled = mf::nvmf_ramfc(mchip_, config.instance, ramfc) &&
                 mf::nvmf_store32(config.instance, kRamfcSubdevice, kSubdeviceBase | config.subdevice_mask) &&
                 mf::nvmf_bind_instance_pdb(mchip_, config.instance, pdb);
+  // 9.2 0x220 and 10.2 0x0ac bit 17: the copy engine's method buffer.
+  if (filled && config.ce_method_buffer != 0) {
+    filled = mf::nvmf_engine_context_bind(mchip_, config.instance, mf::NvMemFifoContextEngine::Ce, 0, config.ce_method_buffer) == W::Ok;
+  }
   ring_.emplace(mchip_, config.gpfifo, config.gpfifo_entries);
   filled = filled && ring_.value().init();
   if (!filled) [[unlikely]] {
@@ -444,6 +459,11 @@ NvTuringFifoStatus NvTuringChannel::create(NvTuringFifo& fifo, NvTuringRunlist& 
     return S::BadArgument;
   }
   mf::nvmf_write_barrier();
+  // A shadowed instance block reaches VRAM before the GPU is told where it is.
+  if (config.sync != nullptr && !config.sync->vram_written(config.instance_address, ConstByteView(config.instance.data(), 0x1000))) [[unlikely]] {
+    ring_.reset();
+    return S::Dead;
+  }
 
   // 3. Bind.
   const mf::NvMemFifoChannelRef c = ref();

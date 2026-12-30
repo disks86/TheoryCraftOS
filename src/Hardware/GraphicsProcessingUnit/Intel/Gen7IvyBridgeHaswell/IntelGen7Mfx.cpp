@@ -19,6 +19,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Mfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Layouts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7MediaLayouts.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7MfxCommand.hpp"
 
 namespace hardware::intel_gen7 {
 
@@ -32,40 +33,10 @@ namespace m7 = media::gen7;
 namespace m75 = media::gen75;
 
 constexpr uint32_t kBatchBufferEnd = 0x05000000u, kNoop = 0;
-constexpr uint32_t kMaxWords = 128;   // the longest command built on the stack (JPEG_HUFF_TABLE_STATE: 53, WEIGHTOFFSET: 98)
+using Command = mfx_detail::MfxCommand;
 
 bool aligned(uint32_t value, uint32_t alignment) { return (value & (alignment - 1u)) == 0; }
 bool buffer_ok(uint32_t address) { return aligned(address, mfx::kBufferAlign); }   // 0 (none) passes
-
-// A command under construction: dwords zeroed, the header with its length, fields placed only when they fit.
-struct Command {
-  uint32_t words[kMaxWords] = {};
-  uint32_t dwords = 0;
-  bool fits = true;
-
-  Command(uint32_t header, uint32_t length) : dwords(length) { words[0] = header | (length - 2u); }
-  void put(const Field& field, uint32_t value) {
-    if (!field.fits(value)) [[unlikely]] {
-      fits = false;
-      return;
-    }
-    words[field.dword] |= field.place(value);
-  }
-  // A signed value in a two's-complement field.
-  void put_signed(const Field& field, int32_t value) {
-    const int32_t lo = -(int32_t(1) << (field.bits - 1)), hi = (int32_t(1) << (field.bits - 1)) - 1;
-    if (value < lo || value > hi) [[unlikely]] {
-      fits = false;
-      return;
-    }
-    words[field.dword] |= field.place(uint32_t(value) & ((1u << field.bits) - 1u));
-  }
-  [[nodiscard]] MemStatus emit(IntelMemCommandWriter& w) const {
-    if (!fits) [[unlikely]] return MemStatus::BadArgument;
-    if (!w.room(dwords)) [[unlikely]] return MemStatus::NoSpace;
-    return w.emit(ArrayView<const uint32_t>(words, dwords)) ? MemStatus::Ok : MemStatus::NoSpace;
-  }
-};
 
 uint32_t end_dwords(uint64_t count_before_end) { return ((count_before_end + 1u) & 1u) != 0 ? 2u : 1u; }
 
@@ -1184,6 +1155,404 @@ MemStatus build_jpeg_decode(IntelMemCommandWriter& w, const JpegDecodeJob& job) 
   for (const JpegScan& s : job.scans) {
     step(mfx_ind_obj_base_addr_state(w, job.form, job.bitstream));
     step(jpeg_bsd_object(w, s));
+  }
+  step(mfx_batch_end(w));
+  return st;
+}
+
+// ---------------------------------------------------------------------------------------------------------- VC-1
+
+namespace {
+
+bool vc1_field_fcm(Vc1Fcm fcm) { return fcm == Vc1Fcm::FieldTopFirst || fcm == Vc1Fcm::FieldBottomFirst; }
+
+bool vc1_picture_ok(const Vc1Picture& p) {
+  if (p.width_mbs == 0 || p.width_mbs > mfx::kMaxMbs || p.height_mbs == 0 || p.height_mbs > mfx::kMaxMbs) [[unlikely]] return false;
+  if (uint32_t(p.type) > uint32_t(Vc1PictureType::Skipped) || uint32_t(p.fcm) > uint32_t(Vc1Fcm::FieldBottomFirst)) [[unlikely]] return false;
+  if (p.second_field && !vc1_field_fcm(p.fcm)) [[unlikely]] return false;
+  if (p.condover == 1 || p.condover > 3) [[unlikely]] return false;
+  if (p.type == Vc1PictureType::Skipped) {
+    // Section 5 steps 1 and 2: the pre-deblocking output and a bit plane of skipped macroblocks, nothing coded raw.
+    if (p.loop_filter || !p.bitplane_present || p.raw_fieldtx || p.raw_acpred || p.raw_overflags || p.raw_direct || p.raw_skip ||
+        p.raw_mvtype || p.raw_forward) [[unlikely]]
+      return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+MemStatus vc1_pic_state(IntelMemCommandWriter& w, const Vc1Picture& p) {
+  namespace c = media::common::mfd_vc1_long_pic_state;
+  if (!vc1_picture_ok(p)) [[unlikely]] return MemStatus::BadArgument;
+  Command cmd(c::kHeader, mfx::kVc1PicStateDwords);
+  cmd.put(c::kPictureWidthInMbs, p.width_mbs - 1u);
+  cmd.put(c::kPictureHeightInMbs, p.rows() - 1u);
+  cmd.put(c::kVc1Profile, p.advanced ? c::kVc1Profile_AdvancedProfile : c::kVc1Profile_SimpleMainProfile);
+  cmd.put(c::kSecondField, p.second_field ? 1u : 0u);
+  cmd.put(c::kOverlapSmoothingEnable, p.overlap ? 1u : 0u);
+  cmd.put(c::kLoopFilterEnable, p.loop_filter ? 1u : 0u);
+  cmd.put(c::kRangeReductionEnable, p.range_reduction ? 1u : 0u);
+  cmd.put(c::kRangeReductionScale, p.range_reduction_scale ? 1u : 0u);
+  cmd.put(c::kMvMode, p.interpolation);
+  cmd.put(c::kSyncMarker, p.sync_marker ? 1u : 0u);
+  cmd.put(c::kInterpolationRounderControl, p.rounding ? 1u : 0u);
+  cmd.put(c::kImplicitQuantizer, p.implicit_quantizer ? 1u : 0u);
+  cmd.put(c::kDmvSurfaceValid, p.dmv_valid ? 1u : 0u);
+  cmd.put(c::kBitplaneBufferPitch, vc1_bitplane_pitch(p.width_mbs) - 1u);
+  cmd.put(c::kBScaleFactor, p.b_scale_factor);
+  cmd.put(c::kPqValue, p.pq);
+  cmd.put(c::kAlternativePqValue, p.alt_pq);
+  cmd.put(c::kFrameCodingMode, uint32_t(p.fcm));
+  // A skipped picture is a P picture whose macroblocks the bit plane all marks skipped.
+  cmd.put(c::kPictureType, p.type == Vc1PictureType::Skipped ? uint32_t(Vc1PictureType::P) : uint32_t(p.type));
+  cmd.put(c::kCondover, p.condover);
+  cmd.put(c::kPqUniform, p.pq_uniform ? 1u : 0u);
+  cmd.put(c::kHalfQp, p.half_qp ? 1u : 0u);
+  cmd.put(c::kAlternativePqConfiguration, p.alt_pq_config);
+  cmd.put(c::kAlternativePqEdgeMask, p.alt_pq_edge_mask);
+  cmd.put(c::kExtendedMvRange, p.extended_mv_range);
+  cmd.put(c::kExtendedDmvRange, p.extended_dmv_range);
+  cmd.put(c::kForwardReferenceDistance, p.forward_distance);
+  cmd.put(c::kBackwardReferenceDistance, p.backward_distance);
+  cmd.put(c::kNumberOfReferences, p.two_references ? c::kNumberOfReferences_TwoFieldsReferenced : c::kNumberOfReferences_OneFieldReferenced);
+  cmd.put(c::kReferenceFieldPicturePolarity,
+          p.reference_bottom ? c::kReferenceFieldPicturePolarity_BottomOddField : c::kReferenceFieldPicturePolarity_TopEvenField);
+  cmd.put(c::kFastUvMotionCompensation, p.fast_uvmc ? 1u : 0u);
+  cmd.put(c::kFourMvSwitch, p.four_mv_switch ? 1u : 0u);
+  cmd.put(c::kUnifiedMvMode, p.unified_mv_mode);
+  cmd.put(c::kCodedBlockPatternTable, p.cbp_table);
+  cmd.put(c::kIntraTransformDcTable, p.intra_dc_table);
+  cmd.put(c::kPictureLevelTransformChromaAcCodingSetIndex, p.chroma_ac_set);
+  cmd.put(c::kPictureLevelTransformLumaAcCodingSetIndex, p.luma_ac_set);
+  cmd.put(c::kMbModeTable, p.mb_mode_table);
+  cmd.put(c::kMbTransformType, p.mb_transform_type ? 1u : 0u);
+  cmd.put(c::kPictureLevelTransformType, p.picture_transform_type);
+  cmd.put(c::kF2MvBlockPatternTable, p.two_mv_table);
+  cmd.put(c::kF4MvBlockPatternTable, p.four_mv_table);
+  cmd.put(c::kMvTable, p.mv_table);
+  cmd.put(c::kFieldtxRaw, p.raw_fieldtx ? 1u : 0u);
+  cmd.put(c::kAcpredRaw, p.raw_acpred ? 1u : 0u);
+  cmd.put(c::kOverflagsRaw, p.raw_overflags ? 1u : 0u);
+  cmd.put(c::kDirectmbRaw, p.raw_direct ? 1u : 0u);
+  cmd.put(c::kSkipmbRaw, p.raw_skip ? 1u : 0u);
+  cmd.put(c::kMvtypembRaw, p.raw_mvtype ? 1u : 0u);
+  cmd.put(c::kForwardmbRaw, p.raw_forward ? 1u : 0u);
+  cmd.put(c::kBitplaneBufferPresent, p.bitplane_present ? 1u : 0u);
+  return cmd.emit(w);
+}
+
+MemStatus vc1_pred_pipe_state(IntelMemCommandWriter& w, const Vc1PredPipe& p) {
+  namespace c = media::common::mfx_vc1_pred_pipe_state;
+  Command cmd(c::kHeader, mfx::kVc1PredPipeDwords);
+  cmd.put(c::kReferenceFrameBoundaryReplicationMode, p.replication);
+  cmd.put(c::kVinIntensitycompSingleBwden, p.single_backward);
+  cmd.put(c::kVinIntensitycompSingleFwden, p.single_forward);
+  cmd.put(c::kVinIntensitycompDoubleBwden, p.double_backward);
+  cmd.put(c::kVinIntensitycompDoubleFwden, p.double_forward);
+  const auto set = [&](const Field& scale1, const Field& scale2, const Field& shift1, const Field& shift2, const Vc1Compensation& v) {
+    cmd.put(scale1, v.scale[0]);
+    cmd.put(scale2, v.scale[1]);
+    cmd.put(shift1, v.shift[0]);
+    cmd.put(shift2, v.shift[1]);
+  };
+  set(c::kLumscale1SingleFwd, c::kLumscale2SingleFwd, c::kLumshift1SingleFwd, c::kLumshift2SingleFwd, p.single_fwd);
+  set(c::kLumscale1DoubleFwd, c::kLumscale2DoubleFwd, c::kLumshift1DoubleFwd, c::kLumshift2DoubleFwd, p.double_fwd);
+  set(c::kLumscale1SingleBwd, c::kLumscale2SingleBwd, c::kLumshift1SingleBwd, c::kLumshift2SingleBwd, p.single_bwd);
+  set(c::kLumscale1DoubleBwd, c::kLumscale2DoubleBwd, c::kLumshift1DoubleBwd, c::kLumshift2DoubleBwd, p.double_bwd);
+  return cmd.emit(w);
+}
+
+void vc1_begin_surface(Vc1SurfaceState& s, Vc1PictureType type, Vc1Fcm fcm, bool second_field) {
+  const bool field = vc1_field_fcm(fcm);
+  if (!second_field || !s.valid) {
+    s = Vc1SurfaceState{};
+    s.valid = true;
+    s.type_top = s.type_bottom = type;
+  }
+  s.interlaced = fcm != Vc1Fcm::Progressive;
+  if (field) {
+    // The field being decoded: the first one is the top field when the top field comes first.
+    const bool top_first = fcm == Vc1Fcm::FieldTopFirst;
+    const bool bottom = top_first == second_field;
+    (bottom ? s.type_bottom : s.type_top) = type;
+  }
+}
+
+namespace {
+void vc1_add_compensation(Vc1SurfaceState* s, uint32_t field, uint32_t scale, uint32_t shift) {
+  if (s == nullptr) return;
+  uint32_t& n = s->ic_count[field];
+  if (n >= 2) [[unlikely]] return;   // (a field is compensated at most twice: by the two fields of the next frame)
+  s->ic_scale[field][n] = scale;
+  s->ic_shift[field][n] = shift;
+  ++n;
+}
+}  // namespace
+
+void vc1_record_compensation(Vc1Fcm fcm, bool second_field, const Vc1FieldReference& refs, const Vc1IntensityCompensation& ic,
+                             Vc1SurfaceState* forward, Vc1SurfaceState* current) {
+  if (!vc1_field_fcm(fcm)) {
+    // One scale and shift for both fields of the forward reference; this replaces what it had.
+    if (forward == nullptr) return;
+    for (uint32_t f = 0; f < 2; ++f) {
+      forward->ic_count[f] = 1;
+      forward->ic_scale[f][0] = ic.scale[0];
+      forward->ic_shift[f][0] = ic.shift[0];
+      forward->ic_scale[f][1] = forward->ic_shift[f][1] = 0;
+    }
+    return;
+  }
+  // A field picture: for each compensated parity, the field it reads of that parity. The first field reads the forward frame only;
+  // the second field reads its first field (the other parity, in the current frame) and the forward frame's field of its own parity.
+  const bool top_first = fcm == Vc1Fcm::FieldTopFirst;
+  const uint32_t own = top_first == second_field ? 1u : 0u;   // the parity of this field: 1 bottom
+  for (uint32_t parity = 0; parity < 2; ++parity) {
+    if ((ic.fields & (1u << parity)) == 0) continue;
+    // With one reference field the picture reads only the field REFFIELD names: 0 the closest one, 1 the other. The closest field of
+    // a first field is the forward frame's last field (the bottom one when the top field comes first); of a second field, its own
+    // frame's first field.
+    bool reads = refs.two_references;
+    if (!reads) {
+      const uint32_t closest = second_field ? (own ^ 1u) : (top_first ? 1u : 0u);
+      const uint32_t named = refs.reference_other ? (closest ^ 1u) : closest;
+      reads = named == parity;
+    }
+    if (!reads) continue;
+    // The second field's opposite parity is its own frame's first field.
+    Vc1SurfaceState* target = second_field && parity != own ? current : forward;
+    vc1_add_compensation(target, parity, ic.scale[parity], ic.shift[parity]);
+  }
+}
+
+Vc1PredPipe vc1_pred_pipe(Vc1PictureType type, bool interlaced_picture, const Vc1SurfaceState* forward, const Vc1SurfaceState* backward) {
+  Vc1PredPipe p;
+  if (type != Vc1PictureType::P && type != Vc1PictureType::B) return p;
+  if (forward != nullptr && forward->valid) {
+    p.single_forward = forward->ic_count[0] != 0 ? 1u : 0u;
+    p.single_fwd.scale[0] = forward->ic_scale[0][0];
+    p.single_fwd.shift[0] = forward->ic_shift[0][0];
+    if (forward->ic_count[0] == 2) {
+      p.double_forward = 1;
+      p.double_fwd.scale[0] = forward->ic_scale[0][1];
+      p.double_fwd.shift[0] = forward->ic_shift[0][1];
+    }
+    p.replication |= forward->interlaced ? 1u : 0u;
+    if (interlaced_picture) {
+      p.single_forward |= forward->ic_count[1] != 0 ? 2u : 0u;
+      p.single_fwd.scale[1] = forward->ic_scale[1][0];
+      p.single_fwd.shift[1] = forward->ic_shift[1][0];
+      if (forward->ic_count[1] == 2) {
+        p.double_forward |= 2u;
+        p.double_fwd.scale[1] = forward->ic_scale[1][1];
+        p.double_fwd.shift[1] = forward->ic_shift[1][1];
+      }
+      p.replication |= forward->interlaced ? 4u : 0u;
+    }
+  }
+  if (type == Vc1PictureType::B && backward != nullptr && backward->valid) {
+    p.single_backward = backward->ic_count[0] != 0 ? 1u : 0u;
+    p.single_bwd.scale[0] = backward->ic_scale[0][0];
+    p.single_bwd.shift[0] = backward->ic_shift[0][0];
+    p.replication |= backward->interlaced ? 2u : 0u;
+    if (interlaced_picture) {
+      p.single_backward |= backward->ic_count[1] != 0 ? 2u : 0u;
+      p.single_bwd.scale[1] = backward->ic_scale[1][0];
+      p.single_bwd.shift[1] = backward->ic_shift[1][0];
+      p.replication |= backward->interlaced ? 8u : 0u;
+    }
+  }
+  return p;
+}
+
+MemStatus vc1_directmode_state(IntelMemCommandWriter& w, MfxForm form, uint32_t write, uint32_t read) {
+  if (!buffer_ok(write) || !buffer_ok(read)) [[unlikely]] return MemStatus::BadArgument;
+  if (mfx_long(form)) {
+    namespace c = m75::mfx_vc1_directmode_state;
+    // 64-bit addresses, each followed by its attribute dword (0: the page table's caching).
+    Command cmd(c::kHeader, mfx::kVc1DirectModeLongDwords);
+    cmd.words[c::kDirectMvWriteBufferAddress.dword] = write;
+    cmd.words[c::kDirectMvReadBufferAddress.dword] = read;
+    return cmd.emit(w);
+  }
+  namespace c = m7::mfx_vc1_directmode_state;
+  Command cmd(c::kHeader, mfx::kVc1DirectModeShortDwords);
+  cmd.words[c::kDirectMvWriteBufferAddress.dword] = write;
+  cmd.words[c::kDirectMvReadBufferAddress.dword] = read;
+  return cmd.emit(w);
+}
+
+namespace {
+bool vc1_slice_ok(const Vc1Slice& s) {
+  return s.data_size != 0 && s.data_size <= 0xFFFFFFu && s.data_offset < (1u << 29) && (s.mb_bit_offset >> 3) < s.data_size &&
+         (s.mb_bit_offset >> 3) < (1u << 29) - s.data_offset;
+}
+}  // namespace
+
+MemStatus vc1_bsd_object(IntelMemCommandWriter& w, const Vc1Slice& s, uint32_t next_row) {
+  namespace c = m7::mfd_vc1_bsd_object;   // the same placement in both generations
+  static_assert(c::kNextSliceVerticalPosition.shift == m75::mfd_vc1_bsd_object::kNextSliceVerticalPosition.shift &&
+                    c::kSliceStartVerticalPosition.shift == m75::mfd_vc1_bsd_object::kSliceStartVerticalPosition.shift &&
+                    c::kFirstMbBitOffset.dword == m75::mfd_vc1_bsd_object::kFirstMbBitOffset.dword,
+                "MFD_VC1_BSD_OBJECT is placed alike on Gen7 and Gen7.5");
+  if (!vc1_slice_ok(s) || next_row <= s.start_row) [[unlikely]] return MemStatus::BadArgument;
+  const uint32_t header = s.mb_bit_offset >> 3;
+  Command cmd(c::kHeader, mfx::kVc1BsdObjectDwords);
+  cmd.put(c::kIndirectBsdDataLength, s.data_size - header);
+  cmd.put(c::kIndirectBsdDataStartAddress, s.data_offset + header);
+  cmd.put(c::kSliceStartVerticalPosition, s.start_row);
+  cmd.put(c::kNextSliceVerticalPosition, next_row);
+  cmd.put(c::kFirstMbBitOffset, s.mb_bit_offset & 7u);
+  return cmd.emit(w);
+}
+
+bool vc1_engine_unit(ConstByteView unit, uint32_t bits, bool advanced, ByteView out, uint32_t* written, uint32_t* bit_offset) {
+  const uint64_t first = bits / 8u;
+  uint64_t n = 0;
+  if (!advanced || unit.size() < 4) {
+    if (first >= unit.size() || unit.size() - first > out.size()) [[unlikely]] return false;
+    (void)out.first(unit.size() - first).copy_from(unit.subview(first));
+    n = unit.size() - first;
+  } else {
+    // The unit with its prevention bytes removed, one byte at a time; from the macroblock's byte on, escaped again with a zero count
+    // that starts there.
+    uint64_t index = 0;   // the unescaped byte's position
+    uint32_t zeros = 0;
+    const uint64_t size = unit.size();
+    for (uint64_t i = 0; i < size; ++i) {
+      uint8_t byte = unit[i];
+      if (byte == 3 && i >= 2 && unit[i - 1] == 0 && unit[i - 2] == 0 && i + 1 < size && unit[i + 1] < 4) byte = unit[++i];
+      if (index++ < first) continue;
+      if (zeros >= 2 && byte < 4) {
+        if (n >= out.size()) [[unlikely]] return false;
+        out[n++] = 3;
+        zeros = 0;
+      }
+      if (n >= out.size()) [[unlikely]] return false;
+      out[n++] = byte;
+      zeros = byte == 0 ? zeros + 1 : 0;
+    }
+    if (n == 0) [[unlikely]] return false;   // the position is past the unit
+  }
+  if (n > UINT32_MAX) [[unlikely]] return false;
+  *written = uint32_t(n);
+  *bit_offset = bits % 8u;
+  return true;
+}
+
+bool vc1_pack_bitplane(Vc1PictureType type, uint32_t width_mbs, uint32_t rows, const ArrayView<const uint8_t> planes[3], ByteView out) {
+  if (width_mbs == 0 || width_mbs > mfx::kMaxMbs || rows == 0 || rows > mfx::kMaxMbs) [[unlikely]] return false;
+  const uint32_t pitch = vc1_bitplane_pitch(width_mbs);
+  const uint64_t mbs = uint64_t(width_mbs) * rows;
+  if (out.size() < uint64_t(pitch) * rows) [[unlikely]] return false;
+  const bool skipped = type == Vc1PictureType::Skipped;
+  for (uint32_t k = 0; k < 3; ++k)
+    if (!skipped && !planes[k].empty() && planes[k].size() < mbs) [[unlikely]] return false;
+  out.first(uint64_t(pitch) * rows).fill(0);
+  for (uint32_t y = 0; y < rows; ++y) {
+    for (uint32_t x = 0; x < width_mbs; ++x) {
+      uint32_t v = mfx::kVc1BitplaneSkipped;
+      if (!skipped) {
+        v = 0;
+        const uint64_t at = uint64_t(y) * width_mbs + x;
+        for (uint32_t k = 0; k < 3; ++k)
+          if (!planes[k].empty()) v |= uint32_t(planes[k][at] & 1u) << k;
+      }
+      uint8_t& byte = out[uint64_t(y) * pitch + x / 2u];
+      byte = uint8_t(byte | (v << (4u * (x & 1u))));
+    }
+  }
+  return true;
+}
+
+namespace {
+bool vc1_job_ok(const Vc1DecodeJob& job) {
+  const Vc1Picture& p = job.picture;
+  if (!vc1_picture_ok(p)) [[unlikely]] return false;
+  if (check_mfx_surface(job.output) != MemStatus::Ok || job.output.format != mfx::kFormatPlanar420 || !job.output.interleave_chroma) [[unlikely]]
+    return false;
+  if (job.output.width < p.width_mbs * 16u - 15u || job.output.width > p.width_mbs * 16u || job.output.height < p.height_mbs * 16u - 15u ||
+      job.output.height > p.height_mbs * 16u) [[unlikely]]
+    return false;
+  if (job.bitstream == 0 || !aligned(job.bitstream, mfx::kTileBytes)) [[unlikely]] return false;
+  if (job.intra_row == 0 || job.deblocking_row == 0 || job.bsd_mpc_row == 0) [[unlikely]] return false;
+  if (!buffer_ok(job.intra_row) || !buffer_ok(job.deblocking_row) || !buffer_ok(job.bsd_mpc_row) || !buffer_ok(job.bitplane) ||
+      !buffer_ok(job.forward) || !buffer_ok(job.backward) || !buffer_ok(job.dmv_write) || !buffer_ok(job.dmv_read)) [[unlikely]]
+    return false;
+  if (p.bitplane_present != (job.bitplane != 0)) [[unlikely]] return false;
+  // The references a picture type predicts from (rule 8: only surfaces that exist). A P second field may read its first field only.
+  const bool intra = p.type == Vc1PictureType::I || p.type == Vc1PictureType::BI;
+  if (!intra && job.forward == 0 && !(p.second_field && p.type == Vc1PictureType::P)) [[unlikely]] return false;
+  if (p.type == Vc1PictureType::B && job.backward == 0) [[unlikely]] return false;
+  if (p.dmv_valid && (p.type != Vc1PictureType::B || job.dmv_read == 0)) [[unlikely]] return false;
+  if (job.slices.empty() || job.slices.size() > p.rows()) [[unlikely]] return false;
+  for (uint64_t i = 0; i < job.slices.size(); ++i) {
+    const Vc1Slice& s = job.slices[i];
+    const uint32_t next = i + 1 < job.slices.size() ? job.slices[i + 1].start_row : p.rows();
+    if (!vc1_slice_ok(s) || s.start_row >= p.rows() || next <= s.start_row || next > p.rows()) [[unlikely]] return false;
+    if (i == 0 && s.start_row != 0) [[unlikely]] return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool vc1_reference_slots(const Vc1DecodeJob& job, uint32_t out[mfx::kReferenceSlots]) {
+  if (!buffer_ok(job.forward) || !buffer_ok(job.backward) || !buffer_ok(job.output.address)) [[unlikely]] return false;
+  const Vc1Picture& p = job.picture;
+  uint32_t slot[4] = {job.forward, 0, job.forward, 0};
+  if (p.second_field && vc1_field_fcm(p.fcm)) {
+    if (job.output.address == 0) [[unlikely]] return false;
+    slot[p.fcm == Vc1Fcm::FieldTopFirst ? 0 : 2] = job.output.address;
+  }
+  slot[1] = job.backward != 0 ? job.backward : slot[0];
+  slot[3] = job.backward != 0 ? job.backward : slot[2];
+  for (uint32_t i = 0; i < mfx::kReferenceSlots; ++i) out[i] = slot[i % 4u];
+  return true;
+}
+
+uint64_t vc1_decode_dwords(const Vc1DecodeJob& job) {
+  if (!vc1_job_ok(job)) [[unlikely]] return 0;
+  const MfxForm f = job.form;
+  return mfx::kFlushDwords + mfx::kPipeModeSelectDwords + mfx::kSurfaceStateDwords + pipe_buf_dwords(f) + bsp_dwords(f) +
+         mfx::kVc1PicStateDwords + mfx::kVc1PredPipeDwords + (mfx_long(f) ? mfx::kVc1DirectModeLongDwords : mfx::kVc1DirectModeShortDwords) +
+         ind_obj_dwords(f) + uint64_t(job.slices.size()) * mfx::kVc1BsdObjectDwords;
+}
+
+MemStatus build_vc1_decode(IntelMemCommandWriter& w, const Vc1DecodeJob& job) {
+  const uint64_t body = vc1_decode_dwords(job);
+  if (body == 0) [[unlikely]] return MemStatus::BadArgument;
+  const Vc1Picture& p = job.picture;
+  // The commands that can still refuse a value (the picture and the pipe state's fields) are tried on a scratch writer first.
+  {
+    uint32_t scratch[mfx::kVc1PicStateDwords + mfx::kVc1PredPipeDwords];
+    IntelMemCommandWriter probe{ArrayView<uint32_t>(scratch, mfx::kVc1PicStateDwords + mfx::kVc1PredPipeDwords)};
+    if (vc1_pic_state(probe, p) != MemStatus::Ok || vc1_pred_pipe_state(probe, job.pred) != MemStatus::Ok) [[unlikely]]
+      return MemStatus::BadArgument;
+  }
+  MfxPipeBuffers buffers;
+  if (!vc1_reference_slots(job, buffers.reference)) [[unlikely]] return MemStatus::BadArgument;
+  if (!w.room(body + end_dwords(w.count() + body))) [[unlikely]] return MemStatus::NoSpace;
+
+  // Step 1: the post-deblocking output with the loop filter, else the pre-deblocking one (always for a skipped picture).
+  const bool post = p.loop_filter && p.type != Vc1PictureType::Skipped;
+  (post ? buffers.post_deblocking : buffers.pre_deblocking) = job.output.address;
+  buffers.intra_row = job.intra_row;
+  buffers.deblocking_row = job.deblocking_row;
+  MemStatus st = mfx_flush(w);
+  const auto step = [&](MemStatus next) {
+    if (st == MemStatus::Ok) st = next;
+  };
+  step(mfx_pipe_mode_select(w, mfx::kStandardVc1, post, !post));
+  step(mfx_surface_state(w, job.output));
+  step(mfx_pipe_buf_addr_state(w, job.form, buffers));
+  step(mfx_bsp_buf_base_addr_state(w, job.form, job.bsd_mpc_row, 0, job.bitplane));
+  step(vc1_pic_state(w, p));
+  step(vc1_pred_pipe_state(w, job.pred));
+  step(vc1_directmode_state(w, job.form, job.dmv_write, job.dmv_read));
+  step(mfx_ind_obj_base_addr_state(w, job.form, job.bitstream));
+  for (uint64_t i = 0; i < job.slices.size(); ++i) {
+    const uint32_t next = i + 1 < job.slices.size() ? job.slices[i + 1].start_row : p.rows();
+    step(vc1_bsd_object(w, job.slices[i], next));
   }
   step(mfx_batch_end(w));
   return st;

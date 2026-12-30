@@ -64,7 +64,7 @@ I2cEndpoint decode_i2c_endpoint(uint32_t prefix, uint32_t postfix);
 
 // --- the PCI-style config space of the controller (standard PCI bits)
 
-inline constexpr uint32_t kPciCommandMemory = 1u << 1, kPciCommandMaster = 1u << 2, kPciCommandIntxDisable = 1u << 10;
+// (the command register bits kPciCommandMemory, kPciCommandMaster and kPciCommandIntxDisable are in IntelXe2Platform.hpp)
 inline constexpr uint32_t kPciPmStateMask = 0x3, kPciPmD0 = 0, kPciPmD3hot = 3;
 
 // --- the DesignWare registers 15.9 names beyond those of DesignWareI2c.hpp (offsets of the DesignWare databook)

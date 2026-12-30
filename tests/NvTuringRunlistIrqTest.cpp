@@ -219,6 +219,46 @@ void attach_and_rows() {
   rig.rl.detach();
 }
 
+// 14.2 on Ampere: CTXNOTVALID (PBDMA INTR_1 bit 31) kills the channel; with a channel lookup the TSG's preempt (+0x098) is started
+// before INTR_1 is written back, and TARGET's context valid bits are set (MemoryAndFifo, step 3).
+struct Lookup final : INvTuringChannelLookup {
+  Optional<uint32_t> tsg_of(uint32_t runlist, uint32_t channel) const override {
+    last_runlist = runlist;
+    if (channel == 0x44) return 0x21u;
+    return {};
+  }
+  mutable uint32_t last_runlist = 0xffffffffu;
+};
+
+void ctxnotvalid() {
+  Rig rig;
+  Lookup lookup;
+  CHECK(rig.rl.attach(rig.fifo, rig.irq, rig.board.bar0, rig.receiver, &lookup) == S::Ok);
+  rig.board.bar0.poke(kPbdma1 + 0x120, 0x44);
+  rig.board.bar0.poke(kPbdma1 + 0x148, 1u << 31);
+  rig.board.bar0.clear_log();
+  rig.raise(kBlock1, 1u << 16, 0x0a2);
+  rig.irq.poll();
+  CHECK(rig.board.bar0.wrote_in_order({{kBlock1 + 0x098, 0x01000021u}, {kPbdma1 + 0x148, 1u << 31}}));
+  CHECK(lookup.last_runlist == 1);
+  CHECK((rig.board.bar0.peek(kPbdma1 + 0x0ac) & 0x30000u) == 0x30000u);
+  CHECK(rig.receiver.calls.size() == 1);
+  if (!rig.receiver.calls.empty()) {
+    const NvTuringRunlistFault& f = rig.receiver.calls[0].fault;
+    CHECK(f.reasons == kNvTuringRlFatalPbdma && f.needs_recovery() && f.fatal_channel[0] == 0x44 && f.pbdma_intr1[0] == (1u << 31));
+  }
+  // A channel the lookup does not know: killed all the same, no preempt.
+  rig.receiver.calls.clear();
+  rig.board.bar0.poke(kPbdma1 + 0x120, 0x45);
+  rig.board.bar0.poke(kPbdma1 + 0x148, 1u << 31);
+  rig.board.bar0.clear_log();
+  rig.raise(kBlock1, 1u << 16, 0x0a2);
+  rig.irq.poll();
+  CHECK(rig.board.bar0.writes_to(kBlock1 + 0x098).empty());
+  CHECK(rig.receiver.calls.size() == 1 && rig.receiver.calls[0].fault.fatal_channel[0] == 0x45);
+  rig.rl.detach();
+}
+
 void batch() {
   // Two interrupts before the work runs: the mailbox merges them into one call with both records.
   Rig rig;
@@ -325,6 +365,7 @@ void refusals() {
 
 int main() {
   attach_and_rows();
+  ctxnotvalid();
   batch();
   shared_vector();
   doorbells();

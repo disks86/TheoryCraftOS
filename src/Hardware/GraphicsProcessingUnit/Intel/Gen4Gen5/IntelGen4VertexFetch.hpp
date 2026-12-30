@@ -39,6 +39,7 @@ namespace hardware::intel_gen4 {
 
 inline constexpr uint32_t kMaxVertexBuffers = 17;
 inline constexpr uint32_t kMaxVertexElements = 18;
+inline constexpr uint8_t kNoComponent = 0xFF;
 
 struct VertexBuffer {
   uint32_t index = 0;           // 0..16
@@ -67,6 +68,13 @@ struct VertexElementsRequest {
   bool system_values = false;
   uint32_t system_buffer = 0;
   uint32_t system_offset = 0;
+  // The other form of that element (`system_from_buffer`), the one the EU unit's vertex kernels read: the vertex ID fetched as R32_UINT
+  // from `system_buffer` into `vertex_id_component` (only component 0 can take a 32-bit source), the instance ID (control 6) into
+  // `instance_id_component`, 0 in the others; kNoComponent leaves a value out. The buffer is the caller's identity buffer: the dword at
+  // fetch index i holds i, so the component receives the fetch index, the base vertex already added (TGSI's VERTEXID).
+  bool system_from_buffer = false;
+  uint8_t vertex_id_component = 0xFF;
+  uint8_t instance_id_component = 0xFF;
   // The edge flag: the last element, one component.
   bool edge_flag = false;
   VertexAttribute edge;
@@ -81,7 +89,8 @@ uint32_t vertex_element_count(const VertexElementsRequest& request);
 enum class VertexFixup : uint8_t {
   None,
   Unpack1010102,     // fetched as R32_UINT; the kernel extracts 10, 10, 10, 2 bits (normalises, scales or sign-extends)
-  Integer3To4,       // a three-component 8- or 16-bit integer format fetched as its four-component form; the kernel ignores W
+  Widen3To4,         // a three-component 8- or 16-bit integer or 16-bit float format fetched as its four-component form (two bytes
+                     // more read at most); the element's control stores W, so the fourth source component never reaches the kernel
 };
 enum class VertexBase : uint8_t { Unorm, Snorm, Uscaled, Sscaled, Uint, Sint, Float };
 struct VertexFormatChoice {

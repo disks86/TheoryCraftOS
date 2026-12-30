@@ -5,6 +5,8 @@ register: hardware::amd_si::register_amd_si
 arch: all
 needs: src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu
 needs: src/Hardware/GraphicsProcessingUnit/AMD/AtomBios
+# The display engine's register map (DisplayCore.RegistersDce.md) for DCE 6 / DCE 8 (AmdSiDisplay).
+needs: src/Hardware/GraphicsProcessingUnit/AMD/DisplayCore
 # AmdSiInfo implements the AmdgpuCore unit's INFO interfaces (AmdCoreInfo.hpp, AmdCoreUapi.hpp) through its headers only: no
 # AmdgpuCore code is called, so the kernel image does not need that unit's sources (its test links AmdCoreInfo.cpp to run the queries).
 
@@ -42,6 +44,18 @@ source: AmdSiDmaSubwindow.cpp
 source: AmdSiPcie.cpp
 source: AmdSiBaco.cpp
 source: AmdSiVideoClocks.cpp
+source: AmdSiDisplay.cpp
+source: AmdSiDisplayBandwidth.cpp
+source: AmdSiBandwidthClocks.cpp
+source: AmdSiAudio.cpp
+source: AmdSiDpmLimits.cpp
+source: AmdSiDpmTiming.cpp
+source: AmdSiDpmLevels.cpp
+source: AmdSiKvDpm.cpp
+source: AmdSiCiDpm.cpp
+source: AmdSiMcRegisters.cpp
+source: AmdSiLeakage.cpp
+source: AmdSiThermal.cpp
 source: AmdSiEngines.cpp
 source: AmdSiInfo.cpp
 source: AmdSiVbios.cpp
@@ -82,3 +96,15 @@ test: AmdSiInfoTest tests/AmdSiInfoTest.cpp tests/HostThreads.cpp src/Hardware/G
 test: AmdSiVbiosTest tests/AmdSiVbiosTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiDrawTest tests/AmdSiDrawTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiClearState.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDraw.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiQuery.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDescriptors.cpp -pthread
 test: AmdSiVideoClocksTest tests/AmdSiVideoClocksTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp
+test: AmdSiDisplayTest tests/AmdSiDisplayTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiThermalTest tests/AmdSiThermalTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiBandwidthClocksTest tests/AmdSiBandwidthClocksTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+# 12.2: links the pre-existing EdidAudio.cpp to parse a real EDID (the unit itself only takes the parsed form).
+test: AmdSiAudioTest tests/AmdSiAudioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/EdidAudio.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiDpmLimitsTest tests/AmdSiDpmLimitsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmLimits.cpp -pthread
+test: AmdSiDpmTimingTest tests/AmdSiDpmTimingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmTiming.cpp -pthread
+test: AmdSiDpmLevelsTest tests/AmdSiDpmLevelsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmLevels.cpp
+test: AmdSiKvDpmTest tests/AmdSiKvDpmTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiCiDpmTest tests/AmdSiCiDpmTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiMcRegistersTest tests/AmdSiMcRegistersTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiLeakageTest tests/AmdSiLeakageTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

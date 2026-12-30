@@ -62,6 +62,9 @@ class IAmdNavi1xPspFirmware {
   // After a kLoadFailed: the step of FirmwarePspSmu.md 7.2 that stopped ("none" otherwise) and how the PSP answered.
   virtual const char* failed_step() const = 0;
   virtual PspResult psp_result() const = 0;
+  // After kOk: the MC address the PSP answered for an image of this load (where the engine's window 0 points, VideoCodecs 9.2), 0 when the
+  // image was not loaded.
+  virtual uint64_t image_address(amd_fw::UcodeId id) const = 0;
 
  protected:
   constexpr IAmdNavi1xPspFirmware() = default;

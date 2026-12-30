@@ -26,7 +26,8 @@
 //
 // Images. B8G8R8A8 and R8G8B8A8 colour images are linear, laid out as 9.3 says for a 2D surface (mip levels for sampled images); they are
 // render targets (level 0), textures and, B8G8R8A8 only, presentable. D32Float images are Y-tiled depth buffers (9.2: depth is Y only),
-// drawn into and never read by the CPU.
+// drawn into and never read by the CPU: D32_FLOAT, or D32_FLOAT_S8X24_UINT (8 bytes a pixel) when the image has a stencil plane.
+// Buffers carry kFetchSlack bytes after their end for the vertex fetcher.
 //
 // Shaders. Modules are TGSI text compiled by the EU unit's back end (compile_gen4_shader): a vertex module once, a fragment module again
 // for each depth/stencil state a pipeline draws with (the Gen4 pixel kernel is compiled for it, ExecutionUnitIsa.md 11.12.9). A pipeline's
@@ -34,7 +35,7 @@
 // cache: pipelines with the same modules, depth state and provoking-vertex convention share one program image in GPU memory.
 //
 // Clip space is the interface's (Vulkan's): +Y down, z from 0 to w. Flat varyings take the first vertex unless the module is the GL
-// translator's (ShaderModuleDesc::tgsi_gl: the last).
+// translator's (ShaderModuleDesc::tgsi_gl: the last) or the pipeline asks for the last (GraphicsPipelineDesc::provoking_last).
 //
 // Submission. A command buffer is recorded by graphics::CommandRecorder; submit() replays it into a batch: the prologue of 11.2, then per
 // draw the state the draw builder places in the state heap and the draw commands. Clears are draws of a rectangle over the target with
@@ -45,10 +46,18 @@
 //
 // What it takes (DeviceInfo): blending with every factor but the dual-source ones and the constant colour, the depth comparisons
 // (kFeatureBlendState); the address modes mirror, clamp to border and mirror once (kFeatureAddressModes); triangle, line and point
-// lists (kFeatureLines: one-pixel aliased lines without the last pixel, one-pixel points; each pipeline has a program per class); one colour
-// target; vertex attributes of the formats the fetcher converts itself from up to eight vertex buffers; 16- and 32-bit indices; up to 16
-// textures. Not offered (feature bits clear, the calls refused with Unsupported): wide, smooth or sized lines and points, instancing, stencil, multisampling,
-// queries, several colour targets, user clip planes, geometry, tessellation and compute stages (see the status file for each cause).
+// lists (kFeatureLines: one-pixel aliased lines without the last pixel, one-pixel points; each pipeline has a program per class);
+// instancing; occlusion queries; the stencil test of one state for both faces on images with a stencil plane; up to eight colour targets
+// with one blend state and write mask (kFeatureMultipleTargets); vertex attributes of every graphics::VertexFormat (kFeatureVertexFormats;
+// Half3 and the three-component 8- and 16-bit integers fetched one component wider) from up to eight vertex buffers; 16- and 32-bit indices; up to 16 textures with separate minification and
+// magnification filters, anisotropy and any border colour (kFeature2SeparateFilters, kFeature2SamplerState); logic operations in place
+// of blending (kFeature2LogicOps); flat varyings from the last vertex (kFeature3ProvokingVertexLast); B8G8R8A8 and R8G8B8A8 sRGB images
+// as textures and colour targets (kFeatureSrgbFormats); R16G16B16A16 float and R32G32B32A32 float images on Ironlake (kFeatureFloatFormats)
+// and R16G16B16A16 UNORM images on G4X and Ironlake (kFeatureUnorm16Formats), one level each; BC1 to BC3 textures, UNORM and sRGB,
+// with levels (kFeatureCompressedFormats). Not offered (feature bits clear, the calls
+// refused with Unsupported): smooth, quadrilateral or sized lines and points, two-sided stencil, multisampling, the statistics queries,
+// independent blending, dual-source blending, clip and cull distances, geometry, tessellation and compute stages (see the status file
+// for each cause).
 //
 // Not thread-safe (ScheduledDevice serialises the calls). x86-64 only, like the unit.
 #pragma once
@@ -67,6 +76,7 @@
 namespace hardware::intel_gen4 {
 
 inline constexpr uint32_t kGdMaxDimension = kMaxSurfaceSize;   // 11.12: surface width and height
+inline constexpr uint32_t kGdMax3dDimension = 2048;   // 9.3: a volume's width and height (its depth: graphics::kMaxTextureLayers)
 inline constexpr uint32_t kGdPushConstantBytes = 128;          // eight vec4 rows, read by both kernels from the CURBE (11.4)
 inline constexpr uint32_t kGdTextureUnits = 16;                // 11.13: sixteen samplers per pixel kernel
 inline constexpr uint32_t kGdVaryings = 7;                     // 11.3: a VUE of five rows = header, NDC, position and seven slots
@@ -74,6 +84,8 @@ inline constexpr uint32_t kGdVertexBuffers = 8;
 inline constexpr uint32_t kGdBatchBytes = 64 * 1024;
 inline constexpr uint32_t kGdHeapBytes = 256 * 1024;
 inline constexpr uint64_t kGdWaitUs = 2'000'000;               // what submit() waits for one batch before it checks for a hang
+inline constexpr uint32_t kGdMaxVertexIds = 1u << 22;
+inline constexpr uint32_t kGdQueryBytes = graphics::kMaxOcclusionQueries * 16;   // a start and an end snapshot for each query slot          // fetch indices a draw that reads VERTEXID may reach (16 MiB identity buffer)
 
 // Why the last submit() failed (failure(); last_submit_failure() gives the source line that gave up, for the log).
 enum class GdFailure : uint8_t {
@@ -87,6 +99,7 @@ enum class GdFailure : uint8_t {
   SubmitRefused,   // the core did not take the batch
   BatchFailed,     // the batch did not complete (a hang the core recovered from, a lost device, the wait ran out)
   Unsupported,     // a command whose feature the device does not offer
+  BadQuery,        // a query slot begun twice, an end without an open query, a query left open at the end
 };
 const char* gd_failure_name(GdFailure failure);
 
@@ -176,7 +189,7 @@ class IntelGen4GraphicsDevice final : public graphics::IGraphicsDevice {
   friend class IntelGen4GdBuffer;
   friend class IntelGen4GdImage;
 
-  bool fail(GdFailure failure, uint32_t line = __builtin_LINE()) {
+  [[nodiscard]] bool fail(GdFailure failure, uint32_t line = __builtin_LINE()) {
     if (failure_ == GdFailure::None) {
       failure_ = failure;
       failure_line_ = line;
@@ -190,7 +203,8 @@ class IntelGen4GraphicsDevice final : public graphics::IGraphicsDevice {
 
   // The program for a pipeline's modules and state, from the cache or built (and its image put into GPU memory). Null with message_.
   IntelGen4GdProgram* acquire_program(const IntelGen4GdShaderModule& vertex, const IntelGen4GdShaderModule& fragment,
-                                      const intel_eu::Gen4FragmentState& state, bool first_vertex_convention, DrawClass primitive);
+                                      const intel_eu::Gen4FragmentState& state, bool first_vertex_convention, DrawClass primitive,
+                                      uint32_t color_targets = 1, const ProgramRaster& raster = ProgramRaster{});
   void release_program(IntelGen4GdProgram* program);
 
   // The batch being written.
@@ -205,6 +219,20 @@ class IntelGen4GraphicsDevice final : public graphics::IGraphicsDevice {
   [[nodiscard]] bool clear_pass(PassState& s, const graphics::RenderPassBegin& pass);
   [[nodiscard]] bool draw(PassState& s, const graphics::RecordedCommand& c, bool indexed);
   [[nodiscard]] bool base_state(PassState& s, DrawState& d);
+  // The identity buffer (dword i holds i) of at least `entries` entries, for the system-value element (VERTEXID); a growth runs the
+  // open batch first, whose draws read the old one.
+  [[nodiscard]] bool ensure_identity(uint32_t entries);
+  // Queries (11.16): a depth-count or timestamp snapshot into the batch, the recorded begin and end, and the results after the batch ran.
+  [[nodiscard]] bool snapshot(bool timestamp, uint32_t address);
+  [[nodiscard]] bool begin_query(PassState& s, uint32_t slot, uint32_t kind);
+  [[nodiscard]] bool end_query(PassState& s, bool by_slot, uint32_t slot);
+  [[nodiscard]] bool read_queries(const PassState& s, IntelGen4GdCommands& recorder);
+  bool timestamps_offered() const;
+  bool float_formats_offered() const;
+  bool unorm16_formats_offered() const;
+  uint64_t timestamp_ns(uint64_t raw);
+  [[nodiscard]] static bool index_range(const IntelGen4GdBuffer& buffer, uint64_t offset, uint32_t bytes, uint32_t first, uint32_t count, int32_t base,
+                                        uint64_t* last);
   // Cleans what the CPU wrote out of its caches (every resource marked dirty) and flushes the chipset write buffer.
   void clean_cpu_writes();
 
@@ -217,6 +245,12 @@ class IntelGen4GraphicsDevice final : public graphics::IGraphicsDevice {
   GdMemory batch_;
   GdMemory heap_memory_;
   GdMemory clear_vertices_;
+  GdMemory identity_;
+  uint32_t identity_entries_ = 0;
+  GdMemory queries_;
+  bool timestamp_seen_ = false;
+  uint32_t timestamp_last_ = 0;
+  uint64_t timestamp_epochs_ = 0;
   GpuHeap heap_;
   IntelMemCommandWriter writer_;
   bool batch_open_ = false;
@@ -226,6 +260,8 @@ class IntelGen4GraphicsDevice final : public graphics::IGraphicsDevice {
   IntelGen4GdShaderModule* clear_fs_ = nullptr;
   IntelGen4GdProgram* clear_color_ = nullptr;   // writes the colour constant, no depth
   IntelGen4GdProgram* clear_depth_ = nullptr;   // ... and depth (test ALWAYS, write)
+  IntelGen4GdProgram* clear_stencil_ = nullptr;         // ... stencil alone (11.14: test ALWAYS, REPLACE), no depth test or write
+  IntelGen4GdProgram* clear_depth_stencil_ = nullptr;   // ... depth and stencil
   List<uint32_t> words_;                        // the batch being written (copied into batch_ when it runs)
   uint64_t next_module_id_ = 0;
   GdPresentSurface present_;

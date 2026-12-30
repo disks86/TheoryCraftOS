@@ -22,12 +22,19 @@
 // PBUS, GPIO, PFIFO with 0x2500 saved and restored, DMA_PUSHER and MMU faults stopping their channel, PGRAPH traps counted against the
 // channel), storms (an engine held in reset, PGRAPH reset, polling), PGRAPH recovery with the context images set back, a hung PGRAPH
 // found by the TLB flush, a device that falls off the bus, and polling without an interrupt line. Single-threaded (KernelStubs): the
-// deferred pass runs from poll().
+// deferred pass runs from poll(). The display (J1, section 12) brought up last on the EVO1 engine model of FakeNv50DisplayEngine.hpp: the
+// head the VBIOS lit taken over, INTR_0 bit 26 handled (no storm, no polling), a hot-plug edge handed from the GPIO handler to the
+// display, the display stopped first at suspend and started again at resume, and the boards without one (0x154c bit 2 clear, no DCB
+// outputs, switched off) running without it.
 #include <string.h>
 #include <string>
 #include <vector>
 #include "FakeNv50Board.hpp"
 #include "FakeNv50Check.hpp"
+#include "FakeNv50DisplayEngine.hpp"
+#include "FakeNv50DisplayVbios.hpp"
+#include "FakeNv50Hwsq.hpp"
+#include "FakeNv50VbiosImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Device.hpp"
 
 using namespace hardware::nv_nv50;
@@ -728,6 +735,91 @@ void falcon_failures() {
   }
 }
 
+// The PMU of 15.3 (Nv50Pmu) inside the device on the GT215 family: not touched without the owner's microcode, a boot that fails leaves it
+// in reset, a boot that works takes PMC bit 18 into the service, a storm on it stops the PMU, suspend holds it in reset and resume boots
+// it again. The falcon here is the board's plain register model with the PMU's queue registers already published (the boot itself is
+// Nv50PmuTest's, against the falcon model).
+uint64_t last_write(const drivertest::RegisterModel& model, uint64_t offset) {
+  const auto writes = model.writes_to(offset);
+  return writes.empty() ? ~uint64_t{0} : writes.back();
+}
+
+void pmu_device() {
+  using FS = hardware::nv_falcon::NvFalconStatus;
+  const uint8_t code[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const uint8_t data[4] = {9, 8, 7, 6};
+  {
+    Rig r(0xa3);
+    CHECK(r.start());
+    CHECK(r.device.pmu_state() == Nv50PmuState::NoFirmware && !nv50_has(r.device.active_engines(), Nv50Engine::Pmu));
+    CHECK(r.board.bar0.writes_to(0x022210).empty());
+    uint8_t value = 0;
+    CHECK(r.device.pmu_i2c_read8(0, 0x50, 0, &value) == FS::BadArgument);
+    r.device.stop();
+    CHECK(r.board.bar0.writes_to(0x022210).empty());
+  }
+  {
+    // The microcode never publishes its queues: Failed after the 2 s wait, held in reset, the GPU runs without it.
+    Rig r(0xa8);
+    r.board.bar0.poke(0x10a108, 0x40 | (0x20u << 9));
+    r.board.bar0.poke(0x10a12c, 3 | (1u << 8) | (1u << 12));
+    Nv50DeviceConfig c = r.config();
+    c.falcons.pmu_code = ConstByteView(code, sizeof(code));
+    c.falcons.pmu_data = ConstByteView(data, sizeof(data));
+    CHECK(r.device.start(c));
+    CHECK(r.device.pmu_status() == FS::Timeout);
+    CHECK(r.device.pmu_state() == Nv50PmuState::Failed && !nv50_has(r.device.active_engines(), Nv50Engine::Pmu));
+    CHECK((r.board.bar0.peek(0x022210) & 1) == 0);
+    r.device.stop();
+  }
+  for (uint16_t chipset : {uint16_t{0xa5}, uint16_t{0xaf}}) {
+    Rig r(chipset);
+    r.board.bar0.poke(0x10a108, 0x40 | (0x20u << 9));
+    r.board.bar0.poke(0x10a12c, 3 | (1u << 8) | (1u << 12));   // HWCFG1: version 3, one IMEM and one DMEM port
+    r.board.bar0.poke(0x10a4d0, (0x80u << 16) | 0x400);
+    r.board.bar0.poke(0x10a4dc, (0x80u << 16) | 0x500);
+    Nv50DeviceConfig c = r.config();
+    c.falcons.pmu_code = ConstByteView(code, sizeof(code));
+    c.falcons.pmu_data = ConstByteView(data, sizeof(data));
+    CHECK(r.device.start(c));
+    if (r.device.pmu_status() != FS::Ok) printf("  PMU boot: %s\n", hardware::nv_falcon::nv_falcon_status_name(r.device.pmu_status()));
+    CHECK(r.device.pmu_state() == Nv50PmuState::Running && nv50_has(r.device.active_engines(), Nv50Engine::Pmu));
+    CHECK((r.board.bar0.peek(0x022210) & 1) == 1 && last_write(r.board.bar0, 0x10a010) == 0xe0);
+    CHECK(last_write(r.board.bar0, 0x10a100) == 2);
+    Messages m;
+    CHECK(r.device.enable_interrupts(&m));
+    // An MMIO trap (PMU IRQSTAT bit 7) behind PMC bit 18: the PMU's handler takes it, nothing is unclaimed.
+    r.board.bar0.poke(0x10a018, 0xe0);
+    r.board.bar0.poke(0x10a008, 0x80);
+    r.board.bar0.poke(0x10a7a0, 0x00610000);
+    r.board.bar0.poke(0x10a7a4, 0x12345678);
+    r.board.forced = 1u << 18;
+    CHECK(r.device.interrupt() && r.device.poll());
+    CHECK(r.device.stats().pmu == 1 && r.device.pmu_events().mmio_traps == 1);
+    CHECK(r.device.pmu_events().last_trap_data == 0x12345678);
+    CHECK(r.device.stats().unclaimed == 0);
+    if (chipset == 0xa5) {
+      // Suspend holds the PMU in reset; resume boots it again.
+      r.board.forced = 0;
+      r.board.bar0.poke(0x10a008, 0);
+      CHECK(r.device.suspend());
+      CHECK((r.board.bar0.peek(0x022210) & 1) == 0 && last_write(r.board.bar0, 0x10a014) == 0x60);
+      CHECK(r.device.resume(c));
+      CHECK(r.device.pmu_state() == Nv50PmuState::Running && (r.board.bar0.peek(0x022210) & 1) == 1);
+      r.device.stop();
+      CHECK((r.board.bar0.peek(0x022210) & 1) == 0 && last_write(r.board.bar0, 0x10a014) == 0x60);
+      continue;
+    }
+    // A PMU that keeps interrupting: stopped and held in reset, the device stays armed.
+    for (uint32_t i = 0; i < Nv50Device::kStormPasses; ++i) CHECK(r.device.interrupt() && r.device.poll());
+    CHECK((r.device.stats().masked_bits & (1u << 18)) != 0 && !r.device.polling());
+    CHECK(r.device.pmu_state() == Nv50PmuState::Stopped && !nv50_has(r.device.active_engines(), Nv50Engine::Pmu));
+    CHECK((r.board.bar0.peek(0x022210) & 1) == 0 && last_write(r.board.bar0, 0x140) == 1);
+    r.device.stop();
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+}
+
 // The VP2 xtensa engines (8.3, 13.3) on G84: PVP with its image from the firmware source, PBSP without one. The load sequence word by
 // word, the image in a 0x1000-aligned 0x40000-byte VRAM buffer, the boot interrupt that opens the FIFO interface, faults and the
 // watchdog, the 0x10000-byte context, the stop.
@@ -1246,6 +1338,243 @@ void lost_and_polling() {
   }
 }
 
+// --- The display (J1) ---------------------------------------------------------------------------------------------------------------------
+
+// A 1080p60 monitor (EDID 1.3 base block with one detailed timing, 148.5 MHz, 1920+280 x 1080+45).
+struct Edid1080 final : hardware::nv_evo::INvEvoEdidSource {
+  uint32_t reads = 0;
+  bool present = true;
+  uint32_t read_edid(uint32_t dcb_index, const hardware::nv_evo::NvEvoDcbOutput&, ByteView out) override {
+    ++reads;
+    if (dcb_index != 0 || !present || out.size() < 128) return 0;
+    uint8_t e[128] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    e[8] = 0x10, e[9] = 0xac, e[18] = 1, e[19] = 3, e[20] = 0x80;
+    for (int i = 0x26; i < 0x36; ++i) e[i] = 0x01;
+    uint8_t* d = &e[0x36];
+    d[0] = 14850 & 0xff, d[1] = 14850 >> 8;
+    d[2] = 1920 & 0xff, d[3] = 280 & 0xff, d[4] = (1920 >> 8) << 4 | (280 >> 8);
+    d[5] = 1080 & 0xff, d[6] = 45, d[7] = (1080 >> 8) << 4;
+    d[8] = 88, d[9] = 44, d[10] = 4 << 4 | 5, d[17] = 0x1e;
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + e[i]);
+    e[127] = static_cast<uint8_t>(0x100 - sum);
+    out.first(128).copy_from(ConstByteView(e, 128));
+    return 128;
+  }
+};
+struct NoLinks final : hardware::nv_evo::INvEvoLinkProvider {
+  hardware::IDpcdAux* dpcd(uint32_t, const hardware::nv_evo::NvEvoDcbOutput&) override { return nullptr; }
+  hardware::II2cBus* ddc(uint32_t, const hardware::nv_evo::NvEvoDcbOutput&) override { return nullptr; }
+};
+
+void display(uint16_t chipset) {
+  Rig r(chipset);
+  r.board.bar0.define(0x088068).width(1);   // the MSI re-arm byte in the BAR0 mirror of the configuration space (section 4)
+  nv50test::FakeNv50DisplayEngine engine(r.board);
+  engine.light_head0();
+  const nv50test::Nv50DisplayVbios image;
+  Edid1080 edid;
+  NoLinks links;
+  Nv50DeviceConfig c = r.config();
+  c.display = true;
+  c.vbios.platform = image.view();
+  c.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+  c.display_edid = &edid;
+  c.display_links = &links;
+  CHECK(r.device.start(c));
+  CHECK(r.device.display_status() == Nv50DisplayStatus::Ok);
+  if (r.device.display_status() != Nv50DisplayStatus::Ok) {
+    printf("  display: %s at %s\n", nv50_display_status_name(r.device.display_status()), nv50_display_step_name(r.device.display_step()));
+    r.device.stop();
+    return;
+  }
+  Nv50Display* d = r.device.display();
+  hardware::nv_evo::NvEvoDisplayDevice* dev = r.device.display_device();
+  CHECK(d != nullptr && dev != nullptr && d->running() && d->lit());
+  CHECK(dev->width() == 1920 && dev->height() == 1080 && dev->taken_over());
+  CHECK(engine.caps == 1 && engine.decode_errors == 0 && engine.lost_notifier == 0);
+  // The display's objects are in the device's instance heap; the scanout area is the part of VRAM left to the boot picture (R9): from the
+  // first VRAM heap (256 KiB here, rounded up to 1 MiB) up to a quarter of VRAM (16 MiB of 64): 15 MiB, of which the largest power of two
+  // is used.
+  const Nv50InstmemConfig& im = r.device.instmem()->config();
+  CHECK(d->instance_block().address >= im.heap_address && d->instance_block().address < im.heap_address + im.heap_bytes);
+  CHECK(r.device.fb().vram.heaps[0].start <= kMiB && d->scanout_vram() == kMiB && d->scanout_bytes() == 8 * kMiB);
+  // The display is started after the rest of the GPU (7.1): INST (0x610010) is written after PGRAPH's context program was loaded.
+  const RegisterModel& b = r.board.bar0;
+  CHECK(first_write(b, 0x610010) != SIZE_MAX && first_write(b, 0x610010) > first_write(b, 0x400324));
+
+  // INTR_0 bit 26 is the display's: handled in the deferred pass, no storm, no polling.
+  // Each pass a vblank of head 0 (0x610024 bit 2), acknowledged by the display's interrupt routine.
+  Messages m;
+  CHECK(r.device.enable_interrupts(&m));
+  for (uint32_t i = 0; i < Nv50Device::kStormPasses + 2; ++i) {
+    r.board.bar0.poke(0x610024, 1u << 2);
+    CHECK(r.device.interrupt());
+    CHECK(r.device.poll());
+    CHECK(b.peek(0x610024) == 0);
+  }
+  CHECK(!r.device.polling() && (r.device.stats().masked_bits & (1u << 26)) == 0 && r.device.stats().unclaimed == 0);
+  CHECK(r.device.stats().display == Nv50Device::kStormPasses + 2 && d->interrupts() == Nv50Device::kStormPasses + 2);
+  // A hot-plug edge on the HPD line (3): the device's GPIO handler acknowledges it (14.5) and hands it to the display.
+  CHECK((b.peek(0x00e050) & (1u << 3 | 1u << 19)) == (1u << 3 | 1u << 19));
+  const uint32_t reads = edid.reads;
+  r.board.bar0.poke(0x00e054, 1u << 19);   // falling: unplugged
+  edid.present = false;
+  CHECK(r.device.interrupt() && r.device.poll());
+  CHECK(b.peek(0x00e054) == 0 && r.device.stats().display_hotplug == 1 && d->hotplug_refreshes() == 1 && edid.reads > reads);
+  edid.present = true;
+  r.board.bar0.poke(0x00e054, 1u << 3);    // rising: plugged in again
+  CHECK(r.device.interrupt() && r.device.poll() && r.device.stats().display_hotplug == 2);
+
+  // 15.5 steps 1-2: suspend stops the display first; resume starts it again on the same display device.
+  CHECK(r.device.suspend());
+  CHECK(r.device.display() == nullptr && r.device.display_device() == nullptr && !d->running());
+  CHECK((b.peek(0x610200) & 3u) == 0 && (b.peek(0x00e050) & (1u << 3 | 1u << 19)) == 0);
+  engine.last_put = 0;
+  CHECK(r.device.resume(c));
+  CHECK(r.device.display_status() == Nv50DisplayStatus::Ok && r.device.display() == d && d->running() && d->lit());
+  CHECK(engine.caps == 2);
+
+  r.device.stop();
+  CHECK(r.device.display() == nullptr && r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  CHECK(b.violations().empty() && r.board.vram.violations == 0);
+  for (const auto& v : b.violations()) printf("  violation: %s\n", v.c_str());
+}
+
+// Performance levels (I2 + I4 through set_performance_level): the levels of the VBIOS perf table, the boot clocks as the ceiling, the
+// engine reclock through the 15.1 script and the memory reclock through the 15.6 script on a G94 (both run by the HWSQ model), the
+// memory refusal on a G84 (the script does not fit its 64 words), and the refusals of a stopped device and of a VBIOS without levels.
+void performance_levels(uint16_t chipset) {
+  Rig r(chipset);
+  // Boot clocks (as tests/Nv50ClockTest.cpp's G94 tree, and the same register values on G84 where the reference PLL is 0xe81c):
+  // G94 core 600000 (href x 6), shader 1080000 (crystal x 40), memory 540000 (reference PLL 1 108000 x 5).
+  r.board.bar0.poke(0x00c050, (2u << 11) | 1u);
+  r.board.bar0.poke(0x00e844, (1u << 16) | (0x10u << 8) | 1);
+  r.board.bar0.poke(0x00e84c, 1u << 16);
+  r.board.bar0.poke(0x00e81c, chipset == 0x94 ? ((4u << 8) | 1) : ((1u << 16) | (0x20u << 8) | 3));
+  r.board.bar0.poke(0x004028, 0x80000000u);
+  r.board.bar0.poke(0x00402c, (6u << 8) | 1);
+  r.board.bar0.poke(0x004020, 0x80000000u);
+  r.board.bar0.poke(0x004024, (40u << 8) | 1);
+  r.board.bar0.poke(0x004008, 0x80000000u);
+  r.board.bar0.poke(0x00400c, (5u << 8) | 1);
+  r.board.bar0.poke(0x00c040, 0x00000033);
+  nv50test::Nv50DisplayVbios image;
+  image.add_performance();
+  Nv50DeviceConfig c = r.config();
+  c.vbios.platform = image.view();
+  c.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+  CHECK(r.device.start(c));
+  const Nv50Clocks boot = r.device.boot_clocks();
+  CHECK(boot.core != 0 && boot.shader != 0 && boot.memory != 0);
+  if (chipset == 0x94) CHECK(boot.core == 600000 && boot.shader == 1080000 && boot.memory == 540000);
+  CHECK(r.device.performance_level_count() == 3);
+  Nv50PerfLevel level;
+  CHECK(r.device.performance_level(0, &level) && level.pstate == 3 && level.core_khz == 250000 && level.shader_khz == 500000 &&
+        level.memory_khz == 300000);
+  CHECK(r.device.performance_level(2, &level) && level.core_khz == 2000000);
+  CHECK(!r.device.performance_level(3, &level) && !r.device.performance_level(0, nullptr));
+  nv50test::FakeNv50Hwsq sequencer(r.board.bar0, r.device.chip().hwsq_code, r.device.chip().hwsq_max_words,
+                                   r.device.chip().hwsq_trigger);
+  // Above the boot clocks: refused, nothing run.
+  Nv50ReclockResult res = r.device.set_performance_level(2);
+  CHECK(boot.core < 2000000 && res.refused && !res.ok() && sequencer.runs == 0);
+  // Level 0: core and shader by 15.1, then memory by 15.6.
+  const uint32_t runs = sequencer.runs;
+  res = r.device.set_performance_level(0);
+  CHECK(!res.refused && res.engine == Nv50ClockStatus::Ok && res.engine_changed);
+  Nv50Clocks now;
+  CHECK(nv50_clock_read(r.device.chip(), r.board.bar0, r.device.identity().crystal_khz, &now));
+  if (chipset == 0x94) CHECK(now.core == 250000 && now.shader == 500000);
+  CHECK(now.core > 245000 && now.core < 255000);
+  if (r.device.chip().hwsq_max_words >= 128) {
+    CHECK(res.memory == Nv50RamStatus::Ok && res.memory_changed && res.ok() && sequencer.runs == runs + 2);
+    // The timing entry's words and mode registers (tests/Nv50RamTest.cpp works them out): T0, MR0 CWL 4 / CL 9, MR1 WR 8 / RON 2.
+    CHECK(r.board.bar0.peek(0x100220) == 0x09183020 && (r.board.bar0.peek(0x1002c0) & 0xf74) == 0x810);
+    CHECK((r.board.bar0.peek(0x1002c4) & 0x3fc) == 0x294);
+    CHECK(!sequencer.memory_paused);
+  } else {
+    CHECK(res.memory == Nv50RamStatus::ScriptTooLong && !res.memory_changed && !res.ok() && sequencer.runs == runs + 1);
+  }
+  // Engine only.
+  res = r.device.set_performance_level(1, false);
+  CHECK(res.engine == Nv50ClockStatus::Ok && !res.memory_changed && res.memory == Nv50RamStatus::Ok);
+  CHECK(nv50_clock_read(r.device.chip(), r.board.bar0, r.device.identity().crystal_khz, &now) && now.core > 530000 && now.core < 550000);
+  r.device.stop();
+  res = r.device.set_performance_level(0);
+  CHECK(res.refused && r.device.performance_level_count() == 0 && !r.device.performance_level(0, &level));
+  CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  // A VBIOS without a perf table: no levels.
+  Rig plain(chipset);
+  const nv50test::Nv50DisplayVbios bare;
+  Nv50DeviceConfig pc = plain.config();
+  pc.vbios.platform = bare.view();
+  pc.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+  CHECK(plain.device.start(pc));
+  CHECK(plain.device.performance_level_count() == 0 && plain.device.set_performance_level(0).refused);
+  plain.device.stop();
+}
+
+void display_absent() {
+  const nv50test::Nv50DisplayVbios image;
+  {
+    // 0x154c bit 2 clear: no display engine (7.1 step 4). The GPU runs, the display is not touched. (The posted test reads the display's
+    // VGA registers, so this board is POSTed from an image with init scripts; its DCB has an output.)
+    Rig r(0x84);
+    nv50test::FakeNv50DisplayEngine engine(r.board);
+    r.board.bar0.poke(0x00154c, (1u << 5) | (1u << 6) | (1u << 9));
+    const nv50test::Nv50VbiosImage posting;
+    Nv50DeviceConfig c = r.config();
+    c.display = true;
+    c.vbios.platform = ConstByteView(posting.rom.data(), posting.rom.size());
+    c.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+    CHECK(r.device.start(c) && r.device.running());
+    CHECK(r.device.display_status() == Nv50DisplayStatus::Unsupported && r.device.display() == nullptr);
+    CHECK(r.board.bar0.writes_to(0x610010).empty());
+    r.device.stop();
+  }
+  {
+    // No VBIOS: NotFound, the GPU runs.
+    Rig r(0x84);
+    nv50test::FakeNv50DisplayEngine engine(r.board);
+    Nv50DeviceConfig c = r.config();
+    c.display = true;
+    CHECK(r.device.start(c) && r.device.running());
+    CHECK(r.device.display_status() == Nv50DisplayStatus::NotFound && r.device.display_device() == nullptr);
+    r.device.stop();
+  }
+  {
+    // Switched off: the display is left as the VBIOS set it up, and bit 26 is not this device's (stray, counted).
+    Rig r(0x84);
+    nv50test::FakeNv50DisplayEngine engine(r.board);
+    Nv50DeviceConfig c = r.config();
+    c.vbios.platform = image.view();
+    c.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+    CHECK(r.device.start(c));
+    CHECK(r.device.display_status() == Nv50DisplayStatus::Unsupported && r.board.bar0.writes_to(0x610010).empty());
+    r.device.stop();
+  }
+  {
+    // The engine never answers GET_CAPABILITIES: the display fails at its step, everything of it is undone, and the GPU keeps running.
+    Rig r(0x84);
+    nv50test::FakeNv50DisplayEngine engine(r.board);
+    r.board.bar0.define(nv50test::FakeNv50DisplayEngine::kPush).on_write([](uint64_t) {});   // the push buffer never reaches the engine
+    Nv50DeviceConfig c = r.config();
+    c.display = true;
+    c.vbios.platform = image.view();
+    c.vbios.only = hardware::nv_vbios::NvVbiosShadowKind::Platform;
+    NoLinks links;
+    c.display_links = &links;
+    CHECK(r.device.start(c) && r.device.running());
+    CHECK(r.device.display_status() == Nv50DisplayStatus::Timeout && r.device.display_step() == Nv50DisplayStep::Capabilities);
+    CHECK(r.device.display() == nullptr && (r.board.bar0.peek(0x610200) & 3u) == 0);
+    uint32_t id = 0;
+    CHECK(r.device.open_channel(&id) == S::Ok && r.device.close_channel(id) == S::Ok);
+    r.device.stop();
+    CHECK(r.board.arena.live_device_allocations() == 0 && r.board.arena.live_heap_allocations() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1262,6 +1591,7 @@ int main() {
   media();
   falcons();
   falcon_failures();
+  pmu_device();
   xtensas();
   comptags();
   for (uint16_t chipset : {0x50, 0x84, 0x94, 0xa3, 0xaa}) suspend_resume(chipset);
@@ -1270,5 +1600,10 @@ int main() {
   graph_recovery();
   hung_graph_tlb_flush();
   lost_and_polling();
+  display(0x84);
+  display(0xa3);
+  display_absent();
+  performance_levels(0x94);
+  performance_levels(0x84);
   return nv50test::report("Nv50DeviceTest");
 }

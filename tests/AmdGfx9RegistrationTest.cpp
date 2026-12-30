@@ -28,6 +28,7 @@
 #include <string.h>
 #include "FakeAmdGfx9Discovery.hpp"
 #include "FakeAmdGfx9Gpu.hpp"
+#include "FakeAmdGfx9Vbios.hpp"
 #include "FakeAmdGfx9Vram.hpp"
 #include "FakeDriverTime.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayRegisterMap.hpp"
@@ -109,6 +110,13 @@ class Spaces final : public driver::IRegisterSpaceSource {
 
 constexpr uint64_t nbio2_byte(uint32_t index) { return 4ull * (0x0D20 + index); }
 
+// The writes the probe made besides SMUIO ROM_INDEX (AtomBios.md 7.1.2: the VBIOS read through the ROM port points it at the flash).
+uint64_t writes_besides_rom_index(const drivertest::RegisterModel& bar, uint32_t rom_index_dword) {
+  uint64_t n = 0;
+  for (const auto& w : bar.writes()) n += w.offset != 4ull * rom_index_dword;
+  return n;
+}
+
 struct Rig {
   Rig(uint16_t device, uint32_t strap_index, uint8_t rev_id)
       : vram(8192ull << 20, kApertureBytes), doorbells("bar2", 0x200000), spaces(&gpu.bar, &vram.aperture, &doorbells) {
@@ -176,9 +184,21 @@ void test_start_vega10() {
   Rig rig(0x687F, 0x0F, 1);
   rig.pci.revision = 0xC1;
   rig.pci.subsystem = 0x0B361002;
+  // The posted VBIOS left its image at VRAM offset 0 (9.8, AtomBios.md 7.1.1); BIOS_SCRATCH_4 selects VRAM module 0.
+  amdgfx9test::VbiosSpec vbios;
+  vbios.modules = {amdgfx9test::VbiosModule{0x60, 16, 7, 1}};
+  amdgfx9test::place_vbios(rig.vram, amdgfx9test::build_vbios(vbios));
   AmdGfx9Device device(rig.context);
   CHECK(device.probe() == nullptr);
   CHECK(device.start());
+  CHECK(device.facts().vbios_tried);
+  CHECK(device.facts().vbios_read);
+  CHECK(device.facts().vbios_source == amd_atom::AtomSource::VramBar);
+  CHECK(device.vbios() != nullptr);
+  CHECK_EQ(device.facts().vbios.scratch_base, vbios.scratch_base);
+  CHECK_EQ(device.facts().vbios.boot_sclk_10khz, vbios.sclk_10khz);
+  CHECK_EQ(device.facts().vram_width.bits, 2048);
+  CHECK(device.facts().vram_width.source == VramWidthSource::kVbios);
   CHECK(strcmp(device.status(), "identified") == 0);
   CHECK(strcmp(device.name(), "AMD Vega 10 (GFX9)") == 0);
   CHECK(device.probe() == &device);
@@ -195,6 +215,21 @@ void test_start_vega10() {
   CHECK(device.gc() != nullptr);
   // The probe writes no register (the GART table is cleared through the aperture).
   CHECK_EQ(rig.gpu.bar.write_count(), 0);
+  // 18 steps 3-10 are not started while a hook the GMC needs must refuse (here: no firmware source, then G-VGAREG); nothing written.
+  CHECK(device.facts().engines_tried);
+  CHECK(!device.facts().engines_running);
+  CHECK(device.facts().engine_blocker != nullptr);
+  CHECK(device.engines() == nullptr);
+  CHECK_EQ(device.facts().gc_config.shader_engines, 0);   // not derived: the bring-up never started
+  // 15.6: no engines, so no PSP to reset through: refused before anything is touched.
+  {
+    rig.gpu.bar.clear_log();
+    ResetReport report;
+    CHECK(device.reset_asic(ResetRequest(), &report) == ResetStatus::kNotRunning);
+    CHECK(report.status == ResetStatus::kNotRunning && report.method == ResetMethod::kNone);
+    CHECK_EQ(rig.gpu.bar.write_count(), 0);
+    CHECK_EQ(device.vram_lost_count(), 0);
+  }
   CHECK(device.suspend());
   CHECK(device.resume());
   device.stop();
@@ -216,16 +251,32 @@ void test_start_others() {
   {
     Rig rig(0x66AF, 0x11, 2);
     rig.gpu.bar.poke(amdgfx9test::gc_byte(reg::gc::kGbAddrConfig), 0x04080000);
+    // No image in VRAM; the flash behind the SMUIO 11.0.2 ROM port holds one whose VRAM_Info has no width. 9.8: the width comes
+    // from DF 3.6's IntLvNumChan (encoding 7: 16 channels) x 128 bits.
+    amdgfx9test::VbiosSpec vbios;
+    vbios.modules = {amdgfx9test::VbiosModule{0x60, 0, 7, 1}};
+    amdgfx9test::FakeAmdGfx9RomPort port(rig.gpu.bar, 0x16800 + 0xE4, 0x16800 + 0xE5, amdgfx9test::build_vbios(vbios));
+    rig.gpu.bar.poke(4ull * (0x7000 + 0x44), 7u << 2);
     AmdGfx9Device device(rig.context);
     CHECK(device.start());
     CHECK(device.facts().identity.chip == Chip::kVega20);
     CHECK_EQ(device.facts().external_revision, 0x2A);
     CHECK_EQ(device.facts().gb_addr_config, 0x26094042u);
+    CHECK(device.facts().vbios_read);
+    CHECK(device.facts().vbios_source == amd_atom::AtomSource::RomPort);
+    CHECK(device.facts().vbios.memory_present);
+    CHECK_EQ(device.facts().vram_width.bits, 2048);
+    CHECK(device.facts().vram_width.source == VramWidthSource::kDataFabric);
+    CHECK_EQ(writes_besides_rom_index(rig.gpu.bar, 0x16800 + 0xE4), 0);
   }
   {
+    // Aldebaran places no VRAM (G-MMHUB17): the VBIOS is still read, through the ROM port (SMUIO 13.0.2).
     Rig rig(0x740C, 0x15, 1);
+    amdgfx9test::FakeAmdGfx9RomPort port(rig.gpu.bar, 0x16800 + 0xE5, 0x16800 + 0xE6, amdgfx9test::build_vbios(amdgfx9test::VbiosSpec{}));
     AmdGfx9Device device(rig.context);
     CHECK(device.start());
+    CHECK(device.facts().vbios_tried && device.facts().vbios_read);
+    CHECK(device.facts().vbios_source == amd_atom::AtomSource::RomPort);
     CHECK(device.facts().identity.chip == Chip::kAldebaran);
     CHECK_EQ(device.facts().external_revision, 0x3D);
     CHECK_EQ(device.facts().identity.rev_id, 1);
@@ -334,7 +385,13 @@ void test_memory_vega10() {
   CHECK_EQ(device.gart().pages(), f.layout.gart_bytes >> 12);
   CHECK_EQ(device.gart().pde(), (f.layout.vram_start + f.gart_table_offset) | hardware::amd_core::pte::kValid);
   CHECK(gart_clear(device, rig));
-  CHECK_EQ(rig.gpu.bar.write_count(), 0);
+  // VRAM holds no image (garbage) and the flash answers nothing: the ROM port was tried, which writes ROM_INDEX only.
+  CHECK(f.vbios_tried && !f.vbios_read);
+  CHECK(device.vbios() == nullptr);
+  CHECK(f.vbios_error != amd_atom::AtomError::None);
+  CHECK(f.vram_width.source == VramWidthSource::kNone);   // DF 2.1: no register in a companion (G-DFCHAN)
+  CHECK(rig.gpu.bar.write_count() > 0);
+  CHECK_EQ(writes_besides_rom_index(rig.gpu.bar, 0x16800 + 0x28), 0);
   CHECK_EQ(device.temperature_millicelsius(), 45000);
   // The heap hands out VRAM past the reservation and the GART table.
   CHECK(device.vram_heap() != nullptr);

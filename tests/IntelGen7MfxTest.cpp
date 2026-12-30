@@ -21,11 +21,13 @@
 // picture, direct-mode, reference, weight, slice and bitstream commands (dword by dword, MBAFF and field positions, rule 8, CABAC
 // rounding), the phantom slices and the whole picture batch walked command by command; MPEG-2's picture state, reference slots,
 // field-row workaround, the two slice-length rules and the batch; the JPEG workaround picture, the block counts, the Huffman
-// layout and the batch. Every builder is run at every smaller room size (nothing written, NoSpace) and on randomly broken jobs
+// layout and the batch; VC-1's picture, prediction, direct-mode and unit commands, what the engine is given of each unit (rule 5), the
+// bit plane packing of step 2, the surface records of step 4 and the batch. Every builder is run at every smaller room size (nothing written, NoSpace) and on randomly broken jobs
 // (no crash, either the predicted size or nothing written).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Mfx.hpp"
 
@@ -1287,6 +1289,562 @@ void test_jpeg_batch() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------- VC-1
+
+constexpr uint32_t kVc1Pic = 0x72210000u, kVc1Pred = 0x72010000u, kVc1Dmv = 0x72020000u, kVc1Bsd = 0x72280000u;
+
+uint32_t field(uint32_t word, uint32_t low, uint32_t high) { return (word >> low) & ((high - low == 31) ? 0xFFFFFFFFu : ((1u << (high - low + 1)) - 1u)); }
+
+Vc1Picture vc1_full_picture() {
+  Vc1Picture p;
+  p.width_mbs = 45;
+  p.height_mbs = 36;
+  p.advanced = true;
+  p.type = Vc1PictureType::B;
+  p.fcm = Vc1Fcm::FieldBottomFirst;
+  p.second_field = true;
+  p.overlap = true;
+  p.loop_filter = true;
+  p.range_reduction = true;
+  p.range_reduction_scale = true;
+  p.interpolation = 9;
+  p.sync_marker = true;
+  p.rounding = true;
+  p.implicit_quantizer = true;
+  p.dmv_valid = true;
+  p.b_scale_factor = 170;
+  p.pq = 27;
+  p.alt_pq = 19;
+  p.condover = 3;
+  p.pq_uniform = true;
+  p.half_qp = true;
+  p.alt_pq_config = 2;
+  p.alt_pq_edge_mask = 0xA;
+  p.extended_mv_range = 3;
+  p.extended_dmv_range = 2;
+  p.forward_distance = 5;
+  p.backward_distance = 9;
+  p.two_references = true;
+  p.reference_bottom = true;
+  p.fast_uvmc = true;
+  p.four_mv_switch = true;
+  p.unified_mv_mode = 2;
+  p.cbp_table = 5;
+  p.intra_dc_table = 1;
+  p.chroma_ac_set = 2;
+  p.luma_ac_set = 1;
+  p.mb_mode_table = 6;
+  p.mb_transform_type = true;
+  p.picture_transform_type = 3;
+  p.two_mv_table = 1;
+  p.four_mv_table = 2;
+  p.mv_table = 7;
+  p.raw_fieldtx = p.raw_overflags = p.raw_skip = p.raw_forward = true;
+  p.bitplane_present = true;
+  return p;
+}
+
+void test_vc1_commands() {
+  // MFD_VC1_LONG_PIC_STATE: every field at the companion's bit positions.
+  {
+    const Vc1Picture p = vc1_full_picture();
+    Buffer b;
+    auto w = b.writer();
+    CHECK(vc1_pic_state(w, p) == MemStatus::Ok && w.count() == 6);
+    const uint32_t* d = b.words.data();
+    CHECK(d[0] == 0x72210004u);
+    CHECK(field(d[1], 0, 7) == 44 && field(d[1], 16, 23) == 17);   // a field picture: 18 rows
+    CHECK(field(d[2], 0, 0) == 1 && field(d[2], 3, 3) == 1 && field(d[2], 4, 4) == 1 && field(d[2], 5, 5) == 1 && field(d[2], 6, 6) == 1 &&
+          field(d[2], 7, 7) == 1 && field(d[2], 8, 11) == 9 && field(d[2], 12, 12) == 1 && field(d[2], 13, 13) == 1 &&
+          field(d[2], 14, 14) == 1 && field(d[2], 15, 15) == 1 && field(d[2], 24, 31) == 22);
+    CHECK((d[2] & 0x00FF0006u) == 0);
+    CHECK(field(d[3], 0, 7) == 170 && field(d[3], 8, 12) == 27 && field(d[3], 16, 20) == 19 && field(d[3], 24, 25) == 3 &&
+          field(d[3], 26, 28) == 2 && field(d[3], 29, 30) == 3);
+    CHECK(field(d[4], 0, 0) == 1 && field(d[4], 1, 1) == 1 && field(d[4], 2, 3) == 2 && field(d[4], 4, 7) == 0xA && field(d[4], 8, 9) == 3 &&
+          field(d[4], 10, 11) == 2 && field(d[4], 16, 19) == 5 && field(d[4], 20, 23) == 9 && field(d[4], 24, 24) == 1 &&
+          field(d[4], 25, 25) == 1 && field(d[4], 26, 26) == 1 && field(d[4], 27, 27) == 1 && field(d[4], 28, 29) == 2);
+    CHECK(field(d[5], 0, 2) == 5 && field(d[5], 3, 3) == 1 && field(d[5], 4, 5) == 2 && field(d[5], 6, 7) == 1 && field(d[5], 8, 10) == 6 &&
+          field(d[5], 11, 11) == 1 && field(d[5], 12, 13) == 3 && field(d[5], 16, 17) == 1 && field(d[5], 18, 19) == 2 &&
+          field(d[5], 20, 22) == 7 && field(d[5], 24, 31) == 0xD5u);   // FIELDTX, OVERFLAGS, SKIPMB, FORWARDMB raw, the buffer present
+    // A progressive frame: H rows; the bit plane pitch of an odd width.
+    Vc1Picture q;
+    q.width_mbs = 1;
+    q.height_mbs = 256;
+    Buffer c;
+    auto wc = c.writer();
+    CHECK(vc1_pic_state(wc, q) == MemStatus::Ok);
+    CHECK(c.words[1] == (255u << 16) && field(c.words[2], 24, 31) == 0 && c.words[3] == 0 && c.words[4] == 0 && c.words[5] == 0);
+    q.width_mbs = 256;
+    q.fcm = Vc1Fcm::FieldTopFirst;
+    q.height_mbs = 255;
+    Buffer e;
+    auto we = e.writer();
+    CHECK(vc1_pic_state(we, q) == MemStatus::Ok);
+    CHECK(e.words[1] == ((127u << 16) | 255u) && field(e.words[2], 24, 31) == 127 && field(e.words[3], 24, 25) == 2);
+    // A skipped picture is written as P.
+    Vc1Picture sk;
+    sk.width_mbs = 4;
+    sk.height_mbs = 4;
+    sk.type = Vc1PictureType::Skipped;
+    sk.bitplane_present = true;
+    Buffer f;
+    auto wf = f.writer();
+    CHECK(vc1_pic_state(wf, sk) == MemStatus::Ok && field(f.words[3], 26, 28) == 1 && field(f.words[5], 31, 31) == 1);
+    // Rejections.
+    std::vector<Vc1Picture> bad(14, vc1_full_picture());
+    bad[0].width_mbs = 0;
+    bad[1].width_mbs = 257;
+    bad[2].height_mbs = 257;
+    bad[3].condover = 1;
+    bad[4].pq = 32;
+    bad[5].interpolation = 16;
+    bad[6].alt_pq_edge_mask = 16;
+    bad[7].forward_distance = 16;
+    bad[8].mv_table = 8;
+    bad[9].fcm = Vc1Fcm::Progressive;   // a second field of a frame
+    bad[10].type = Vc1PictureType(5);
+    bad[11] = sk;
+    bad[11].loop_filter = true;
+    bad[12] = sk;
+    bad[12].bitplane_present = false;
+    bad[13] = sk;
+    bad[13].raw_skip = true;
+    for (const Vc1Picture& v : bad) {
+      Buffer g;
+      auto wg = g.writer();
+      CHECK(vc1_pic_state(wg, v) == MemStatus::BadArgument && wg.count() == 0 && g.untouched());
+    }
+    for (uint32_t room = 0; room < 6; ++room) {
+      Buffer g;
+      auto wg = g.writer(room);
+      CHECK(vc1_pic_state(wg, p) == MemStatus::NoSpace && wg.count() == 0 && g.untouched());
+    }
+  }
+  // VC1_PRED_PIPE_STATE.
+  {
+    Vc1PredPipe p;
+    p.replication = 0xD;
+    p.single_forward = 3;
+    p.single_backward = 2;
+    p.double_forward = 1;
+    p.double_backward = 2;
+    p.single_fwd = {{1, 2}, {3, 4}};
+    p.double_fwd = {{5, 6}, {7, 8}};
+    p.single_bwd = {{9, 10}, {11, 12}};
+    p.double_bwd = {{13, 14}, {15, 63}};
+    Buffer b;
+    auto w = b.writer();
+    CHECK(vc1_pred_pipe_state(w, p) == MemStatus::Ok && w.count() == 6);
+    CHECK(b.words[0] == 0x72010004u);
+    CHECK(b.words[1] == ((0xDu << 4) | (2u << 8) | (3u << 10) | (2u << 12) | (1u << 14)));
+    CHECK(b.words[2] == (1u | (2u << 8) | (3u << 16) | (4u << 24)));
+    CHECK(b.words[3] == (5u | (6u << 8) | (7u << 16) | (8u << 24)));
+    CHECK(b.words[4] == (9u | (10u << 8) | (11u << 16) | (12u << 24)));
+    CHECK(b.words[5] == (13u | (14u << 8) | (15u << 16) | (63u << 24)));
+    Vc1PredPipe bad = p;
+    bad.single_fwd.scale[1] = 64;
+    Buffer c;
+    auto wc = c.writer();
+    CHECK(vc1_pred_pipe_state(wc, bad) == MemStatus::BadArgument && c.untouched());
+    bad = p;
+    bad.replication = 16;
+    CHECK(vc1_pred_pipe_state(wc, bad) == MemStatus::BadArgument && c.untouched());
+  }
+  // VC1_DIRECTMODE_STATE: 3 dwords, 7 in the Haswell B0+ form.
+  for (MfxForm form : {MfxForm::Gen7, MfxForm::Gen75Short, MfxForm::Gen75Long}) {
+    Buffer b;
+    auto w = b.writer();
+    CHECK(vc1_directmode_state(w, form, 0x00100040u, 0x00200000u) == MemStatus::Ok);
+    if (form == MfxForm::Gen75Long) {
+      CHECK(w.count() == 7 && b.words[0] == 0x72020005u && b.words[1] == 0x00100040u && b.words[2] == 0 && b.words[3] == 0 &&
+            b.words[4] == 0x00200000u && b.words[5] == 0 && b.words[6] == 0);
+    } else {
+      CHECK(w.count() == 3 && b.words[0] == 0x72020001u && b.words[1] == 0x00100040u && b.words[2] == 0x00200000u);
+    }
+    Buffer c;
+    auto wc = c.writer();
+    CHECK(vc1_directmode_state(wc, form, 0x00100020u, 0) == MemStatus::BadArgument && c.untouched());
+    auto small = c.writer(form == MfxForm::Gen75Long ? 6 : 2);
+    CHECK(vc1_directmode_state(small, form, 0, 0) == MemStatus::NoSpace && c.untouched());
+  }
+  // MFD_VC1_BSD_OBJECT (rule 5).
+  {
+    Vc1Slice s;
+    s.data_offset = 1000;
+    s.data_size = 300;
+    s.mb_bit_offset = 8 * 13 + 5;
+    s.start_row = 7;
+    Buffer b;
+    auto w = b.writer();
+    CHECK(vc1_bsd_object(w, s, 256) == MemStatus::Ok && w.count() == 5);
+    CHECK(b.words[0] == 0x72280003u && b.words[1] == 287u && b.words[2] == 1013u && b.words[3] == ((7u << 16) | 256u) && b.words[4] == 5u);
+    Buffer c;
+    auto wc = c.writer();
+    CHECK(vc1_bsd_object(wc, s, 7) == MemStatus::BadArgument && c.untouched());
+    CHECK(vc1_bsd_object(wc, s, 512) == MemStatus::BadArgument && c.untouched());
+    Vc1Slice t = s;
+    t.mb_bit_offset = 8 * 300;
+    CHECK(vc1_bsd_object(wc, t, 8) == MemStatus::BadArgument && c.untouched());
+    t = s;
+    t.start_row = 256;
+    CHECK(vc1_bsd_object(wc, t, 300) == MemStatus::BadArgument && c.untouched());
+    t = s;
+    t.data_size = 0;
+    CHECK(vc1_bsd_object(wc, t, 8) == MemStatus::BadArgument && c.untouched());
+  }
+  // What the engine is given of a unit (rule 5).
+  {
+    // The engine's reading: from the first byte on, a 03 after two zeros (counted from there) followed by a byte below 4 is dropped.
+    const auto engine_reads = [](const uint8_t* d, size_t n) {
+      std::vector<uint8_t> o;
+      for (size_t k = 0; k < n; ++k) {
+        if (d[k] == 3 && k >= 2 && d[k - 1] == 0 && d[k - 2] == 0 && k + 1 < n && d[k + 1] < 4) continue;
+        o.push_back(d[k]);
+      }
+      return o;
+    };
+    // SMPTE 421M E.2.1 on the whole unit (as the CPU decoder reads it).
+    const auto unescape = [](const std::vector<uint8_t>& in) {
+      if (in.size() < 4) return in;
+      std::vector<uint8_t> o;
+      for (size_t k = 0; k < in.size(); ++k) {
+        if (in[k] == 3 && k >= 2 && in[k - 1] == 0 && in[k - 2] == 0 && k + 1 < in.size() && in[k + 1] < 4) {
+          o.push_back(in[++k]);
+          continue;
+        }
+        o.push_back(in[k]);
+      }
+      return o;
+    };
+    struct Case {
+      std::vector<uint8_t> unit;
+      uint32_t bits;
+      bool advanced;
+      std::vector<uint8_t> want;   // the bytes given (the bit offset is bits % 8)
+    };
+    const Case cases[] = {
+        {{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}, 21, true, {0x33, 0x44, 0x55, 0x66}},
+        {{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}, 3, true, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66}},
+        // A prevention byte inside the header: the macroblock layer as stored.
+        {{0x12, 0x00, 0x00, 0x03, 0x01, 0x77, 0x88, 0x99, 0xAA}, 8 * 4 + 2, true, {0x77, 0x88, 0x99, 0xAA}},
+        // One in the macroblock layer: kept.
+        {{0x12, 0x34, 0x00, 0x00, 0x03, 0x02, 0x99}, 8 * 1, true, {0x34, 0x00, 0x00, 0x03, 0x02, 0x99}},
+        // Simple and Main profile: copied, whatever they hold.
+        {{0x12, 0x00, 0x00, 0x03, 0x01, 0x77}, 8 * 3 + 1, false, {0x03, 0x01, 0x77}},
+        // 00 00 03 followed by 4 or more is no prevention byte.
+        {{0x12, 0x00, 0x00, 0x03, 0x04, 0x77}, 8 * 3, true, {0x03, 0x04, 0x77}},
+        // A run of zeros into the first macroblock byte: the companion's rule would start the engine inside 00 00 03; the layer is
+        // escaped afresh (the zeros before it are not seen).
+        {{0x12, 0x34, 0x00, 0x00, 0x03, 0x02, 0x99}, 8 * 3 + 6, true, {0x00, 0x02, 0x99}},
+        {{0x00, 0x00, 0x03, 0x00, 0x03, 0x01, 0x55}, 8 * 1, true, {0x00, 0x00, 0x03, 0x03, 0x01, 0x55}},
+        // Units below 4 bytes have no prevention bytes.
+        {{0x00, 0x00, 0x03}, 8 * 2, true, {0x03}},
+    };
+    for (const Case& c : cases) {
+      std::vector<uint8_t> out(vc1_engine_unit_bound(c.unit.size()), 0xEE);
+      uint32_t n = 0, off = 9;
+      CHECK(vc1_engine_unit(ConstByteView(c.unit.data(), c.unit.size()), c.bits, c.advanced, ByteView(out.data(), out.size()), &n, &off));
+      CHECK(off == c.bits % 8 && n == c.want.size() && std::equal(c.want.begin(), c.want.end(), out.begin()));
+    }
+    // Refusals: a position past the unit, no room.
+    std::vector<uint8_t> u = {0x00, 0x00, 0x03, 0x00, 0x11};
+    std::vector<uint8_t> out(16);
+    uint32_t n = 0, off = 0;
+    CHECK(!vc1_engine_unit(ConstByteView(u.data(), u.size()), 8 * 4, true, ByteView(out.data(), out.size()), &n, &off));
+    CHECK(vc1_engine_unit(ConstByteView(u.data(), u.size()), 8 * 3, true, ByteView(out.data(), out.size()), &n, &off) && n == 1 && out[0] == 0x11);
+    CHECK(!vc1_engine_unit(ConstByteView(u.data(), u.size()), 8 * 5, false, ByteView(out.data(), out.size()), &n, &off));
+    CHECK(!vc1_engine_unit(ConstByteView(u.data(), u.size()), 0, true, ByteView(out.data(), 3), &n, &off));
+    CHECK(!vc1_engine_unit(ConstByteView(u.data(), u.size()), 0, false, ByteView(out.data(), 4), &n, &off));
+    // Truncated and bit-flipped units full of prevention sequences: the engine reads the unescaped unit from the macroblock's byte on.
+    srand(5);
+    int compared = 0;
+    for (int round = 0; round < 6000; ++round) {
+      std::vector<uint8_t> unit(size_t(1 + rand() % 24));
+      for (uint8_t& b : unit) b = (rand() % 3 == 0) ? 0 : (rand() % 4 == 0) ? 3 : uint8_t(rand() % 6);
+      if (rand() % 2) unit[size_t(rand()) % unit.size()] ^= uint8_t(1u << (rand() % 8));
+      if (rand() % 3 == 0) unit.resize(size_t(1 + rand() % int(unit.size())));
+      const std::vector<uint8_t> unescaped = unescape(unit);
+      const uint32_t bits = uint32_t(rand()) % uint32_t(8 * unit.size() + 16);
+      std::vector<uint8_t> given(vc1_engine_unit_bound(unit.size()));
+      uint32_t written = 0, offset = 0;
+      const bool ok = vc1_engine_unit(ConstByteView(unit.data(), unit.size()), bits, true, ByteView(given.data(), given.size()), &written, &offset);
+      CHECK(ok == (bits / 8 < unescaped.size()));
+      if (!ok) continue;
+      ++compared;
+      const std::vector<uint8_t> tail(unescaped.begin() + long(bits / 8), unescaped.end());
+      CHECK(written <= given.size() && offset == bits % 8 && engine_reads(given.data(), written) == tail);
+    }
+    CHECK(compared > 1000);
+  }
+  // The bit plane buffer.
+  {
+    const std::vector<uint8_t> skip = {1, 0, 1, 0, 0, 1, 1, 1, 0}, mvtype = {0, 1, 1, 0, 0, 0, 1, 0, 1};
+    ArrayView<const uint8_t> planes[3] = {ArrayView<const uint8_t>(), ArrayView<const uint8_t>(skip.data(), skip.size()),
+                                          ArrayView<const uint8_t>(mvtype.data(), mvtype.size())};
+    std::vector<uint8_t> out(6, 0xEE);
+    CHECK(vc1_bitplane_pitch(3) == 2 && vc1_bitplane_pitch(4) == 2 && vc1_bitplane_pitch(1) == 1);
+    CHECK(vc1_pack_bitplane(Vc1PictureType::P, 3, 3, planes, ByteView(out.data(), out.size())));
+    // Row 0: mb 0 = skip (2), mb 1 = mvtype (4), mb 2 = both (6); row 1: 0, 0, 2; row 2: 6, 2, 4 (the even macroblock in the low nibble).
+    CHECK(out[0] == 0x42 && out[1] == 0x06 && out[2] == 0x00 && out[3] == 0x02 && out[4] == 0x26 && out[5] == 0x04);
+    std::vector<uint8_t> sk(4, 0xEE);
+    CHECK(vc1_pack_bitplane(Vc1PictureType::Skipped, 3, 2, planes, ByteView(sk.data(), sk.size())));
+    CHECK(sk[0] == 0x22 && sk[1] == 0x02 && sk[2] == 0x22 && sk[3] == 0x02);
+    CHECK(!vc1_pack_bitplane(Vc1PictureType::P, 3, 3, planes, ByteView(out.data(), 5)));
+    CHECK(!vc1_pack_bitplane(Vc1PictureType::P, 4, 3, planes, ByteView(out.data(), out.size())));   // the planes are too short
+    CHECK(!vc1_pack_bitplane(Vc1PictureType::P, 0, 3, planes, ByteView(out.data(), out.size())));
+  }
+  // Step 4: the surface records and the prediction state.
+  {
+    Vc1SurfaceState anchor, current;
+    vc1_begin_surface(anchor, Vc1PictureType::I, Vc1Fcm::Progressive, false);
+    CHECK(anchor.valid && anchor.type_top == Vc1PictureType::I && anchor.type_bottom == Vc1PictureType::I && !anchor.interlaced);
+    vc1_begin_surface(current, Vc1PictureType::P, Vc1Fcm::Progressive, false);
+    Vc1IntensityCompensation ic;
+    ic.scale[0] = ic.scale[1] = 40;
+    ic.shift[0] = ic.shift[1] = 61;
+    vc1_record_compensation(Vc1Fcm::Progressive, false, Vc1FieldReference{}, ic, &anchor, &current);
+    CHECK(anchor.ic_count[0] == 1 && anchor.ic_count[1] == 1 && anchor.ic_scale[0][0] == 40 && anchor.ic_shift[1][0] == 61);
+    CHECK(current.ic_count[0] == 0);
+    Vc1PredPipe p = vc1_pred_pipe(Vc1PictureType::P, false, &anchor, nullptr);
+    CHECK(p.single_forward == 1 && p.single_fwd.scale[0] == 40 && p.single_fwd.shift[0] == 61 && p.single_fwd.scale[1] == 0 && p.double_forward == 0 &&
+          p.replication == 0 && p.single_backward == 0);
+    p = vc1_pred_pipe(Vc1PictureType::B, false, &anchor, &current);
+    CHECK(p.single_forward == 1 && p.single_backward == 0);
+    p = vc1_pred_pipe(Vc1PictureType::I, false, &anchor, &current);
+    CHECK(p.single_forward == 0 && p.single_fwd.scale[0] == 0);
+    // An interlaced picture reads both fields' records and the replication of interlaced references.
+    anchor.interlaced = true;
+    p = vc1_pred_pipe(Vc1PictureType::B, true, &anchor, &anchor);
+    CHECK(p.single_forward == 3 && p.single_backward == 3 && p.replication == 0xF && p.single_fwd.scale[1] == 40);
+    // Re-decoding a surface clears its record; a second field keeps the first field's.
+    vc1_begin_surface(anchor, Vc1PictureType::P, Vc1Fcm::FieldTopFirst, false);
+    CHECK(anchor.ic_count[0] == 0 && anchor.type_top == Vc1PictureType::P && anchor.interlaced);
+    anchor.ic_count[1] = 1;
+    vc1_begin_surface(anchor, Vc1PictureType::I, Vc1Fcm::FieldTopFirst, true);
+    CHECK(anchor.ic_count[1] == 1 && anchor.type_top == Vc1PictureType::P && anchor.type_bottom == Vc1PictureType::I);
+    // Field pictures, one reference field: which field is compensated (the closest of a first field is the forward frame's last
+    // field; of a second field its own first field).
+    struct Case {
+      Vc1Fcm fcm;
+      bool second, other;
+      uint32_t fields;
+      int forward_top, forward_bottom, current_top, current_bottom;
+    };
+    const Case cases[] = {
+        {Vc1Fcm::FieldTopFirst, false, false, 3, 0, 1, 0, 0},     // the forward bottom field
+        {Vc1Fcm::FieldTopFirst, false, true, 3, 1, 0, 0, 0},      // the forward top field
+        {Vc1Fcm::FieldBottomFirst, false, false, 3, 1, 0, 0, 0},
+        {Vc1Fcm::FieldTopFirst, true, false, 3, 0, 0, 1, 0},      // a bottom second field: its own top field
+        {Vc1Fcm::FieldTopFirst, true, true, 3, 0, 1, 0, 0},       // ... or the forward bottom field
+        {Vc1Fcm::FieldBottomFirst, true, false, 3, 0, 0, 0, 1},   // a top second field: its own bottom field
+        {Vc1Fcm::FieldBottomFirst, true, true, 3, 1, 0, 0, 0},
+        {Vc1Fcm::FieldTopFirst, false, true, 2, 0, 0, 0, 0},      // the field read is not compensated
+    };
+    for (const Case& c : cases) {
+      Vc1SurfaceState fwd, cur;
+      fwd.valid = cur.valid = true;
+      Vc1IntensityCompensation fic;
+      fic.fields = c.fields;
+      fic.scale[0] = 10;
+      fic.scale[1] = 20;
+      Vc1FieldReference refs;
+      refs.reference_other = c.other;
+      refs.top_field_first = c.fcm == Vc1Fcm::FieldTopFirst;
+      vc1_record_compensation(c.fcm, c.second, refs, fic, &fwd, &cur);
+      CHECK(int(fwd.ic_count[0]) == c.forward_top && int(fwd.ic_count[1]) == c.forward_bottom && int(cur.ic_count[0]) == c.current_top &&
+            int(cur.ic_count[1]) == c.current_bottom);
+      if (fwd.ic_count[1] == 1) CHECK(fwd.ic_scale[1][0] == 20);
+      if (cur.ic_count[0] == 1) CHECK(cur.ic_scale[0][0] == 10);
+    }
+    // Two reference fields: both compensated fields are; a field compensated twice gets the double state, never a third.
+    Vc1SurfaceState fwd, cur;
+    fwd.valid = cur.valid = true;
+    Vc1FieldReference two;
+    two.two_references = true;
+    Vc1IntensityCompensation fic;
+    fic.scale[0] = 11;
+    fic.scale[1] = 12;
+    fic.shift[0] = 13;
+    fic.shift[1] = 14;
+    vc1_record_compensation(Vc1Fcm::FieldTopFirst, false, two, fic, &fwd, &cur);
+    CHECK(fwd.ic_count[0] == 1 && fwd.ic_count[1] == 1);
+    fic.scale[1] = 22;
+    vc1_record_compensation(Vc1Fcm::FieldTopFirst, true, two, fic, &fwd, &cur);
+    CHECK(fwd.ic_count[1] == 2 && fwd.ic_scale[1][1] == 22 && cur.ic_count[0] == 1 && cur.ic_scale[0][0] == 11);
+    vc1_record_compensation(Vc1Fcm::FieldTopFirst, true, two, fic, &fwd, &cur);
+    CHECK(fwd.ic_count[1] == 2);
+    p = vc1_pred_pipe(Vc1PictureType::P, true, &fwd, nullptr);
+    CHECK(p.single_forward == 3 && p.double_forward == 2 && p.double_fwd.scale[1] == 22 && p.single_fwd.shift[1] == 14);
+    vc1_record_compensation(Vc1Fcm::Progressive, false, two, fic, nullptr, &cur);   // no forward surface: nothing
+  }
+}
+
+struct Vc1Fixture {
+  Vc1DecodeJob job;
+  std::vector<Vc1Slice> slices;
+};
+
+Vc1Fixture vc1_fixture(MfxForm form, Vc1PictureType type) {
+  Vc1Fixture f;
+  Vc1DecodeJob& j = f.job;
+  j.form = form;
+  j.picture.width_mbs = 45;
+  j.picture.height_mbs = 36;
+  j.picture.advanced = true;
+  j.picture.type = type;
+  j.picture.loop_filter = type != Vc1PictureType::Skipped;
+  j.picture.pq = 7;
+  j.picture.bitplane_present = type == Vc1PictureType::Skipped || type == Vc1PictureType::P;
+  j.output = nv12(0x02000000, 720, 576);
+  j.bitstream = 0x01000000;
+  j.intra_row = 0x01100000;
+  j.deblocking_row = 0x01200000;
+  j.bsd_mpc_row = 0x01300000;
+  j.bitplane = j.picture.bitplane_present ? 0x01400000u : 0u;
+  const bool inter = type == Vc1PictureType::P || type == Vc1PictureType::B || type == Vc1PictureType::Skipped;
+  j.forward = inter ? 0x03000000u : 0u;
+  j.backward = type == Vc1PictureType::B ? 0x04000000u : 0u;
+  j.dmv_write = type == Vc1PictureType::P || type == Vc1PictureType::Skipped ? 0x05000000u : 0u;
+  j.dmv_read = type == Vc1PictureType::B ? 0x06000000u : 0u;
+  j.picture.dmv_valid = type == Vc1PictureType::B;
+  for (uint32_t i = 0; i < 4; ++i) {
+    Vc1Slice s;
+    s.data_offset = i * 500;
+    s.data_size = 500;
+    s.mb_bit_offset = 8 * (i + 2) + i;
+    s.start_row = i * 9;
+    f.slices.push_back(s);
+  }
+  j.slices = ArrayView<const Vc1Slice>(f.slices.data(), f.slices.size());
+  return f;
+}
+
+void test_vc1_batch() {
+  for (MfxForm form : {MfxForm::Gen7, MfxForm::Gen75Short, MfxForm::Gen75Long}) {
+    for (Vc1PictureType type : {Vc1PictureType::I, Vc1PictureType::P, Vc1PictureType::B, Vc1PictureType::BI, Vc1PictureType::Skipped}) {
+      Vc1Fixture f = vc1_fixture(form, type);
+      const uint64_t body = vc1_decode_dwords(f.job);
+      CHECK(body != 0);
+      Buffer b;
+      auto w = b.writer();
+      CHECK(build_vc1_decode(w, f.job) == MemStatus::Ok);
+      CHECK((w.count() == body + 1 || w.count() == body + 2) && w.count() % 2 == 0);
+      bool ok = false;
+      const std::vector<uint32_t> h = walk(b.words.data(), w.count(), &ok);
+      CHECK(ok);
+      std::vector<uint32_t> expect = {kFlush, kPms, kSurf, kPipeBuf, kBsp, kVc1Pic, kVc1Pred, kVc1Dmv, kIndObj, kVc1Bsd, kVc1Bsd, kVc1Bsd, kVc1Bsd, kEnd};
+      if (w.count() == body + 2) expect.push_back(0);
+      CHECK(h == expect);
+      // PIPE_MODE_SELECT: VC-1, decode, long format, VLD; the post-deblocking output with the loop filter (never for a skipped picture).
+      const bool post = type != Vc1PictureType::Skipped;
+      CHECK(b.words[5] == ((1u << 17) | (post ? 1u << 9 : 1u << 8) | 1u));
+      const bool lng = form == MfxForm::Gen75Long;
+      const uint32_t pipe = 4 + 5 + 6;
+      CHECK(b.words[pipe + 1] == (post ? 0u : 0x02000000u) && b.words[pipe + (lng ? 4u : 2u)] == (post ? 0x02000000u : 0u));
+      CHECK(b.words[pipe + (lng ? 13u : 5u)] == 0x01100000u && b.words[pipe + (lng ? 16u : 6u)] == 0x01200000u);
+      // The references: forward 0 and 2, backward 1 and 3 (the forward one without one), repeated.
+      const uint32_t ref0 = pipe + (lng ? 19u : 7u), step = lng ? 2u : 1u;
+      const uint32_t fwd = f.job.forward, bwd = f.job.backward != 0 ? f.job.backward : f.job.forward;
+      for (uint32_t i = 0; i < 16; ++i) CHECK(b.words[ref0 + step * i] == ((i & 1u) ? bwd : fwd));
+      const uint32_t bsp = pipe + (lng ? 61u : 24u);
+      CHECK(b.words[bsp + 1] == 0x01300000u && b.words[bsp + (lng ? 4u : 2u)] == 0 && b.words[bsp + (lng ? 7u : 3u)] == f.job.bitplane);
+      const uint32_t pic = bsp + (lng ? 10u : 4u);
+      CHECK(b.words[pic] == 0x72210004u && field(b.words[pic + 3], 26, 28) == (type == Vc1PictureType::Skipped ? 1u : uint32_t(type)));
+      const uint32_t dmv = pic + 6 + 6;
+      CHECK(b.words[dmv + 1] == f.job.dmv_write && b.words[dmv + (lng ? 4u : 2u)] == f.job.dmv_read);
+      const uint32_t ind = dmv + (lng ? 7u : 3u);
+      CHECK(b.words[ind + 1] == 0x01000000u && b.words[ind + (lng ? 4u : 2u)] == 0x80000000u);
+      const uint32_t bsd = ind + (lng ? 26u : 11u);
+      for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t* o = &b.words[bsd + 5 * i];
+        const uint32_t header = i + 2;
+        CHECK(o[0] == 0x72280003u && o[1] == 500u - header && o[2] == i * 500u + header && o[4] == i);
+        CHECK(o[3] == ((i * 9u) << 16 | (i == 3 ? 36u : (i + 1) * 9u)));
+      }
+      for (uint64_t room = 0; room < w.count(); room += 7) {
+        Buffer c;
+        auto small = c.writer(room);
+        CHECK(build_vc1_decode(small, f.job) == MemStatus::NoSpace && small.count() == 0 && c.untouched());
+      }
+    }
+  }
+  // A second field puts its own surface at its first field's reference place.
+  {
+    Vc1Fixture f = vc1_fixture(MfxForm::Gen7, Vc1PictureType::P);
+    f.job.picture.fcm = Vc1Fcm::FieldTopFirst;
+    f.job.picture.second_field = true;
+    uint32_t slots[16];
+    CHECK(vc1_reference_slots(f.job, slots));
+    CHECK(slots[0] == 0x02000000u && slots[1] == 0x02000000u && slots[2] == 0x03000000u && slots[3] == 0x03000000u && slots[4] == 0x02000000u);
+    f.job.picture.fcm = Vc1Fcm::FieldBottomFirst;
+    CHECK(vc1_reference_slots(f.job, slots));
+    CHECK(slots[0] == 0x03000000u && slots[2] == 0x02000000u && slots[3] == 0x02000000u);
+    // A field picture's rows: the last unit ends at row 18.
+    f.slices.resize(2);
+    f.slices[1].start_row = 9;
+    f.job.slices = ArrayView<const Vc1Slice>(f.slices.data(), f.slices.size());
+    f.job.forward = 0;   // a P second field may read only its first field
+    Buffer b;
+    auto w = b.writer();
+    CHECK(build_vc1_decode(w, f.job) == MemStatus::Ok);
+    for (uint64_t i = 0; i < w.count(); ++i)
+      if (b.words[i] == 0x72280003u && (b.words[i + 3] >> 16) == 9) CHECK((b.words[i + 3] & 0x1FFu) == 18);
+  }
+  // Rejections.
+  {
+    const Vc1Fixture base = vc1_fixture(MfxForm::Gen7, Vc1PictureType::B);
+    std::vector<Vc1Fixture> bad(16, base);
+    bad[0].job.forward = 0;
+    bad[1].job.backward = 0;
+    bad[2].job.bitstream = 0x01000040;
+    bad[3].job.intra_row = 0;
+    bad[4].job.bitplane = 0x01400000;          // a buffer the state does not say is present
+    bad[5].slices[0].start_row = 1;            // the first unit starts at row 0
+    bad[6].slices[2].start_row = 9;            // not after the unit before it
+    bad[7].slices[3].start_row = 36;           // past the picture
+    bad[8].slices[1].mb_bit_offset = 8 * 500;  // the header past the unit
+    bad[9].job.output = nv12(0x02000000, 1280, 576);
+    bad[10].job.output.address = 0x02000040;
+    bad[11].job.picture.pq = 40;
+    bad[12].job.pred.single_fwd.shift[0] = 64;
+    bad[13].job.dmv_read = 0;                  // the direct MVs are said to be valid
+    bad[14].job.picture.type = Vc1PictureType::Skipped;   // a skipped picture with the loop filter
+    bad[15].job.dmv_write = 0x05000010;
+    for (Vc1Fixture& f : bad) {
+      f.job.slices = ArrayView<const Vc1Slice>(f.slices.data(), f.slices.size());
+      Buffer b;
+      auto w = b.writer();
+      CHECK(vc1_decode_dwords(f.job) == 0 || build_vc1_decode(w, f.job) == MemStatus::BadArgument);
+      CHECK(build_vc1_decode(w, f.job) == MemStatus::BadArgument && w.count() == 0 && b.untouched());
+    }
+  }
+  srand(29);
+  for (int round = 0; round < 3000; ++round) {
+    Vc1Fixture f = vc1_fixture(round % 3 == 0 ? MfxForm::Gen7 : round % 3 == 1 ? MfxForm::Gen75Short : MfxForm::Gen75Long,
+                               Vc1PictureType(round % 5));
+    Vc1Slice& s = f.slices[size_t(rand() % 4)];
+    switch (rand() % 6) {
+      case 0: s.start_row = uint32_t(rand()) % 60; break;
+      case 1: s.mb_bit_offset = uint32_t(rand()) % 5000; break;
+      case 2: s.data_size = uint32_t(rand()) % 700; break;
+      case 3: f.job.picture.pq = uint32_t(rand()) % 40; break;
+      case 4: f.job.picture.height_mbs = uint32_t(rand()) % 300; break;
+      default: f.job.picture.fcm = Vc1Fcm(rand() % 4); break;
+    }
+    const uint64_t body = vc1_decode_dwords(f.job);
+    Buffer b;
+    auto w = b.writer();
+    const MemStatus st = build_vc1_decode(w, f.job);
+    if (st == MemStatus::Ok) {
+      bool ok = false;
+      walk(b.words.data(), w.count(), &ok);
+      CHECK(ok && body != 0 && (w.count() == body + 1 || w.count() == body + 2));
+    } else {
+      CHECK(st == MemStatus::BadArgument && w.count() == 0 && b.untouched());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1299,6 +1857,8 @@ int main() {
   test_mpeg2_batch();
   test_jpeg_commands();
   test_jpeg_batch();
+  test_vc1_commands();
+  test_vc1_batch();
   if (g_failed != 0) {
     printf("IntelGen7MfxTest: %d failed\n", g_failed);
     return 1;

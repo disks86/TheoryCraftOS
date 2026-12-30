@@ -84,6 +84,10 @@ class AmdR600UvdEngine final : public IAmdR600UvdBlock {
   [[nodiscard]] AmdR600UvdStatus ib_test(amd_radeon::AmdRadeonScheduler& scheduler, amd_radeon::AmdRadeonIbPool& pool,
                                          IAmdR600UvdClocks& clocks) override;
   // 13.1 "Stop" (also the suspend step of 7.2); every pending UVD fence completes as failed. Safe without start().
+  // A destroy message of `handle` (a stream a client left open), through the kernel's message page. NotStarted before start(),
+  // IbTestFailed when the message did not complete.
+  [[nodiscard]] AmdR600UvdStatus destroy_session(amd_radeon::AmdRadeonScheduler& scheduler, amd_radeon::AmdRadeonIbPool& pool,
+                                                 uint32_t handle) override;
   void stop() override;
   bool started() const override { return started_; }
 
@@ -92,7 +96,7 @@ class AmdR600UvdEngine final : public IAmdR600UvdBlock {
   amd_radeon::AmdRadeonFenceRing& fences() override { return fences_; }
   amd_radeon::IAmdRadeonCpPackets* packets() override { return packets_.has_value() ? &packets_.value() : nullptr; }
 
-  uint64_t buffer_mc() const { return buffer_mc_; }
+  uint64_t buffer_mc() const override { return buffer_mc_; }
   // The fence word (RadeonKmsCore 10.3: at the firmware size rounded up to 8 bytes) and the message page (the last 4 KiB).
   uint64_t fence_offset() const { return (image_.size() + 7) & ~uint64_t{7}; }
   uint64_t message_offset() const { return buffer_bytes() - amd_radeon::uvd::kGpuPage; }

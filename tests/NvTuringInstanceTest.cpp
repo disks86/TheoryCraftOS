@@ -416,6 +416,7 @@ void gsp_refused() {
       if (strcmp(instance.status(), c.status) != 0) printf("  chipset %#x: %s\n", c.chipset, instance.status());
       CHECK(instance.running() && strcmp(instance.status(), c.status) == 0 && instance.probe() != nullptr);
       CHECK(instance.gsp() == nullptr && !instance.gsp_running() && instance.function_resets() == 0);
+      CHECK(instance.video_codec() == nullptr);   // NVDEC runs only through GSP-RM (13.1)
       CHECK((firmware.reads != 0) == c.reads_files);
       CHECK(board.arena.live_device_allocations() == 0);
       // Suspend and resume try the boot again (nothing was kept), and stop leaves nothing behind.

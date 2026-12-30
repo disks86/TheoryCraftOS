@@ -2,8 +2,9 @@
 # state: docs/Hardware/Status/Intel/XeHPG.md).
 # Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_registers.py (IntelXeHpgRegisters.hpp),
 #                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_workarounds.py (IntelXeHpgWorkaroundTables.hpp),
-#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py (IntelXeHpgCommandTables.hpp),
-#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py (IntelXeHpgSurfaceTables.hpp)
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py (IntelXeHpgCommandTables.hpp, IntelXeHpgVideoCommandTables.hpp),
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py (IntelXeHpgSurfaceTables.hpp),
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_video.py (IntelXeHpgVideoTables.hpp)
 name: IntelXeHpg
 register: hardware::intel_xehpg::register_intel_xehpg
 arch: x86_64 aarch64
@@ -33,7 +34,15 @@ source: IntelXeHpgRayTracing.cpp
 source: IntelXeHpgSurface.cpp
 source: IntelXeHpgUapi.cpp
 source: IntelXeHpgOa.cpp
+source: IntelXeHpgOaUapi.cpp
+source: IntelXeHpgVideo.cpp
+source: IntelXeHpgPxp.cpp
 source: IntelXeHpgFirmware.cpp
+source: IntelXeHpgScheduler.cpp
+source: IntelXeHpgObjects.cpp
+source: IntelXeHpgVm.cpp
+source: IntelXeHpgXeBackend.cpp
+source: IntelXeHpgI915Backend.cpp
 source: IntelXeHpgDevice.cpp
 source: IntelXeHpgInstance.cpp
 source: IntelXeHpgRegistration.cpp
@@ -63,4 +72,12 @@ test: IntelXeHpgDeviceTest tests/IntelXeHpgDeviceTest.cpp tests/HostThreads.cpp 
 test: IntelXeHpgRegistrationTest tests/IntelXeHpgRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: IntelXeHpgUapiTest tests/IntelXeHpgUapiTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: IntelXeHpgOaTest tests/IntelXeHpgOaTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgOaUapiTest tests/IntelXeHpgOaUapiTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: IntelXeHpgFirmwareTest tests/IntelXeHpgFirmwareTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgSchedulerTest tests/IntelXeHpgSchedulerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgObjectsTest tests/IntelXeHpgObjectsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgVmTest tests/IntelXeHpgVmTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgXeBackendTest tests/IntelXeHpgXeBackendTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgI915BackendTest tests/IntelXeHpgI915BackendTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgVideoTest tests/IntelXeHpgVideoTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelXeHpgPxpTest tests/IntelXeHpgPxpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

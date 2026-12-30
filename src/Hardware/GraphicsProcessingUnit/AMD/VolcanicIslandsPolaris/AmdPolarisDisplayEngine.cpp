@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplayEngine.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomConstants.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -160,6 +161,8 @@ uint32_t AmdPolarisDisplayEngine::active_crtcs() const {
 }
 
 DisplayEngineStatus AmdPolarisDisplayEngine::start(bool virtual_function) {
+  kernel::ScopedMutex outputs(output_mutex_);
+  disable_all_outputs();
   kernel::ScopedMutex guard(mutex_);
   stop_locked();
   const DisplayEngineStatus status = start_locked(virtual_function);
@@ -339,6 +342,10 @@ DisplayEngineStatus AmdPolarisDisplayEngine::read_connectors() {
     }
     c.hpd_kind = hpd_kind;
     c.panel = path.connector_type == AtomConnectorType::Edp || path.connector_type == AtomConnectorType::Lvds;
+    // AtomBios.md 12.1: the connector's object id (bits 7:0) names the dual-link DVI connectors.
+    const uint32_t connector_id = path.connector_object & 0xFFu;
+    c.dual_link = connector_id == amd_atom::legacy::CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_I ||
+                  connector_id == amd_atom::legacy::CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_D;
     c.has_ddc = path.has_ddc;
     c.ddc_line = path.ddc_line;
     if (path.has_hpd) {
@@ -394,6 +401,9 @@ DisplayEngineStatus AmdPolarisDisplayEngine::enable_hpd() {
 }
 
 void AmdPolarisDisplayEngine::stop() {
+  // The lit outputs first: their disable sequence talks to the sinks over AUX, which takes mutex_ itself.
+  kernel::ScopedMutex outputs(output_mutex_);
+  disable_all_outputs();
   kernel::ScopedMutex guard(mutex_);
   stop_locked();
 }
@@ -408,6 +418,8 @@ void AmdPolarisDisplayEngine::stop_locked() {
     }
   }
   active_crtcs_ = 0;
+  for (DisplayOutputState& output : outputs_) output = DisplayOutputState{};
+  for (uint32_t& level : saved_backlight_) level = 0;
   if (hpd_.has_value()) {
     for (uint32_t pin = 0; pin < kDisplayHpdPins; ++pin) {
       const uint32_t bit = 1u << pin;

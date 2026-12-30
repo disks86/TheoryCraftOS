@@ -483,14 +483,14 @@ NbioStatus AmdNavi3xNbio::common_init(const CommonInitConfig& config, HdpFlushPo
   return NbioStatus::kOk;
 }
 
-bool AmdNavi3xNbio::needs_reset_before_init(amd_core::AmdCoreMmio& mmio, uint32_t mp0_segment0_base, bool s3_resume,
-                                            driver::ITimeSource& time) {
-  if (mp0_segment0_base > kAllOnes - kMp0C2pmsg81) [[unlikely]] return false;
+Optional<bool> AmdNavi3xNbio::needs_reset_before_init(amd_core::AmdCoreMmio& mmio, uint32_t mp0_segment0_base, bool s3_resume,
+                                                      driver::ITimeSource& time) {
+  if (mp0_segment0_base > kAllOnes - kMp0C2pmsg81) [[unlikely]] return Optional<bool>();
   const uint32_t w = mp0_segment0_base + kMp0C2pmsg81;
   const uint32_t first = mmio.read(w);
-  if (!s3_resume) return first != 0;
+  if (!s3_resume) return Optional<bool>(first != 0);
   time.delay_us(100'000);
-  return mmio.read(w) != first;
+  return Optional<bool>(mmio.read(w) != first);
 }
 
 NbioStatus AmdNavi3xNbio::s2a_write(uint32_t entry, uint32_t value, bool enable) {

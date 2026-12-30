@@ -115,10 +115,12 @@ struct RlcResumeParams {
   uint64_t cp_table_address = 0;           // the CP jump table (step 6), 256-byte aligned when power gating is used
   LbpwOption lbpw = LbpwOption::kDefault;
   const CuInfo* cus = nullptr;             // the CU discovery of 11.8; required on chips with LBPW values
+  bool debug_rlc = false;                  // 16: after step 10, program the timers a debug RLC build expects (if it is one)
 };
 struct RlcResumeResult {
   RlcStatus status = RlcStatus::kOk;
   bool serdes_timeout = false;             // step 2: logged by the caller, not fatal
+  bool debug_rlc_build = false;            // 16: a debug RLC build was found and its timers written (debug_rlc only)
 };
 
 class AmdGfx9Rlc {

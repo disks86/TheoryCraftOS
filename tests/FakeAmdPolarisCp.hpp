@@ -32,8 +32,13 @@
 //    SET_CONTEXT_REG and SET_SH_REG (recorded); WRITE_DATA to registers or memory; COPY_DATA from a register (source select 0, or 4 for
 //    the performance-counter registers, 32 or 64 bits: the register and the next one, read through the GPU model so GRBM-banked
 //    registers answer for the selected SE) or from an immediate (5) to memory (destination 5, or 2 through L2) or to a register
-//    (destination 4, the privileged write of the Debug companion 2.4); DMA_DATA with CP_SYNC and no bytes (the CP DMA wait of the
-//    Debug companion; recorded); EVENT_WRITE (event types recorded in `events()`); EVENT_WRITE_EOS (recorded); EVENT_WRITE_EOP and
+//    (destination 4, the privileged write of the Debug companion 2.4); WRITE_DATA to destination 8 (the SR-IOV metadata of 10.9:
+//    stored at its address and recorded with its engine); DMA_DATA (11.5): with CP_SYNC and no bytes the CP DMA wait of the Debug
+//    companion (recorded), otherwise a fill (source select 2, dword aligned) or a memory copy between memory spaces (destination select
+//    0 or 3, source select 0 or 3, the SAIC / DAIC no-increment bits), GDS and register spaces refused and counted; the draw packets
+//    (INDEX_TYPE, NUM_INSTANCES, INDEX_BASE, INDEX_BUFFER_SIZE, DRAW_INDEX_AUTO with an auto-index initiator, DRAW_INDEX_2 with a DMA
+//    initiator and a count within its maximum, the indirect forms after SET_BASE index 1) recorded in `draws()` with the register
+//    state in effect; nothing is rasterised; EVENT_WRITE (event types recorded in `events()`); EVENT_WRITE_EOS (recorded); EVENT_WRITE_EOP and
 //    RELEASE_MEM (DATA_SEL 1 or 2; INT_SEL 2 calls `on_end_of_pipe` with the ring ID after the model's lock is released);
 //    INDIRECT_BUFFER(_CONST) with VMID 0 (compute rings must set INDIRECT_BUFFER_VALID); SET_RESOURCES, MAP_QUEUES, UNMAP_QUEUES (KIQ
 //    and the register-committed HIQ only; SET_RESOURCES of queue type 1 is the compute scheduler's, kept apart; UNMAP_QUEUES of all
@@ -132,6 +137,37 @@ class FakeAmdPolarisCp {
     std::vector<uint32_t> shader;      // from the program address to s_endpgm
   };
   std::vector<Dispatch> dispatches() { std::lock_guard<std::mutex> g(m_); return dispatches_; }
+  // Draw packets (11.3): what was drawn, with the index state and every SET_CONTEXT_REG / SET_SH_REG / SET_UCONFIG_REG value in effect.
+  struct Draw {
+    uint32_t op = 0, count = 0, initiator = 0, instances = 1, index_type = 0, max_indices = 0, data_offset = 0;
+    uint64_t index_base = 0, argument_base = 0;
+    std::map<uint32_t, uint32_t> regs;
+  };
+  std::vector<Draw> draws() { std::lock_guard<std::mutex> g(m_); return draws_; }
+  // DMA_DATA transfers carried out (fills: immediate data; copies: memory to memory) and the ones refused (GDS, register spaces,
+  // unaligned fills, untranslatable addresses).
+  uint32_t dma_fills() { std::lock_guard<std::mutex> g(m_); return dma_fills_; }
+  uint32_t dma_copies() { std::lock_guard<std::mutex> g(m_); return dma_copies_; }
+  uint32_t dma_refused() { std::lock_guard<std::mutex> g(m_); return dma_refused_; }
+  // WRITE_DATA to destination 8 (the SR-IOV metadata of 10.9).
+  struct MetadataWrite {
+    uint32_t engine = 0, confirm = 0;
+    uint64_t address = 0;
+    std::vector<uint32_t> values;
+  };
+  std::vector<MetadataWrite> metadata_writes() { std::lock_guard<std::mutex> g(m_); return metadata_; }
+  struct IbRecord {
+    uint64_t address;
+    uint32_t control;   // the third body word: length, VMID, PRE_ENB, VALID
+    bool constant;      // INDIRECT_BUFFER_CONST
+  };
+  std::vector<IbRecord> ib_log() { std::lock_guard<std::mutex> g(m_); return ib_log_; }
+  void clear_draws() {
+    std::lock_guard<std::mutex> g(m_);
+    draws_.clear();
+    metadata_.clear();
+    ib_log_.clear();
+  }
 
   // A doorbell write (10.7).
   void doorbell(uint32_t index, uint32_t value) {
@@ -346,11 +382,45 @@ class FakeAmdPolarisCp {
         if (count != 4) break;
         events_.push_back(b[0] & 0x3F);
         return true;
-      case 0x50: {  // DMA_DATA: only the CP DMA wait (CP_SYNC, no bytes)
-        if (count != 6 || (b[0] & (1u << 31)) == 0 || (b[5] & 0x1FFFFF) != 0) break;
-        ++dma_syncs_;
-        return true;
+      case 0x50: {  // DMA_DATA (11.5)
+        if (count != 6) break;
+        if (dma_data(b.data())) return true;
+        break;
       }
+      case 0x2A:   // INDEX_TYPE
+        if (count != 1) break;
+        index_type_ = b[0];
+        return true;
+      case 0x2F:   // NUM_INSTANCES
+        if (count != 1) break;
+        instances_ = b[0];
+        return true;
+      case 0x26:   // INDEX_BASE
+        if (count != 2) break;
+        index_base_ = uint64_t{b[1] & 0xFFFF} << 32 | b[0];
+        return true;
+      case 0x13:   // INDEX_BUFFER_SIZE
+        if (count != 1) break;
+        index_buffer_size_ = b[0];
+        return true;
+      case 0x2D:   // DRAW_INDEX_AUTO: count, initiator
+        if (count != 2 || ((b[1] & 3) != 2)) break;
+        record_draw(op, b[0], b[1], 0, 0);
+        return true;
+      case 0x27:   // DRAW_INDEX_2: max size, base low, base high, count, initiator
+        if (count != 5 || (b[4] & 3) != 0 || b[3] > b[0]) break;
+        record_draw(op, b[3], b[4], uint64_t{b[2] & 0xFFFF} << 32 | b[1], b[0]);
+        return true;
+      case 0x24:   // DRAW_INDIRECT, DRAW_INDEX_INDIRECT: data offset, base-vertex and start-instance offsets, initiator
+      case 0x25:
+        if (count != 4 || set_base_.size() != 3 || set_base_[0] != 1) break;
+        record_draw(op, 0, b[3], op == 0x25 ? index_base_ : 0, op == 0x25 ? index_buffer_size_ : 0, b[0]);
+        return true;
+      case 0x2C:   // DRAW_INDIRECT_MULTI, DRAW_INDEX_INDIRECT_MULTI
+      case 0x38:
+        if (count != 9 || set_base_.size() != 3 || set_base_[0] != 1) break;
+        record_draw(op, b[4], b[8], op == 0x38 ? index_base_ : 0, op == 0x38 ? index_buffer_size_ : 0, b[0]);
+        return true;
       case 0x10:   // NOP
       case 0x28:   // CONTEXT_CONTROL
       case 0x4A:   // PREAMBLE_CNTL
@@ -367,7 +437,10 @@ class FakeAmdPolarisCp {
       case 0x79:   // SET_UCONFIG_REG
       case 0x68: {  // SET_CONFIG_REG
         const uint32_t first = (op == 0x79 ? 0xC000u : 0x2000u) + (b[0] & 0xFFFF);
-        for (uint32_t i = 1; i < count; ++i) write_register(first + i - 1, b[i]);
+        for (uint32_t i = 1; i < count; ++i) {
+          write_register(first + i - 1, b[i]);
+          if (op == 0x79) uconfig_[first + i - 1] = b[i];
+        }
         return true;
       }
       case 0x15: {  // DISPATCH_DIRECT
@@ -410,6 +483,17 @@ class FakeAmdPolarisCp {
           for (uint32_t i = 3; i < count; ++i) write_dword(address + (no_increment ? 0 : uint64_t{i - 3} * 4), b[i]);
           return true;
         }
+        if (dst == 8) {   // the SR-IOV metadata target (10.9): stored in the context-save area, recorded with its engine
+          const uint64_t address = uint64_t{b[2]} << 32 | (b[1] & ~3u);
+          MetadataWrite m;
+          m.engine = b[0] >> 30;
+          m.confirm = (b[0] >> 20) & 1;
+          m.address = address;
+          m.values.assign(b.begin() + 3, b.end());
+          metadata_.push_back(m);
+          for (uint32_t i = 3; i < count; ++i) write_dword(address + uint64_t{i - 3} * 4, b[i]);
+          return true;
+        }
         break;
       }
       case 0x40: {  // COPY_DATA
@@ -447,6 +531,7 @@ class FakeAmdPolarisCp {
         }
         if (vmid != 0) break;
         ++ibs_;
+        ib_log_.push_back(IbRecord{address, b[2], op == 0x33});
         uint32_t position = 0;
         auto ib_fetch = [&]() {
           uint32_t word = 0;
@@ -538,6 +623,67 @@ class FakeAmdPolarisCp {
     return false;
   }
 
+  void record_draw(uint32_t op, uint32_t count, uint32_t initiator, uint64_t index_base, uint32_t max_indices, uint32_t data_offset = 0) {
+    Draw d;
+    d.op = op;
+    d.count = count;
+    d.initiator = initiator;
+    d.instances = instances_;
+    d.index_type = index_type_;
+    d.index_base = index_base;
+    d.max_indices = max_indices;
+    d.data_offset = data_offset;
+    if (set_base_.size() == 3) d.argument_base = uint64_t{set_base_[2] & 0xFFFF} << 32 | set_base_[1];
+    d.regs = context_;
+    for (const auto& [index, value] : uconfig_) d.regs[index] = value;
+    draws_.push_back(std::move(d));
+  }
+
+  // DMA_DATA body (11.5): control, source low / high (or the fill value), destination low / high, command. Memory spaces only.
+  bool dma_data(const uint32_t* b) {
+    const uint32_t control = b[0], command = b[5];
+    const uint32_t bytes = command & 0x1FFFFF;
+    const bool sync = control >> 31;
+    if (bytes == 0) {
+      if (!sync) return false;
+      ++dma_syncs_;   // the CP DMA wait of the Debug companion
+      return true;
+    }
+    const uint32_t src_sel = (control >> 29) & 3, dst_sel = (control >> 20) & 3;
+    const bool sas = (command >> 26) & 1, das = (command >> 27) & 1, saic = (command >> 28) & 1, daic = (command >> 29) & 1;
+    if (src_sel == 1 || dst_sel == 1 || dst_sel == 2 || sas || das) {
+      ++dma_refused_;
+      return false;
+    }
+    const uint64_t destination = uint64_t{b[4]} << 32 | b[3];
+    const uint64_t source = uint64_t{b[2]} << 32 | b[1];
+    if (src_sel == 2) {   // fill with the 32-bit value
+      if ((destination & 3) || (bytes & 3)) {
+        ++dma_refused_;
+        return false;
+      }
+      for (uint32_t offset = 0; offset < bytes; offset += 4) {
+        if (!write_dword(destination + (daic ? 0 : offset), b[1])) {
+          ++dma_refused_;
+          return false;
+        }
+      }
+      ++dma_fills_;
+      return true;
+    }
+    for (uint32_t offset = 0; offset < bytes; ++offset) {
+      uint8_t* from = pointer(source + (saic ? 0 : offset));
+      uint8_t* to = pointer(destination + (daic ? 0 : offset));
+      if (!from || !to) {
+        ++dma_refused_;
+        return false;
+      }
+      *to = *from;
+    }
+    ++dma_copies_;
+    return true;
+  }
+
   static bool compare(uint32_t function, uint32_t value, uint32_t reference) {
     switch (function) {
       case 0: return true;
@@ -573,6 +719,12 @@ class FakeAmdPolarisCp {
   std::map<uint32_t, Queue> committed_, mapped_;
   std::map<uint32_t, uint32_t> context_, runs_;
   std::vector<Dispatch> dispatches_;
+  std::vector<Draw> draws_;
+  std::map<uint32_t, uint32_t> uconfig_;
+  std::vector<MetadataWrite> metadata_;
+  std::vector<IbRecord> ib_log_;
+  uint32_t index_type_ = 0, instances_ = 1, index_buffer_size_ = 0, dma_fills_ = 0, dma_copies_ = 0, dma_refused_ = 0;
+  uint64_t index_base_ = 0;
   std::vector<uint32_t> opcodes_, unmapped_, set_base_, events_;
   std::vector<RegisterWrite> register_log_;
   uint32_t dma_syncs_ = 0;

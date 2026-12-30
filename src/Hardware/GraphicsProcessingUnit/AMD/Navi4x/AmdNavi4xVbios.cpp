@@ -18,6 +18,11 @@
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomLayoutFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMemoryInfo.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomTableReader.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -366,6 +371,41 @@ bool AmdNavi4xMode1::wait_psp_bootloader() {
     }
   }
   return false;
+}
+
+// --- board facts -----------------------------------------------------------------------------------------------------------------------
+
+VbiosBoardFacts read_vbios_board_facts(const amd_atom::AmdAtomImage& image, uint32_t bios_scratch4) {
+  VbiosBoardFacts f;
+  amd_atom::AtomFirmwareInfo info;
+  if (amd_atom::read_firmware_info(image, &info) == amd_atom::AtomError::None) {
+    f.sram_ecc = info.sram_ecc();
+    f.dynamic_boot_config = info.atomfirmware && (info.capability & kFirmwareCapDynamicBootConfig) != 0;
+    if (info.boot_values_present) {
+      f.boot_mhz[0] = info.boot_sclk_10khz / 100;
+      f.boot_mhz[2] = info.boot_mclk_10khz / 100;
+    }
+  }
+  const amd_atom::AtomTable smu = image.data_table(amd_atom::data::ksmu_info);
+  if (smu.present() && smu.frev == 4 && smu.crev == 0) {
+    namespace si = amd_atom::fw::atom_smu_info_v4_0;
+    const amd_atom::AtomTableReader reader(image, smu);
+    f.boot_mhz[1] = reader.u32_or0(si::bootup_socclk_10khz) / 100;
+    f.boot_mhz[3] = reader.u32_or0(si::bootup_fclk_10khz) / 100;
+    f.boot_mhz[4] = reader.u32_or0(si::bootup_vclk0_10khz) / 100;
+    f.boot_mhz[5] = reader.u32_or0(si::bootup_dclk0_10khz) / 100;
+    f.boot_mhz[6] = reader.u32_or0(si::bootup_dcefclk_10khz) / 100;
+  }
+  amd_atom::AtomEccInfo ecc;
+  if (amd_atom::ecc_from_umc_info(image, &ecc) == amd_atom::AtomError::None) {
+    f.memory_ecc_capable = ecc.capable;
+    f.memory_ecc_default_on = ecc.default_on;
+  }
+  amd_atom::AtomMemoryInfo memory;
+  if (amd_atom::memory_from_umc_info(image, bios_scratch4, &memory) == amd_atom::AtomError::None) {
+    f.gddr6 = amd_atom::memory_kind(memory) == amd_atom::AtomMemoryKind::Gddr6;
+  }
+  return f;
 }
 
 }  // namespace hardware::amd_navi4x

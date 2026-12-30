@@ -177,9 +177,9 @@ Status agx_pbe_descriptor(const AgxImageDesc& desc, const AgxImagePlan& plan, ui
     p.extended = true;
     p.acceleration_buffer.set(address + plan.metadata_offset + static_cast<uint64_t>(view.first_layer) * plan.metadata_layer_stride);
   } else if (!p.extended && desc.samples > 1) {
-    // Software words for the shader-side address calculation of multisampled images (11.4, fields marked "sw").
+    // Software words for the shader-side address calculation of multisampled images (11.4, fields marked "sw"). The level offset shares
+    // bits 128..154 with the aligned width and is for single-sampled images only (Mesa writes one or the other).
     const AgxLevelPlan& level = plan.level[view.first_level];
-    p.level_offset_sw.set(level.offset);
     p.aligned_width_msaa_sw.set(static_cast<uint64_t>(level.tiles_per_row) * level.tile_width);
     p.sample_count_log2_sw.set(desc.samples == 4 ? 2 : 1);
     p.tile_width_sw.set(level.tile_width);

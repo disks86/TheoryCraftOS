@@ -40,10 +40,10 @@ enum class PcieGen2Result : uint8_t {
   UpconfigureDisabled,    // step 3
 };
 const char* pcie_gen2_result_name(PcieGen2Result result);
-PcieGen2Result enable_pcie_gen2(AmdEvergreenHardware& hw, const PcieLinkFacts& facts);
+[[nodiscard]] PcieGen2Result enable_pcie_gen2(AmdEvergreenHardware& hw, const PcieLinkFacts& facts);
 
 // 15.5. False (nothing written) when ASPM is off by option or the bus is not PCIe.
-bool program_aspm(AmdEvergreenHardware& hw, const PcieLinkFacts& facts);
+[[nodiscard]] bool program_aspm(AmdEvergreenHardware& hw, const PcieLinkFacts& facts);
 
 // 15.6: the GPU temperature in millidegrees Celsius.
 int32_t read_temperature_millicelsius(AmdEvergreenHardware& hw);

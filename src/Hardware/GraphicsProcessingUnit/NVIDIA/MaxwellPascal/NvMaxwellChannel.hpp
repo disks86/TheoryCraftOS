@@ -55,6 +55,7 @@ inline constexpr uint32_t kChannelInstanceBytes = 0x1000;   // 10.1 step 1
 inline constexpr uint32_t kRunlistEntryBytes = 8;           // 10.2
 inline constexpr uint32_t kMaxRunlists = 16;                // 0x002274 bits 23:20, 0x800004 bits 19:16
 inline constexpr uint32_t kMaxTsgChannels = 63;             // 10.2: TSG header bits 31:26
+inline constexpr uint8_t kTsgTimesliceScaleMax = 3;         // 10.2: TSG header bits 15:14 (the timeout, bits 25:18, fills its uint8_t)
 inline constexpr uint32_t kMaxRunlistEntries = 0xffff;      // 0x002274 bits 15:0
 inline constexpr uint32_t kGpfifoMaxEntries = 1u << 31;     // RAMFC 0x4c bits 20:16: log2 of the entry count
 inline constexpr uint32_t kSubdeviceAll = 0xfff;            // RAMFC 0x94 bits 11:0 (nouveau's value, 10.1)

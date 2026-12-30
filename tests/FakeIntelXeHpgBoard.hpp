@@ -139,6 +139,9 @@ class FakeXeHpgBoard {
   FakeXeHpgReset primary_reset;
   FakeXeHpgReset media_reset;
   FakeXeHpgExeclists execlists;
+  // The command streamer of FakeIntelXeHpgGpu.hpp: off until execute_commands() (the bring-up tests see the LRI-only model).
+  FakeXeHpgGpu gpu{gtt};
+  void execute_commands() { execlists.gpu = &gpu; }
 };
 
 }  // namespace xehpgtest

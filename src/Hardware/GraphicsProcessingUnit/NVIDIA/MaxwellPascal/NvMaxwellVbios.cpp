@@ -126,7 +126,7 @@ namespace {
 
 vb::NvVbiosScriptEnvironment script_environment(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                                                 const NvMaxwellVbios& vbios, vb::NvVbiosVga& vga, vb::NvVbiosGpio& gpio,
-                                                vb::INvVbiosScriptHost* host) {
+                                                vb::INvVbiosScriptHost* host, const vb::NvVbiosDpTable* dp) {
   vb::NvVbiosScriptEnvironment env;
   env.rom = &vbios.rom();
   env.bar0 = &bar0;
@@ -137,10 +137,11 @@ vb::NvVbiosScriptEnvironment script_environment(const NvMaxwellChip& chip, drive
   env.init = vbios.init();
   env.ccb = vbios.ccb();
   env.connectors = vbios.connectors();
+  env.dp_table = dp;
   env.gpio_table = vbios.gpio_table();
   env.gpio = &gpio;
   env.pll = &vbios.pll_context();
-  env.pll_limits_pointer = vbios.tokens().pll_limits_table.present ? vbios.tokens().pll_limits_table.value : 0;
+  env.pll_limits_pointer = vbios.pll_limits_pointer();
   env.memory = vbios.memory();
   env.host = vbios.ccb() ? host : nullptr;
   return env;
@@ -148,11 +149,12 @@ vb::NvVbiosScriptEnvironment script_environment(const NvMaxwellChip& chip, drive
 
 }  // namespace
 
-NvMaxwellScripts::NvMaxwellScripts(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvMaxwellVbios& vbios)
+NvMaxwellScripts::NvMaxwellScripts(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvMaxwellVbios& vbios,
+                                   const vb::NvVbiosDpTable* dp)
     : vga_(bar0, chip.chipset),
       gpio_(bar0, vb::gpio_generation(chip.chipset)),
       host_(vbios.rom(), vbios.ccb() ? *vbios.ccb() : empty_ccb_, nullptr, bar0, time, vb::gpio_generation(chip.chipset)),
-      environment_(script_environment(chip, bar0, time, vbios, vga_, gpio_, &host_)),
+      environment_(script_environment(chip, bar0, time, vbios, vga_, gpio_, &host_, dp)),
       interpreter_(environment_) {
   if (!vbios.loaded()) return;
   if (chip.devinit == NvMaxwellDevinit::Host) {

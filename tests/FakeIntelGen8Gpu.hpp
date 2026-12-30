@@ -52,6 +52,8 @@
 //     0x2ce + 2n / 0x2cf + 2n) are part of what the hardware saves in page 1: written on switch-out with the register address and the
 //     context's value (0 if never loaded), and loaded from there on a restore that is not inhibited (after page 2's registers).
 //  9. MFX and MFD commands do nothing here; a test's media model (`media`) can read them and write the pictures they decode.
+// 10. On the render engine every command of a GGTT batch but MI_BATCH_BUFFER_START / END also goes to `render` (the 3D pipeline model of
+//     FakeIntelGen8Render.hpp), before this model's own handling of it; false stops the element as a hang would.
 #pragma once
 #include <stdint.h>
 #include <functional>
@@ -136,6 +138,8 @@ class FakeIntelGen8Gpu {
   // Assumption 9: the video codec engine's MFX and MFD commands (DW0 bits 31:27 = 0x0e) go to `media` with the engine index, the GGTT
   // address of DW0 and the length; false stops the element as a hang would. Without it they are counted and skipped.
   std::function<bool(uint32_t engine, uint64_t at, uint32_t dwords)> media;
+  // Assumption 10: the render engine's batch commands, with the GGTT address of DW0 and the length.
+  std::function<bool(uint64_t at, uint32_t dwords)> render;
 
   static constexpr uint32_t kMasterIrq = 0x44200, kGtIsr0 = 0x44300, kGdrst = 0x941c;
   static constexpr uint32_t kPcodeMailbox = 0x138124, kPcodeData = 0x138128, kRpStateCap = 0x145998, kRc6CtxInfo = 0x8504;
@@ -444,7 +448,7 @@ class FakeIntelGen8Gpu {
       if (opcode < 0x10) return 1u;
       return (dw0 & (opcode == 0x22 ? 0xFFu : 0x3Fu)) + 2u;   // MI lengths are bits 5:0 (LRI: 7:0); bits 6 and 7 are flags
     }
-    if (type == 3 && (dw0 >> 16) == 0x6904) return 1;   // PIPELINE_SELECT
+    if (type == 3 && ((dw0 >> 24) == 0x68 || (dw0 >> 24) == 0x69)) return 1;   // the single-dword commands: VF_STATISTICS, PIPELINE_SELECT
     return (dw0 & 0xFFu) + 2u;
   }
 
@@ -481,6 +485,15 @@ class FakeIntelGen8Gpu {
   }
 
   bool run_batch(EngineModel& e, uint64_t hwsp, uint64_t address) {
+    const bool outer = !in_batch_;
+    in_batch_ = true;
+    const bool ok = run_batch_body(e, hwsp, address);
+    if (outer) in_batch_ = false;
+    return ok;
+  }
+  bool in_batch_ = false;
+
+  bool run_batch_body(EngineModel& e, uint64_t hwsp, uint64_t address) {
     e.batches.push_back(address);
     uint64_t at = address;
     for (uint32_t guard = 0; guard < 100000; ++guard) {
@@ -516,6 +529,10 @@ class FakeIntelGen8Gpu {
 
   bool execute(EngineModel& e, uint64_t hwsp, const uint32_t* dw, uint32_t n, uint64_t at) {
     const uint32_t type = dw[0] >> 29;
+    if (e.index == 0 && render && in_batch_ && !render(at, n)) {
+      violation("the 3D pipeline model refused a command");
+      return false;
+    }
     if (type == 0) {
       const uint32_t opcode = (dw[0] >> 23) & 0x3F;
       switch (opcode) {

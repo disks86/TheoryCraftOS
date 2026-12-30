@@ -54,6 +54,7 @@ const char* nvk_display_step_name(NvKeplerDisplayStep step) {
     case NvKeplerDisplayStep::Capabilities: return "display: capabilities";
     case NvKeplerDisplayStep::Interrupt: return "display: interrupt";
     case NvKeplerDisplayStep::BootState: return "display: boot state";
+    case NvKeplerDisplayStep::Planes: return "display: plane channels";
     case NvKeplerDisplayStep::Scanout: return "display: scanout";
     case NvKeplerDisplayStep::Hotplug: return "display: hot plug";
   }
@@ -161,8 +162,12 @@ NvKeplerStatus NvKeplerDisplay::start() {
   boot_ = ev::NvEvoBootState{};
   e = ev::nv_evo_read_boot_state(*c.bar0, chip_, *stage_, resources_.head_mask, false, boot_);
   if (e != ES::Ok) [[unlikely]] return fail_evo(NvKeplerDisplayStep::BootState, e);
+  // 4a: before the takeover, whose UPDATE applies the planes' usage bounds.
+  status = start_planes();
+  if (status != S::Ok) [[unlikely]] return status;
   status = scanout();
   if (status != S::Ok) [[unlikely]] return status;
+  screen_.emplace(device_.value(), planes());
   status = hotplug();
   if (status != S::Ok) [[unlikely]] return status;
   running_ = true;
@@ -195,7 +200,7 @@ NvKeplerStatus NvKeplerDisplay::instance() {
   // 7.5 step 2: the core channel's ctxdmas in the RAMHT (the RAMHT channel is the channel's user index, 6.5).
   ES e = ev::nv_evo_channel(chip_, ev::NvEvoChannelKind::Core, 0, core_);
   if (e != ES::Ok) [[unlikely]] return fail_evo(NvKeplerDisplayStep::Instance, e);
-  ev::NvEvoInstance block(chip_, words_of(instance_.view));
+  ev::NvEvoInstance& block = block_.emplace(chip_, words_of(instance_.view));
   e = block.reset();
   if (e != ES::Ok) [[unlikely]] return fail_evo(NvKeplerDisplayStep::Instance, e);
   ev::NvEvoCtxDma sync;
@@ -213,6 +218,8 @@ NvKeplerStatus NvKeplerDisplay::instance() {
   if (e == ES::Ok) e = block.bind(ev::kNvEvoHandleVram, core_.user, vram_ctxdma_);
   if (e == ES::Ok) e = block.create_ctxdma(framebuffer, fb_ctxdma_);
   if (e == ES::Ok) e = block.bind(ev::nv_evo_handle_framebuffer(0x00), core_.user, fb_ctxdma_);
+  // The block-linear framebuffer ctxdma (kind 0xfe, 9.1: Fermi to Pascal), bound for the plane channels only (4a).
+  if (e == ES::Ok) e = block.create_ctxdma(ev::nv_evo_framebuffer_ctxdma(chip_, config_.vram_bytes, 0xfe), fb_bl_ctxdma_);
   if (e != ES::Ok) [[unlikely]] return fail_evo(NvKeplerDisplayStep::Instance, e);
   // The CPU wrote the block through BAR2: flushed before INST points the engine at it.
   const S status = config_.memory->flush();
@@ -237,6 +244,40 @@ NvKeplerStatus NvKeplerDisplay::channel() {
   caps_ = ev::NvEvoCaps{};
   e = ev::nv_evo_read_caps(chip_, *push_buffer_, sync_words_.first(ev::nv_evo_core_notifier_words(chip_)), *config_.time, caps_);
   if (e != ES::Ok) [[unlikely]] return fail_evo(NvKeplerDisplayStep::Capabilities, e);
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerDisplay::start_planes() {
+  planes_status_ = S::Unsupported;
+  planes_step_ = NvKeplerPlanesStep::None;
+  if (!config_.planes) return S::Ok;
+  NvKeplerDisplayPlanesConfig pc;
+  pc.chip = &chip_;
+  pc.bar0 = config_.bar0;
+  pc.time = config_.time;
+  pc.memory = config_.memory;
+  pc.engine = &engine_.value();
+  pc.instance = &block_.value();
+  pc.irq = &irq_.value();
+  pc.core = &push_buffer_.value();
+  pc.sync = sync_words_;
+  pc.interrupts = ev::NvEvoInterruptContext{resources_.head_mask, false};
+  pc.head_mask = resources_.head_mask & ((1u << kNvKeplerDisplayHeads) - 1);
+  pc.vram_bytes = config_.vram_bytes;
+  pc.sync_ctxdma = sync_ctxdma_;
+  pc.vram_ctxdma = vram_ctxdma_;
+  pc.framebuffer_ctxdma = fb_ctxdma_;
+  pc.framebuffer_bl_ctxdma = fb_bl_ctxdma_;
+  NvKeplerDisplayPlanes& planes = planes_.emplace(pc);
+  planes_status_ = planes.start();
+  planes_step_ = planes.step();
+  if (planes_status_ != S::Ok) [[unlikely]] {
+    planes_.reset();
+    // Only a lost device stops the display; otherwise it runs on the core alone.
+    if (planes_status_ == S::DeviceLost) return fail(NvKeplerDisplayStep::Planes, S::DeviceLost);
+    return S::Ok;
+  }
+  __atomic_store_n(&planes_live_, &planes, __ATOMIC_RELEASE);
   return S::Ok;
 }
 
@@ -320,17 +361,18 @@ uint32_t NvKeplerDisplay::gpio_edges(const NvKeplerGpioIntr& edges) {
   if (changed == 0) return 0;
   ++refreshes_;
   if (lit_) {
-    (void)device_->refresh_connectors();
+    (void)screen_->refresh_connectors();
   } else {
-    lit_ = device_->initialize();
+    lit_ = screen_->initialize();
   }
   return changed;
 }
 
 void NvKeplerDisplay::on_display_events(const ev::NvEvoEvents& events) {
-  // The stage work already ran in NvEvoSuperSink; vblank, awaken and exception reports have no consumer in this unit yet beyond the
-  // counts. A lost device is counted: the next register sequence of the device finds it.
+  // The stage work already ran in NvEvoSuperSink. A lost device is counted: the next register sequence of the device finds it.
   lost_events_ += events.device_lost;
+  // 4a: vblank and channel exceptions go to the planes (atomics only there: this may run on the interrupt's thread).
+  if (NvKeplerDisplayPlanes* planes = __atomic_load_n(&planes_live_, __ATOMIC_ACQUIRE)) planes->on_events(events);
 }
 
 // --- Teardown ----------------------------------------------------------------------------------------------------------------------------
@@ -349,6 +391,8 @@ void NvKeplerDisplay::stop() {
 void NvKeplerDisplay::teardown() {
   running_ = false;
   lit_ = false;
+  screen_.reset();
+  __atomic_store_n(&planes_live_, static_cast<NvKeplerDisplayPlanes*>(nullptr), __ATOMIC_RELEASE);
   device_.reset();
   output_engine_.reset();
   output_list_.reset();
@@ -365,6 +409,9 @@ void NvKeplerDisplay::teardown() {
   if (irq_started_) irq_->stop();
   irq_started_ = false;
   irq_.reset();
+  // The planes after the interrupt work (nothing hands them events any more) and before the core channel (their teardown hides the
+  // cursors through it).
+  planes_.reset();
   super_.reset();
   stage_.reset();
   outputs_.reset();
@@ -377,6 +424,7 @@ void NvKeplerDisplay::teardown() {
   if (engine_up_) engine_->fini();
   engine_up_ = false;
   engine_.reset();
+  block_.reset();
   if (scanout_mapped_ && config_.memory) config_.memory->unmap_scanout();
   scanout_mapped_ = false;
   scanout_bytes_ = 0;

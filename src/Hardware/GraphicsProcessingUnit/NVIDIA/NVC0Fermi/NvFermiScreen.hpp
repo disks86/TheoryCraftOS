@@ -31,16 +31,11 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiMme.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiStatus.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiSubchannels.hpp"
 #include "Utility/ArrayView.hpp"
 
 namespace hardware::nv_fermi {
 
-// Subchannels of 11.5 step 1 (and 10.4).
-inline constexpr uint8_t kNvfSubc3d = 0;
-inline constexpr uint8_t kNvfSubcCompute = 1;
-inline constexpr uint8_t kNvfSubcM2mf = 2;
-inline constexpr uint8_t kNvfSubc2d = 3;
-inline constexpr uint8_t kNvfSubcSoftware = 7;
 
 // The software class of 10.9 (NVIF_CLASS_SW_GF100); the document names it but gives no number: 0x906e is nouveau's value
 // (status file, resolved facts).

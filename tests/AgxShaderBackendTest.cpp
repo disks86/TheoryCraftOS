@@ -80,6 +80,7 @@ struct Machine {
   struct Sample {
     uint32_t dim = 0, ts = 0, ss = 0, lod_type = 0, coords = 0;
     float coord[4] = {};
+    uint32_t raw[4] = {};
     uint16_t lod = 0;
     bool waited = false;
   };
@@ -289,7 +290,10 @@ bool run(Machine& m, ConstByteView code) {
         s.lod_type = fv(AgxField::LodType);
         s.ts = ops[2].value;
         s.ss = ops[3].value;
-        for (uint32_t k = 0; k < 4; ++k) s.coord[k] = m.rf(ops[4].value / 2 + k);
+        for (uint32_t k = 0; k < 4; ++k) {
+          s.coord[k] = m.rf(ops[4].value / 2 + k);
+          s.raw[k] = m.rd(AgxOperand::reg(ops[4].value + 2 * k, 32));
+        }
         if (ops[5].kind == AgxValueKind::Reg) s.lod = static_cast<uint16_t>(m.rd(ops[5]));
         m.samples.push_back(s);
         for (uint32_t k = 0; k < 4; ++k) m.setf(ops[0].value / 2 + k, m.texel[k]);
@@ -754,6 +758,61 @@ void test_textures() {
   CHECK(m.rf(16) == 2.0f && m.rf(19) == 0.25f);
 }
 
+// Array textures: the layer rounded to nearest even, negative and NaN to 0, clamped to the layer count uniform - 1, an integer in the
+// coordinate's last register; the layer counts after the constants.
+void test_array_textures() {
+  struct Case {
+    const char* target;
+    AgxDim dim;
+    uint32_t coords;
+  };
+  const Case cases[] = {{"2D_ARRAY", AgxDim::V2dArray, 3}, {"1D_ARRAY", AgxDim::V1dArray, 2}, {"CUBE_ARRAY", AgxDim::CubeArray, 4}};
+  for (const Case& k : cases) {
+    Compiled c;
+    compile(c,
+            std::string("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SAMP[2]\nDCL SVIEW[0], 2D, FLOAT\n") +
+                "DCL SVIEW[2], " + k.target + ", FLOAT\nDCL CONST[0..1]\nDCL TEMP[0]\nADD TEMP[0], IN[0], CONST[1]\n"
+                "TEX TEMP[0], TEMP[0], SAMP[2], " + k.target + "\nTEX OUT[0], TEMP[0], SAMP[0], 2D\nEND\n",
+            gpu::ShaderBackendStage::Fragment);
+    CHECK(c.error == ShaderError::None);
+    if (c.error != ShaderError::None) {
+      printf("  %s: %s line %u\n", k.target, c.binary.message, c.binary.line);
+      continue;
+    }
+    const uint32_t base = c.target()[kAgxTargetLayerCountBase];
+    CHECK(c.target()[kAgxTargetArraySamplers] == 0x4);
+    CHECK(base == kAgxFragmentUniformHalves + 16 && c.target()[kAgxTargetUniformHalves] == base + 6);   // two constant rows, SAMP 0..2
+    const float layers[] = {2.5f, 3.5f, -4.0f, 1.49f, 1000000.0f, NAN, 6.0f, 6.5f};
+    const uint32_t want[] = {2, 4, 0, 1, 6, 0, 6, 6};   // with 7 layers
+    for (uint32_t n = 0; n < 8; ++n) {
+      Machine m;
+      m.cf_value[0] = 1.0f;
+      for (uint32_t i = 0; i < 4; ++i) m.cf_value[1 + i] = 0.0f;
+      m.cf_value[k.coords] = layers[n];   // the last coordinate (coefficient 1 + coords - 1)
+      m.u[base + 4] = 7;                   // SAMP[2]'s layer count
+      m.u[base + 5] = 0;
+      CHECK(run(m, c.binary.code.view()) && m.samples.size() == 2);
+      if (m.samples.size() != 2) continue;
+      const Machine::Sample& a = m.samples[0];
+      CHECK(a.dim == static_cast<uint32_t>(k.dim) && a.ts == 2 && a.ss == 2 && a.waited);
+      CHECK(a.raw[k.coords - 1] == want[n]);
+      for (uint32_t i = 0; i + 1 < k.coords; ++i) CHECK(a.coord[i] == 0.0f);
+      CHECK(m.samples[1].dim == static_cast<uint32_t>(AgxDim::V2d));
+    }
+    // A layer count of 1 clamps every layer to 0.
+    Machine one;
+    one.cf_value[0] = 1.0f;
+    one.cf_value[k.coords] = 5.0f;
+    one.u[base + 4] = 1;
+    CHECK(run(one, c.binary.code.view()) && one.samples.size() == 2 && one.samples[0].raw[k.coords - 1] == 0);
+  }
+  // No array sampler: no layer counts.
+  Compiled plain;
+  compile(plain, "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nTEX OUT[0], IN[0], SAMP[0], 2D\nEND\n",
+          gpu::ShaderBackendStage::Fragment);
+  CHECK(plain.error == ShaderError::None && plain.target()[kAgxTargetLayerCountBase] == kAgxNoSlot && plain.target()[kAgxTargetArraySamplers] == 0);
+}
+
 void test_epilog_and_link() {
   // A fragment program writing colours 0 and 1, discarding and writing depth; the epilog for RGBA8 at 0 and RG16F at 4 bytes.
   Compiled f;
@@ -813,11 +872,23 @@ void test_epilog_and_link() {
   ByteBuffer rmw(g_arena);
   CHECK(agx_fragment_epilog(key, rmw, &halves, &message) == ShaderError::None && rmw.size() != 0);
   ByteBuffer refused(g_arena);
+  // An 8-bit integer render format with non-integer numbers, or channels wider than it holds.
   key.targets[0] = {true, static_cast<uint8_t>(AgxRenderFormat::kI8), 4, 0xF, AgxTargetNumbers::Unorm, {}};
-  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::Unsupported);
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);
+  key.targets[0] = {true, static_cast<uint8_t>(AgxRenderFormat::kI8), 4, 0xF, AgxTargetNumbers::Integer, {}};
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);   // 32-bit channels
+  key.targets[0].channel_bits[0] = key.targets[0].channel_bits[1] = key.targets[0].channel_bits[2] = key.targets[0].channel_bits[3] = 8;
+  key.targets[0].channel_bits[2] = 0;
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);
+  key.targets[0] = {true, static_cast<uint8_t>(AgxRenderFormat::kU8norm), 4, 0xF, AgxTargetNumbers::Integer, {}};
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);
   key.targets[0] = {true, static_cast<uint8_t>(AgxRenderFormat::kU8norm), 4, 0xF, AgxTargetNumbers::Unorm, {}};
+  // A spilled target is written through the heap (AgxSpilledTargetTest runs it); a partial mask on it needs the texel-fetch sampler.
   tib.spilled[1] = true;
-  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::Unsupported);
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::None);
+  key.targets[1].write_mask = 0x1;
+  CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);
+  key.targets[1].write_mask = 0xF;
   tib.spilled[1] = false;
   tib.present[1] = false;
   CHECK(agx_fragment_epilog(key, refused, &halves, &message) == ShaderError::BadArgument);
@@ -907,7 +978,7 @@ void test_refusals() {
   CHECK(error_of("FRAG\nDCL OUT[0], COLOR[8]\nEND\n", gpu::ShaderBackendStage::Fragment, piece) == ShaderError::Unsupported);
   CHECK(error_of("FRAG\nDCL IN[0], INSTANCEID\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n", gpu::ShaderBackendStage::Fragment, piece) ==
         ShaderError::Unsupported);
-  CHECK(error_of("FRAG\nDCL IN[0], GENERIC[0]\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D_ARRAY, FLOAT\nTEX OUT[0], IN[0], SAMP[0], 2D_ARRAY\nEND\n",
+  CHECK(error_of("FRAG\nDCL IN[0], GENERIC[0]\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], CUBE_ARRAY, FLOAT\nTXB OUT[0], IN[0], SAMP[0], CUBE_ARRAY\nEND\n",
                  gpu::ShaderBackendStage::Fragment, piece) == ShaderError::Unsupported);
   CHECK(error_of("VERT\nDCL OUT[0], POSITION\nKILL\nEND\n", gpu::ShaderBackendStage::Vertex) == ShaderError::Unsupported);
   CHECK(error_of("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nUADD_SAT OUT[0], IN[0], IN[0]\nEND\n", gpu::ShaderBackendStage::Vertex) != ShaderError::None);
@@ -1098,6 +1169,54 @@ void test_blending() {
     run_blend(r, f, tib, t, src, dst, constant);
     CHECK(r.ok && r.loads.empty() && r.stores.size() == 1 && bitsf(r.stores[0].value[1]) == 1.5f);
   }
+  // Integer targets narrower than 32 bits: every channel clamped to its range before st_tile (unsigned and signed, 8, 16, 10 and 2 bits).
+  {
+    struct Case {
+      const char* imm;
+      uint8_t rf;
+      bool sign;
+      uint8_t bits[4];
+      uint8_t mask;
+      uint32_t want[4];
+    };
+    const Case cases[] = {
+        {"300.0, 200.0, -1.0, 5.0", static_cast<uint8_t>(AgxRenderFormat::kI8), false, {8, 8, 8, 8}, 0xF, {255, 200, 255, 5}},
+        {"70000.0, -70000.0, -5.0, 2147483000.0", static_cast<uint8_t>(AgxRenderFormat::kI16), true, {16, 16, 16, 16}, 0xF,
+         {32767, 0xFFFF8000u, 0xFFFFFFFBu, 32767}},
+        {"2000.0, 1023.0, 0.0, 7.0", static_cast<uint8_t>(AgxRenderFormat::kI16), false, {10, 10, 10, 2}, 0xF, {1023, 1023, 0, 3}},
+        {"-200.0, 127.0, -128.0, 128.0", static_cast<uint8_t>(AgxRenderFormat::kI8), true, {8, 8, 8, 8}, 0xF,
+         {0xFFFFFF80u, 127, 0xFFFFFF80u, 127}},
+        // A 32-bit channel is not clamped; masked channels are not touched (the store's mask leaves them out).
+        {"300.0, 9.0, 4.0, 3.0", static_cast<uint8_t>(AgxRenderFormat::kI32), false, {32, 8, 32, 32}, 0x3, {300, 9, 0, 0}},
+    };
+    for (const Case& k : cases) {
+      Compiled g;
+      compile(g, std::string("FRAG\nDCL OUT[0], COLOR\nDCL TEMP[0]\nIMM[0] FLT32 { ") + k.imm + " }\nF2I TEMP[0], IMM[0]\nMOV OUT[0], TEMP[0]\nEND\n",
+              gpu::ShaderBackendStage::Fragment);
+      CHECK(g.error == ShaderError::None);
+      AgxEpilogKey key;
+      key.layout = &tib;
+      key.fragment = &g.binary.metadata;
+      key.targets[0] = {true, k.rf, 4, k.mask, AgxTargetNumbers::Integer, {}};
+      key.targets[0].integer_signed = k.sign;
+      for (uint32_t c = 0; c < 4; ++c) key.targets[0].channel_bits[c] = k.bits[c];
+      ByteBuffer code(g_arena);
+      uint32_t halves = 0;
+      const char* message = nullptr;
+      CHECK(code.append(g.binary.code.view()) && agx_fragment_epilog(key, code, &halves, &message) == ShaderError::None);
+      Machine m;
+      CHECK(run(m, code.view()) && m.stopped && m.tiles.size() == 1 && m.tile_loads.empty() && halves % 8 == 0);
+      if (m.tiles.size() == 1) {
+        CHECK(m.tiles[0].format == k.rf && m.tiles[0].mask == k.mask);
+        uint32_t n = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+          if (!((k.mask >> c) & 1)) continue;
+          CHECK(m.tiles[0].value[n] == k.want[c]);
+          ++n;
+        }
+      }
+    }
+  }
   // Four samples: read, blend and write each sample on its own.
   {
     AgxTilebufferLayout ms = tib;
@@ -1229,6 +1348,7 @@ int main() {
   test_control_flow();
   test_fragment();
   test_textures();
+  test_array_textures();
   test_epilog_and_link();
   test_blending();
   test_refusals();

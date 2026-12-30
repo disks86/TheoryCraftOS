@@ -26,6 +26,9 @@
 #include <map>
 #include <mutex>
 #include "FakeAmdPolarisBoard.hpp"
+#include "FakeAmdPolarisScene.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisGfxRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisPackets.hpp"
 #include "FakeInterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisBaco.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDevice.hpp"
@@ -241,6 +244,7 @@ void test_display() {
     CHECK(device->display_engine() != nullptr);
     CHECK(device->display_status() == DisplayEngineStatus::NoFirmwareInfo);
     CHECK(!device->display_engine()->started());
+    CHECK(instance->display() == nullptr);
     instance->stop();
     CHECK(device->display_engine() == nullptr);
   }
@@ -265,6 +269,9 @@ void test_display() {
   CHECK_EQ((rig.gpu.peek(0x189A) >> 28) & 1, 1);   // HPD1_DC_HPD_CONTROL.DC_HPD_EN (DCE 11.2)
   bool connected = true;
   CHECK(display->connected(0, &connected) == DisplayEngineStatus::Done && !connected);
+  // No monitor at the start: headless, the probe stands in (AmdPolarisScreenTest lights the screen).
+  CHECK(instance->display() == nullptr);
+  CHECK(instance->probe() != nullptr);
   // 15.7: off on suspend, the whole sequence again on resume.
   CHECK(instance->suspend());
   CHECK(!display->started());
@@ -401,9 +408,111 @@ void test_failures() {
   }
 }
 
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+// J1 through the device: graphics_device() over the running engines; a pass that clears a target by CP DMA and draws twice, built
+// into one IB that AmdPolarisDeviceQueue runs as a graphics-ring job (10.3) on the CP model: the IB at VMID 0 without PRE_ENB and
+// without metadata (a physical function), the fill carried out in the GART memory the CPU reads back, both draws with the colour
+// target and primitive registers in effect, the fence awaited. A job whose fence never comes fails the submit, and the next works.
+void test_graphics() {
+  Rig rig;
+  UniquePointer<driver::IDriverInstance> instance = rig.make();
+  CHECK(instance && instance->start());
+  if (!instance) return;
+  graphics::IGraphicsDevice* gd = instance->graphics_device();
+  CHECK(gd != nullptr);
+  if (gd == nullptr) {
+    instance->stop();
+    return;
+  }
+  AmdPolarisGraphicsDevice* polaris = static_cast<AmdPolarisGraphicsDevice*>(gd);
+  {
+    Scene scene(*gd);
+    CHECK(scene.ready());
+    rig.hw.cp.clear_draws();
+    const uint32_t ibs_before = rig.hw.cp.ibs(), fills_before = rig.hw.cp.dma_fills();
+    const bool submitted = scene.submit();
+    if (!submitted) printf("  submit: %s at line %u\n", gd_failure_name(polaris->failure()), polaris->last_submit_failure());
+    CHECK(submitted);
+    CHECK_EQ(rig.hw.cp.unknown_packets(), 0);
+    CHECK_EQ(rig.hw.cp.bad_addresses(), 0);
+    CHECK_EQ(rig.hw.cp.dma_refused(), 0);
+    CHECK_EQ(rig.hw.cp.ibs() - ibs_before, 1);
+    CHECK(rig.hw.cp.dma_fills() > fills_before);
+    CHECK(scene.cleared());
+    // The job: one draw-engine IB at the device's arena address, VMID 0, the IB's length, no PRE_ENB; no metadata.
+    const std::vector<FakeAmdPolarisCp::IbRecord> ibs = rig.hw.cp.ib_log();
+    CHECK(ibs.size() == 1);
+    if (ibs.size() == 1) {
+      CHECK(!ibs[0].constant);
+      CHECK_EQ(ibs[0].address, polaris->last_job().ib_address);
+      CHECK_EQ(ibs[0].control & 0xFFFFF, polaris->last_job().ib_dwords);
+      CHECK_EQ((ibs[0].control >> 24) & 0xF, 0);
+      CHECK_EQ((ibs[0].control >> 21) & 1, 0);
+    }
+    CHECK(rig.hw.cp.metadata_writes().empty());
+    // Both draws reached the CP with the target bound.
+    const std::vector<FakeAmdPolarisCp::Draw> draws = rig.hw.cp.draws();
+    CHECK(draws.size() == 2);
+    if (draws.size() == 2) {
+      CHECK_EQ(draws[0].op, pm4::kOpDrawIndexAuto);
+      CHECK_EQ(draws[0].count, 3);
+      CHECK_EQ(draws[0].instances, 1);
+      CHECK_EQ(draws[1].op, pm4::kOpDrawIndex2);
+      CHECK_EQ(draws[1].count, 3);
+      CHECK_EQ(draws[1].instances, 1);   // no kFeatureInstancing: the interface's rule is one instance
+      CHECK_EQ(draws[1].index_base, polaris->gpu_address(scene.indices));
+      CHECK_EQ(draws[1].index_type, 0);   // 16-bit
+      for (const FakeAmdPolarisCp::Draw& d : draws) {
+        CHECK_EQ(d.regs.at(gfx3d::CB_COLOR0_BASE.kIndex), polaris->gpu_address(scene.target) >> 8);
+        CHECK_EQ(d.regs.at(gfx3d::VGT_PRIMITIVE_TYPE.kIndex), 4);   // DI_PT_TRILIST
+      }
+    }
+    // A copy of the target by CP DMA through the GART (11.5), read back by the CPU.
+    graphics::ImageDesc desc;
+    desc.extent = {kSceneWidth, kSceneHeight};
+    desc.format = graphics::Format::B8G8R8A8Unorm;
+    desc.usage = graphics::kImageColorAttachment;
+    graphics::IImage* copy = gd->create_image(desc);
+    CHECK(copy != nullptr && copy->copies_from(*scene.target));
+    const uint32_t copies_before = rig.hw.cp.dma_copies();
+    CHECK(scene.copy_into(copy));
+    CHECK(rig.hw.cp.dma_copies() > copies_before);
+    CHECK_EQ(rig.hw.cp.dma_refused(), 0);
+    CHECK(scene.cleared(copy));
+    gd->destroy_image(copy);
+    // A fence that never comes: the submit fails after the queue's wait; the next job signals again.
+    rig.hw.cp.drop_fences = true;
+    CHECK(!scene.submit());
+    CHECK(polaris->failure() == GdFailure::JobFailed);
+    rig.hw.cp.drop_fences = false;
+    CHECK(scene.submit());
+    CHECK(scene.cleared());
+    // Suspended (15.7), the engines refuse the job; the resources live in GART memory, whose table survives, and draw again after
+    // the resume.
+    CHECK(instance->suspend());
+    CHECK(instance->graphics_device() == gd);
+    CHECK(!scene.submit());
+    CHECK(polaris->failure() == GdFailure::JobFailed);
+    CHECK(instance->resume());
+    CHECK(instance->graphics_device() == gd);
+    const bool again = scene.submit();
+    if (!again) printf("  after resume: %s at line %u\n", gd_failure_name(polaris->failure()), polaris->last_submit_failure());
+    CHECK(again);
+    CHECK(scene.cleared());
+  }
+  // Stop takes the device away with every allocation.
+  instance->stop();
+  CHECK(instance->graphics_device() == nullptr);
+  CHECK_EQ(rig.arena.live_device_allocations(), 0);
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if defined(AMD_POLARIS_GRAPHICS_DEVICE)
+  test_graphics();
+#endif
   test_start_and_power();
   test_regulator_board();
   test_display();

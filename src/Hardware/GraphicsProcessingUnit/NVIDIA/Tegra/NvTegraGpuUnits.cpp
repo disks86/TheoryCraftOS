@@ -140,6 +140,46 @@ void NvTegraGpuUnits::mc_init() {
   armed_ = false;
 }
 
+uint32_t NvTegraGpuUnits::mc_allowed(uint32_t leaf) const {
+  kernel::ScopedMutex guard(mutex_);
+  return leaf < kGpuMcLeaves ? allowed_[leaf] : 0;
+}
+
+uint32_t NvTegraGpuUnits::ring_restarts() const {
+  kernel::ScopedMutex guard(mutex_);
+  return ring_restarts_;
+}
+
+uint32_t NvTegraGpuUnits::privring_interrupts() const {
+  kernel::ScopedMutex guard(mutex_);
+  return privring_interrupts_;
+}
+
+uint32_t NvTegraGpuUnits::ltc_interrupts() const {
+  kernel::ScopedMutex guard(mutex_);
+  return ltc_interrupts_;
+}
+
+uint32_t NvTegraGpuUnits::ltc_spurious() const {
+  kernel::ScopedMutex guard(mutex_);
+  return ltc_spurious_;
+}
+
+uint32_t NvTegraGpuUnits::ltc_causes() const {
+  kernel::ScopedMutex guard(mutex_);
+  return ltc_causes_;
+}
+
+uint32_t NvTegraGpuUnits::privring_error_count() const {
+  kernel::ScopedMutex guard(mutex_);
+  return error_count_;
+}
+
+NvTegraPrivringError NvTegraGpuUnits::privring_error(uint32_t i) const {
+  kernel::ScopedMutex guard(mutex_);
+  return errors_[(error_next_ + kGpuPrivringErrorLog - error_count_ + i) % kGpuPrivringErrorLog];
+}
+
 int NvTegraGpuUnits::mc_allow(uint32_t leaf, uint32_t bits) {
   kernel::ScopedMutex guard(mutex_);
   if (!initialized_) [[unlikely]] return E::kEperm;

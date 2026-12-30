@@ -593,6 +593,29 @@ void test_refusals() {
     CHECK(build_program(arena, Group::G45, desc, other) == DrawStatus::BadArgument);
     desc.vertex = nullptr;
     CHECK(build_program(arena, Group::G45, desc, other) == DrawStatus::BadArgument);
+    // Triangle-only rasterizer options on lines and points; depth clipping off is taken by every class.
+    desc.vertex = &p.vs;
+    desc.fragment = &p.fs;
+    for (const DrawClass cls : {DrawClass::Lines, DrawClass::Points}) {
+      desc.primitive = cls;
+      for (uint32_t option = 0; option < 4; ++option) {
+        desc.raster = ProgramRaster{};
+        desc.raster.wireframe = option == 0;
+        desc.raster.depth_bias = option == 1;
+        desc.raster.cull_back = option == 2;
+        desc.raster.cull_front = option == 3;
+        CHECK(build_program(arena, Group::G45, desc, other) == DrawStatus::BadArgument);
+      }
+      desc.raster = ProgramRaster{};
+      desc.raster.depth_clip = false;
+      IntelGen4Program ok(arena);
+      CHECK(build_program(arena, Group::G45, desc, ok) == DrawStatus::Ok && !ok.clip_raster && !ok.raster.depth_clip);
+    }
+    desc.primitive = DrawClass::Triangles;
+    desc.raster = ProgramRaster{};
+    desc.raster.wireframe = true;
+    IntelGen4Program wire(arena);
+    CHECK(build_program(arena, Group::G45, desc, wire) == DrawStatus::Ok && wire.clip_raster && wire.clip_constant_registers == 6);
   }
 }
 

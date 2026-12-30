@@ -89,7 +89,9 @@ NvMaxwellStatus host_devinit(const NvMaxwellChip& chip, driver::IRegisterSpace& 
 
 NvMaxwellStatus pmu_devinit(const NvMaxwellChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                             const NvMaxwellDevinitInputs& inputs, NvMaxwellDevinitReport* report) {
-  if (!inputs.rom || !inputs.init || !inputs.falcons) [[unlikely]] return NvMaxwellStatus::BadArgument;
+  // 7.2 step 1: without BIT 'I' (or its falcon table) the GPU cannot be posted.
+  if (inputs.rom && (!inputs.init || !inputs.falcons)) [[unlikely]] return NvMaxwellStatus::NoFirmware;
+  if (!inputs.rom) [[unlikely]] return NvMaxwellStatus::BadArgument;
   nv_falcon::NvFalconChip falcon_chip;
   nv_falcon::NvFalconConfig config;
   if (!nv_falcon::nv_falcon_chip(chip.chipset, &falcon_chip)) [[unlikely]] return NvMaxwellStatus::Unsupported;

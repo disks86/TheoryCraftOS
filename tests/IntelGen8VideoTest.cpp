@@ -438,18 +438,21 @@ void test_device(uint16_t id) {
   CHECK(device.initialize() && device.open() && device.initialize());
   const VideoCodecInfo& info = device.info();
   CHECK(info.hardware_engine && info.accelerated &&
-        info.decode_codecs == (codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1)));
-  CHECK(info.accelerated_decode_codecs == info.decode_codecs && info.encode_codecs == 0 && info.accelerated_encode_codecs == 0);
+        info.decode_codecs == (codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1) |
+                               codec_mask(VideoCodec::Mjpeg) | codec_mask(VideoCodec::Vp8)));
+  CHECK(info.accelerated_decode_codecs == info.decode_codecs && info.encode_codecs == codec_mask(VideoCodec::H264) &&
+        info.accelerated_encode_codecs == info.encode_codecs);
   CHECK(info.max_width == 4096 && info.max_height == 4096);
-  CHECK(device.can_decode(VideoCodec::Mpeg2) && device.can_decode(VideoCodec::H264) && device.can_decode(VideoCodec::Vc1));
-  CHECK(!device.can_decode(VideoCodec::Vp8) && !device.can_decode(VideoCodec::Mjpeg) && !device.can_decode(VideoCodec::Hevc));
-  CHECK(!device.can_encode(VideoCodec::H264));
+  CHECK(device.can_decode(VideoCodec::Mpeg2) && device.can_decode(VideoCodec::H264) && device.can_decode(VideoCodec::Vc1) &&
+        device.can_decode(VideoCodec::Mjpeg) && device.can_decode(VideoCodec::Vp8));
+  CHECK(!device.can_decode(VideoCodec::Vp9) && !device.can_decode(VideoCodec::Hevc));
+  CHECK(device.can_encode(VideoCodec::H264) && !device.can_encode(VideoCodec::Mjpeg) && !device.can_encode(VideoCodec::Vp8));
   CHECK(strlen(device.engine_summary()) > 0);
   // Refusals: codecs this device does not serve, a codec configuration (MPEG-2 has none), sizes beyond the engine (MPEG-2: 255
-  // macroblocks wide), every encoder.
-  DecoderConfig vp8 = mpeg2_config();
-  vp8.codec = VideoCodec::Vp8;
-  CHECK(!device.create_decoder(vp8));
+  // macroblocks wide), an encoder without a size (IntelGen8AvcEncodeTest tests the encoder).
+  DecoderConfig vp9 = mpeg2_config();
+  vp9.codec = VideoCodec::Vp9;
+  CHECK(!device.create_decoder(vp9));
   DecoderConfig with_config = mpeg2_config();
   const uint8_t record[4] = {1, 2, 3, 4};
   with_config.codec_config = ConstByteView(record, 4);

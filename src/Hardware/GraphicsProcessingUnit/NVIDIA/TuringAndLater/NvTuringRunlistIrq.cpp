@@ -29,15 +29,24 @@ namespace {
 constexpr uint32_t kTree = 0;                   // 14.3: everything is routed to tree 0; tree 1 is unused
 constexpr uint32_t kDoorbellConfig = 0x300;     // + block: bit 31 enables the runlist's doorbells
 constexpr uint32_t kDoorbellEnable = 1u << 31;
+constexpr uint32_t kRunlistPreempt = 0x098;     // + block: PREEMPT (10.6)
 
 // The PBDMA events of one fast-routine pass, recorded into the runlist's mailbox. nvmf_ga100_runlist_intr raises only software_method,
 // pbdma_error and ctxsw_timeout: MMU faults come through the fault buffers (NvTuringFault, 10.10), BAR faults are not reported by a
 // runlist, and the non-stall interrupt has vectors of its own (14.1), so those three are never called from here.
 class PassEvents final : public mf::INvMemFifoPfifoEvents {
  public:
-  PassEvents(const mf::NvMemFifoRunlistBlock& block, uint32_t* reasons, uint32_t* fatal_channel, uint32_t* intr0, uint32_t* intr1,
-             uint32_t* errors)
-      : block_(block), reasons_(reasons), fatal_channel_(fatal_channel), intr0_(intr0), intr1_(intr1), errors_(errors) {}
+  PassEvents(const mf::NvMemFifoRunlistBlock& block, uint32_t index, driver::IRegisterSpace& bar0, const INvTuringChannelLookup* lookup,
+             uint32_t* reasons, uint32_t* fatal_channel, uint32_t* intr0, uint32_t* intr1, uint32_t* errors)
+      : block_(block),
+        index_(index),
+        bar0_(bar0),
+        lookup_(lookup),
+        reasons_(reasons),
+        fatal_channel_(fatal_channel),
+        intr0_(intr0),
+        intr1_(intr1),
+        errors_(errors) {}
 
   void mmu_fault(const mf::NvMemFifoMmuFault&) override {}
   void rebind_bar(uint32_t) override {}
@@ -56,7 +65,15 @@ class PassEvents final : public mf::INvMemFifoPfifoEvents {
     if (slot >= 2) [[unlikely]] return;   // pbdma_one only reports PBDMAs of the block
     __atomic_store_n(&intr0_[slot], intr0, __ATOMIC_RELAXED);
     __atomic_store_n(&intr1_[slot], intr1, __ATOMIC_RELAXED);
-    if (fatal) {
+    // 14.2: CTXNOTVALID (INTR_1 bit 31) kills the channel too (nouveau). Step 2 of NVIDIA's sequence, before MemoryAndFifo clears the
+    // interrupt: the TSG's preempt through the runlist's PREEMPT (+0x098 = 0x01000000 | TSG), when the lookup knows the TSG; the
+    // context valid bits of step 3 are MemoryAndFifo's.
+    const bool ctxnotvalid = (intr1 & kNvTuringPbdmaCtxNotValid) != 0;
+    if (ctxnotvalid && lookup_ != nullptr) {
+      const Optional<uint32_t> tsg = lookup_->tsg_of(index_, channel);
+      if (tsg.has_value()) bar0_.write32(block_.base + kRunlistPreempt, kNvTuringPreemptTsg | (tsg.value() & 0xfff));
+    }
+    if (fatal || ctxnotvalid) {
       __atomic_store_n(&fatal_channel_[slot], channel + 1, __ATOMIC_RELAXED);
       __atomic_fetch_or(reasons_, kNvTuringRlFatalPbdma, __ATOMIC_RELEASE);
     } else {
@@ -67,6 +84,9 @@ class PassEvents final : public mf::INvMemFifoPfifoEvents {
 
  private:
   const mf::NvMemFifoRunlistBlock& block_;
+  uint32_t index_;
+  driver::IRegisterSpace& bar0_;
+  const INvTuringChannelLookup* lookup_;
   uint32_t* reasons_;
   uint32_t* fatal_channel_;
   uint32_t* intr0_;
@@ -77,7 +97,7 @@ class PassEvents final : public mf::INvMemFifoPfifoEvents {
 }  // namespace
 
 NvTuringFifoStatus NvTuringRunlistIrq::attach(const NvTuringFifo& fifo, NvTuringIrq& irq, driver::IRegisterSpace& bar0,
-                                              INvTuringRunlistEvents& events) {
+                                              INvTuringRunlistEvents& events, const INvTuringChannelLookup* lookup) {
   if (irq_ != nullptr || !fifo.ready()) [[unlikely]] return S::BadArgument;
   const mf::NvMemFifoChip& chip = fifo.memfifo_chip();
   if (!chip.per_runlist_blocks || chip.gsp_only) [[unlikely]] return S::Unsupported;
@@ -90,6 +110,7 @@ NvTuringFifoStatus NvTuringRunlistIrq::attach(const NvTuringFifo& fifo, NvTuring
   chip_ = chip;
   bar0_ = &bar0;
   events_ = &events;
+  lookup_ = lookup;
   count_ = 0;
   vector_count_ = 0;
   for (const NvTuringRunlistInfo& info : list) {
@@ -167,7 +188,7 @@ bool NvTuringRunlistIrq::fast(uint32_t vector) {
 }
 
 void NvTuringRunlistIrq::service(Runlist& r) {
-  PassEvents events(r.block, &r.reasons, r.fatal_channel, r.pbdma_intr0, r.pbdma_intr1, &r.pbdma_errors);
+  PassEvents events(r.block, r.index, *bar0_, lookup_, &r.reasons, r.fatal_channel, r.pbdma_intr0, r.pbdma_intr1, &r.pbdma_errors);
   mf::NvMemFifoGa100Report report;
   if (!mf::nvmf_ga100_runlist_intr(chip_, *bar0_, r.block, kTree, events, &report)) [[unlikely]] return;
   if (report.device_gone) [[unlikely]] {

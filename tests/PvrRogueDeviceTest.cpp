@@ -30,6 +30,7 @@
 #include "FakePvrRogueStreamBuilder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueQuery.hpp"
+#include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueRegisters.hpp"
 
 using namespace hardware;
@@ -834,6 +835,20 @@ void test_registry() {
       const std::string name = std::string("PowerVR ") + model + " (" + pvrtest::bvnc_text(pvrtest::board_bvnc(core)) + ")";
       CHECK(probe->start() && name == probe->name() && std::string(probe->status()) == "identified");
       CHECK(probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1 && probe->resume());
+    }
+    // The shader compiler: the USC backend, vertex and fragment programs, a fragment program compiled through it.
+    gpu::IShaderBackend* backend = instance->shader_backend();
+    CHECK(backend != nullptr);
+    if (backend) {
+      CHECK(std::string(backend->name()) == "PowerVR Rogue USC" && backend->supports(gpu::ShaderBackendStage::Vertex) &&
+            backend->supports(gpu::ShaderBackendStage::Fragment) && !backend->supports(gpu::ShaderBackendStage::Compute));
+      static constexpr const char kFragment[] = "FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 { 1.0, 0.5, 0.25, 1.0 }\n  0: MOV OUT[0], IMM[0]\n  1: END\n";
+      gpu::ShaderSource source;
+      source.stage = gpu::ShaderBackendStage::Fragment;
+      source.text = StringView(kFragment);
+      gpu::ShaderBinary binary(board.arena);
+      CHECK(backend->compile(source, gpu::ShaderOptions(), binary) == gpu::ShaderError::None && binary.code.size() != 0 &&
+            binary.metadata.color_outputs == 1);
     }
     CHECK(host.suspend_all() == 1 && std::string(instance->status()) == "suspended" && board.resources.all_off());
     CHECK(host.resume_all() == 1);

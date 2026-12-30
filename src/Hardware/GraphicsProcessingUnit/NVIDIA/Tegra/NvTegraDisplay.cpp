@@ -80,6 +80,8 @@ bool supply_ok(driver::ResourceStatus status) {
 
 }  // namespace
 
+bool is_display_head_node(const driver::PlatformDevice& node) { return tegra_compatible(node, "-dc"); }
+
 int NvTegraPanel::prepare() {
   if (powered_) return 0;
   if (resources_) {
@@ -130,7 +132,7 @@ bool NvTegraDisplay::start(const Config& config) {
                   tegra_compatible(*node, "-sor1") || tegra_compatible(*node, "-hdmi"));
   }
   if (config.soc->soc == NvTegraSoc::Tegra234 || config.soc->soc == NvTegraSoc::Tegra264) [[unlikely]] {
-    return fail("no display: the Tegra234/264 display goes through the DCE (D16, not written)");
+    return fail("no display: the Tegra234/264 display goes through the DCE (instance nv-tegra-display)");
   }
   if (!build_hub()) [[unlikely]] {
     stop();
@@ -250,6 +252,7 @@ void NvTegraDisplay::build_heads() {
       continue;
     }
     slot->syncpoint = syncpoint;
+    slot->node = node;
     heads_[pipe] = static_cast<UniquePointer<HeadSlot>&&>(slot);
     ++head_count_;
   }
@@ -398,15 +401,23 @@ void NvTegraDisplay::build_hdmi() {
 
 bool NvTegraDisplay::add_outputs() {
   NvTegraDc* head = nullptr;
+  const driver::PlatformDevice* head_node = nullptr;
   for (UniquePointer<HeadSlot>& slot : heads_) {
     if (slot) {
       head = &slot->dc;
+      head_node = slot->node;
       break;
     }
   }
   device_ = UniquePointer<NvTegraDisplayDevice>::make(*config_.services.allocator, *config_.services.allocator, *config_.services.time, *head,
                                                        "NVIDIA Tegra display");
   if (!device_) [[unlikely]] return fail("no display: out of memory");
+  // 9.1: the head joins the shared domain through its `iommus` master; one that has none (or is behind another IOMMU) fetches bus addresses.
+  const driver::PlatformReference* iommu = head_node ? head_node->reference(driver::PlatformReferenceKind::Iommu, StringView()) : nullptr;
+  if (config_.shared && config_.shared->ready() && iommu && config_.shared->attach(*iommu)) {
+    attached_head_ = head_node;
+    device_->use_shared_domain(config_.shared);
+  }
   uint32_t outputs = 0;
   // eDP first (the built-in panel is shown when it is there), then DP, then HDMI.
   for (int pass = 0; pass < 3; ++pass) {
@@ -450,6 +461,11 @@ void NvTegraDisplay::stop() {
   if (device_) {
     device_->shutdown();
     device_ = UniquePointer<NvTegraDisplayDevice>();
+  }
+  if (attached_head_) {
+    const driver::PlatformReference* iommu = attached_head_->reference(driver::PlatformReferenceKind::Iommu, StringView());
+    if (iommu) config_.shared->detach(*iommu);
+    attached_head_ = nullptr;
   }
   hdmi_ = UniquePointer<HdmiSlot>();
   for (UniquePointer<SorSlot>& slot : sors_) {

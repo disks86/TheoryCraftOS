@@ -11,7 +11,7 @@ It is built for the x86-64 image only (`arch: x86_64`: Sandy Bridge is an integr
 **It has never run on hardware**, and no QEMU machine has a Sandy Bridge GPU: everything is checked against register and command
 models written from the document.
 
-State: round 3, implementation pass 6. Pass 1 wrote this checklist, the generated tables (A1), identification and probe sizes (A2 to A4),
+State: round 4, implementation pass 1. Pass 1 wrote this checklist, the generated tables (A1), identification and probe sizes (A2 to A4),
 the GT set-up sequences of section 7.3 (B1, B3 to B8) and the command encoders of the submission path (D1 to D6). Pass 2 added the
 tiling and surface layout of 9.5 to 9.8 (C2, C4, C5), the engine start and stop of 7.4 and 10.7 (D7, D8), the power-controller
 commands of 5.7 (B2), and checked IntelMem's RC6 programming and ring-frequency table against 15.1 and 15.3 (F1, F3). Pass 3 added the
@@ -44,9 +44,14 @@ decodes. Round 3, pass 5 added the `graphics::IGraphicsDevice` backend over the 
 render-engine path `IntelGen6RenderEngine` and the shader link `IntelGen6Shaders` over the ExecutionUnitIsa back end), checked by the
 batches it writes. Round 3, pass 6 had the instance hand the device out (`graphics_device()`, the render engine attached at start and
 detached at stop) and tested the render-engine path against the GT and streamer models, the streamer now walking the device's batches
-by the 11.9 rules and copying the pixels of present's XY_SRC_COPY_BLT (G10b). Still to do: a pixel check of the device's draws (G10c).
+by the 11.9 rules and copying the pixels of present's XY_SRC_COPY_BLT (G10b). Round 4, pass 1 added the pixel check of the device
+(G10c): a model of the 3D pipeline (`tests/FakeIntelGen6Pipeline.hpp`) runs every render batch through vertex fetch, the device's
+SIMD4x2 vertex and SIMD8 pixel kernels on the ExecutionUnitIsa EU model, setup, the rasteriser, a sampler that reads the bound surface
+and sampler state, the output merger and depth, and IntelGen6PixelTest compares the pixels with a reference computed from the API's
+rules. The same pass made present work on the pre-production parts without the blitter (section 16): a rectangle draw with a copy
+kernel on the render ring. The review after it found the 3D device's remaining features (G10e) still open.
 `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes: 39 sources compiled with the kernel
-flags, 0 warnings, 30 tests passed under ASan and UBSan (TSan: see the open gaps).
+flags, 0 warnings, 31 tests passed under ASan and UBSan (TSan: see the open gaps).
 
 ## Checklist
 
@@ -231,7 +236,7 @@ Derived from section 18 of the document and from every other section, in bring-u
       order (staged, so a draw that does not fit is built again in a fresh batch, the state buffer rolled back), colour clears as
       rectangle draws with a clear kernel, depth clears and resolves as HiZ operations, the render-target flush and texture invalidate
       at the end of a pass, blend, depth test, cull, scissor, viewport, textures with samplers, point/line/triangle lists, indexed
-      draws with a base vertex; present by XY_SRC_COPY_BLT on the blitter ring (refused on pre-production parts, section 16). The device
+      draws with a base vertex; present by XY_SRC_COPY_BLT on the blitter ring (on pre-production parts a rectangle draw instead: G10d). The device
       reaches the GPU through `IIntelGen6RenderEngine`; its implementation `IntelGen6RenderEngine` (memory bound through `IntelGen6Gt`
       at the same GGTT and PPGTT address for the PIPE_CONTROL erratum, LLC cached; unprivileged batches in its own render context
       through `IntelGen6Requests`; recovery of a timed-out batch) is written and compiles, its test is G10b. Checked by
@@ -254,11 +259,38 @@ Derived from section 18 of the document and from every other section, in bring-u
       a new working device). The device's own batches (a colour clear and a draw) run on the model, which walks them to
       MI_BATCH_BUFFER_END and checks every PIPE_CONTROL by 11.9; present runs XY_SRC_COPY_BLT on the blitter ring and the model copies
       the pixels, compared one by one with what was written into the image.
-- [ ] G10c Pixel check of the 3D device's draws: the device's render batches are checked command by command (IntelGen6GraphicsDeviceTest)
-      and walked by the streamer model (IntelGen6InstanceTest), not by the pixels they would draw. A model of the 3D pipeline that runs
-      the back end's kernels (the ExecutionUnitIsa unit's `tests/FakeIntelEuShaderMachine.hpp`: vertex fetch, the SIMD4x2 vertex
-      kernel, the setup and rasterizer of 3DSTATE_SF/WM, the SIMD8 pixel kernel, render-target writes) would settle that, and the
-      front-face convention with it.
+- [x] G10c Pixel check of the 3D device's draws (IntelGen6PixelTest over `tests/FakeIntelGen6Pipeline.hpp`). The model walks each
+      render batch like the command streamer, keeps the state of every 11.4 item and runs each 3DPRIMITIVE: vertex fetch (11.6: pitch,
+      the inclusive end address with zeros past it, component controls, formats read from the format table's names, the index buffer
+      and the base vertex); the VS kernel two vertices a thread (ExecutionUnitIsa 11.12.8: r0, the push constants from r1, the URB data
+      at the dispatch GRF start in pairs of slots) on `tests/FakeIntelEuShaderMachine.hpp`, the VUE taken from its URB writes; trivial
+      clip accept and reject, the divide, the SF viewport, the drawing rectangle; lists, strips, fans, RECTLIST (11.10), points and
+      lines; culling by front winding; SF's attribute swizzle with its constant overrides, flat inputs from the provoking vertex; the
+      top-left rule at pixel centres, the scissor and drawing rectangles; the SIMD8 pixel kernel per pair of subspans with the payload of
+      11.12.5 (r0 back-facing, r1 subspans and the dispatched pixel mask, the barycentrics of each enabled mode, source depth and W,
+      the push constants at the WM GRF start and then the setup data), helper pixels for derivatives; a sampler of its own over the
+      bound SURFACE_STATE and SAMPLER_STATE (linear, X and Y tiling, the 9.8 mip layout, filters, wrap modes, the subspan LOD); the
+      render target write through the binding table, BLEND_STATE, COLOR_CALC_STATE and the 8-bit unorm targets; depth (early unless
+      the kernel kills or computes depth) with the HiZ depth clear's value. Anything else (stencil, MSAA, GS, clipping against the
+      planes, stipples, logic ops, SIMD16 kernels) fails the run instead of drawing. The test checks clears of both byte orders, an
+      interpolated triangle with W = 1 and a perspective one, the front face in every cull mode (it fails if the winding bit is
+      inverted), scissor and viewport, depth (Less, Greater, write off; the logical depth values), source-over and constant-colour
+      blending with a write mask, push constants in both stages, nearest sampling of B8G8R8A8 and R8G8B8A8 textures, an indexed draw
+      with a base vertex and a flat input, points and lines, 256 draws over several batches, and present through the 3D pipeline.
+- [x] G10d Present without the blitter (section 16, revisions below 8): `present()` draws a rectangle on the render ring with a copy
+      kernel (TGSI `TEX` of the interpolated coordinate, a nearest clamped sampler at level 0): the image as texture 8 of the binding
+      table (11.4: render targets, then textures), the present surface as render target 0 (B8G8R8A8, linear or X-tiled at the display's
+      own pitch), the coordinate the pixel position over the image size so that each pixel centre samples its own texel, then a
+      render-target flush with a CS stall. `set_present_surface` refuses, on such parts, a surface the 3D pipeline cannot write (a
+      linear pitch that is not a multiple of 64 bytes or an address not 64-byte aligned; an X-tiled pitch not a multiple of 512 or an
+      address not page aligned). The copy kernel is compiled and placed by `initialize()`. Checked by its batch
+      (IntelGen6GraphicsDeviceTest) and by its pixels into linear and X-tiled surfaces larger than the image (IntelGen6PixelTest).
+- [ ] G10e The rest of the 3D device that the hardware can serve and the encoders of G5 to G8 already build (section 18 items 17 to
+      21): stencil test with the separate W-tiled stencil buffer; 4x multisampled images with 3DSTATE_MULTISAMPLE and the resolve;
+      cube, 3D and array textures and tiled colour images; more than one colour target; occlusion, timestamp and statistics queries
+      (G8's PIPE_CONTROLs and MI_STORE_REGISTER_MEM); copies and resolves; sampling a depth image after a HiZ resolve. Today each is
+      refused with `GdFailure::Unsupported` (see the open gap "3D device: what is not offered"). Instancing and the vertex formats
+      that need a shader fix-up also need the ExecutionUnitIsa back end to read per-instance data and to emit the fix-up code.
 
 ### H. Blitter (13.3, Blitter companion)
 
@@ -443,7 +475,7 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 11.6, 11.8 vertex input, draws, stream output | `IntelGen6Vertex.hpp/.cpp` | IntelGen6VertexTest | complete |
 | 11.7 depth, stencil, HiZ | `IntelGen6Depth.hpp/.cpp` | IntelGen6DepthTest | complete |
 | 11.7 HiZ operations, 11.11 rectangle draws and transforms | `IntelGen6Blit3d.hpp/.cpp` | IntelGen6Blit3dTest | complete (no pixel shader kernels: ExecutionUnitIsa) |
-| 11 (the 3D device), 11.4 per draw, 11.7 HiZ use, 11.9 flushes, 13.3 present | `IntelGen6GraphicsDevice.hpp/.cpp`, `IntelGen6Shaders.hpp/.cpp`, `IntelGen6RenderEngine.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp` | IntelGen6GraphicsDeviceTest, IntelGen6InstanceTest | the device and the link checked by their batches, the engine path and the hand-out over the GT and streamer models, present by its pixels; no pixel check of draws yet (G10c) |
+| 11 (the 3D device), 11.4 per draw, 11.7 HiZ use, 11.9 flushes, 13.3 present, 16 (present without the blitter) | `IntelGen6GraphicsDevice.hpp/.cpp`, `IntelGen6Shaders.hpp/.cpp`, `IntelGen6RenderEngine.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp` | IntelGen6GraphicsDeviceTest, IntelGen6PixelTest, IntelGen6InstanceTest | the device and the link checked by their batches, their draws and both present paths by their pixels (the 3D pipeline model), the engine path and the hand-out over the GT and streamer models |
 | Video companion 3 (MFX commands, scratch sizes, frame stores, MPEG-2/AVC/VC-1 decode batches) | `IntelGen6Mfx.hpp/.cpp`, `IntelGen6Decode.hpp/.cpp` | IntelGen6DecodeTest | complete: exact dwords, every rule, every short writer |
 | Video companion 3.6 VC-1 session, VC-1 in the codec device | `IntelGen6Vc1Decode.hpp/.cpp` | IntelGen6VideoTest, IntelGen6InstanceTest | complete against the MFX engine model and the CPU decoder (progressive pictures; see the open gaps) |
 | Video companion 5 (AVC encode: PAK commands, records, batches, status, rate control, headers) | `generate_tables.py`, `IntelGen6VideoStatusTables.hpp`, `IntelGen6Encode.hpp/.cpp`, `IntelGen6EncodeSyntax.hpp/.cpp` | IntelGen6EncodeTest | the PAK half complete: exact dwords, every rule, every short writer |
@@ -553,7 +585,7 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Overclock ratio | A mailbox overclock ratio above 127 does not fit RPNSWREQ's 7 bits and is ignored (counted in `ignored_overclock`). |
 | Error interrupts | GTIER's error bits (3, 15, 25) are off by default as in 14.3; `InterruptOptions::error_interrupts` turns them on. |
 | A wedged reset | When GDRST never clears after three attempts `recover()` returns Timeout with `wedged`: engines, interrupts and power management stay off; the GT must be stopped and initialized again (no further recovery is described). |
-| TSan | `scripts/driver-unit-check.sh` has no switch for `-fsanitize=thread`. Every test is built by hand with the check script's flags and `-fsanitize=thread` in place of ASan/UBSan, into `build/hosttmp/IntelGen6/tsan` (`build/hosttmp/IntelGen6/tsan.sh`): the 13 tests of pass 4 in pass 4, the 4 of pass 5 and the 6 of pass 6 in pass 6; all passed with no report. The script is not part of the repository. |
+| TSan | `scripts/driver-unit-check.sh` has no switch for `-fsanitize=thread`. Every test is built by hand with the check script's flags and `-fsanitize=thread` in place of ASan/UBSan, into `build/hosttmp/IntelGen6/tsan` (`build/hosttmp/IntelGen6/tsan.sh`): the 13 tests of pass 4 in pass 4, the 4 of pass 5 and the 6 of pass 6 in pass 6; all passed with no report. The review after round 4, pass 1 ran IntelGen6InstanceTest (now with the render engine and the 3D device), IntelGen6RequestsTest, IntelGen6EncodeSessionTest and IntelGen6SetupTest again under TSan: no report. The script is not part of the repository. |
 | OA clock gating bit | 15.8 asks EU clock gating off while OA counts; the document names UCGCTL1 but not the bit. The unit sets bit 16 (the EU unit's gating disable as 7.3 step 1 lists the UCGCTL1 bits); a hardware run settles it. |
 | OA context filter | OACONTROL's context filter uses the context's GGTT address (bits 31:12); whether MMIO 0x2000 bit 16 must also be set for the filter is not clear from 15.8 and is not written. |
 | OABUFFER bit 2 | The document gives bit 2 of OABUFFER as a "report trigger edge" select without saying which value is level; the unit passes the caller's choice through. |
@@ -601,9 +633,9 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | AVC encode: the tail object | 5.3 gives the tail's dwords but not what the PAK does with them; the model (and the session's reading of the coded bytes) assume the PAK writes rbsp_slice_trailing_bits at the end of the slice data and then the tail's zero bytes, which Annex B allows between NAL units. A hardware run settles it. |
 | AVC encode: PAK model limits | The PAK model of the tests codes CAVLC only (CABAC streams are checked by their commands and headers) and does not run the in-loop filter (its reconstruction is compared with decoded pictures with the filter off; with the filter on, decoded pictures are compared with the source). |
 | 3D device: VS URB entry size | The vertex stage's URB entry is sized from the larger of the fetched elements and the VUE slots the kernel writes (`entry_units`), since 11.5 sizes the entry from the VUE alone while the VS reads its inputs from the same entry. A hardware run settles whether the smaller size would do. |
-| 3D device: front face | SF's front winding is set from the API's front face as seen on the render target with row 0 at the top (Direct3D viewport mode, 11.4); the 11.4 text does not say which winding the counter-clockwise bit means after the viewport's y flip. Checked by the encoded bit only; a pixel check or hardware run settles it (G10b). |
-| 3D device: what is not offered | Multisampled, layered, cube, 3D and stencil images; depth textures; more than one colour target; stencil test; geometry, tessellation and compute stages and storage buffers; instancing (the EU back end reads no per-instance data); vertex formats that need a fetch fix-up (3-component 8- and 16-bit integers, the packed formats other than 10-10-10-2 and BGRA); queries, copies and resolves. Each is refused at creation or at submit (`GdFailure::Unsupported`) rather than drawn wrongly; the device's `DeviceInfo` offers none of their feature bits. |
-| 3D device: present on early parts | Present uses the blitter ring; on revisions below 8 (section 16) the blitter is not used and `present()` fails with Unsupported. A 3D-pipeline copy (G9's rectangle draw with a copy kernel) would cover those parts; not written. |
+| 3D device: front face | SF's front winding is set from the API's front face as seen on the render target with row 0 at the top (Direct3D viewport mode, 11.4); the 11.4 text does not say which winding the counter-clockwise bit means after the viewport's y flip. The pipeline model gives the bit that meaning (FRONTWINDING_CCW: counter-clockwise in window coordinates, y down), the one the reference Vulkan driver relies on (Mesa anv writes 1 for VK_FRONT_FACE_COUNTER_CLOCKWISE, Vulkan's orientation being taken in framebuffer coordinates with y down); IntelGen6PixelTest checks the device against it in every cull mode. The meaning itself comes from the reference driver, not the document; a hardware run confirms it. |
+| 3D device: what is not offered | Multisampled, layered, cube, 3D and stencil images; depth textures; more than one colour target; stencil test; geometry, tessellation and compute stages and storage buffers; instancing (the EU back end reads no per-instance data); vertex formats that need a fetch fix-up (3-component 8- and 16-bit integers, the packed formats other than 10-10-10-2 and BGRA); queries, copies and resolves. Each is refused at creation or at submit (`GdFailure::Unsupported`) rather than drawn wrongly; the device's `DeviceInfo` offers none of their feature bits. This is not a hardware limit: the work is checklist item G10e (remaining), except instancing and the fix-up formats, which also need the ExecutionUnitIsa back end. |
+| 3D pipeline model: what it settles | The pixel model (`tests/FakeIntelGen6Pipeline.hpp`) is written from the same document as the unit, so a misreading shared by both would pass. Its line rule (a one-pixel parallelogram along the major axis, no last pixel) and point rule (a square of the point width) are only exercised where the coordinates put every pixel centre clearly inside or outside, and clipping against the planes is not modelled (a draw that needs it fails the model). A hardware run settles the rest. |
 | Innocent context at a hang | 15.5 resets the context that was current at the hang to the default image, even when the guilty request was on another engine; the unit does so (the context loses its state, its remaining requests still run). |
 
 ## Integration requests
@@ -644,5 +676,5 @@ IntelGen6GtTest, IntelGen6ContextTest, IntelGen6RequestsTest (with the command-s
 IntelGen6OaTest, IntelGen6I915Test, IntelGen6InstanceTest (real threads: the deferred work and the heartbeat; the video and render
 engines and the 3D device on the streamer model), IntelGen6RenderTest,
 IntelGen6DrawTest, IntelGen6SurfaceTest, IntelGen6VertexTest, IntelGen6DepthTest, IntelGen6Blit3dTest, IntelGen6MediaTest,
-IntelGen6GraphicsDeviceTest (the batches of the 3D device, an engine model), IntelGen6DecodeTest, IntelGen6EncodeTest, IntelGen6EncodeSessionTest (the PAK model, against the CPU H.264 decoder; real threads), IntelGen6VideoTest (the MFX engine model, against the CPU decoders: H.264, MPEG-2, VC-1), IntelGen6DisplayTest (DisplayLegacy's
+IntelGen6GraphicsDeviceTest (the batches of the 3D device, an engine model), IntelGen6PixelTest (the 3D device's pixels on the 3D pipeline model), IntelGen6DecodeTest, IntelGen6EncodeTest, IntelGen6EncodeSessionTest (the PAK model, against the CPU H.264 decoder; real threads), IntelGen6VideoTest (the MFX engine model, against the CPU decoders: H.264, MPEG-2, VC-1), IntelGen6DisplayTest (DisplayLegacy's
 machine model). TSan: see the open gaps.

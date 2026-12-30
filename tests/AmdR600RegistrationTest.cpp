@@ -111,7 +111,9 @@ void test_probe(uint16_t device, Family family, bool igp) {
   driver::IDriverInstance* instance = host.bind_pci(card.pci.info());
   CHECK(instance != nullptr);
   if (!instance) return;
-  CHECK(strcmp(instance->status(), "identified") == 0 && host.count() == 1);
+  // The host tests lend the registers but map no frame buffer: the probe runs, the display does not (AmdR600AtomTest and
+  // AmdR600KmsTest drive the display stack itself).
+  CHECK(strcmp(instance->status(), "identified; no display: no frame buffer mapping") == 0 && host.count() == 1);
   hardware::IGpuProbe* probe = instance->probe();
   CHECK(probe != nullptr && instance->display() == nullptr && instance->graphics_device() == nullptr);
   if (!probe) return;

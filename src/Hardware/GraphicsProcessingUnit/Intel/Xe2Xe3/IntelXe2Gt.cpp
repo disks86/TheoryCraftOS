@@ -667,10 +667,12 @@ void IntelXe2Gt::guc_restarted() {
   parts_.client->guc_restarted(config_.gt);
 }
 
-void IntelXe2Gt::reset_requested(intel_uc::UcGucResetCause) {
+void IntelXe2Gt::request_reset() {
   __atomic_store_n(&want_reset_, 1u, __ATOMIC_RELEASE);
   worker_.signal();
 }
+
+void IntelXe2Gt::reset_requested(intel_uc::UcGucResetCause) { request_reset(); }
 
 void IntelXe2Gt::on_guc_event(uint16_t action, uint32_t data0, ArrayView<const uint32_t> payload) {
   if (parts_.tlb->handle_event(config_.gt, action, payload)) return;

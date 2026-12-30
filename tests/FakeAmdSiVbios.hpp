@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <vector>
 #include "FakeAmdAtomImage.hpp"
+#include "FakeAmdSiKvTables.hpp"
 
 namespace amdsitest {
 
@@ -45,6 +46,10 @@ struct VbiosSpec {
   bool echo_clocks = true;       // ASIC_Init copies PS[0] and PS[1] to kVbiosSclkEcho / kVbiosMclkEcho
   bool powerplay = false;
   uint32_t platform_caps = 0;
+  // A Kaveri-class APU's DPM tables (FakeAmdSiKvTables.hpp): PowerPlay frev 5, IntegratedSystemInfo 1.8 and ComputeMemoryEnginePLL crev 6
+  // answering post divider kv_post_divider. Replaces `powerplay`.
+  bool kv_dpm = false;
+  uint8_t kv_post_divider = 12;
 };
 
 inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
@@ -75,7 +80,11 @@ inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
     code.push_back(kEot);
     b.command(0, code, 0, 64);
   }
-  if (spec.powerplay) {
+  if (spec.kv_dpm) {
+    b.data(15, kv_powerplay(), 5, 1);
+    b.data(30, kv_integrated_info(), 1, 8);
+    b.command(60, kv_pll_table(spec.kv_post_divider), 0, 48, 1, 6);
+  } else if (spec.powerplay) {
     // ATOM_PPLIB_POWERPLAYTABLE (frev 4): header of 0x25 bytes, empty arrays at 0x30 with non-zero strides.
     std::vector<uint8_t> pp(0x30 - 4, 0);
     const auto u8 = [&pp](uint32_t at, uint32_t v) { pp[at - 4] = static_cast<uint8_t>(v); };

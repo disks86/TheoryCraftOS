@@ -38,15 +38,35 @@
 // 0x087000, interrupt bit 15) and NVDEC (type 0x10, base 0x084000). An MSPDEC record (type 0x08) is listed too and must be ignored. VPR
 // (0x100cd0, 7.6) is not locked unless lock_vpr() is called: then bit 4 stays set whatever is written. The copy-engine status words
 // (13.1) are write-one-to-clear after model_ce_status().
+//
+// PGRAPH (5.9, 7.8-7.10, 11.3, 11.4), after model_gr(): two GPCs of three and two TPCs (0x409604, 0x502608 + 0x8000 * g), PPC 0 of each
+// holding all of its TPCs (0x500c30 + 0x8000 * g), the PES masks of GP102+ (0x500c50), the FE power mode switching at once (0x404170 bit 4
+// self-clearing) and GR idle (0x400700, 0x40060c and the engine status words read 0). FECS and GPCCS are the Falcon unit's model
+// (tests/FakeNvFalconGr.hpp, read only) on the same BAR0: nouveau's built-in firmware on GM107/GM108, NVIDIA's external firmware
+// elsewhere. For nouveau's firmware the board answers the mailbox of 7.10 step 3 itself (command 1 through 0x409500 / 0x409504: the
+// channel loaded, 0x409800 bit 31 and 0x409b00 bit 31 set; the save 0x409000 = 0x100 clears 0x409b00 bit 31). install_vbios() puts a
+// BIT image (VideoBios.md 6, built by the VideoBios unit's tests/FakeNvVbiosImage.hpp, read only) in the PROM window at 0x300000.
+//
+// Assumptions of this model (each a reading of the document, not of the driver):
+//   - a FECS context save leaves whatever FECS wrote in the context buffer; the model writes nothing there (the image's content is not
+//     something the document describes) but, for NVIDIA's firmware, the main image's magic at word 0xfc (11.2), which the driver checks;
+//   - the nouveau firmware's command 1 succeeds and the save completes unless refuse_load / refuse_save say otherwise;
+//   - the ACR boot of FECS / GPCCS on GM200+ is modelled by tests/FakeNvMaxwellAcr.hpp (the PMU / SEC2 HS falcons and SEC2's RTOS).
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
+#include <memory>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
 #include "FakeInterruptLines.hpp"
+#include "FakeNvFalconGr.hpp"
 #include "FakeNvMaxwellCheck.hpp"
+#include "FakeNvMaxwellWalk.hpp"
+#include "FakeNvVbiosImage.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/FirmwareSource.hpp"
 #include "RegisterModel.hpp"
@@ -181,9 +201,9 @@ class FakeNvMaxwellPci final : public hardware::IPciBus {
 
 class FakeNvMaxwellBoard final : public hardware::driver::IRegisterSpaceSource {
  public:
-  FakeNvMaxwellBoard(uint16_t chipset, uint16_t device_id) : chipset(chipset), bar0("bar0", kBoardBar0Bytes), pci(device_id) {
+  FakeNvMaxwellBoard(uint16_t chipset, uint16_t device_id)
+      : chipset(chipset), gpu((uint32_t{chipset} << 20) | 0xa1), bar0(gpu.bar), time(gpu.time), pci(device_id) {
     const bool pascal = chipset >= 0x130;
-    bar0.poke(0x000000, (uint32_t{chipset} << 20) | 0xa1);
     bar0.poke(0x000200, kBoardPmcBefore);
     bar0.poke(0x101000, 0x00400000);   // 27 MHz crystal (1.2)
     bar0.poke(0x02240c, 0x2);          // devinit done (7.2)
@@ -239,6 +259,108 @@ class FakeNvMaxwellBoard final : public hardware::driver::IRegisterSpaceSource {
     for (uint32_t i = 0; i < ptop.size(); ++i) bar0.poke(0x022700 + 4 * i, ptop[i]);
   }
 
+  // 7.8-7.10: PGRAPH with FECS and GPCCS. `context_size` is what FECS reports (0x409804 for nouveau's firmware, method 0x10 otherwise).
+  void model_gr(uint32_t context_size = 0x6000) {
+    const bool nouveau = chipset == 0x117 || chipset == 0x118;
+    gr = std::make_unique<drivertest::FakeNvFalconGr>(
+        gpu, nouveau ? drivertest::FakeNvFalconGr::Firmware::Builtin : drivertest::FakeNvFalconGr::Firmware::External, 0x4000);
+    gr->context_size = context_size;
+    // 7.8 step 1: GPCs in bits 4:0, GM107's ROPs in bits 20:16 (GM200+ read 0x12006c, poked above).
+    bar0.poke(0x409604, 2 | (2u << 16));
+    const uint32_t tpcs[2] = {3, 2}, masks[2] = {0x7, 0x3};
+    for (uint32_t g = 0; g < 2; ++g) {
+      bar0.poke(0x502608 + 0x8000 * g, tpcs[g]);
+      bar0.poke(0x500c30 + 0x8000 * g, masks[g]);
+      bar0.poke(0x500c50 + 0x8000 * g, g == 0 ? 0x1 : 0x3);
+    }
+    bar0.define(0x404170).self_clearing(0x10);
+    if (!nouveau) {
+      // NVIDIA's firmware: the golden save (FECS method 9, 11.3) leaves the main image's magic (11.2, word 0xfc: 0x600dc0de) in the
+      // context buffer of the instance block named by the method's argument (bit 31 valid, 29:28 target, 27:0 address >> 12): the
+      // context pointer at +0x210 / +0x214 (a virtual address, bits 31:12 and 39:32) in the space of its PDB (+0x200). The Falcon unit's
+      // FECS model answers the method; the image is written when the driver polls for that answer (CC_SCRATCH 0, 0x409800).
+      bar0.define(0x409800).on_read([this](uint64_t v) -> uint64_t {
+        golden_save_image();
+        return v;
+      });
+      return;
+    }
+    bar0.define(0x409504).on_write([this](uint64_t command) {
+      ++mailbox_commands;
+      mailbox_word = static_cast<uint32_t>(bar0.peek(0x409500));
+      if (command == 1 && !refuse_load) {
+        bar0.poke(0x409b00, 0x80000000u | (mailbox_word & 0x0fffffffu));
+        bar0.poke(0x409800, bar0.peek(0x409800) | 0x80000000u);
+      }
+    });
+    bar0.define(0x409000).on_write([this](uint64_t value) {
+      if (value == 0x100 && !refuse_save) {
+        ++saves;
+        bar0.poke(0x409b00, bar0.peek(0x409b00) & ~uint64_t{0x80000000u});
+      }
+    });
+  }
+
+  // The main-image magic of every golden save FECS answered since the last call (see model_gr).
+  void golden_save_image() {
+    const std::vector<uint32_t> m = gr->methods(), args = gr->arguments();
+    if (m.size() < methods_seen_) methods_seen_ = 0;   // the test cleared the log
+    for (size_t i = methods_seen_; i < m.size() && i < args.size(); ++i) {
+      if (m[i] != 0x09 || (bar0.peek(0x409800) & 1) == 0) continue;
+      const uint32_t word = args[i];
+      const uint32_t target = (word >> 28) & 3;
+      uint8_t* inst = target >= 2 ? sysmem(uint64_t{word & 0x0fffffffu} << 12, 0x1000) : nullptr;
+      if (!(word & 0x80000000u) || !inst) {
+        golden_violations.push_back("golden save of an instance block not in system memory");
+        continue;
+      }
+      uint32_t low, high;
+      uint64_t pdb;
+      memcpy(&pdb, inst + 0x200, 8);
+      memcpy(&low, inst + 0x210, 4);
+      memcpy(&high, inst + 0x214, 4);
+      const uint64_t va = (uint64_t{high & 0xffu} << 32) | (low & ~0xfffu);
+      const FakeNvMaxwellWalker walker(bar0, pascal(), [this](bool vram, uint64_t address, uint64_t bytes) -> uint8_t* {
+        return vram ? nullptr : sysmem(address, bytes);
+      });
+      uint8_t* image = walker.translate(pdb, va + 0xfc, 4, true);
+      if (!image) {
+        golden_violations.push_back("golden save: the context pointer is not mapped writable");
+        continue;
+      }
+      const uint32_t magic = 0x600dc0de;
+      memcpy(image, &magic, 4);
+      ++golden_images;
+    }
+    methods_seen_ = m.size();
+  }
+
+  // VideoBios.md 6: an option ROM with a PCIR for this board and a BIT header, in the PROM window (0x300000).
+  // With `init_table`, BIT 'I' (version 1, 0x10 bytes at 0x200: VideoBios.md "Init tables") names a script table at 0x300 with one
+  // script at 0x400: INIT_ZM_REG (0x7a) 0x02240c = 2, the posted bit the devinit scripts set (7.2 step 1), then INIT_DONE (0x71). That is
+  // the host devinit of GM107 / GM108; the GM200+ PMU devinit needs more than this image has.
+  void install_vbios(bool init_table = false) {
+    nvvbiostest::VbiosBuilder b(0x8000);
+    b.image(0, 0x8000 / 512, 0x00, true, 0x40, static_cast<uint16_t>(pci.info().device_id));
+    if (init_table) {
+      b.bit(0x100, {{'I', 1, 0x10, 0x200}});
+      b.u16(0x200, 0x300);
+      b.u16(0x300, 0x400);
+      b.u16(0x302, 0);
+      b.bytes(0x400, {0x7a, 0x0c, 0x24, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x71});
+    } else {
+      b.bit(0x100, {});
+    }
+    b.fix_checksum(0, 0x8000, 0x7fff);
+    for (size_t at = 0; at < b.rom.size(); at += 4) {
+      const uint32_t word = uint32_t{b.rom[at]} | uint32_t{b.rom[at + 1]} << 8 | uint32_t{b.rom[at + 2]} << 16 | uint32_t{b.rom[at + 3]} << 24;
+      bar0.poke(0x300000 + at, word);
+    }
+  }
+
+  // 7.2: a board the firmware did not post (0x02240c bit 1 clear, the VGA CRTC registers 0x00 / 0x1a zero).
+  void unpost() { bar0.poke(0x02240c, 0); }
+
   // 7.6: VPR left locked by the previous boot.
   void lock_vpr() {
     bar0.poke(0x100cd0, 0x10);
@@ -268,6 +390,33 @@ class FakeNvMaxwellBoard final : public hardware::driver::IRegisterSpaceSource {
   // Raises leaf-0 interrupt `bits` in PMC_INTR (5.1); the PRIVRING status words and the LTC/THERM leaf state are the test's.
   void pend(uint32_t bits) { bar0.poke(0x000100, bar0.peek(0x000100) | bits); }
 
+  // VRAM as the driver wrote it through the PRAMIN window (5.5: 0x001700 bits 23:0 select the 1 MiB at address >> 16 that 0x700000..
+  // 0x7fffff shows), rebuilt from the register log in order, one 4 KiB page per entry (bytes never written read 0). The board keeps the
+  // window as plain registers, so the log is the only record: it must not have been cleared since the writes.
+  std::map<uint64_t, std::vector<uint8_t>> pramin_vram() const {
+    std::map<uint64_t, std::vector<uint8_t>> pages;
+    uint64_t window = 0;
+    for (const drivertest::RegisterModel::Access& a : bar0.accesses()) {
+      if (!a.write) continue;
+      if (a.offset == 0x001700) {
+        window = (a.value & 0x00ffffffu) << 16;
+        continue;
+      }
+      if (a.offset < 0x700000 || a.offset >= 0x800000) continue;
+      const uint64_t address = window + (a.offset - 0x700000);
+      for (uint8_t i = 0; i < a.bytes; ++i) {
+        std::vector<uint8_t>& page = pages[(address + i) & ~uint64_t{0xfff}];
+        if (page.empty()) page.assign(0x1000, 0);
+        page[(address + i) & 0xfff] = static_cast<uint8_t>(a.value >> (8 * i));
+      }
+    }
+    return pages;
+  }
+
+  uint8_t* sysmem(uint64_t address, uint64_t bytes) {
+    return arena.device_range_ok(address, bytes) ? reinterpret_cast<uint8_t*>(address) : nullptr;
+  }
+
   hardware::driver::IRegisterSpace* open(uint64_t physical, uint64_t bytes) override {
     if (refuse_bar0 || physical != kBar0Physical || bytes > bar0.length()) return nullptr;
     return &bar0;
@@ -291,13 +440,22 @@ class FakeNvMaxwellBoard final : public hardware::driver::IRegisterSpaceSource {
   }
 
   uint16_t chipset;
-  drivertest::RegisterModel bar0;
+  drivertest::FakeNvGpu gpu;            // BAR0 and the clock, shared with the falcon models
+  drivertest::RegisterModel& bar0;
+  drivertest::FakeDriverTime& time;
   FakeNvMaxwellPci pci;
   drivertest::DmaArena arena{64ull << 20};
-  drivertest::FakeDriverTime time;
+  std::unique_ptr<drivertest::FakeNvFalconGr> gr;   // model_gr()
+  uint32_t mailbox_commands = 0, mailbox_word = 0, saves = 0;
+  uint32_t golden_images = 0;                    // NVIDIA firmware: main images written by a golden save
+  std::vector<std::string> golden_violations;
+  bool refuse_load = false, refuse_save = false;
   drivertest::FakeInterruptLines lines;
   hardware::driver::MemoryFirmwareSource firmware{ArrayView<const hardware::driver::MemoryFirmwareSource::Image>()};
   bool refuse_bar0 = false;
+
+ private:
+  size_t methods_seen_ = 0;
 };
 
 }  // namespace nvmtest

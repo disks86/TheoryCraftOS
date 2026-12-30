@@ -31,7 +31,29 @@ void copy_text(char* out, uint32_t size, const char* text) {
   out[at] = '\0';
 }
 
+// A mapped BAR1 window as bytes: the one place a mapping becomes a pointer. Safe because the mapper keeps the range mapped (uncached) for
+// the kernel's life and the view is no longer than the mapping.
+ByteView mapped_bytes(const MmioRegion& region, uint64_t bytes) {
+  return ByteView(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region.address())), bytes);
+}
+
 }  // namespace
+
+ByteView NvMaxwellBar1Mapper::map(uint64_t offset, uint64_t bytes) {
+  if (mapper_ == nullptr || bytes == 0 || offset > bytes_ || bytes > bytes_ - offset) [[unlikely]] return ByteView();
+  Mapping* free_slot = nullptr;
+  for (Mapping& m : mappings_) {
+    if (m.bytes != 0 && m.offset == offset && m.bytes >= bytes) return m.view.first(bytes);
+    if (m.bytes == 0 && free_slot == nullptr) free_slot = &m;
+  }
+  if (free_slot == nullptr) [[unlikely]] return ByteView();
+  MmioRegion region;
+  if (!mapper_->map_registers(base_ + offset, bytes, &region) || region.length() < bytes) [[unlikely]] return ByteView();
+  free_slot->offset = offset;
+  free_slot->bytes = bytes;
+  free_slot->view = mapped_bytes(region, bytes);
+  return free_slot->view;
+}
 
 #if defined(__x86_64__)
 NvMaxwellPciMsi::NvMaxwellPciMsi(const IPciBus& bus, PciAddress function) : msi_(bus), function_(function) {}
@@ -70,6 +92,10 @@ bool NvMaxwellInstance::start_with(bool resumed) {
     if (device_ && device_->running()) return true;
     if (!bring_up_locked(resumed)) [[unlikely]] {
       release_locked();
+      if (!resumed) {
+        kept_.reset();
+        submission_.reset();
+      }
       return false;
     }
   }
@@ -112,6 +138,17 @@ bool NvMaxwellInstance::bring_up_locked(bool resumed) {
   config.resumed = resumed;
   config.bar1_bytes = bars_.bar1.bytes;
   config.bar2_bytes = bars_.has_bar2 ? bars_.bar2.bytes : 0;
+  config.display = options_.display;
+  if (options_.bar1) {
+    config.bar1_cpu = options_.bar1;
+  } else if (services.registers) {
+    bar1_mapper_.set(services.registers, bars_.bar1.base, bars_.bar1.bytes);
+    config.bar1_cpu = &bar1_mapper_;
+  }
+  if (!kept_.has_value()) kept_.emplace(*services.allocator);
+  config.kept = &kept_.value();
+  if (!submission_.has_value()) submission_.emplace(*services.allocator);
+  config.submission = &submission_.value();
   device_ = UniquePointer<NvMaxwellDevice>::make(*services.allocator, config);
   if (!device_) [[unlikely]] {
     set_status("out of memory");
@@ -205,6 +242,9 @@ void NvMaxwellInstance::service() {
 }
 
 void NvMaxwellInstance::release_locked() {
+#if defined(NV_MAXWELL_GRAPHICS_DEVICE)
+  graphics_.reset();   // its channels close while the submission is still attached
+#endif
   backend_.reset();
   generation_.reset();
   if (device_) device_->stop();
@@ -235,6 +275,11 @@ void NvMaxwellInstance::stop() {
     was_running = device_ && device_->running();
   }
   tear_down();
+  {
+    kernel::ScopedMutex lock(mutex_);
+    kept_.reset();
+    submission_.reset();
+  }
   if (was_running) set_status("stopped");
 }
 
@@ -246,6 +291,11 @@ bool NvMaxwellInstance::suspend() {
 
 bool NvMaxwellInstance::resume() { return start_with(true); }
 
+IGraphicsProcessingUnit* NvMaxwellInstance::display() {
+  kernel::ScopedMutex lock(mutex_);
+  return device_ && device_->running() ? device_->display_device() : nullptr;
+}
+
 IGpuProbe* NvMaxwellInstance::probe() {
   kernel::ScopedMutex lock(mutex_);
   return device_ && device_->running() ? this : nullptr;
@@ -254,6 +304,35 @@ IGpuProbe* NvMaxwellInstance::probe() {
 gpu::IShaderBackend* NvMaxwellInstance::shader_backend() {
   kernel::ScopedMutex lock(mutex_);
   return device_ && device_->running() && backend_.has_value() ? &backend_.value() : nullptr;
+}
+
+graphics::IGraphicsDevice* NvMaxwellInstance::graphics_device() {
+#if defined(NV_MAXWELL_GRAPHICS_DEVICE)
+  kernel::ScopedMutex lock(mutex_);
+  if (!device_ || !device_->running() || !device_->pgraph().running() || !device_->channels_attached() || !submission_.has_value() ||
+      !submission_->attached()) [[unlikely]]
+    return nullptr;
+  if (graphics_.has_value()) return graphics_->ready() ? &graphics_.value() : nullptr;
+  // The copy channel on the first copy engine the fuses left.
+  uint8_t copy = 0;
+  while (copy < 8 && !device_->fifo().find(NvMaxwellEngineKind::Ce, copy)) ++copy;
+  if (copy == 8) [[unlikely]] return nullptr;
+  NvMaxwellGdConfig config;
+  config.allocator = context_.services.allocator;
+  config.submission = &submission_.value();
+  config.chip = device_->chip();
+  config.sm_count = device_->pgraph().topology().sm_nr;
+  config.copy_engine = copy;
+  config.display = device_->display_device();
+  graphics_.emplace(config);
+  if (!graphics_->initialize()) [[unlikely]] {
+    graphics_.reset();
+    return nullptr;
+  }
+  return &graphics_.value();
+#else
+  return nullptr;
+#endif
 }
 
 uint64_t NvMaxwellInstance::vram_bytes() const {
@@ -276,6 +355,16 @@ NvMaxwellDeviceCounters NvMaxwellInstance::counters() const {
 NvMaxwellStage NvMaxwellInstance::stage() const {
   kernel::ScopedMutex lock(mutex_);
   return device_ ? device_->stage() : NvMaxwellStage::None;
+}
+
+uint32_t NvMaxwellInstance::golden_runs() const {
+  kernel::ScopedMutex lock(mutex_);
+  return kept_.has_value() ? kept_.value().golden_runs : 0;
+}
+
+bool NvMaxwellInstance::pgraph_running() const {
+  kernel::ScopedMutex lock(mutex_);
+  return device_ && device_->pgraph().running();
 }
 
 }  // namespace hardware::nv_maxwell

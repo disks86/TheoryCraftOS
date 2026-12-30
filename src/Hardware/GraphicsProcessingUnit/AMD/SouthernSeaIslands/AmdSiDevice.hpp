@@ -24,9 +24,13 @@
 //      the forced reset before init (15.6 step 4) and ASIC_Init when the card is not posted;
 //   the video-memory window (BAR 0, or the APU carve-out) and on GFX7 the doorbell BAR;
 //   the interrupt line (4, 14: an MSI through allocate_message_line(), else polling);
-//   3 to 14. the engines (AmdSiEngines).
-// Without a firmware source (a platform with no file system) or with options.engines false the instance stays a probe; a chip with a
-// display engine needs the display half of the MC stop (IAmdSiDisplayStop, checklist I1) and also stays a probe until it has one.
+//   3 to 14. the engines (AmdSiEngines);
+//   15.4 on Kaveri, Kabini and Mullins: DPM through the SMU (AmdSiKvDpm, Dpm.md section 6) from the video BIOS's IntegratedSystemInfo and
+//   PowerPlay tables, then the PowerPlay performance state (the boot state when there is none). A DPM failure leaves the GPU at the clocks
+//   the firmware set (dpm_status() says why), as the drivers do; it does not fail the device.
+// Without a firmware source (a platform with no file system) or with options.engines false the instance stays a probe. A chip with a
+// display engine gets the display half of the MC stop (IAmdSiDisplayStop) from AmdSiDisplay over the DisplayCore register map, unless the
+// caller gives its own; the display interrupts of 14.2 go to that AmdSiDisplay.
 //
 // Threads: start, stop, suspend and resume run in the host's thread. The line's fast routine only signals the engines' deferred work.
 #pragma once
@@ -34,8 +38,12 @@
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiAudio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiBandwidthClocks.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiKvDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmc.hpp"
@@ -72,12 +80,13 @@ struct DeviceOptions {
   bool interrupts = true;               // false: the IH is polled
   Optional<uint64_t> msi_destination;   // the APIC ID messages go to (default: core 0's)
   bool apple = false;                   // 7.1 step 2: the machine is an Apple one (the caller's knowledge)
-  // 7.4 step 3, display half. Until the device builds its own over the DisplayCore unit (checklist I1) the caller gives it; a chip with a
-  // display engine and none stays a probe.
+  // 7.4 step 3, display half: the caller's own in place of the device's AmdSiDisplay (tests; a platform that owns the display).
   IAmdSiDisplayStop* display = nullptr;
   // ATRM, VFCT and the platform ROM (AtomBios.md 7.1.1): the platform's, when the caller has them.
   IAmdSiPlatformVbios* platform_vbios = nullptr;
   EngineOptions engine;
+  bool dpm = true;                      // 15.4: the APUs' DPM (the discrete parts' is not implemented yet: status file J5d / J5e)
+  int bapm = -1;                        // Dpm.md 6.1 radeon_bapm: -1 Kabini / Mullins only, 0 off, 1 on
 };
 
 class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
@@ -111,6 +120,17 @@ class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
   const AmdSiFirmware* firmware() const { return firmware_ ? firmware_.get() : nullptr; }
   // The video BIOS once the engine bring-up read it (null for a probe).
   AmdSiVbios* vbios() { return vbios_ && vbios_->loaded() ? vbios_.get() : nullptr; }
+  // The device's display engine (null on Hainan, for a probe, and when the caller gave its own stop).
+  AmdSiDisplay* display_engine() { return display_ ? display_.get() : nullptr; }
+  // The audio endpoints of 12.2 (null without a usable display engine); every endpoint is off and unassigned after start and resume.
+  AmdSiAudio* audio() { return audio_ ? audio_.get() : nullptr; }
+  // The APUs' DPM while it runs (null otherwise), and what became of it ("off", "running", or why it did not start).
+  AmdSiKvDpm* kv_dpm() { return kv_dpm_ && kv_dpm_->enabled() ? kv_dpm_.get() : nullptr; }
+  const char* dpm_status() const { return dpm_status_; }
+  // 12.1: the clocks of watermarks A and B for the display bandwidth programme. With the APUs' DPM running, the adjusted state's engine
+  // clocks and the boot UMA clock; otherwise (GFX6 and the GFX7 discrete parts, whose DPM is not started, or DPM off or failed) the
+  // current clocks, which are the video BIOS's default engine and memory clocks ASIC_Init set. ZeroClock when neither is known (a probe).
+  [[nodiscard]] BandwidthClockStatus watermark_clocks(WatermarkClocks* out);
 
  private:
   [[nodiscard]] bool fail(const char* status);
@@ -121,10 +141,13 @@ class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
   [[nodiscard]] bool boot_reset();
   [[nodiscard]] bool post_card(const char* when);
   [[nodiscard]] bool start_engines();
+  void start_dpm();
+  void stop_dpm();
   void attach_interrupt();
   void detach_interrupt();
   void release();
   static bool on_interrupt(void* context);
+  IAmdSiDisplayStop* display_stop() { return options_.display ? options_.display : display_ ? display_.get() : nullptr; }
 
   driver::DriverBindContext context_;
   DeviceOptions options_;
@@ -140,7 +163,12 @@ class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
   UniquePointer<AmdSiSmc> smc_;
   UniquePointer<AmdSiFirmware> firmware_;
   UniquePointer<AmdSiVbios> vbios_;
+  UniquePointer<AmdSiDisplay> display_;
+  UniquePointer<AmdSiAudio> audio_;   // refers to display_: released first
   UniquePointer<AmdSiEngines> engines_;
+  UniquePointer<AmdSiAtomClockDividers> dividers_;   // refers to vbios_
+  UniquePointer<AmdSiKvDpm> kv_dpm_;                 // refers to smc_, access_ and dividers_: released first
+  const char* dpm_status_ = "off";
   AmdSiEngines* engines_published_ = nullptr;   // what the fast routine sees (atomic)
   DeviceFacts facts_;
   Optional<PciMsi> msi_;

@@ -42,6 +42,7 @@ const char* memory_status_name(MemoryStatus status) {
     case MemoryStatus::kHub: return "memory hub refused its configuration";
     case MemoryStatus::kFlush: return "TLB flush failed";
     case MemoryStatus::kNotReady: return "memory not initialised";
+    case MemoryStatus::kEngine: return "page-table engine did not complete the update";
   }
   return "unknown";
 }
@@ -77,6 +78,16 @@ MemoryStatus plan_memory(const VramLocation& vram, IpVersion gc, uint8_t pci_rev
   input.vram_bytes = vram.bytes;
   input.gart_bytes = gart.value();
   if (amd_core::place_mc_windows(input, &p.mc) != amd_core::McLayoutError::kNone) [[unlikely]] return MemoryStatus::kBadLayout;
+  // The identity AGP window over [0, 4 GiB) and the GART right above it, when both fit below video memory (header comment).
+  constexpr uint64_t kWindow = MemoryPlan::kAgpIdentityBytes;
+  if (!p.mc.agp_enabled() && p.mc.gart_bytes <= kWindow && p.mc.vram_start >= kWindow + p.mc.gart_bytes &&
+      kWindow + p.mc.gart_bytes - 1 <= p.mc.max_mc) {
+    p.mc.agp_start = 0;
+    p.mc.agp_end = MemoryPlan::kAgpIdentityEnd;
+    p.mc.agp_bytes = kWindow;
+    p.mc.gart_start = kWindow;
+    p.mc.gart_end = kWindow + p.mc.gart_bytes - 1;
+  }
   p.retry_faults = amd_core::retry_faults_enabled(gc, amd_core::RetryRequest::kDefault, false);
   p.visible_bytes = visible_bytes < vram.bytes ? visible_bytes : vram.bytes;
   p.reserved_low = page_round_up(reserved_low);
@@ -172,6 +183,14 @@ bool AmdNavi4xVram::release(uint64_t offset) {
   if (!ranges_.release(offset, &bytes)) [[unlikely]] return false;
   usage_.pinned -= bytes;
   usage_.visible_pinned -= visible_part(offset, bytes);
+  return true;
+}
+
+bool AmdNavi4xVram::reserve(uint64_t offset, uint64_t bytes) {
+  kernel::ScopedMutex guard(lock_);
+  if (!ranges_.reserve(offset, bytes)) [[unlikely]] return false;
+  usage_.pinned += bytes;
+  usage_.visible_pinned += visible_part(offset, bytes);
   return true;
 }
 

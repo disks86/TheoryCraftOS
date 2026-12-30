@@ -40,6 +40,7 @@ const char* gpu_memory_status_name(GpuMemoryStatus status) {
     case GpuMemoryStatus::kNotAnswering: return "not answering";
     case GpuMemoryStatus::kNotPosted: return "video memory not placed by the firmware";
     case GpuMemoryStatus::kNoWindows: return "no room for the GART";
+    case GpuMemoryStatus::kNoBusWindow: return "no room for the bus window";
     case GpuMemoryStatus::kNoVisibleVram: return "frame-buffer BAR too small";
     case GpuMemoryStatus::kOutOfMemory: return "out of memory";
     case GpuMemoryStatus::kBadArgument: return "bad argument";
@@ -76,6 +77,27 @@ GpuMemoryStatus place_windows(const ChipInfo& chip, const McLocation& location, 
   input.gart_bytes = gart + extra_gart_bytes;
   input.virtual_function = virtual_function;
   if (amd_core::place_mc_windows(input, out) != amd_core::McLayoutError::kNone) [[unlikely]] return GpuMemoryStatus::kNoWindows;
+  return GpuMemoryStatus::kOk;
+}
+
+GpuMemoryStatus place_bus_window(bool virtual_function, amd_core::McLayout* layout) {
+  if (!layout || layout->vram_end < layout->vram_start || layout->gart_bytes == 0) [[unlikely]] return GpuMemoryStatus::kBadArgument;
+  if (virtual_function) [[unlikely]] return GpuMemoryStatus::kNoBusWindow;
+  amd_core::McLayout placed = *layout;
+  if (placed.gart_start < placed.vram_start) {
+    // The GART sits below VRAM (best fit): move it to the high position so that the whole gap below VRAM is free for the window.
+    if (placed.max_mc < placed.gart_bytes - 1) [[unlikely]] return GpuMemoryStatus::kNoBusWindow;
+    const uint64_t start = (placed.max_mc - (placed.gart_bytes - 1)) & ~(amd_core::kGiB * 4 - 1);
+    if (start <= placed.vram_end) [[unlikely]] return GpuMemoryStatus::kNoBusWindow;   // no room above VRAM either
+    placed.gart_start = start;
+    placed.gart_end = start + placed.gart_bytes - 1;
+  }
+  const uint64_t top = (placed.vram_start & ~(kBusWindowGranule - 1));
+  if (top < kBusWindowMinimum) [[unlikely]] return GpuMemoryStatus::kNoBusWindow;
+  placed.agp_start = 0;
+  placed.agp_end = top - 1;
+  placed.agp_bytes = top;
+  *layout = placed;
   return GpuMemoryStatus::kOk;
 }
 

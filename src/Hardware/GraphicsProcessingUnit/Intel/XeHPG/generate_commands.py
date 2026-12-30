@@ -2,7 +2,8 @@
 # Writes IntelXeHpgCommandTables.hpp from the command and structure companions of docs/Hardware/Intel/XeHPG.md:
 #   XeHPG.Commands.md (MI, blitter, pipeline-control and compute commands), XeHPG.Commands3D.md (3D state commands) and the
 #   "Structures" part of XeHPG.Structures.md (the embedded and indirect state structures), plus the default-context command list of
-#   XeHPG.Workarounds.md section 3 (Wa_14019789679) resolved to command headers.
+#   XeHPG.Workarounds.md section 3 (Wa_14019789679) resolved to command headers; and, into IntelXeHpgVideoCommandTables.hpp
+#   (namespace vcmd), the video commands of XeHPG.CommandsVideo.md.
 # Run from anywhere:
 #   python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py
 #
@@ -26,6 +27,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.abspath(os.path.join(here, '..', '..', '..', '..', '..'))
 docs = os.path.join(repo, 'docs/Hardware/Intel')
 target = os.path.join(here, 'IntelXeHpgCommandTables.hpp')
+video_target = os.path.join(here, 'IntelXeHpgVideoCommandTables.hpp')
 
 LICENSE = '''/*
  * TheoryCraftOS - a minimal UEFI x86_64 operating system.
@@ -148,6 +150,8 @@ def name_fields(block, group):
     seen = {}
     for f in group.fields:
         base = f['cname'] + ('Dword' if f['struct'] else '')
+        if f.get('wide'):
+            base = f['cname']
         f['cname'] = base
         if base in seen:
             # The same name twice (a field listed for two platforms at the same bits, or a split field): number the later ones by
@@ -195,10 +199,12 @@ def parse_rows(block, structures):
         if dm:
             fixed = int(dm.group(1))
         struct = type_name if is_structure_type(type_name, structures) else None
-        if struct is None and width > 64:
+        wide = struct is None and width > 64 and lo % 32 == 0 and width % 32 == 0
+        if struct is None and width > 64 and not wide:
             fail('%s %s: field %r of %d bits that is no known structure (%s)' % (block.source, block.name, name, width, type_name))
         stack[depth].fields.append({'name': name, 'cname': 'k' + pascal(name), 'dword': first, 'lo': lo, 'width': width,
-                                    'kind': field_kind(type_name), 'struct': struct, 'fixed': fixed, 'type': type_name})
+                                    'kind': field_kind(type_name), 'struct': struct, 'fixed': fixed, 'type': type_name,
+                                    'wide': wide})
     name_fields(block, top)
     return top
 
@@ -215,6 +221,11 @@ def emit_field(out, f, indent='    '):
     d, lo = normalize(f)
     if f['struct']:
         out.append('%sinline constexpr uint16_t %s = %d;   // %s' % (indent, f['cname'], d, f['struct']))
+        return
+    if f.get('wide'):
+        # A plain field wider than 64 bits on whole dwords (a table of values): its first dword and its dword count.
+        out.append('%sinline constexpr uint16_t %sDword = %d, %sDwords = %d;   // %d bits, %s' %
+                   (indent, f['cname'], d, f['cname'], f['width'] // 32, f['width'], f['type']))
         return
     out.append('%sinline constexpr Field %s{%d, %d, %d, FieldKind::%s};' % (indent, f['cname'], d, lo, f['width'], f['kind']))
     if f['fixed'] is not None and d != 0:
@@ -384,6 +395,52 @@ def main():
         f.write(text)
     print('generate_commands.py: %d commands, %d structures, %d registers, %d default-context commands -> %s' %
           (len(command_info), len(structures_blocks), len(register_blocks), len(entries), os.path.relpath(target, repo)))
+    emit_video(structures, names_of_commands=set(b.name for b in commands))
+
+
+def emit_video(structures, names_of_commands):
+    """XeHPG.CommandsVideo.md (MFX, HCP, AVP, VDENC, HuC, SFC, VD_*) into IntelXeHpgVideoCommandTables.hpp, namespace vcmd."""
+    video = read_blocks(os.path.join(docs, 'XeHPG.CommandsVideo.md'))
+    seen = set()
+    variable = []
+    for b in video:
+        if b.name in seen:
+            fail('video command %s twice' % b.name)
+        if b.name in names_of_commands:
+            fail('video command %s is also in the MI / 3D companions' % b.name)
+        seen.add(b.name)
+        if b.bias is None:
+            fail('%s %s: no length line' % (b.source, b.name))
+        # A command whose DWord Length has no fixed value while its fields run past the stated length (HCP_PAK_OBJECT: "Length 2" with
+        # fields to dword 4) is taken as variable length: the encoder sets the length (the status file records the document's gap).
+        length = [r for r in b.rows if r[2] == 'DWord Length' and r[0] == '0']
+        last = max([int(re.match(r'^\+*(\d+)', r[0]).group(1)) for r in b.rows if re.match(r'^\+*\d+', r[0])] or [0])
+        if b.dwords is not None and length and not length[0][4].startswith('=') and last >= b.dwords:
+            variable.append(b.name)
+            b.dwords = None
+    out = [LICENSE, '',
+           '// The video commands of docs/Hardware/Intel/XeHPG.CommandsVideo.md (MFX, HCP, AVP, VDENC, HuC, SFC and the VD_* commands of the',
+           '// video decode engines, graphics 12.55 to 12.74) in the form of IntelXeHpgCommandTables.hpp (Field, the structures in `st`).',
+           '// Generated by generate_commands.py beside this file; do not edit: change the document and generate again.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '#include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgCommandTables.hpp"',
+           '',
+           'namespace hardware::intel_xehpg::vcmd {', '']
+    info = []
+    for b in video:
+        fields = emit_block(out, b, structures, True)
+        info.append((b, header_value(b, fields)))
+    out += ['', '// Every video command: name, header, length (0: variable) and bias.',
+            'inline constexpr cmd::CommandInfo kVideoCommands[] = {']
+    for b, h in info:
+        out.append('    {"%s", 0x%08x, %d, %d},' % (b.name, h, b.dwords or 0, b.bias))
+    out += ['};', 'inline constexpr uint32_t kVideoCommandCount = %d;' % len(info), '',
+            '}  // namespace hardware::intel_xehpg::vcmd', '']
+    with open(video_target, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(out))
+    print('generate_commands.py: %d video commands (taken as variable length: %s) -> %s' %
+          (len(info), ', '.join(variable) or 'none', os.path.relpath(video_target, repo)))
 
 
 if __name__ == '__main__':

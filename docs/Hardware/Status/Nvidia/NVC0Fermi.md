@@ -49,9 +49,55 @@ device (M1, M2, `NvFermiDevice`, `NvFermiRegistration`, the board model `tests/F
 (`register:` line) and, on a POSTed Fermi board, identifies the chip, takes every engine out of reset with the interrupt trees disarmed,
 sets up PBUS, PRIVRING, PTIMER and the PCIe mirror, and reads the fuses, memory size, temperature sensor and clocks: the probe reports
 the name, VRAM and temperature. (Since wave 2 the device also drives PFIFO and, with NVIDIA's firmware, PGRAPH; the copy, video and
-display engines, `graphics_device()` and the built-in firmware images (C9, G6) are the open work.)
+display engines since then too, and `shader_backend()` since wave 2c pass 3, `graphics_device()` since wave 2c pass 4, `video_codec()` (H.264 and
+MPEG-1/2) since wave 2c pass 5, VC-1 and interlaced H.264 since wave 2c pass 6; channels across a suspend and the built-in firmware images
+(K8, G6) are the open work.)
 Wave 2 implementation pass 6 (of 6): the VBIOS half of the display (part of J2, `NvFermiDisplayBios`), the `INvEvoBios` that
 `NvEvoDisplayDevice` will take once the display bring-up composes it.
+Wave 2c implementation pass 1 (of the reviewer's third list): the copy and video engines composed into the device (most of the rest of
+C9, L1, `NvFermiEngineSet`): CE0/CE1 from the owner's images (`NvFermiDeviceConfig::copy`, G6), MSVLD/MSPDEC/MSPPP from NVIDIA's images
+through `IFirmwareSource` (self-bootstrapping ones placed in VRAM), their engine contexts of 13.3 per channel (`NvFermiChannelConfig::
+engines`), their interrupts of 14.2 (a copy-engine error kills its channel through 10.11, a halt takes the engine down), their restart as
+the reinit of 10.11, the classes offered only while each engine is up; the board model has the five engine falcons
+(`FakeFermiEngines`, NvFermiDeviceEnginesTest). And the compute grid launch of 11.9 (I5, `NvFermiCompute`, NvFermiComputeTest).
+Wave 2c implementation pass 2: the display bring-up (J2, the last step of C9, `NvFermiDisplayEngine`): both display styles of section 12
+(GT215-style EVO1 on GF100-GF116, GF119-style EVO2 on GF117/GF119) through DisplayEvo, the 64 KiB display instance block with its RAMHT and
+three ctxdmas, the core push buffer and sync buffer in instance memory, the BAR flush before INST, the core channel and its capabilities, the
+masks of section 12 (fuse and empty masks refused), the scanout area allocated in VRAM and mapped into BAR1 after the USERD array, the
+VBIOS-lit heads taken over, hot plug on the connector table's pins, `NvEvoDisplayDevice` offered by the instance's `display()`, PDISP (PMC bit
+26) armed and serviced and the GPIO pass's edges handed to hot plug; the board model has a display (`tests/FakeNvFermiDisplay.hpp`, M3
+complete; NvFermiDisplayEngineTest, NvFermiDeviceDisplayTest).
+Wave 2c implementation pass 3: shader programs (I6, `NvFermiShaders`): the SM 2.x generation of every Fermi chip through the ShaderIsa
+unit (now a `needs:` of the manifest), compiled programs placed in the code segment (`NvFermiCodeHeap`, 0x40-aligned starts) and copied
+into it, the SET_PIPELINE_* stream and the local-memory size a set of programs needs; the instance offers the ShaderIsa unit's
+`NvIsaPreVoltaBackend` through `shader_backend()` while the device runs. And the first half of I7: the draw state of the 3D class as
+method streams (`NvFermi3dState`: render and depth targets, viewports, scissors, clears, constant buffers and their loads, vertex
+streams and attributes, blending, depth, culling, colour masks, the shader cache invalidation, array and indexed draws with instancing,
+the report-semaphore fence), and their packing into push-buffer words (`NvFermiPush`, 10.6). The subchannel numbers moved to `NvFermiSubchannels.hpp` (NvFermiFifo and NvFermiScreen had their own copies
+that conflicted when both were included).
+Wave 2c implementation pass 4: the rest of I7: the 3D device (`NvFermiGraphicsDevice`) on a PGRAPH channel with the screen setup, VRAM
+areas reached through BAR1, TGSI programs, textures, recorded command buffers replayed into the push buffer with the 3D fence, and
+present() through an M2MF copy (`nvf_m2mf_copy_methods`); `graphics_device()` on the instance; the board model's host decodes every
+push-buffer header and its 3D/M2MF model (`tests/FakeNvFermi3d.hpp`) executes the fence, colour clears and copies.
+Wave 2c implementation pass 5: the video command protocol of NVC0Fermi.Video.md (L2 for H.264 and MPEG-1/2). The protocol builders
+(`NvFermiVp`: the generation and limits, the decoder's buffers and reference slots of Kepler 4, the VP4 vuc checks and fw_sizes word, the
+channel setup of Video.md 3, the BSP/VP/PPP parameters and submissions, the status area), the hardware of one session
+(`NvFermiVdEngine`: one channel with the three engine contexts, the buffers in VRAM with kind 0xfe, the CPU-written ones and the output
+surfaces also through BAR1, BSP, VP and PPP in one submission ordered by semaphore releases and host ACQ_GEQ acquires, the status checks,
+bitstream growth, the NV12 picture read back from the two field layers), the `IVideoCodecDevice` (`NvFermiVideoCodec`: what is offered,
+VP4's vuc files through the firmware source, detach) and its sessions (`NvFermiVideoSessions`: MPEG-1/2 through `Mpeg2Decoder`'s offload,
+H.264 through `H264StreamParser` and `h264::Dpb`), offered by the instance's `video_codec()` on x86-64 and detached before the device stops
+or suspends. `INvFermiBar1Window` moved into `NvFermiBar1Window.hpp` (the 3D device and the video decoder share it). The board model has
+the engines' method interface (`tests/FakeNvFermiVp.hpp`: BSP, VP and PPP with the status area and the output surfaces written block
+linear, the host acquires checked; NvFermiVpTest, NvFermiVideoTest with the MPEG-2 and H.264 streams of `tests/data`,
+NvFermiVideoThreadsTest).
+Wave 2c implementation pass 6: VC-1 on the video engines (L3, `NvFermiVc1Decoder`: Main and Advanced profile through `Vc1Decoder`'s
+offload, the sequence and entry-point fields mapped by `nvf_vd_vc1_picture`, the frame start code put in front of an Advanced profile frame
+without one, PQUANT to PPP, skipped pictures sharing their anchor's slot, VC-1 offered with `vuc-vc1-0` on VP4 and always on VP5;
+NvFermiVc1Test with the VC-1 streams of `tests/data`), and H.264 field pictures and MBAFF (the second field of a pair decodes into its
+first field's slot with the second-field bit and may predict from it, each field read back into its own lines, the markings of
+undecoded fields cleared; NvFermiVideoFieldsTest with the six interlaced conformance-derived streams of `tests/data`; the board model
+checks the second-field bit before it lets a picture name its own slot).
 
 ## Checklist
 
@@ -106,7 +152,7 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] C7 VPLL programming of DEVINIT (7.2) with the fractional-N calculation (15.3): `nvf_vpll_set` over NvVbios `pll_calc_gt215`
       (fractional) and `program_pll` (Gf100); the 148.5 MHz / 27 MHz case worked by hand from 15.3 step 5 matches the writes of 7.2.
 - [x] C8 The 0x000260 gate (written 0 before and 1 after firmware loads and golden-context generation).
-- [ ] C9 The bring-up order of 7.1 as one sequence with rollback (`NvFermiDevice::start`). Done: steps 1-4 with DEVINIT, the read-only
+- [x] C9 The bring-up order of 7.1 as one sequence with rollback (`NvFermiDevice::start`). Done: steps 1-4 with DEVINIT, the read-only
       parts of 5 and 7, and the driving tier when the kernel lends BAR1's start and maps the instance BAR (BAR2): the MMU, BAR1/BAR2
       spaces, instance memory and comptag RAM (`NvFermiMemory`), PFIFO with channels, mappings, VRAM allocation, submissions and
       fences (`NvFermiFifo`), then the interrupts; a failure at any step undoes the earlier ones (engine enables, trees, line, every
@@ -120,9 +166,14 @@ Derived from section 18 of the document and from every other section, in bring-u
       device drives PFIFO alone and `gr_step()`/`gr_status()`/`gr_missing_firmware()` say why (NvFermiGraphTest: every step's failure
       with nothing left behind, a context that does not fit, the recovery and a failed recovery). The PMU (G5) from `config.pmu` after
       PGRAPH, not fatal: armed (PMC bit 24) and serviced when up, `pmu_status()` says why not (NoFirmware without images, Unsupported on
-      GF117, the bring-up's status, DeviceError after a halt), stopped with the rest (NvFermiDevicePmuTest). Open: the copy and video
-      engines (`NvFermiEngineFalcon`, G1, G4; the CE image is the G6 gap, so CE classes stay unadvertised; the video engines need L1),
-      the display (J2), and what sits on them (I1, I5-I7).
+      GF117, the bring-up's status, DeviceError after a halt), stopped with the rest (NvFermiDevicePmuTest). The copy and video engines
+      after PGRAPH, not fatal (`NvFermiEngineSet`, NvFermiDeviceEnginesTest): each present engine (1.4, fuses) started with its firmware
+      (CE: `config.copy`, the owner's images, G6; video: NVIDIA's from `config.firmware`, self-bootstrapping images in instance memory
+      256-byte aligned and flushed before the DMA, or the d/c pair by PIO), its PMC bit armed and serviced, its class offered; per engine
+      `engine_status()` (Unsupported off the board, NoFirmware with `engine_missing_firmware()`, NoSpace, the falcon's status), all shut
+      down at stop. The display last (J2, `NvFermiDisplayEngine`), not fatal: `display_status()`/`display_step()` say why it is not up
+      (switched off, no BAR1 view, fused off, empty masks, no VBIOS, a failed step), stopped first at stop (NvFermiDeviceDisplayTest).
+      What sits on PGRAPH (shader programs, the graphics device) is I6 and I7.
 
 ### D. Interrupts (14)
 
@@ -214,7 +265,7 @@ Derived from section 18 of the document and from every other section, in bring-u
       balanced, registers aligned inside BAR0, TRAIN refused as it has no body on Fermi; VBLANK skipped on GF119; a script larger than
       the buffer); the PMU interrupt of 14.2 (messages, access fault acknowledged through 0x10a004, MMIO trap, a halt takes the PMU down);
       in the device (C9). Tested against `tests/FakeNvFermiPmu.hpp` (NvFermiPmuTest, NvFermiDevicePmuTest). The firmware image is G6.
-- [ ] G6 Firmware images the sources build from fuc assembly (FECS/GPCCS `hubgf100.fuc3`/`gpcgf100.fuc3`, CE `gf100.fuc3`, PMU): where
+- [gap] G6 Firmware images the sources build from fuc assembly (FECS/GPCCS `hubgf100.fuc3`/`gpcgf100.fuc3`, CE `gf100.fuc3`, PMU): where
       they come from (see open gaps).
 
 ### H. PGRAPH (7.6, 7.7, 11.2-11.4, 11.8)
@@ -254,9 +305,38 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] I3 Macro engine (11.7): instruction encoder and a simulator for the host tests.
 - [x] I4 Copy-engine method stream of the built-in firmware (13.1): surfaces (linear and tiled), FORMAT, queries, EXEC flags, valid-bit
       masks, nouveau's buffer move (`NvFermiCopy`). Loading the firmware is G1.
-- [ ] I5 M2MF inline upload (13.2) is done (`nvf_m2mf_upload_methods`); the compute launch (11.9) is open.
-- [ ] I6 Shader programs through `NvIsa` (11.5); `shader_backend()`.
-- [ ] I7 `graphics::IGraphicsDevice` backend (`graphics_device()`).
+- [x] I5 M2MF inline upload (13.2, `nvf_m2mf_upload_methods`) and the compute grid launch of 11.9 (`nvf_compute_launch_methods`,
+      `NvFermiCompute`): constant buffers (selector and bind), the parameters uploaded through LOAD_CONSTANT_BUFFER, the program start,
+      local memory per thread with the CRS, shared memory rounded to 256 bytes, threads, barriers and registers, the launch handshake,
+      the block and the grid (COMPUTE_B's WIDTH_UPPER), LAUNCH; every field limit, alignment, repeated slot and 40-bit range refused,
+      the short output NoSpace (NvFermiComputeTest, the stream worked out by hand). Sent on a channel by I7.
+- [x] I6 Shader programs through `NvIsa` (11.5); `shader_backend()`. `nvf_shader_generation` (SM 2.0 on GF100/GF110, SM 2.1 on the
+      others; anything not Fermi Unsupported); `nvf_3d_program_of` (the stage from the metadata, the 0x50-byte SPH, 4 .. 63 registers,
+      a 0x40-aligned offset, bind group 0 .. 4, local memory and CRS from the ShaderIsa metadata); `nvf_upload_program` (placed with the
+      screen's `NvFermiCodeHeap`, checked against ShaderIsa 7's placement, copied into the CPU's view of the segment; nothing stays
+      placed on a failure); `nvf_3d_program_methods` / `nvf_3d_pipeline_disable_methods` (SET_PIPELINE_SHADER / PROGRAM /
+      REGISTER_COUNT / BINDING of pipeline j = the program type; the vertex pipeline cannot be disabled); `nvf_programs_local_memory`
+      (step 5's size for the largest per-thread and CRS needs, never below the screen's default). The instance offers
+      `NvIsaPreVoltaBackend` for the chip through `shader_backend()` while the device runs (none while suspended or stopped).
+      NvFermiShadersTest (real TGSI compiled for GF100, GF104 and GF119; every refusal), NvFermiRegistrationTest.
+- [x] I7 `graphics::IGraphicsDevice` backend (`graphics_device()`). The draw state of the 3D class as method streams
+      (`NvFermi3dState`, NvFermi3dStateTest, every method worked out by hand from NVC0Fermi.Methods3D.md, every field limit, alignment
+      and short output), the packing of those streams into push-buffer words with the headers of 10.6 (`NvFermiPush`, NvFermiPushTest),
+      and the device (`NvFermiGraphicsDevice`): a channel with its PGRAPH context, one VRAM block for every area (fence/runout/notifier,
+      the 512 KiB code segment, the TIC/TSC pool, the push constants as c[1] of the vertex and pixel groups, local memory sized for 256
+      bytes per thread, the poly cache), the screen setup of 11.5 run to the first fence; buffers in VRAM mapped into the channel and
+      into BAR1 with kind 0 (`buffers_in_place`); block-linear images of kind 0xfe / 0x7b whose pixels the CPU moves through a BAR1
+      mapping of the image's own kind; TGSI compiled by the ShaderIsa backend and placed with `nvf_upload_program`; textures bound by
+      slot with a fresh TIC/TSC entry per bind; a `graphics::CommandRecorder` recording replayed as the streams, packed and handed to
+      `NvFermiDevice::submit` with the 3D report-semaphore fence after it, waited on through the host fence and checked; a queue that fills
+      runs first; a fence that does not arrive loses the device; present() as an M2MF copy (`nvf_m2mf_copy_methods`, 13.2) into the
+      display's scanout area. `NvFermiDevice` gained `map_bar1`/`unmap_bar1` (kept out of the scanout window), `bar_flush` and
+      `display_scanout`. The instance's `graphics_device()` makes the device when first asked while PGRAPH is up, maps its BAR1 range
+      (64 MiB after the scanout window) and points present() at the display's picture; it goes with stop() and suspend() and is made
+      again after a resume. NvFermiGraphicsDeviceTest runs it against the board model, whose host now decodes every header of 10.6 and
+      hands the methods to `tests/FakeNvFermi3d.hpp` (the 3D fence, CLEAR_SURFACE and M2MF copies executed, with the model's own
+      block-linear addressing); NvFermiCopyTest covers the M2MF copy stream. What it does not offer is listed in the file comment and
+      refused (stencil, MSAA, several targets, mips, arrays, queries, geometry/tessellation/compute stages, stream output).
 - [x] I8 User-facing facts of 17. Done: every GETPARAM ID through `NvMemFifoUapi` (`NvFermiUapiDevice`: vendor, device, PCIe, FB_SIZE,
       AGP_SIZE 0, chipset, VM_VRAM_BASE 0, GRAPH_UNITS from the 7.6 topology read once per start, PTIMER_TIME, the generic answers,
       EXEC_PUSH_MAX 510, VRAM_BAR_SIZE, VRAM_USED tracked exactly by `NvFermiMemory`: instance range, comptag RAM and every live
@@ -271,7 +351,7 @@ Derived from section 18 of the document and from every other section, in bring-u
 
 - [x] J1 Display style per chip with the classes of table 12, display fuse 0x022500 bit 0, NvEvo's family and classes checked against the
       chip table, head/DAC/SOR/PIOR masks through `nv_evo_read_resources` (`NvFermiDisplay`).
-- [ ] J2 `display()` / `IMonitorSource` through `NvEvo`. Done: the VBIOS half (`NvFermiDisplayBios`, the `INvEvoBios` DisplayEvo asks
+- [x] J2 `display()` / `IMonitorSource` through `NvEvo`. The VBIOS half (`NvFermiDisplayBios`, the `INvEvoBios` DisplayEvo asks
       the family unit for): DCB outputs in table order without the unused entries and with the heads narrowed to the display style's (2 on
       GT215 style, 4 on GF119 style), eDP from the connector table, GPIO and CCB entries, the IED scripts of every moment (scripts 0-2,
       the configuration by OR protocol and exact flags, the strict clock-compare rule) with head/OR/link context through the DEVINIT
@@ -279,9 +359,17 @@ Derived from section 18 of the document and from every other section, in bring-u
       (`nvf_vpll_set`), the LVDS record of the flat-panel strap (0x101000 bits 27:24), the DAC load values, the DP table (scripts 0-4,
       the link-compare list in both forms, the drive levels; no GA100 rate list) with NotFound / BadArgument / Unsupported /
       DeviceLost as DisplayEvo names them (NvFermiDisplayBiosTest against a synthetic GF108M image, `tests/FakeNvFermiDisplayVbios.hpp`,
-      every truncation and bit flip of the tables). Open: the display bring-up itself (the 64 KiB instance block, the core push buffer and
-      the sync buffer in VRAM, the core channel and its capabilities, the scanout memory in BAR1, `NvEvoDisplayDevice` offered by
-      `display()`, the PDISP interrupt PMC bit 26 and hot-plug).
+      every truncation and bit flip of the tables), and `hotplug_index` (the connector table's HPD pins). The bring-up
+      (`NvFermiDisplayEngine`, both styles of section 12): identify (fuse 0x022500 bit 0, NvEvo's family and classes against table 12),
+      the 64 KiB instance block 64 KiB aligned with the RAMHT cleared and the SYNCBUF / VRAM / pitch framebuffer ctxdmas bound for the
+      core channel, the 4 KiB sync buffer and core push buffer, all in instance memory, the BAR write flush before INST = (block >> 8) | 9,
+      NvEvoEngine::init (7.2 / 7.3), the masks of section 12 (no head or no output resource: Unsupported), the core channel started with
+      SET_CONTEXT_DMA_NOTIFIER and GET_CAPABILITIES, the supervisor stage work and NvEvoIrq, the boot state, the scanout area (32 MiB down
+      to 8 MiB) from the VRAM allocator mapped into BAR1 at `kNvfBar1Window` with kind 0x00 and seen through the instance's BAR1 view, the
+      output engine and `NvEvoDisplayDevice` taking over the lit heads without a blank, hot plug on both edges of each connector's HPD
+      line; every failure undone (NvFermiDisplayEngineTest on DisplayEvo's engine model for GF108 and GF119). In the device (7.1 step 8):
+      PDISP armed and dispatched, the GPIO pass's edges handed on, stopped first at stop and brought back by the next start; the instance's
+      `display()` returns the display device (NvFermiDeviceDisplayTest on the board with `tests/FakeNvFermiDisplay.hpp`).
 
 ### K. Power, clocks, thermal (15)
 
@@ -301,17 +389,54 @@ Derived from section 18 of the document and from every other section, in bring-u
       conditions (signals and truth tables), SETFLAG/CLRFLAG, threshold, filter, CTRL (single and quad modes, counter mode, sampling
       period), halt, counter and STATE read, signal status bits, user trigger (`NvFermiPcounter`). The record modes 3 and 5 and the
       domain-set control blocks are open gaps (see below).
-- [ ] K8 `suspend()` / `resume()`: suspend stops the device (PFIFO, channels, memory spaces, line, MSI) and resume runs DEVINIT again
+- [x] K8 `suspend()` / `resume()`: suspend stops the device (PFIFO, channels, memory spaces, line, MSI) and resume runs DEVINIT again
       (VideoBios.md section 7: Fermi loses its devinit state) and starts the driving tier anew; a resume without a usable VBIOS, or with
       the GPU gone, gives everything back; the new start brings PGRAPH up again (firmware, golden context) and the PMU (its images, 15.5:
-      the PMU keeps no state across the re-POST that the driver must restore; NvFermiDevicePmuTest restarts it). Open: channels do not
-      survive a suspend (their users see failed fences and must create them again), so their PGRAPH contexts are not saved either; the
-      display is not saved since it is not brought up yet (C9, J2).
+      the PMU keeps no state across the re-POST that the driver must restore; NvFermiDevicePmuTest restarts it) and the display (taken
+      over again from what the re-POST lit, NvFermiDeviceDisplayTest), and the 3D device of I7 is destroyed with the suspend and made
+      again on the first `graphics_device()` after the resume (its users create their resources again); the video decoder of L2 is
+      detached with the suspend (every open session's channel and memory given back, the sessions then refuse their work) and made
+      again on the first `video_codec()` after the resume. Every upper interface the instance offers is rebuilt this way. Not done
+      (open gap "Channels across suspend"): channels created directly on `NvFermiDevice` do not survive a suspend (their users see
+      failed fences and must create them again), and their PGRAPH contexts are not saved.
 
 ### L. Video (13.3, Video.md)
 
-- [ ] L1 Video engines with NVIDIA's firmware only; engine contexts; classes offered only when the firmware loaded.
-- [ ] L2 The command protocol of NVC0Fermi.Video.md.
+- [x] L1 Video engines with NVIDIA's firmware only (8.5: self-bootstrapping or the d/c pair; a missing image is named), engine contexts
+      of 13.3 for the video and copy engines (a zeroed object per channel and engine in instance memory, mapped with a 4 KiB page,
+      VA | 4 in RAMFC 0x230/0x240/0x250/0x260/0x270, given back with the channel), classes offered only while the engine's firmware
+      runs (NoFirmware, a halt or a failed restart withdraw them), the interrupts of 14.2 (acknowledged; a halt takes the engine down)
+      and the restart after a 10.11 reset (`NvFermiEngineSet`, NvFermiDeviceEnginesTest).
+- [x] L2 The command protocol of NVC0Fermi.Video.md for H.264 and MPEG-1/2: the builders of Kepler 3-8 as Video.md adapts them
+      (`NvFermiVp`, NvFermiVpTest: 1080p H.264 and 576p MPEG-2 layouts computed by hand, every method list, the vuc checks with
+      truncations and bit flips, picture parameters, bitstream placement, status area), one session's hardware (`NvFermiVdEngine`), the
+      codec device and its sessions (`NvFermiVideoCodec`, `NvFermiMpeg12Decoder`, `NvFermiH264Decoder`), `video_codec()` on the instance
+      (x86-64), tested against `tests/FakeNvFermiVp.hpp` (NvFermiVideoTest: every picture of `mpeg2_ibp`, `mpeg2_syn_fields` and
+      `mpeg2_syn_fields_bff` and every access unit of `h264_cavlc` decoded on the engines, references, display order and the read-back
+      pixels checked; the failure paths; NvFermiVideoThreadsTest: three sessions at once and a detach while they decode).
+- [x] L2b H.264 field pictures and MBAFF (Kepler 4, 6.2, 6.3): sequences with frame_mbs_only 0 are taken; `h264::Dpb` pairs the fields,
+      the second field of a complementary pair decodes into the hardware slot of its first (VP 0x30 bit 7) and names that slot as a
+      reference when its first field is one; a slot is freed only when its frame is no longer a reference (a non-reference frame after
+      both fields); field and parity bits from the slice header, MBAFF only on frames (the builders force it off for fields); a field's
+      marking only once that field is decoded; the read-back fills only the lines of the field's parity, the frame grey before its first
+      field so that a field without its pair shows grey lines (as the CPU decoder does), a failed field greys only its own lines
+      (NvFermiVideoFieldsTest: `h264_fields_cavlc`, `h264_fields_mmco`, `h264_picaff_cabac`, `h264_mbaff_cavlc`, `h264_mbaff_ci`,
+      `h264_paff_mbaff_cabac`: every picture's bytes and bits, each pair in one slot, frames in the CPU decoder's display order with each
+      field's pixels, every buffer given back).
+- [x] L3 VC-1 on the video engines (`NvFermiVc1Decoder`, `nvf_vd_vc1_picture`): the session over `vc1::IOffload`; every sequence and
+      entry-point field of Kepler 5.2 / 6.2 from `vc1::SequenceHeader` (PULLDOWN is the parser's `broadcast`, SYNCMARKER its
+      `resync_marker`), profile 1 Main / 2 Advanced, PQUANT 1-31 to PPP's 0x0400 (Kepler 8); the picture's units as the stream holds them
+      (frame and slice units), with 00 00 01 0D put in front of an Advanced profile frame given without its start code (Mesa's VDPAU
+      state tracker); one slice record (Kepler 4); the bit-plane buffer is given to BSP, which decodes the bit planes itself (see
+      Decisions); slots as for MPEG (two anchors, the picture being decoded, the null slot), a skipped P picture copied by the CPU
+      decoder and sharing its anchor's slot (no engine run); VC-1 offered on VP4 with a `vuc-vc1-0` that passes Video.md 2 and always on
+      VP5. Taken by the CPU decoder: Simple profile, interlaced sequences, POSTPROCFLAG, sizes that are not whole macroblocks, range
+      reduction and range mapping (see Decisions). NvFermiVc1Test: the parameter mapping and its refusals, what is offered (fw_sizes
+      0x3ac << 16 | (L - 0x3ac), a refused file, VP5), Advanced and Main profile streams (`vc1_adv_ipb`, `_ipp`, `_skip`, `vc1_sm_ipb`,
+      `_ipp`, `_intra`; the Advanced ones also with every frame start code removed, and on VP5) with every run's bytes, codec numbers
+      and references checked and every frame in display order with its picture's pixels, the CPU streams (`vc1_sp_ipp`, `vc1_adv_il_ipb`,
+      `vc1_adv_fi_b`, `vc1_main_rr_ipb`, `vc1_adv_fr_slices`, `vc1_adv_ipp_odd`, `vc1_adv_intra_odd`) frame for frame equal to the CPU
+      decoder alone, and the failures (firmware error status, a lost stage, a detach while decoding, a BAR1 window that maps nothing).
 
 ### M. Registration and models
 
@@ -319,14 +444,18 @@ Derived from section 18 of the document and from every other section, in bring-u
       with BAR sizing, memory decoding, BAR0 through `driver_register_space`, `start()`/`stop()` rollback (command register and engine
       enables given back) and `status()`; registered by the manifest's `register:` line.
 - [x] M2 `probe()` (`IGpuProbe`: name from BOOT0, VRAM from 9.6, temperature from 15.6 or -1 without the calibration fuse).
-- [ ] M3 A device model of the GPU's register behaviour (`tests/FakeNvFermiGpu.hpp`) with the board harness: the PCI function, BAR0 with
+- [x] M3 A device model of the GPU's register behaviour (`tests/FakeNvFermiGpu.hpp`) with the board harness: the PCI function, BAR0 with
       the PRAMIN window over VRAM and the PROM window over a VBIOS image (`FakeNvFermiVram.hpp`), BAR1's USERD window, the instance BAR
       through `IRegisterMapper`, three PBDMAs, a PFIFO host that runs GPFIFO entries and executes semaphore releases, and PGRAPH under
       NVIDIA's firmware (`FakeFermiGraph`: topology and SM fuses, falcon limits, front-end power, FECS start, every NVIDIA command the
       device sends, a golden save written through the bound channel's address space, PGRAPH status with PMC bit 12); driven through
       DriverHost; the PMU (`FakeFermiPmu`, `tests/FakeNvFermiPmu.hpp`: falcon ports, scrub and idle, the PMC reset, the published
-      queues, the DMEM mutex, the MEMX and I2C_ processes, unsolicited events, PMC bit 24). Grows with the rest of C9 (copy engines,
-      display).
+      queues, the DMEM mutex, the MEMX and I2C_ processes, unsolicited events, PMC bit 24); the copy and video engine falcons
+      (`FakeFermiEngines`: version 3 falcons with their limits, starts and self-bootstrap DMAs recorded, interrupt status raised by the
+      test and acknowledged through base + 0x004, the copy engines' error words, PMC bits 0/5/6/15/17); the display
+      (`FakeFermiDisplay`, `tests/FakeNvFermiDisplay.hpp`: BAR0's display range routed to DisplayEvo's engine model, a core channel that
+      answers the capabilities and UPDATE notifiers, the VBIOS-lit head, the masks, PMC bits 26 and 21 following the display's and the GPIO
+      edges' pending state).
 
 ## Parts
 
@@ -350,7 +479,7 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 14.4, 14.2 FECS | `NvFermiGrInterrupt.hpp/.cpp` (status, software method, traps of every unit, MP errors, FECS) | NvFermiGrInterruptTest | complete against `RegisterModel` |
 | 14.2, 8.5 | `NvFermiFalconInterrupt.hpp/.cpp` (CE error, PMU fault/message/debug, PMU enables) | NvFermiFalconInterruptTest | complete against `RegisterModel` |
 | 9.6 partitions, 9.7, 5.5 | `NvFermiLtc.hpp/.cpp` (LTC layout, comptag plan and base, init, clear, L2 invalidate/flush) | NvFermiLtcTest | complete against `RegisterModel` |
-| 13.1, 13.2 | `NvFermiCopy.hpp/.cpp` (built-in CE methods, buffer move, M2MF inline upload) | NvFermiCopyTest | complete |
+| 13.1, 13.2 | `NvFermiCopy.hpp/.cpp` (built-in CE methods, buffer move, M2MF inline upload, M2MF pitch / block-linear copies) | NvFermiCopyTest | complete |
 | 4.1, 9.2, 9.5, 9.6, 9.8, 9.9, 5.5 | `NvFermiFb.hpp/.cpp` (BAR layout and sizing, partitions and VRAM, memory type, MMU control, TLB invalidate, BAR flush, GDDR5 training, DMA objects) | NvFermiFbTest | complete against `RegisterModel` |
 | 9.2, 9.3, 9.5, 9.7 | `NvFermiMemory.hpp/.cpp` (instance memory, BAR2/BAR1 spaces and bindings, debug buffers, comptag RAM, VMs, mappings with compression) | NvFermiMemoryTest | complete against `FakeNvFermiVram.hpp` (BAR0 + PRAMIN + VRAM) |
 | 10, 14.3, 14.5 | `NvFermiFifo.hpp/.cpp` (PFIFO init, channels, GPFIFO and push buffers, runlist, software object, fences, interrupt, recovery) | NvFermiFifoTest | complete against `FakeNvFermiVram.hpp` plus the PFIFO registers the test defines and a BAR1 `RegisterModel` |
@@ -359,16 +488,28 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 8.1-8.3, 7.7 | `NvFermiFecs.hpp/.cpp` (falcon ports, csdata, both loaders, FECS commands, reset recovery) | NvFermiFecsTest | complete against a FECS register model; built-in images open (G6) |
 | 15.4 | `NvFermiVolt.hpp/.cpp` (VID lines, set/get, microvolt choice) | NvFermiVoltTest | complete against `RegisterModel` and a VBIOS image |
 | 13.5 | `NvFermiPcounter.hpp/.cpp` (domain addresses, configure, halt, read, signals, user trigger) | NvFermiPcounterTest | complete against `RegisterModel`; record modes open |
-| 12 | `NvFermiDisplay.hpp/.cpp` (display classes, fuse, NvEvo identification, resources) | NvFermiDisplayTest | identification complete; `display()` open (J2) |
-| 12 (VBIOS display tables) | `NvFermiDisplayBios.hpp/.cpp` (`INvEvoBios` over NvFermiVbios and NvVbios) | NvFermiDisplayBiosTest (`tests/FakeNvFermiDisplayVbios.hpp`) | complete against a synthetic image; the display bring-up open (J2) |
+| 12 | `NvFermiDisplay.hpp/.cpp` (display classes, fuse, NvEvo identification, resources) | NvFermiDisplayTest | complete |
+| 12 (VBIOS display tables) | `NvFermiDisplayBios.hpp/.cpp` (`INvEvoBios` over NvFermiVbios and NvVbios, hot-plug pins) | NvFermiDisplayBiosTest (`tests/FakeNvFermiDisplayVbios.hpp`), NvFermiDisplayEngineTest | complete against a synthetic image |
+| 12, 7.1 step 8 | `NvFermiDisplayEngine.hpp/.cpp` (the display bring-up of both styles through DisplayEvo, the scanout memory over NvFermiMemory and BAR1, hot plug, PDISP) | NvFermiDisplayEngineTest, NvFermiDeviceDisplayTest | complete against DisplayEvo's engine model (`tests/FakeNvEvoDisplay.hpp`, read only) and `tests/FakeNvFermiDisplay.hpp` |
 | 11.2, 11.3, 7.6 step 17 | `NvFermiGrContext.hpp/.cpp` (global buffers, patch list, channel image, golden context, step 17) | NvFermiGrContextTest | complete against `RegisterModel` with a FECS and a context save |
 | 8.1, 8.5, 13.1, 13.3 | `NvFermiEngines.hpp/.cpp` (CE and video falcons through NvFalcon: facts, presence, PIO and DMA bring-up, NVIDIA video firmware, shutdown, CE error) | NvFermiEnginesTest | complete against `RegisterModel`; CE image open (G6) |
-| 7.1, 14 | `NvFermiDevice.hpp/.cpp` (identify, DEVINIT, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; memory spaces, PFIFO, channels, fences, PGRAPH; fast routine, deferred work, polling; device lock; the PMU) | NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiRegistrationTest, NvFermiGraphTest, NvFermiDevicePmuTest | probe, PFIFO, PGRAPH and PMU complete; CE, video, display open (C9) |
+| 7.1, 14 | `NvFermiDevice.hpp/.cpp` (identify, DEVINIT, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; memory spaces, PFIFO, channels, fences, PGRAPH; the copy and video engines; fast routine, deferred work, polling; device lock; the PMU; the display) | NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiRegistrationTest, NvFermiGraphTest, NvFermiDevicePmuTest, NvFermiDeviceEnginesTest, NvFermiDeviceDisplayTest | complete (the 7.1 order) |
 | 17 | `NvFermiUapi.hpp/.cpp` (GETPARAM through NvMemFifoUapi, classes per chip and engines up, ZBC_COLOR/ZBC_DEPTH); VRAM_USED accounting in `NvFermiMemory` | NvFermiUapiTest, NvFermiGraphTest | complete against `tests/FakeNvFermiGpu.hpp` |
 | 7.1 step 8, 7.6, 7.7, 11.2, 11.3, 11.8, 14.4 | `NvFermiGraph.hpp/.cpp` (PGRAPH in the device: firmware, global buffers, init, golden context on a kernel channel, per-channel contexts, recovery, interrupt, ZBC) | NvFermiGraphTest | complete against `tests/FakeNvFermiGpu.hpp` with NVIDIA's firmware; built-in images open (G6) |
 | 13.4, 14.2, 15.5 | `NvFermiPmu.hpp/.cpp` (presence, bring-up through NvFalcon's legacy PMU, queues, I2C_, MEMX with its checks, interrupt) | NvFermiPmuTest, NvFermiDevicePmuTest | complete against `tests/FakeNvFermiPmu.hpp`; the firmware image is G6 |
-| 1, 4, DriverArchitecture 3.14 | `NvFermiRegistration.hpp/.cpp` (PCI patterns, factory, instance with BAR1/BAR2, MSI, suspend with re-POST, probe) | NvFermiRegistrationTest | complete against `tests/FakeNvFermiGpu.hpp` through `DriverHost` |
-| everything else | | | not started |
+| 7.1 step 8, 8.1, 8.5, 13.1, 13.3, 14.2, 10.11 | `NvFermiEngineSet.hpp/.cpp` (the copy and video engines in the device: firmware, self-bootstrap placement, engine contexts, interrupts, restart) | NvFermiDeviceEnginesTest | complete against `tests/FakeNvFermiGpu.hpp` (`FakeFermiEngines`); CE image open (G6) |
+| 11.9 | `NvFermiCompute.hpp/.cpp` (the compute grid launch stream) | NvFermiComputeTest | complete |
+| 11.5 (programs) | `NvFermiShaders.hpp/.cpp` (SM 2.x generation, placement and upload, SET_PIPELINE_* streams, local memory for programs) over the ShaderIsa unit | NvFermiShadersTest | complete |
+| 11.5, Methods3D (draw state) | `NvFermi3dState.hpp/.cpp` (targets, viewports, scissors, clears, constants, vertex input, blend, depth, cull, draws, fence) | NvFermi3dStateTest | complete |
+| 10.6 | `NvFermiPush.hpp/.cpp` (method streams to push-buffer words and back) | NvFermiPushTest | complete |
+| 9.3-9.5, 10.10, 11.5, 11.6, 13.2, DriverArchitecture 4.3 | `NvFermiGraphicsDevice.hpp/.cpp` (`graphics::IGraphicsDevice`: channel and areas, buffers, images, programs, pipelines, textures, replay, fences, present) | NvFermiGraphicsDeviceTest | complete against `tests/FakeNvFermiGpu.hpp` with `tests/FakeNvFermi3d.hpp`; draws are decoded, not rasterised |
+| 10.6, 11.5 step 1 | `NvFermiSubchannels.hpp` (the subchannel numbers shared by the channel code and the streams) | (all) | complete |
+| Video.md 1-5, Kepler 3-8 | `NvFermiVp.hpp/.cpp` (generation and limits, buffer layout and slots, vuc checks, setup, BSP/VP/PPP parameters and submissions, status area) | NvFermiVpTest | complete |
+| Video.md 3, 9.5, 10.10, DriverArchitecture 4.x (`IVideoCodecDevice`) | `NvFermiVideo.hpp/.cpp` (`NvFermiVdEngine`: channel, buffers, per-picture submission and checks, read-back; `NvFermiVideoCodec`: offer, vuc files, detach) | NvFermiVideoTest, NvFermiVideoThreadsTest | complete for H.264, VC-1 and MPEG-1/2 against `tests/FakeNvFermiVp.hpp`; x86-64 only |
+| Video.md (sessions) | `NvFermiVideoSessions.hpp/.cpp` (MPEG-1/2 over `mpeg2::IOffload`, H.264 over `H264StreamParser` and `h264::Dpb` with field pairs and MBAFF, VC-1 over `vc1::IOffload`) | NvFermiVideoTest, NvFermiVideoFieldsTest, NvFermiVc1Test | complete against the model (decoding itself is the firmware's: never run) |
+| 9.5 | `NvFermiBar1Window.hpp` (the CPU's view of a BAR1 range, shared by the 3D device and the video decoder) | NvFermiGraphicsDeviceTest, NvFermiVideoTest | complete |
+| 1, 4, DriverArchitecture 3.14 | `NvFermiRegistration.hpp/.cpp` (PCI patterns, factory, instance with BAR1/BAR2 and the BAR1 scanout view, MSI, suspend with re-POST, probe, `display()`, `graphics_device()` and `video_codec()` with their BAR1 ranges) | NvFermiRegistrationTest (the 3D device itself: NvFermiGraphicsDeviceTest; the video decoder: NvFermiVideoTest) | complete against `tests/FakeNvFermiGpu.hpp` through `DriverHost` |
+| 2, 3, 6, 16, 18, 19 (sources, overview, access patterns, quirks, checklist, the document's own gaps) | carried by the rows above (the quirks of 16 in `NvFermiFifo`, `NvFermiGrInit`, `NvFermiGrContext`, `NvFermiZbc`, `NvFermiMaster`, `NvFermiTherm`) | as above | no code of their own; the hardware-test items of 19 are under Open gaps |
 
 ## Never run on hardware
 
@@ -380,7 +521,12 @@ written from the document's text.
 | Gap | Cause |
 |---|---|
 | B4 BAR5 I/O window | nouveau does not use it and the shared layer has no I/O-port access service; the unit uses BAR0. |
+| I7 rendering on hardware | The 3D device's draws, programs and texture entries are checked as decoded methods and memory contents; nothing rasterises them here (the board model executes only the fence, colour clears and M2MF copies). Whether a Fermi board draws what the streams say, and the M2MF byte-unit convention of the present copy, need a Fermi board. |
 | B5 Legacy VGA decoding | Not used by any Fermi driver in the sources; the unit never touches the VGA ranges. |
+| L2 decoding on hardware | The video sessions are checked against a model of the engines' method interface (`tests/FakeNvFermiVp.hpp`): whether NVIDIA's firmware decodes what the parameter blocks say, the field-layer output layout through a kind 0xfe BAR1 mapping, the MPEG second-field formula, the raster order of the quantiser and scaling matrices, the reference bits 12/13, an H.264 second field naming its own slot, and VC-1 (the entry-point fields, PQUANT, the start code put in front) need a Fermi board with NVIDIA's video firmware and Mesa's vuc files (`vuc-mpeg12-0`, `vuc-vc1-0`, `vuc-h264-0` on VP4). |
+| H.264 limits | `NvFermiH264Decoder` refuses 4:2:2/4:4:4, high bit depths and lossless (qpprime_y_zero_transform_bypass): the protocol of Video.md 5 has no form for them (its packets are Invalid, the caller falls back to the software codec). Field pictures and MBAFF are decoded (L2b); whether the firmware reads a second field's own-frame reference as the builders give it needs a Fermi board. |
+| Interlaced VC-1 | Interlaced sequences (INTERLACE = 1, so frame- and field-interlaced pictures) go to the CPU decoder: Kepler 6.2's VC-1 parameters have no frame coding mode or field fields, and `Vc1Decoder` reads an interlaced picture it hands to an engine only as far as UVSAMP, so PQUANT for PPP (Kepler 8) is not known for it (integration request R7). Taking them needs R7 and a test on a Fermi board. |
+| Video outside x86-64 | The media codecs (`src/Hardware/VideoCodec`) are linked into the x86-64 kernel only, so `NvFermiVideo*.cpp` are empty on the other images and their instances offer no `video_codec()` (integration request R6). |
 | E12 Memory reclocking | The document deliberately gives no working sequence (nouveau's is disabled by default and has the defect of section 16); it needs porting and a hardware test. The unit leaves the memory clock as the VBIOS set it. |
 | 0x109a/0x109b chip | Range and envytools say GF110, pci.ids GF100 (Tables 2); the unit identifies by BOOT0 only and reports both. |
 | Colour target formats | Methods3D/MethodsOther shorten the SET_COLOR_TARGET_FORMAT and SET_SU_LD_ST_TARGET_FORMAT value lists ("... 20 more", "... 21 more"): those 20-21 values are not in `NvFermiClasses.hpp`. The field itself is complete; a format outside the named ones has to be added to the companion first. |
@@ -412,11 +558,17 @@ written from the document's text.
 | G6 built-in firmware images | The built-in path of 8.2 needs FECS/GPCCS (and CE, PMU) images that the sources build from fuc assembly (`hubgf100.fuc3`, `gpcgf100.fuc3`, `gf100.fuc3`, PMU `gf100.fuc3`/`gf119.fuc4`). The repository has no fuc assembler and the reference trees may not be copied from, so the unit has no built-in image: `nvf_ctx_load` takes the images as `NvFermiCtxImages` and the PMU takes them as `NvFermiDeviceConfig::pmu` (`NvFermiPmuImages`), both tested with made-up ones. NVIDIA ships no PMU image for Fermi, so the registration leaves `pmu` empty and the PMU stays off on a real board (`pmu_status()` NoFirmware); the memory reclocking that would use MEMX is the E12 gap anyway. A replacement firmware written from 8.4 and an assembler (or NVIDIA's firmware through `IFirmwareSource`, which the NVIDIA path already loads) is the open work. |
 | PLL opcodes in boot scripts | NvVbios' `program_pll` for Gf100 programs only the VPLLs; a boot script that sets another PLL (INIT_PLL, INIT_PLL2 on a core or memory PLL) stops with Unsupported, and the device then reports "not posted: a VBIOS init script failed". Real Fermi boot scripts may do that; needs the PLL registers of those domains in NvVbios (VideoBios unit) and a hardware test. |
 | GPIO reset after DEVINIT only | The GPIO reset of VideoBios.md section 7 step 6 runs after the driver's own script run; on a board the firmware POSTed the GPIOs stay as the firmware left them (as nouveau does). |
-| Channels across suspend | A suspend destroys every channel (PFIFO and instance memory are lost with the re-POST); nothing restores them, so their users see failed fences. Saving them needs PGRAPH contexts (C9) first. |
+| Channels across suspend | A suspend destroys every channel (PFIFO and instance memory are lost with the re-POST); nothing restores them, so their users see failed fences. The document gives no suspend sequence (section 15 and 18 have no save/restore step: what of instance memory, the PGRAPH context images, the page tables and the PFIFO channel table must be copied out, and whether FECS reloads a saved context after a re-POST), so keeping them would be a design of this unit's own that only a Fermi board can check. Every upper interface the instance offers (`graphics_device()`, `video_codec()`, `display()`, `shader_backend()`) is made again after a resume, so no user of the instance holds a channel across it; only a direct user of `NvFermiDevice::create_channel` (none outside the unit today) is affected. |
 | MSI outside x86_64 | The registration programs MSI only on x86_64 (the address form of `PciMsi`); the other architectures poll until a message-address service exists for them. |
 | PCI ROM BAR / ACPI _ROM | The registration does not pass the PCI ROM BAR or the ACPI _ROM method to `NvFermiVbios` (no shared service for either); PRAMIN and the PROM window, which every Fermi board has, are used. |
 | Clock stage 4 bit 31 | Stage 4 writes 0x137250 with mask 0x3f3f, leaving bit 31 as it was (15.2 gives the field but not whether bit 31 must be rewritten). Needs a hardware test. |
 | PCOUNTER record modes | 13.5 lists the record block (0x1b4000: channel, start, address high, limit, position, count) without the units of the buffer fields, so CTRL modes 3 and 5 are refused (Unsupported). The domain-set control blocks (0x1b8000, 0x1bc000, 0x1be000) have no fields in the document and are not touched. SETFLAG/CLRFLAG (0x60/0x64) have no field layout either: the caller's words are written as given. Needs envytools' full register description or a hardware test. |
+| Engine context object | 13.3 gives a 256-byte object mapped with 4 KiB pages; the unit allocates a whole 4 KiB page of instance memory per engine and channel (zeroed, the first 256 bytes used) so that its 4 KiB PTE maps nothing else, and maps it privileged (only the engine's firmware touches it; 13.3 says nothing). |
+| Engine contexts on demand | nouveau makes an engine context "when a channel first uses" the engine; the unit cannot see that without parsing push buffers, so the channel's creator names its engines (`NvFermiChannelConfig::engines`) and gets their contexts at creation. |
+| Video engine interrupts | 8.5: the video engines' command interface (and so their interrupt bits other than the halt) is defined by NVIDIA's firmware. The unit acknowledges every pending bit; only bit 4 (halt) has an effect (the engine goes down). |
+| Copy-engine interrupt routing | nouveau never writes the copy engines' base + 0x01c on Fermi; the 14.2 pending set needs bits 4 and 6 routed to the host there. The board model assumes a reset value of 0x50; a hardware test must confirm that the error and halt reach the host. |
+| Copy-engine image | G6: without the owner's images CE0/CE1 stay down (NoFirmware), on a real board too: the registration passes none. |
+| Compute launch values | 11.9 lists the steps, not the values of the launch handshake: SET_GRID_PARAM = 1, SET_LAUNCH_ID = 0, INVALIDATE_SHADER_CACHES_NO_WFI = GLOBAL_DATA \| UNIFORM, BEGIN_GRID = 0, SET_LAUNCH_SIZE = 0, LAUNCH = 0x1000, END_GRID = 0, WAIT_REF_COUNT = FLUSH_SYS_MEM, CRS_SIZE 0x800 and HIGH_SIZE 0 are Mesa's (`nvc0_compute.c`, facts only). Parameters go to LOAD_CONSTANT_BUFFER element 0 one word at a time (the offset advances per word, as Mesa's increase-once form writes them). Shared memory is limited to 48 KiB, the screen's L1 split (11.5); registers to 63 (ShaderIsa.md, SM 2.x). Unverified on hardware. |
 | GF117 display | 1.4 gives GF117 the GF119 display style, but a GF117 may have no display at all: the unit decides presence by the fuse and the head/output masks, not by the chip. |
 
 ## Decisions the document leaves open
@@ -482,7 +634,37 @@ written from the document's text.
 | Screen setup: placement rules | The document gives sizes, not all alignments: the code segment is 512 KiB on 128 KiB (Mesa's allocation), local memory and its size on 128 KiB (step 5's rounding), the runout buffer 256 bytes on 256 (constant-buffer alignment as Mesa places it), the notifier 16 bytes on 16, the poly cache 1 MiB on 128 KiB (step 6), the texture pool 128 KiB on 128 KiB (TIC at 0, TSC at +64 KiB, step 7). All must lie inside the 40-bit space and must not overlap. 16 viewports (the viewport arrays' 0x0c00-0x0cff range) get the depth range and scissor. |
 | Screen setup: per-warp limit | Step 5's formula leaves the per-warp rounding as "..."; Mesa applies none and refuses a per-warp size of 1 MiB or more, and so does `nvf_local_memory_size`. The SM count is limited to the 16 TPCs of the largest die. |
 | Code heap | First fit over at most 256 placed programs (each rounded up to 0x40 bytes), the last 0x800 bytes of the segment never handed out (11.5). The heap is not locked: the screen that owns it serialises its users. |
+| Pipeline index | SET_PIPELINE_*(j) is indexed by the program type (NVC0Fermi.Methods3D.md TYPE: 0 VERTEX_CULL_BEFORE_FETCH .. 5 PIXEL): 11.5 step 9's SP_SELECT(2) = 0x20 and SP_SELECT(0) = 0 are pipelines 2 and 0 holding their own types, and Mesa's vertex and fragment programs go to SP_SELECT(1) = 0x11 and SP_SELECT(5) = 0x51 (facts only). The vertex pipeline (1) is never disabled: every draw runs it. |
+| Program start | 11.5 "each program's start must be 0x40-byte aligned": the start is the SPH, so SET_PIPELINE_PROGRAM's offset is 0x40-aligned and the instructions follow 0x50 bytes later (ShaderIsa.md 7's Fermi rule, which `nvf_upload_program` checks against `nv_isa::place_program`). |
+| Register count | SET_PIPELINE_REGISTER_COUNT takes the ShaderIsa metadata's hardware count (used + reserved, at least 4); above 63 (SM 2.x's usable GPRs) is refused. |
+| Constant loads | LOAD_CONSTANT_BUFFER is an array of 16; the stream sends every word to element 0 with the offset advancing by 4 per word (how Mesa writes CB_DATA with a non-incrementing header; facts only), as the compute launch's parameters already do. |
+| Base vertex and instance | SET_GLOBAL_BASE_VERTEX_INDEX (0x1434) and SET_GLOBAL_BASE_INSTANCE_INDEX (0x1438) carry the indexed draw's vertex offset and every draw's first instance: they are Mesa's VB_ELEMENT_BASE and VB_INSTANCE_BASE (same addresses; facts only). SET_VERTEX_ID_BASE is left alone. Each instance is one BEGIN / END pair, the first with INSTANCE_ID FIRST, the others SUBSEQUENT; at most 4096 per draw (a limit of the stream, not of the hardware). |
+| Render targets | One layer per target (THIRD_DIMENSION 1, ARRAY_PITCH 0, LAYER 0, ARRAY_SIZE control) with block width and depth of one GOB; a block-linear target starts on a 512-byte GOB, a pitch target anywhere, with SET_COLOR_TARGET_WIDTH holding the pitch in bytes (how Mesa programs a linear target; facts only). SET_CT_SELECT maps output i to target i. A depth target is always block linear. Only the named SET_COLOR_TARGET_FORMAT / SET_ZT_FORMAT values are accepted (see the colour target formats gap). |
+| Blend state | One state for every target (SET_BLEND_STATE_PER_TARGET FALSE), alpha separate, the OGL operation and factor values; SET_BLEND(i) per target. |
+| Report-semaphore fence | SET_REPORT_SEMAPHORE_D = 0x1000f010: RELEASE, after all preceding writes, pipeline location ALL, one word (the fields of Methods3D; the value equals Mesa's fence, facts only). |
+| Push-buffer packing | A run of writes to one method becomes a non-increasing header, a run at consecutive addresses an increasing one, a single method with a value below 0x2000 an immediate; runs are cut at 2047 (Mesa's maximum, 10.6). The increase-once form is decoded but never produced. |
 | Class constants of derived classes | FERMI_B/C and FERMI_COMPUTE_B take FERMI_A's / COMPUTE_A's methods through a using-directive and declare the added and changed ones; the generator refuses a change that drops or narrows a field, so no stale field leaks through. |
+| 3D device memory | One VRAM block (64 MiB by default; the instance takes a quarter of VRAM, 16 to 256 MiB) holds every area and resource, handed out first fit with 4 KiB pages; every area is mapped into the channel with 4 KiB pages and its kind. The code segment is always 512 KiB (the size the screen setup checks). |
+| 3D device CPU access | The CPU writes the areas it fills (code, pools, fence/runout words, buffers) through BAR1 mappings of kind 0 in a range the owner lends (the instance: 64 MiB after the 32 MiB scanout window, one uncached mapping). Image pixels go through a BAR1 mapping of the image's own kind made for the transfer, relying on 9.4's statement that a correctly kinded BAR1 mapping shows the plain row-by-row GOB layout; the BAR flush of 9.5 runs before every submission and after a pixel upload. |
+| 3D device images | Images are block linear (nvf_bl_layout, Mesa's block-height choice) with the generic colour kind 0xfe or Z32F 0x7b, uncompressed (no comptags), so nothing depends on the compression state of 9.7. R8G8B8A8 is stored as A8B8G8R8 and B8G8R8A8 as A8R8G8B8 (render target formats 0xd5 / 0xcf); textures of B8G8R8A8 swap the TIC's R and B sources. Depth images are not read back. |
+| 3D device local memory | 256 bytes per thread (lpos) and the default CRS stack, times the TPC count (one SM per TPC on Fermi): a program needing more is refused at pipeline creation instead of growing the area. |
+| 3D device fences | Every submission ends with SET_REPORT_SEMAPHORE (one word, after all writes) of a sequence number into the fence word; the CPU waits for the channel's host fence (whose release waits for idle, 10.10) and then requires the 3D word: a missing word or a timed-out host fence loses the device. The GPU is idle after every submit, so the TIC/TSC pool restarts at entry 0 each submit and the CPU may touch any resource between submits. |
+| 3D device winding | SCREEN_Y_CONTROL 0 puts window row 0 at memory row 0 (the image's top), so the interface's clip space (+Y down) needs no flip and its counter-clockwise front face is the hardware's clockwise, as on Kepler. |
+| M2MF copy units | SET_SRC/DST_WIDTH and ORIGIN_BYTES_X are in bytes and ORIGIN_SAMPLES_Y in rows (how Mesa programs the M2MF class on Fermi; facts only). The board model follows the same convention, so a disagreement would not show up there: an open check for hardware. |
+| Video buffers | Each buffer its own VRAM block (128 KiB aligned, mapped with 4 KiB pages and kind 0xfe into the session's channel); the bitstream buffers (two, by frame parity), the bit-plane buffer, the vuc buffer, the output surfaces and the fence page also into the video BAR1 range with the same kind. Bitstream buffers start at 1 MiB and grow in 1 MiB steps to fit 0x700 + stream + end sequence + 256 bytes; the intermediate buffers are align(w * h * 2, 4 MiB) and at least four times the bitstream buffer (Mesa's proportions; facts only). |
+| Video stage order | Video.md 3 leaves open whether the pusher waits between stages: every stage releases its own semaphore in the session's fence page (0x00 BSP, 0x10 VP, 0x20 PPP, payload the frame sequence) and the next stage is behind a host ACQ_GEQ on it (10.10). After the channel's fence all three words must hold the sequence, BSP's status 2 and VP's stage 0xff with a status of at most 1 (Kepler 7), or the picture fails (DecodeError; a missing semaphore or fence loses the session). |
+| Video slots | MPEG-1/2: three slots (two anchors and the picture being decoded) and the null slot 3, mapped from the CPU decoder's pool; a second field goes into its first field's slot and, without another reference, predicts from it. H.264: max_num_ref_frames (1-16) slots plus one; a slot is held while `h264::Dpb` marks its picture as a reference, so pictures waiting for display take none (each is read back at once). |
+| H.264 VP parameters | The reference words at 0x40 + r * 16 set bits 12/13 only for a reference coded as a frame; the scaling lists go in raster order (as `ParameterSets::effective_scaling` gives them); PPP's layer 1 starts at half of each output surface, so the surfaces are multiples of 512 bytes; the references are named in `h264::Dpb` slot order with num_ref_idx from the PPS defaults (what VDPAU passes). |
+| MPEG quantiser matrices | In raster order (by position), as Mesa's picture description holds them (`picture_mpeg12.c` undoes VA-API's zigzag order before the driver copies them; facts only). |
+| VC-1 start code | Mesa's VDPAU state tracker prepends 00 00 01 0D to an advanced-profile frame that has none and gives main-profile frames as they are (`vlVdpDecoderFixVC1Startcode`; facts only): `NvFermiVc1Decoder::gather` does the same. |
+| VC-1 bit-plane buffer | Kepler 4 names BSP as the only user of the 0x400-byte bit-plane buffer, and the VC-1 parameters of 5.2 hold no picture-layer fields: BSP parses the picture header and decodes the bit planes into that buffer itself (VDPAU's VC-1 picture information carries no bit planes either). The session allocates it per engine and gives its address and size (5.4 step 3); the CPU decoder's planes (`OffloadPicture::skip_plane` ...) are not copied into it. |
+| VC-1 refusals | Simple profile: Kepler 6.1 (Mesa refuses it). POSTPROCFLAG: Kepler 8 says Mesa does not support the post-processing deblock and refuses streams that ask for it; Mesa's VC-1 PPP asserts `deblockEnable` off, which VDPAU clients set from POSTPROCFLAG, so the whole sequence goes to the CPU decoder. Sizes that are not multiples of 16: Mesa's VC-1 PPP asserts both decoder sizes are (`nvc0_video_ppp.c`, facts only). Range reduction and range mapping: `Vc1Decoder` never offloads them. Each is decided at the sequence header; the CPU decoder then takes the whole sequence. |
+| VC-1 PQUANT | PPP's 0x0400 = PQUANT << 11 takes the picture's PQUANT (`PictureHeader::pq`, 1-31, from PQINDEX through the quantizer table) as VDPAU's `pquant` does. Skipped P pictures send nothing. |
+| VC-1 sizes | The layout, BSP's width and height and VP's width are the coded size of the sequence (`SequenceHeader::width/height`, Advanced profile from the entry point or sequence header, Main profile the container's), as Mesa passes the decoder size; VP's height is rounded up to 16 by the builder. |
+| vuc trailing run | Video.md 2's "trailing words" read as Mesa does (`nouveau_vp3_video.c`): the whole trailing run of 32-bit words equal to the last one is stripped (facts only). |
+| MPEG second field | The second-field word is computed with the document's formula (`structure < 3 && structure == 2 - top_field_first`), which disagrees with its English description; to be settled on hardware. |
+| Video sessions and the device | Every engine call holds the codec's one mutex (the device pointer, the BAR1 range, the open-engine list), so pictures of different sessions are submitted one at a time; `detach()` takes it, gives every open engine's memory back and clears the device pointer, after which a session's call fails (Detached). At most eight engines (configurable down) are open at once. |
+| Present | An M2MF block-linear to pitch copy of the image's top-left (clipped to the surface) into the scanout area at nv_evo_framebuffer_pitch(width); the scanout pages are mapped into the channel with kind 0. The copy engine (13.1) needs its built-in image (G6), so M2MF is used. |
 
 ## Check notes
 
@@ -490,7 +672,19 @@ The loongarch64 compile shows two `triple-implied ABI conflicts with provided ta
 flags of `build-loongarch64` (other units' check logs show the same), not from this unit's sources; x86_64, aarch64 and riscv64 build with
 0 warnings.
 
+Independent review after wave 2c pass 6: the `--clean` check passed (x86_64, aarch64 and riscv64 with 0 warnings; all 86 loongarch64
+warnings are the toolchain line above), and NvFermiDeviceThreadsTest and NvFermiVideoThreadsTest were run again under
+ThreadSanitizer with no report. The register offsets, field values and sequence steps of sections 1.1-1.5, 4.2, 5.1-5.3, 7.3, 7.4,
+7.6 steps 1-15, 8.5, 10.7, 10.10, 14.1, 14.2, 15.1, 15.6 and Video.md 1-3 were compared with the code and agree.
+
 ## Integration requests
+
+### R5: a write-combined mapping for a GPU's BAR1 framebuffer
+- File: src/Hardware/RegisterMapper.hpp (`IRegisterMapper`) or `DriverServices` (src/Hardware/Driver/DriverRegistry.hpp)
+- Change: a service that maps a prefetchable BAR range write-combined (PAT WC on x86-64, Normal-NC on AArch64) for a framebuffer the CPU
+  draws into, beside `map_registers` (uncached).
+- Why: the scanout area is drawn by the CPU through BAR1; uncached writes make every pixel a separate bus transaction.
+- Without it: the instance maps the scanout part of BAR1 with `map_registers` (uncached): correct, only slower to draw.
 
 ### R1: NvMemFifo's Fermi PFIFO handler follows NVC0Fermi.md 14.3, 10.7 and 10.8
 - File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoInterrupt.cpp (`nvmf_gf100_pfifo_intr`) and the runlist
@@ -520,6 +714,21 @@ flags of `build-loongarch64` (other units' check logs show the same), not from t
 - Why: the Falcon unit's table calls GF117 "a mobile part without them", which this document contradicts.
 - Without it: nothing in NvFermi is affected: `nvf_falcon_config` builds the configuration from NVC0Fermi.md (NvFermiEnginesTest checks GF117).
 
+### R7: Vc1Decoder gives an offload the PQUANT of interlaced pictures
+- File: src/Hardware/VideoCodec/Software/Vc1Syntax.cpp (`Core::parse_picture_header`, the early return for an offloaded interlaced picture)
+- Change: for an interlaced picture handed to an offload, read on through PQINDEX (and HALFQP, PQUANTIZER) into `PictureHeader::pq`
+  for the frame (and the second field's header), as the picture header already does for progressive pictures.
+- Why: the Fermi (and VP3-VP5 generally) PPP takes PQUANT per picture (NVE0Kepler.Video.md 8); without it an interlaced VC-1 picture's
+  value is unknown, so NvFermiVc1Decoder leaves interlaced sequences to the CPU decoder.
+- Without it: interlaced VC-1 streams decode on the CPU (NvFermiVc1Test checks frame for frame equality).
+
+### R6: the media codecs in the AArch64, RISC-V and LoongArch images
+- File: CMakeLists.txt (the source lists of the non-x86-64 kernel images)
+- Change: build `src/Hardware/VideoCodec/{VideoTypes,VideoFrameBuffer,ColorConvert}.cpp` and the MPEG-2, H.264 and VC-1 sources of
+  `src/Hardware/VideoCodec/Software` into those images too (they are portable C++).
+- Why: `NvFermiVideo*.cpp` need them; Fermi boards are PCIe cards that an AArch64 or RISC-V machine can carry.
+- Without it: on those images the files are empty (`NVF_VIDEO_CODEC` is defined on x86-64 only) and `video_codec()` stays null there.
+
 ## How to check
 
 ```
@@ -531,12 +740,27 @@ NvFermiFifoTest links `tests/KernelStubs.cpp` with `src/Kernel/Sync.cpp` (the `F
 
 NvFermiThermTest links NvVbios' GPIO and I2C sources and uses `tests/FakeNvVbiosI2c.hpp` (read only) for the I2C device.
 
+Every test that links `@unit` also links `@needs` and DisplayEvo's shared helpers (`AMD/HdmiInfoframe.cpp`, `AMD/I2cEdid.cpp`,
+`Font8x16.cpp`, `FramebufferGpu.cpp`, `Monitor/Edid.cpp`), since the device composes `NvFermiDisplayEngine` and through it
+`NvEvoDisplayDevice`. NvFermiDisplayEngineTest and NvFermiDeviceDisplayTest use DisplayEvo's engine model `tests/FakeNvEvoDisplay.hpp`
+(read only).
+
 NvFermiClockTest and NvFermiVoltTest build VBIOS images with `tests/FakeNvVbiosImage.hpp` (read only). NvFermiDisplayTest links
 NvEvo's `NvEvoChip.cpp`. NvFermiRegistrationTest links the unit, `@driver`, the NvVbios and NvMemFifo sources the device uses and
 `NvEvoChip.cpp` (not all of NvEvo: its display device needs the shared EDID, HDMI and framebuffer sources, which the probe tier does not
 use).
 
-Tests: NvFermiGraphTest, NvFermiGrContextTest, NvFermiEnginesTest, NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
+Every test that links `@unit` also links the media-codec sources the video sessions use (`VideoCodec/VideoTypes.cpp`,
+`VideoFrameBuffer.cpp`, `ColorConvert.cpp`, the MPEG-2 sources, the H.264 parser, syntax, picture buffer and macroblock sources and the
+VC-1 sources `Vc1Syntax.cpp`, `Vc1Block.cpp`, `Vc1Recon.cpp` of `VideoCodec/Software`). NvFermiVideoTest, NvFermiVideoFieldsTest,
+NvFermiVc1Test and NvFermiVideoThreadsTest use `tests/FakeNvFermiVp.hpp` behind the board's host and read `tests/data/mpeg2_ibp.m2v`,
+`mpeg2_syn_fields.m2v`, `mpeg2_syn_fields_bff.m2v`, `h264_cavlc.h264`, the interlaced `h264_*.h264` streams and the `vc1_*` streams
+(read only); NvFermiVc1Test and NvFermiVideoFieldsTest also decode them with the CPU decoders alone for the expected order.
+
+NvFermiGraphicsDeviceTest links what NvFermiGraphTest links (the unit, `@needs`, `@driver`, TgsiParse and SoftFloat for the ShaderIsa
+backend and the softfloat viewport arithmetic) and uses `tests/FakeNvFermi3d.hpp` behind the board's host.
+
+Tests: NvFermiVpTest, NvFermiVideoTest, NvFermiVc1Test, NvFermiVideoFieldsTest, NvFermiVideoThreadsTest, NvFermiGraphicsDeviceTest, NvFermiDisplayEngineTest, NvFermiDeviceDisplayTest, NvFermiDeviceEnginesTest, NvFermiComputeTest, NvFermiGraphTest, NvFermiGrContextTest, NvFermiEnginesTest, NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
 NvFermiTextureTest, NvFermiGrInterruptTest, NvFermiFalconInterruptTest, NvFermiLtcTest, NvFermiCopyTest, NvFermiFbTest,
 NvFermiMemoryTest (single-threaded,
 `tests/KernelStubs.cpp`; NvFermiBringupTest, NvFermiFbTest and NvFermiMemoryTest link the NvVbios and NvMemFifo sources they use; the manifest
@@ -545,13 +769,24 @@ names both units with `needs:`).
 Concurrency: `NvFermiDevice` owns `NvFermiFifo` and `NvFermiMemory` and calls them only with its `kernel::Mutex` held (every public
 channel, mapping and VRAM call, the deferred work); they are reachable no other way. `NvFermiGraph` (and its `NvFermiZbc`) is reached
 the same way: start in `start()`, contexts in `create_channel`/`destroy_channel`, the interrupt and the 7.7 reset in the deferred work,
-ZBC in `zbc_color`/`zbc_depth`, all under the lock. The fast routine touches only atomics and the PMC registers. The fence wait drops
+ZBC in `zbc_color`/`zbc_depth`, all under the lock. `NvFermiEngineSet` too: start and stop in `start()`/`stop()`, contexts in `create_channel`/`destroy_channel`, its
+interrupts and restarts in the deferred work. The fast routine touches only atomics and the PMC registers. The fence wait drops
 the lock between polls. NvFermiDeviceThreadsTest (tests/HostThreads.cpp, real threads: four submitters, an interrupt raiser, a reader, the
-deferred-work thread) passes under ASan/UBSan in the check, and was also run under ThreadSanitizer with no report:
+deferred-work thread) passes under ASan/UBSan in the check, and was also run under ThreadSanitizer with no report (again after the
+copy and video engines joined the device, wave 2c pass 1):
 
 ```
 g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -I tests -o build/hosttmp/nvfermi-tsan/t \
     $(python3 scripts/driver_units.py test-command NvFermiDeviceThreadsTest --unit src/Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi | head -1)
+```
+
+The video decoder's shared state (`NvFermiVdShared`: the device pointer, the BAR1 range, the open engines) is under one `kernel::Mutex`
+that every engine call and `detach()` take. NvFermiVideoThreadsTest (tests/HostThreads.cpp, real threads: three sessions decoding at
+once, then a detach while they decode) passes under ASan/UBSan in the check and was also run under ThreadSanitizer with no report:
+
+```
+g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -I tests -o build/hosttmp/nvfermi-tsan/video \
+    $(python3 scripts/driver_units.py test-command NvFermiVideoThreadsTest --unit src/Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi | head -1)
 ```
 
 `generate_tables.py` also writes the alpha-target table of section 11.4 (`kAlphaTargets`) from NVC0Fermi.md itself.

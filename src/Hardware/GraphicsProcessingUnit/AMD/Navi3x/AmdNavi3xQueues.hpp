@@ -141,6 +141,8 @@ MapPath kernel_queue_map_path(bool mes_running, const amd_core::MesFeatures& fea
                                                 uint64_t cleaner_shader_gpu);
 // 7.5 step 3, scheduler pipe with the KIQ up: MAP_QUEUES with ME 2, engine 5, pipe 0, queue 0, doorbell 0x00B.
 [[nodiscard]] QueueStatus map_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq, uint64_t mqd_gpu, uint64_t wptr_gpu);
+// The reverse at teardown and suspend: UNMAP_QUEUES ACTION 0 (preempt), engine select 5, doorbell 0x00B.
+[[nodiscard]] QueueStatus unmap_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq);
 
 // Unmapping (10.2 REMOVE_QUEUE unmap_legacy_queue / 10.4 UNMAP_QUEUES). `after_reset`: the unmap follows a queue reset (MES:
 // remove_queue_after_reset where the firmware has it; KIQ: ACTION 1 reset instead of 0 preempt).

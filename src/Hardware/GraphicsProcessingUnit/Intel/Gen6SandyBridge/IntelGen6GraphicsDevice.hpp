@@ -49,8 +49,9 @@
 // Not offered (feature bits clear, the calls refused): instancing, stencil, multisampling, queries, several colour targets, user clip
 // planes, geometry, tessellation and compute stages, depth textures (see the status file).
 //
-// Present: present() copies an image into the surface set_present_surface gave, with XY_SRC_COPY_BLT on the blitter ring (section 13.3;
-// refused on the pre-production parts whose blitter section 16 rules out).
+// Present: present() copies an image into the surface set_present_surface gave, with XY_SRC_COPY_BLT on the blitter ring (section 13.3).
+// On the pre-production parts whose blitter section 16 rules out, the copy is a rectangle draw on the render ring instead (11.11): the
+// image sampled texel for texel (nearest, at the pixel centres) by the device's copy kernel into the surface bound as a render target.
 //
 // Not thread-safe (ScheduledDevice serialises the calls). x86-64 only, like the unit.
 #pragma once
@@ -124,7 +125,9 @@ class IntelGen6GraphicsDevice final : public graphics::IGraphicsDevice {
   // limits out of range, OutOfMemory or NoSpace otherwise; nothing works then.
   [[nodiscard]] intel_mem::MemStatus initialize();
   bool ready() const { return ready_; }
-  // BadArgument when the blitter cannot write the surface (13.3 rules); nothing changed then.
+  // BadArgument when the blitter cannot write the surface (13.3 rules) or, on parts without a usable blitter (section 16), when the
+  // 3D pipeline cannot render to it (a linear pitch that is not a multiple of 64 bytes, an X-tiled one not a multiple of 512, an
+  // address not 64-byte aligned (linear) or 4 KiB aligned (X)); nothing changed then.
   [[nodiscard]] intel_mem::MemStatus set_present_surface(const GdPresentSurface& surface);
   void clear_present_surface() { present_valid_ = false; }
 
@@ -162,6 +165,7 @@ class IntelGen6GraphicsDevice final : public graphics::IGraphicsDevice {
   uint64_t state_address() const { return state_.gpu; }
   uint64_t scratch_address() const { return scratch_.gpu; }
   uint64_t clear_kernel() const { return clear_kernel_.gpu; }
+  uint64_t copy_kernel() const { return copy_kernel_.gpu; }
   const char* last_message() const { return message_; }
 
  private:
@@ -195,6 +199,10 @@ class IntelGen6GraphicsDevice final : public graphics::IGraphicsDevice {
   [[nodiscard]] intel_mem::MemStatus write_pixel_bindings(PassState& s, uint32_t* binding_table, uint32_t* samplers);
   [[nodiscard]] intel_mem::MemStatus write_constants(const uint32_t* dwords, uint32_t bytes, uint32_t* offset);
   DepthBinding depth_binding(const PassState& s) const;
+  // The present surface as a render-target layout (its own pitch); false when the 3D pipeline cannot render to it.
+  [[nodiscard]] bool present_layout(const GdPresentSurface& surface, SurfaceLayout* out) const;
+  // present() through the 3D pipeline (section 16 parts): one rectangle draw with the copy kernel, then the render-target flush.
+  [[nodiscard]] bool present_3d(IntelGen6GdImage& image);
 
   allocators::IAllocator& allocator_;
   IIntelGen6RenderEngine& engine_;
@@ -206,6 +214,8 @@ class IntelGen6GraphicsDevice final : public graphics::IGraphicsDevice {
   Gen6GpuBuffer blit_;       // the present batch
   Gen6GpuBuffer clear_kernel_;
   gpu::ShaderBinary clear_binary_;
+  Gen6GpuBuffer copy_kernel_;     // present on the render ring: samples texture 0 at the interpolated coordinate
+  gpu::ShaderBinary copy_binary_;
   RenderBatch batch_;
   StateBuffer state_buffer_;
   UrbState urb_;

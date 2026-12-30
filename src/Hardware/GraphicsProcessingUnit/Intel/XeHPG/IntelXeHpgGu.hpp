@@ -83,7 +83,7 @@ class IntelXeHpgGu {
   [[nodiscard]] static XeHpgStatus write_i1_limit(intel_mem::IntelMemPcode& pcode, uint32_t data);
 
   // The pcode mailbox's status in this unit's terms.
-  static XeHpgStatus from_pcode(intel_mem::PcodeStatus status);
+  [[nodiscard]] static XeHpgStatus from_pcode(intel_mem::PcodeStatus status);
 };
 
 }  // namespace hardware::intel_xehpg

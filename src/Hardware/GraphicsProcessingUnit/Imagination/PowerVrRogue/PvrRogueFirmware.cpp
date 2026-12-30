@@ -207,10 +207,24 @@ FirmwareError target(const PvrRogueFirmwareFile& file, const FirmwareObjects& ob
   return FirmwareError::None;
 }
 
+// The Rogue layout table and its four objects as a load target.
+class RogueTarget final : public FirmwareImageTarget {
+ public:
+  RogueTarget(const PvrRogueFirmwareFile& file, const FirmwareObjects& objects) : file_(file), objects_(objects) {}
+  FirmwareError resolve(uint32_t address, uint64_t bytes, ByteView* out) const override { return target(file_, objects_, address, bytes, out); }
+
+ private:
+  const PvrRogueFirmwareFile& file_;
+  const FirmwareObjects& objects_;
+};
+
 }  // namespace
 
 FirmwareError load_elf_image(const PvrRogueFirmwareFile& file, const FirmwareObjects& objects) {
-  const ConstByteView image = file.processor_image();
+  return load_elf_stream(file.processor_image(), RogueTarget(file, objects));
+}
+
+FirmwareError load_elf_stream(ConstByteView image, const FirmwareImageTarget& load_target) {
   ByteReader in(image);
   const uint32_t magic = in.be32();
   const uint8_t elf_class = in.u8();
@@ -239,7 +253,7 @@ FirmwareError load_elf_image(const PvrRogueFirmwareFile& file, const FirmwareObj
     ConstByteView source;
     if (!image.try_subview(p_offset, p_filesz, &source)) [[unlikely]] return FirmwareError::BadImage;
     ByteView destination;
-    const FirmwareError error = target(file, objects, p_vaddr, p_memsz, &destination);
+    const FirmwareError error = load_target.resolve(p_vaddr, p_memsz, &destination);
     if (error != FirmwareError::None) [[unlikely]] return error;
     destination.first(p_filesz).copy_from(source);
     destination.subview(p_filesz).fill(0);
@@ -248,11 +262,22 @@ FirmwareError load_elf_image(const PvrRogueFirmwareFile& file, const FirmwareObj
 }
 
 FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareObjects& objects, const MetaBootInputs& inputs, uint32_t* config_write_count) {
-  const ConstByteView image = file.processor_image();
   const LayoutEntry* data_entry = file.first_of_type(SectionType::Data);
   if (!data_entry) [[unlikely]] return FirmwareError::BadLayout;
   MetaRegisterWrite config[kMetaMaxConfigWrites];
   uint32_t config_count = 0;
+  FirmwareError error = run_meta_ldr(file.processor_image(), inputs.coremem_bytes, RogueTarget(file, objects), ArrayView<MetaRegisterWrite>(config), &config_count);
+  if (error != FirmwareError::None) [[unlikely]] return error;
+  error = write_meta_boot_config(objects.code, *data_entry, inputs, ArrayView<const MetaRegisterWrite>(config, config_count));
+  if (error != FirmwareError::None) [[unlikely]] return error;
+  if (config_write_count) *config_write_count = config_count;
+  return FirmwareError::None;
+}
+
+FirmwareError run_meta_ldr(ConstByteView image, uint32_t coremem_bytes, const FirmwareImageTarget& load_target, ArrayView<MetaRegisterWrite> config,
+                           uint32_t* config_count_out) {
+  uint32_t config_count = 0;
+  *config_count_out = 0;
 
   ByteReader header(image);
   header.skip(8);                        // dev_id, sl_code
@@ -277,19 +302,19 @@ FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareOb
         ConstByteView bytes;
         if (!level2_data(image, cmd_data[1], &bytes)) [[unlikely]] return FirmwareError::BadImage;
         uint32_t address = cmd_data[0];
-        if (!in_range(address, kMetaCorememCode, inputs.coremem_bytes) && !in_range(address, kMetaCorememData, inputs.coremem_bytes)) address &= ~kMetaGlobalRangeBit;
+        if (!in_range(address, kMetaCorememCode, coremem_bytes) && !in_range(address, kMetaCorememData, coremem_bytes)) address &= ~kMetaGlobalRangeBit;
         ByteView destination;
-        const FirmwareError error = target(file, objects, address, bytes.size(), &destination);
+        const FirmwareError error = load_target.resolve(address, bytes.size(), &destination);
         if (error != FirmwareError::None) [[unlikely]] return error;
         destination.copy_from(bytes);
         break;
       }
       case kLdrZeroMem: {
         uint32_t address = cmd_data[0];
-        if (in_range(address, kMetaCorememData, inputs.coremem_bytes)) break;   // coremem data is skipped
-        if (!in_range(address, kMetaCorememCode, inputs.coremem_bytes)) address &= ~kMetaGlobalRangeBit;
+        if (in_range(address, kMetaCorememData, coremem_bytes)) break;   // coremem data is skipped
+        if (!in_range(address, kMetaCorememCode, coremem_bytes)) address &= ~kMetaGlobalRangeBit;
         ByteView destination;
-        const FirmwareError error = target(file, objects, address, cmd_data[1], &destination);
+        const FirmwareError error = load_target.resolve(address, cmd_data[1], &destination);
         if (error != FirmwareError::None) [[unlikely]] return error;
         destination.fill(0);
         break;
@@ -303,7 +328,7 @@ FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareOb
           const uint32_t reg = entries.le32();
           const uint32_t value = entries.le32();
           // Only WRITE: PAUSE, READ, MEMSET and MEMCHECK are rejected (as both reference loaders do).
-          if (!entries.ok() || type != kLdrConfigWrite || config_count == kMetaMaxConfigWrites) [[unlikely]] return FirmwareError::BadImage;
+          if (!entries.ok() || type != kLdrConfigWrite || config_count == config.size()) [[unlikely]] return FirmwareError::BadImage;
           config[config_count++] = {reg, value};
         }
         break;
@@ -314,11 +339,15 @@ FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareOb
       default: return FirmwareError::BadImage;
     }
   }
+  *config_count_out = config_count;
+  return FirmwareError::None;
+}
 
+FirmwareError write_meta_boot_config(ByteView code, const LayoutEntry& data_entry_ref, const MetaBootInputs& inputs, ArrayView<const MetaRegisterWrite> config) {
+  const LayoutEntry* data_entry = &data_entry_ref;
   // The boot-configuration list at byte 512 of the code object, written after the stream so that no LOADMEM can overwrite it.
   ByteView list_space;
-  if (!objects.code.try_subview(kMetaBootConfigOffset, objects.code.size() > kMetaBootConfigOffset ? objects.code.size() - kMetaBootConfigOffset : 0,
-                                &list_space)) [[unlikely]] {
+  if (!code.try_subview(kMetaBootConfigOffset, code.size() > kMetaBootConfigOffset ? code.size() - kMetaBootConfigOffset : 0, &list_space)) [[unlikely]] {
     return FirmwareError::ObjectTooSmall;
   }
   ByteWriter out(list_space);
@@ -330,7 +359,7 @@ FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareOb
   put_pair(out, segment + 0x4, (data_entry->alloc_size > 0x1000 ? data_entry->alloc_size : 0x1000) - 1);
   put_pair(out, segment + 0x8, static_cast<uint32_t>(segment_out));
   put_pair(out, segment + 0xC, static_cast<uint32_t>(segment_out >> 32));
-  for (uint32_t i = 0; i < config_count; ++i) put_pair(out, config[i].reg, config[i].value);
+  for (const MetaRegisterWrite& w : config) put_pair(out, w.reg, w.value);
   put_pair(out, kMetaMmcuLocalEbctrl, kMetaEbctrlValue);
   for (uint32_t thread = 0; thread < 4; ++thread) put_pair(out, kMetaSyscDcpart + 8 * thread, kMetaCachedWriteEnable | (thread == 0 ? kMetaLocalAddrFullCache : 0));
   put_pair(out, kMetaMmcuDcacheCtrl, kMetaCacheHitsEnable);
@@ -342,7 +371,6 @@ FirmwareError load_meta_image(const PvrRogueFirmwareFile& file, const FirmwareOb
   else put_pair(out, 0, 0);
   put_pair(out, 0, 0);
   if (!out.ok()) [[unlikely]] return FirmwareError::ObjectTooSmall;
-  if (config_write_count) *config_write_count = config_count;
   return FirmwareError::None;
 }
 

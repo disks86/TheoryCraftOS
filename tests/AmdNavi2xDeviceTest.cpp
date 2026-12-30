@@ -17,7 +17,7 @@
  */
 
 // Host test of the AmdNavi2x registration and the probe instance (docs/Hardware/DriverArchitecture.md; Navi2x.md sections 1, 4): the
-// description (one pattern per listed and per seen device ID, display class), the factory's refusals, start() on a Navi 21 and a
+// description (one pattern per listed and per seen device ID, display class), the factory's refusals, identify() on a Navi 21 and a
 // Raphael through the registry's register-space source with the discovery table read from VRAM, and the failure paths: no services, no
 // BAR, an unmapped BAR, every allocation failing in turn, no discovery table, a GC 10.1 table, a dead device at start and at resume.
 #include <stdio.h>
@@ -35,6 +35,11 @@ static int g_failed = 0;
 #define CHECK_EQ(a, b) do { const uint64_t va = (a), vb = (b); if (va != vb) { printf("FAILED line %d: %s = 0x%llx, expected 0x%llx\n", __LINE__, #a, (unsigned long long)va, (unsigned long long)vb); ++g_failed; } } while (0)
 
 namespace {
+
+class NoFirmware final : public driver::IFirmwareSource {
+ public:
+  bool read(StringView, ByteBuffer&) override { return false; }
+};
 
 struct Rig {
   explicit Rig(Kind kind, uint16_t device, uint8_t revision = 0xC3) : gpu(kind), spaces(&gpu.dev.bar) {
@@ -100,10 +105,10 @@ void test_start_navi21() {
   Rig rig(Kind::kNavi21, 0x73BF);
   AmdNavi2xDevice device(rig.context);
   CHECK(device.probe() == nullptr);
-  CHECK(device.start());
+  CHECK(device.identify());
   CHECK(strcmp(device.status(), "identified") == 0);
   CHECK(strcmp(device.name(), "AMD Navi 21 (RDNA 2)") == 0);
-  CHECK(device.probe() == &device);
+  CHECK(device.probe() == nullptr);   // identified, not started
   CHECK_EQ(rig.spaces.last_bytes, kRegisterWindowBytes);
   const DeviceFacts& f = device.facts();
   CHECK(f.identity.chip == Chip::kNavi21);
@@ -115,15 +120,26 @@ void test_start_navi21() {
   CHECK_EQ(f.external_revision, 0x29);   // the RX 6800 capture of 1.1
   CHECK(f.product && strcmp(f.product, "AMD Radeon RX 6800") == 0);
   CHECK_EQ(device.vram_bytes(), 16ull << 30);
-  CHECK_EQ(device.temperature_millicelsius(), -1);
-  CHECK(device.suspend());
-  CHECK(device.resume());
+  CHECK_EQ(device.temperature_millicelsius(), -1);   // no engines: no SMU to ask
+  CHECK(!device.suspend() && !device.resume());     // nothing started
+  // start(): identification again, then the firmware source, then the windows; each refusal leaves nothing behind.
+  CHECK(!device.start());
+  CHECK(strcmp(device.status(), "no firmware source") == 0);
+  CHECK(device.probe() == nullptr && device.mmio() == nullptr && device.engines() == nullptr);
+  NoFirmware none;
+  rig.context.services.firmware = &none;
+  AmdNavi2xDevice device2(rig.context);
+  CHECK(!device2.start());
+  CHECK(strcmp(device2.status(), "no frame-buffer BAR") == 0);   // the fake bus has only BAR 5
+  CHECK(device2.probe() == nullptr && device2.mmio() == nullptr && device2.vram_cpu().empty());
+  device2.stop();
+  CHECK(strcmp(device2.status(), "stopped") == 0);
+  // A device that stops answering is found out by identification.
+  AmdNavi2xDevice device3(rig.context);
   rig.gpu.dev.bar.set_dead(true);
-  CHECK(!device.resume());
-  CHECK(strcmp(device.status(), "not answering") == 0);
-  device.stop();
-  CHECK(device.probe() == nullptr);
-  CHECK(!device.resume());
+  CHECK(!device3.identify());
+  CHECK(strcmp(device3.status(), "not answering") == 0);
+  CHECK(device3.probe() == nullptr);
 }
 
 void test_start_raphael() {
@@ -131,7 +147,7 @@ void test_start_raphael() {
   rig.gpu.dev.bar.poke(0x0378C, 512);   // a 512 MiB carve-out: the table was placed for 16 GiB, so put it again
   rig.gpu.dev.put_vram((512ull << 20) - hardware::amd_core::kDiscoveryTailBytes, discovery_binary(Kind::kRaphael));
   AmdNavi2xDevice device(rig.context);
-  CHECK(device.start());
+  CHECK(device.identify());
   const DeviceFacts& f = device.facts();
   CHECK(f.identity.chip == Chip::kRaphael);
   CHECK(f.identity.reset == ResetMethod::kMode2);
@@ -147,48 +163,48 @@ void test_failures() {
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.context.services.pci = nullptr;
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "missing services") == 0);
   }
   {
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.pci.bar_base = 0;
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "no register BAR") == 0);
   }
   {
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.pci.bar_base = 0xE0000000;   // no window there, and no mapper
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "cannot map the registers") == 0);
   }
   for (int64_t n = 0; n < 4; ++n) {   // each of the allocations of start() failing in turn
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.allocator.fail_at = n;
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(device.probe() == nullptr);
   }
   {
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.gpu.dev.bar.set_dead(true);
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "not answering") == 0);
   }
   {
     Rig rig(Kind::kNavi21, 0x73BF);
     rig.gpu.dev.vram.clear();   // no table
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "no IP discovery table") == 0);
   }
   {
     Rig rig(Kind::kNavi10, 0x73BF);   // a listed ID whose table says GC 10.1: the table wins
     AmdNavi2xDevice device(rig.context);
-    CHECK(!device.start());
+    CHECK(!device.identify());
     CHECK(strcmp(device.status(), "not a GC 10.3 chip") == 0);
   }
 }

@@ -24,6 +24,12 @@
 //     marks it pending; nothing else happens in interrupt context (10.9's sequence waits up to 2 s);
 //   - the runlist receiver (INvTuringRunlistEvents, deferred work): a CTXSW timeout recovers the TSG it names, a fatal PBDMA error the TSG
 //     of the channel it names, a BAD_TSG or a recovery reason without its record the whole runlist (10.9 allows recovering more);
+//   - the Turing FIFO receiver (INvTuringFifoEvents, deferred work, 14.2): a CTXSW timeout record recovers the TSG it names on the runlist
+//     of its engine, a killing PBDMA error (kill mask or CTXNOTVALID) the TSG of the channel it names (Turing channel IDs are global), a
+//     lost record every runlist of that engine or PBDMA. A reason whose record is missing was already handled by an earlier batch (the
+//     record is always written before its reason), so it recovers nothing more;
+//   - the channel lookup (INvTuringChannelLookup, interrupt context): the TSG of a live channel, for the preempt the FIFO interrupt starts
+//     before it clears CTXNOTVALID;
 //   - run_pending (deferred work): recovers the TSGs of the pending channels, one nv_turing_recover per runlist with every live channel of
 //     those TSGs (10.9 step 2: "all channels of the TSG"), and tells the owner (INvTuringRecoveryEvents) which channels were killed and why,
 //     and which engines were reset so that it initialises them again (10.9 step 6). The owner writes the channel's error notifier (the
@@ -40,6 +46,7 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChannel.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFault.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringFifoIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringRunlistIrq.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/ArrayView.hpp"
@@ -52,6 +59,7 @@ inline constexpr uint32_t kNvTuringKillCtxswTimeout = 1u << 1;   // its TSG time
 inline constexpr uint32_t kNvTuringKillFatalPbdma = 1u << 2;     // a PBDMA hit a fatal error on it or a channel of its TSG (14.3)
 inline constexpr uint32_t kNvTuringKillRunlist = 1u << 3;        // the whole runlist was recovered (BAD_TSG, or a reason without a record)
 inline constexpr uint32_t kNvTuringKillTsg = 1u << 4;            // another channel of its TSG was the cause (10.9 step 2)
+inline constexpr uint32_t kNvTuringKillCtxNotValid = 1u << 5;    // a PBDMA found no valid engine context for it (14.2 CTXNOTVALID)
 
 // The owner of the channels. Called from run_pending / runlist_fault with the channel lock held; must not call back into the recovery.
 class INvTuringRecoveryEvents {
@@ -71,6 +79,7 @@ class INvTuringRecoveryEvents {
 struct NvTuringChannelSlot {
   uint64_t tag = 0;            // atomic: 0 free, else instance address | aperture << 8 | generation << 1 | 1
   uint64_t pending = 0;        // atomic: the tag a fault matched, 0 for none
+  uint32_t ident = 0;          // atomic: 0 free, else 1 << 31 | runlist << 24 | TSG << 12 | channel ID (the interrupt-context lookup)
   NvTuringChannel* channel = nullptr;   // channel lock
   uint32_t runlist = 0;        // index in the runlists given to init; channel lock
   uint32_t causes = 0;         // kNvTuringKill* gathered for the next recovery; channel lock
@@ -86,7 +95,8 @@ struct NvTuringRecoveryCounts {
   uint64_t failures = 0;          // recoveries that did not return Ok (Timeout, Dead, ...)
 };
 
-class NvTuringRecovery final : public INvTuringFaultSink, public INvTuringRunlistEvents {
+class NvTuringRecovery final : public INvTuringFaultSink, public INvTuringRunlistEvents, public INvTuringFifoEvents,
+                               public INvTuringChannelLookup {
  public:
   NvTuringRecovery() = default;
   NvTuringRecovery(const NvTuringRecovery&) = delete;
@@ -124,6 +134,12 @@ class NvTuringRecovery final : public INvTuringFaultSink, public INvTuringRunlis
   // INvTuringRunlistEvents, deferred work, takes the channel lock.
   void runlist_fault(const NvTuringRunlistInfo& runlist, const NvTuringRunlistFault& fault) override;
 
+  // INvTuringFifoEvents (Turing, 14.2), deferred work, takes the channel lock.
+  void fifo_fault(const NvTuringFifoFault& fault) override;
+
+  // INvTuringChannelLookup, interrupt context: the TSG of a live channel of the table (runlist kNvTuringFifoNone: any runlist).
+  [[nodiscard]] Optional<uint32_t> tsg_of(uint32_t runlist, uint32_t channel) const override;
+
   NvTuringRecoveryCounts counts() const;
 
  private:
@@ -132,6 +148,11 @@ class NvTuringRecovery final : public INvTuringFaultSink, public INvTuringRunlis
   uint32_t mark_tsg(uint32_t index, uint32_t tsg, uint32_t causes, const NvTuringChannel* cause);
   // With the lock held: recovers the marked channels of runlist `index`.
   [[nodiscard]] NvTuringFifoStatus recover_marked(uint32_t index);
+  // With the lock held: marks every live channel of runlist `index` with `causes`; returns how many.
+  uint32_t mark_runlist(uint32_t index, uint32_t causes);
+  // The index of the runlist serving PFIFO engine `engine` (Turing: the engine ID of the device information table), or
+  // kNvTuringMaxRunlists.
+  uint32_t runlist_of_engine(uint32_t engine) const;
   static uint64_t tag_of(uint64_t instance, uint8_t aperture, uint32_t generation);
 
   ArrayView<NvTuringChannelSlot> slots_;

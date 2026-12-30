@@ -20,6 +20,9 @@
 // register model of FakeNavi4xGpu, reading and writing GPU memory through the unit's own GART table (FakeNavi4xGartView):
 //   - the bootloader: C2PMSG_35 reads 0x80000000 when ready; a command takes the private buffer at C2PMSG_36 << 20 (the first
 //     `stage_bytes` are kept) and is ready again; LOAD_SOSDRV makes C2PMSG_81 and C2PMSG_58 the sOS version;
+//   - memory training (FirmwarePspSmu 8.11): DRAM long train 0x100000 / short train 0x200000 take the training data offset at
+//     C2PMSG_36 << 20 (video memory, not the GART), are recorded in `trainings`, run `on_training` (the test plays the BIST and writes
+//     the training data) and answer 0x80000000 | `training_status`;
 //   - the KM ring: C2PMSG_64 = 2 << 16 creates it from 69/70/71 (bits 15:0 of 64 become `ring_status`); 0x30000 destroys it;
 //   - commands: a C2PMSG_67 write runs every new 64-byte frame: the 1024-byte command buffer is read, recorded, answered (status
 //     `status_for(id)`, the TMR size for LOAD_TOC, firmware address = a made-up TMR address per command) and then the fence is written.
@@ -40,6 +43,10 @@ class FakeNavi4xPsp {
     uint32_t command;
     uint64_t address;
     std::vector<uint8_t> image;
+  };
+  struct Training {
+    bool long_train;
+    uint64_t offset;
   };
   struct Command {
     uint32_t id;
@@ -63,10 +70,16 @@ class FakeNavi4xPsp {
   uint32_t ring_status = 0;
   uint32_t tmr_size = 0x400000;       // LOAD_TOC's answer
   bool bootloader_hangs = false;
+  uint32_t training_status = 0;                      // bits 15:0 of the training answer
+  std::function<void(const Training&)> on_training;
   std::function<uint32_t(uint32_t id)> status_for = [](uint32_t) { return 0u; };
+  // Called for every command after the generic answer is written: `response` is the 64-dword response area (the command-specific
+  // answer from dword 16 on), so a test can play a TA (write its shared buffer through the GART) or answer BOOT_CFG.
+  std::function<void(const Command&, uint32_t* response)> on_command;
 
   // --- what happened
   std::vector<Stage> stages;
+  std::vector<Training> trainings;
   std::vector<Command> commands;
   std::vector<std::string> errors;
   uint64_t ring_address = 0;
@@ -93,6 +106,15 @@ class FakeNavi4xPsp {
 
   void bootloader(uint32_t command) {
     using hardware::amd_fw::PspReg;
+    using hardware::amd_fw::PspBootloaderCommand;
+    if (command == static_cast<uint32_t>(PspBootloaderCommand::DramLongTrain) ||
+        command == static_cast<uint32_t>(PspBootloaderCommand::DramShortTrain)) {
+      const Training t{command == static_cast<uint32_t>(PspBootloaderCommand::DramLongTrain), uint64_t{reg(PspReg::C2p36)} << 20};
+      trainings.push_back(t);
+      if (on_training) on_training(t);
+      set(PspReg::C2p35, 0x80000000u | (training_status & 0xFFFFu));
+      return;
+    }
     Stage s;
     s.command = command;
     s.address = uint64_t{reg(PspReg::C2p36)} << 20;
@@ -156,6 +178,7 @@ class FakeNavi4xPsp {
       response[2] = 0x00100000u * static_cast<uint32_t>(commands.size()); // firmware address in the TMR
       response[3] = 0;
       response[4] = c.id == 0x20 ? tmr_size : 0;                         // LOAD_TOC sizes the TMR
+      if (on_command) on_command(c, response);
       *fence_word = fence_value;
     }
   }

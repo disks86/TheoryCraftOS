@@ -39,6 +39,7 @@ const char* xehpg_status_name(XeHpgStatus status) {
     case XeHpgStatus::LocalMemoryNotReady: return "local memory not initialized";
     case XeHpgStatus::PcodeError: return "pcode error";
     case XeHpgStatus::FirmwareFailed: return "card firmware failed";
+    case XeHpgStatus::Fault: return "user memory not mapped";
   }
   return "?";
 }

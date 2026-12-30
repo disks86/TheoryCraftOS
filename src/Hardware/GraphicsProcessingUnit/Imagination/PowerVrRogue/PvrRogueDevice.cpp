@@ -19,6 +19,7 @@
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVolcanic.hpp"
 
 namespace hardware::pvr_rogue {
 
@@ -42,6 +43,8 @@ const char* device_error_name(DeviceError error) {
     case DeviceError::Lost: return "device lost";
     case DeviceError::NotStarted: return "not started";
     case DeviceError::Suspended: return "suspended";
+    case DeviceError::VolcanicCore: return "Volcanic core";
+    case DeviceError::Incompatible: return "firmware incompatible with the driver or the core";
   }
   return "unknown";
 }
@@ -181,6 +184,9 @@ void PvrRogueDevice::arm_watchdog() {
 DeviceError PvrRogueDevice::setup_firmware() {
   // Probe steps 3 and 4: the GPU ID, the supported list, the firmware file.
   bvnc_ = read_bvnc(*config_.registers);
+  // A Volcanic core keeps CORE_ID's offset and packing (Volcanic section 1): its B.N.C in the Volcanic tables hands it to PvrRogueVolcanicDevice.
+  PvrRogueVolcanicInfo volcanic;
+  if (PvrRogueVolcanicInfo::lookup(bvnc_, volcanic)) return DeviceError::VolcanicCore;
   if (!core_supported(bvnc_) && !config_.experimental) [[unlikely]] return DeviceError::UnsupportedCore;
   if (!firmware_file_name(bvnc_, firmware_name_)) [[unlikely]] return DeviceError::BadConfig;
   if (!config_.firmware) return DeviceError::NoFirmware;   // (ordinary: no file system on this image yet)

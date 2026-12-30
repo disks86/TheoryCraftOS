@@ -24,7 +24,10 @@
 #include <string.h>
 #include <string>
 #include "DmaArena.hpp"
+#include "FakeAmdAtomImage.hpp"
 #include "FakeAmdNavi3xBoard.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomLayoutFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xInstance.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPci.hpp"
 
@@ -220,6 +223,9 @@ void test_navi31_through_the_registry() {
     CHECK(f.window.physical == kApertureBase && f.window.visible_bytes == (24ull << 30) && f.aperture_mapped == kApertureMapMaxBytes);
     CHECK(gpu.aperture() == &board.vram_window && gpu.registers() == &board.regs && gpu.doorbells() == &board.doorbells);
     CHECK(gpu.discovery() && gpu.discovery()->valid);
+    // 7.2 step 6 was asked (C2PMSG_81 reads 0: no reset); a lent window has no CPU byte view; no bring-up by default.
+    CHECK(f.reset_checked && !f.reset_needed && gpu.vram_cpu().empty() && gpu.bring_up() == nullptr);
+    CHECK(std::string(gpu.status()).find("probe only") != std::string::npos);
     // Decoding and bus mastering were switched on by start().
     CHECK((board.command() & 0x6) == 0x6);
     // Suspend saves the configuration space, resume restores it (the command register cleared in between as a power cut would).
@@ -231,6 +237,107 @@ void test_navi31_through_the_registry() {
     host.stop_all();
   }
   CHECK(board.arena.live_heap_allocations() == 0);
+}
+
+// 7.2 step 6 on a discrete chip: a PSP bootloader that already ran is reported (the start goes on: the probe needs no reset).
+void test_reset_check() {
+  navi3xtest::DiscoveryVersions v;
+  Board board(0x744C, 0xC8, 24ull << 30, false, v);
+  board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+  board.regs.model.poke((uint64_t{navi3xtest::kMp0Bases[0]} + AmdNavi3xNbio::kMp0C2pmsg81) * 4, 0x00000042u);
+  driver::DriverBindContext context;
+  context.services = board.services();
+  context.pci_device = board.info();
+  AmdNavi3xInstance gpu(context);
+  CHECK(gpu.start() && gpu.facts().reset_checked && gpu.facts().reset_needed);
+  CHECK(std::string(gpu.status()).find("reset needed") != std::string::npos);
+  gpu.stop();
+}
+
+// With the bring-up asked for, start() needs a CPU byte view of VRAM (a lent register window has none) and a firmware source; each
+// refusal leaves the function as the firmware left it.
+void test_bring_up_option() {
+  navi3xtest::DiscoveryVersions v;
+  InstanceOptions options;
+  options.bring_up = true;
+  {
+    Board board(0x744C, 0xC8, 24ull << 30, false, v);
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    AmdNavi3xInstance gpu(context, options);
+    CHECK(!gpu.start() && gpu.error() == StartError::kBringUp && (board.command() & 0x6) == 0 && gpu.bring_up() == nullptr);
+    CHECK(std::string(gpu.status()).find("no CPU view of VRAM") != std::string::npos);
+    // No bring-up: the INFO answers stay detached (ENODEV), with no VRAM loss counted.
+    CHECK(!gpu.info().attached() && gpu.info().runtime_resume() == AmdNavi3xInfoDevice::kEnodev && gpu.vram_lost_count() == 0);
+  }
+  CHECK(std::string(start_error_name(StartError::kBringUp)) == "bring-up");
+}
+
+// The video BIOS read in start() (AmdNavi3xVbios) from the VRAM window of a posted Navi 31, and the reset host built over its BIOS scratch
+// base; without an image the start goes on and the reset host writes no flag.
+void test_vbios_and_reset_host() {
+  constexpr uint32_t kScratch = 0x5000;
+  amdatomtest::ImageBuilder b;
+  b.bytes()[amdatomtest::ImageBuilder::kRomHeader + 2] = 2;   // atomfirmware
+  std::vector<uint8_t> info(amd_atom::fw::atom_firmware_info_v3_4::kSize - 4, 0);
+  const uint32_t at = amd_atom::fw::atom_firmware_info_v3_1::bios_scratch_reg_startaddr.offset - 4;
+  for (int i = 0; i < 4; ++i) info[at + i] = static_cast<uint8_t>(kScratch >> (8 * i));
+  (void)b.data(amd_atom::data::kfirmwareinfo, info, 3, 4);
+  (void)b.data(amd_atom::data::ksmc_dpm_info, std::vector<uint8_t>(16, 0x5A), 4, 5);
+  const std::vector<uint8_t> image = b.build();
+  navi3xtest::DiscoveryVersions v;
+  {
+    Board board(0x744C, 0xC8, 24ull << 30, false, v);
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    for (size_t i = 0; i < image.size(); i += 4) {
+      uint32_t w = 0;
+      for (size_t k = 0; k < 4 && i + k < image.size(); ++k) w |= uint32_t{image[i + k]} << (8 * k);
+      board.vram_window.poke(i, w);
+    }
+    board.regs.model.poke(uint64_t{kScratch + kBiosScratchInit} * 4, kAsicInitComplete);   // posted
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    AmdNavi3xInstance gpu(context);
+    CHECK(gpu.start());
+    const DeviceFacts& f = gpu.facts();
+    CHECK(f.vbios == VbiosError::kNone && f.vbios_source == amd_atom::AtomSource::VramBar && f.bios_scratch_base == kScratch);
+    CHECK(!f.vbios_needs_post && f.vbios_bytes == amd_atom::kVramImageBytes);
+    CHECK(gpu.vbios() && gpu.vbios()->smc_dpm_info().size() == 20);
+    CHECK(gpu.reset_host() != nullptr);
+    if (gpu.reset_host()) {
+      gpu.reset_host()->set_engine_hung_flag(true);
+      CHECK(board.regs.model.peek(uint64_t{kScratch + kBiosScratchHung} * 4) == kEngineHung);
+      gpu.reset_host()->set_engine_hung_flag(false);
+      CHECK(board.regs.model.peek(uint64_t{kScratch + kBiosScratchHung} * 4) == 0);
+    }
+    // The POST over the same image: the GPU is posted (BIOS_SCRATCH_7), so nothing runs.
+    CHECK(gpu.post() && gpu.post()->post_if_needed() && gpu.post()->status() == PostStatus::kNotNeeded && f.post == PostStatus::kNotRun);
+    gpu.stop();
+    CHECK(gpu.vbios() == nullptr && gpu.reset_host() == nullptr && gpu.post() == nullptr);
+  }
+  {
+    // No image anywhere (blank VRAM, no ROM BAR, no SMUIO in the table): started, reported, no flag written.
+    Board board(0x744C, 0xC8, 24ull << 30, false, v);
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    AmdNavi3xInstance gpu(context);
+    CHECK(gpu.start() && gpu.facts().vbios == VbiosError::kNoImage && gpu.vbios() == nullptr && gpu.facts().bios_scratch_base == 0);
+    CHECK(gpu.reset_host() && (gpu.reset_host()->set_engine_hung_flag(true), gpu.reset_host()->hung_flag_skipped() == 1));
+    // Without an image the GPU cannot be POSTed: a reset in the bring-up would be refused (kPostFailed).
+    CHECK(gpu.post() && !gpu.post()->post_after_reset() && gpu.post()->status() == PostStatus::kNoImage);
+    // The option off: nothing is read.
+    InstanceOptions off;
+    off.vbios = false;
+    AmdNavi3xInstance quiet(context, off);
+    gpu.stop();
+    CHECK(quiet.start() && quiet.facts().vbios == VbiosError::kNoImage && quiet.vbios() == nullptr);
+    quiet.stop();
+  }
 }
 
 void test_phoenix_carve_out() {
@@ -405,6 +512,9 @@ int main() {
   test_phoenix_carve_out();
   test_start_failures();
   test_registry_patterns();
+  test_reset_check();
+  test_bring_up_option();
+  test_vbios_and_reset_host();
   if (g_failed) {
     printf("AmdNavi3xInstanceTest: %d failed\n", g_failed);
     return 1;

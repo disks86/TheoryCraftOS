@@ -90,7 +90,8 @@ NvmRegion nvm_decode_region(uint32_t word) {
 }
 
 bool nvm_options(const Xe2Identity& identity, IntelXe2Mmio& mmio, bool fdo_mode, NvmOptions* out) {
-  if (!identity.valid() || !identity.properties().nvm) [[unlikely]] return false;
+  // Only the platform is read: in boot survivability (15.6) the IP versions were never identified, and the flash is still offered.
+  if (identity.platform >= Xe2Platform::Count || !identity.properties().nvm) [[unlikely]] return false;
   NvmOptions o;
   o.erase_non_posted = (mmio.read32(kGuCntlProtectedOffset) & kNvmErasePosted) == 0;
   o.write_override = identity.platform == Xe2Platform::CrescentIsland ? fdo_mode : (mmio.read32(kHeci2Fwsts2) & kHeciFwsts2NoOverride) == 0;

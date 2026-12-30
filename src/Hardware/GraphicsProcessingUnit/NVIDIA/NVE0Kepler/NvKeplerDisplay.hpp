@@ -31,6 +31,10 @@
 //   4. the supervisor's stage work (NvEvoSuperStage), the display interrupt (NvEvoIrq, its deferred work feeding the stage work), what
 //      the VBIOS left lit (7.5 step 7), the output engine with the board's links, and the NvEvoDisplayDevice on a scanout area of VRAM
 //      mapped through BAR1, initialised: the heads the VBIOS lit are taken over without blanking;
+//   4a. the plane channels (NvKeplerDisplayPlanes: base, overlay, overlay-immediate and cursor of every head, their RAMHT entries, the
+//      usage bounds the takeover's UPDATE applies) and the vblank and exception delivery from the interrupt's deferred work to them. A
+//      plane channel that does not start leaves the display running without planes (planes() null, planes_status() says why); only a
+//      lost device fails the display. The display device is offered through NvKeplerScreen, which parks the planes around its commits;
 //   5. hot plug (DisplayEvo.md 12.13.2): each DCB connector with a hot-plug pin in the connector table is watched (both edges of its GPIO
 //      line). The GPIO interrupt itself stays NvKeplerGpio's (14.5: PMC bit 21 is acknowledged there), so NvEvoIrq is given no GPIO or
 //      AUX block and the device hands the edges it acknowledged to gpio_edges().
@@ -58,8 +62,10 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo/NvEvoTakeover.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDisplayBios.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDisplayPlanes.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGpio.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerInstmem.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerScreen.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerStatus.hpp"
 #include "Utility/Optional.hpp"
 
@@ -126,11 +132,12 @@ struct NvKeplerDisplayConfig {
   // NvEvoCcbLinks).
   nv_evo::INvEvoEdidSource* edid = nullptr;
   nv_evo::INvEvoLinkProvider* links = nullptr;
+  bool planes = true;                       // bring the plane channels up (4a)
 };
 
 // The step of start() that failed.
 enum class NvKeplerDisplayStep : uint8_t { None, Identify, Memory, Instance, Engine, CoreChannel, CoreInit, Capabilities, Interrupt,
-                                           BootState, Scanout, Hotplug };
+                                           BootState, Planes, Scanout, Hotplug };
 const char* nvk_display_step_name(NvKeplerDisplayStep step);
 
 // DisplayEvo's status in this unit's terms: Timeout and DeviceLost keep their meaning, NoSpace is OutOfMemory, a table entry that is not
@@ -156,6 +163,12 @@ class NvKeplerDisplay final : private nv_evo::INvEvoEventSink {
   // The display device: always there while running. lit() says whether it shows a picture (a board with no monitor and nothing the VBIOS
   // lit has none until a monitor is plugged in).
   nv_evo::NvEvoDisplayDevice* display() { return device_.has_value() ? &device_.value() : nullptr; }
+  // What the system is given: the display device with the planes parked around its commits. Always there while running.
+  NvKeplerScreen* screen() { return screen_.has_value() ? &screen_.value() : nullptr; }
+  // The plane channels and the vblank and exception delivery (4a); null when they did not start.
+  NvKeplerDisplayPlanes* planes() { return planes_.has_value() && planes_->running() ? &planes_.value() : nullptr; }
+  NvKeplerStatus planes_status() const { return planes_status_; }
+  NvKeplerPlanesStep planes_step() const { return planes_step_; }
   bool lit() const { return lit_; }
 
   // The device's PDISP handler (14.1, PMC bit 26): the display's status registers read and acknowledged (NvEvoIrq's fast routine), then
@@ -183,6 +196,7 @@ class NvKeplerDisplay final : private nv_evo::INvEvoEventSink {
   uint32_t sync_ctxdma() const { return sync_ctxdma_; }
   uint32_t vram_ctxdma() const { return vram_ctxdma_; }
   uint32_t framebuffer_ctxdma() const { return fb_ctxdma_; }
+  uint32_t framebuffer_bl_ctxdma() const { return fb_bl_ctxdma_; }   // kind 0xfe, for block-linear plane surfaces
   uint32_t hotplug_refreshes() const { return refreshes_; }
   uint32_t interrupts() const { return interrupts_; }
   uint32_t device_lost_events() const { return lost_events_; }
@@ -195,6 +209,7 @@ class NvKeplerDisplay final : private nv_evo::INvEvoEventSink {
   [[nodiscard]] NvKeplerStatus channel();
   [[nodiscard]] NvKeplerStatus scanout();
   [[nodiscard]] NvKeplerStatus hotplug();
+  [[nodiscard]] NvKeplerStatus start_planes();
   void teardown();
   void release(NvKeplerObject& object);
 
@@ -210,7 +225,8 @@ class NvKeplerDisplay final : private nv_evo::INvEvoEventSink {
   nv_evo::NvEvoUserArea user_;
   NvKeplerObject instance_, sync_, push_;
   ArrayView<uint32_t> sync_words_, push_words_;
-  uint32_t sync_ctxdma_ = 0, vram_ctxdma_ = 0, fb_ctxdma_ = 0;
+  uint32_t sync_ctxdma_ = 0, vram_ctxdma_ = 0, fb_ctxdma_ = 0, fb_bl_ctxdma_ = 0;
+  Optional<nv_evo::NvEvoInstance> block_;
   uint64_t scanout_vram_ = 0, scanout_bytes_ = 0;
   bool scanout_mapped_ = false;
   Optional<nv_evo::NvEvoEngine> engine_;
@@ -230,6 +246,11 @@ class NvKeplerDisplay final : private nv_evo::INvEvoEventSink {
   Optional<nv_evo::NvEvoBiosOutputList> output_list_;
   Optional<nv_evo::NvEvoOutputEngine> output_engine_;
   Optional<nv_evo::NvEvoDisplayDevice> device_;
+  Optional<NvKeplerDisplayPlanes> planes_;
+  NvKeplerDisplayPlanes* planes_live_ = nullptr;   // what the event sink hands events to (atomic: the deferred routine may run on a thread)
+  NvKeplerStatus planes_status_ = NvKeplerStatus::Unsupported;
+  NvKeplerPlanesStep planes_step_ = NvKeplerPlanesStep::None;
+  Optional<NvKeplerScreen> screen_;
   bool lit_ = false;
   bool running_ = false;
   NvKeplerDisplayStep step_ = NvKeplerDisplayStep::None;

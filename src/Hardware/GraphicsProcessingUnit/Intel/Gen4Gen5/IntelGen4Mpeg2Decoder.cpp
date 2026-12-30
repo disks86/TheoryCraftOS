@@ -122,7 +122,7 @@ MemStatus IntelGen4Mpeg2Decoder::allocate(uint64_t bytes, Mpeg2GpuMemory& out) {
   const MemStatus status = core_->map(ArrayView<const uint64_t>(list.view()), false, false, &gpu);
   if (status != MemStatus::Ok) [[unlikely]] return status;
   if (gpu == 0 || gpu + m.dma.size() > 0x100000000ull) [[unlikely]] {
-    (void)core_->unmap(gpu);
+    (void)core_->unmap_release(gpu, static_cast<driver::DmaBuffer&&>(m.dma));
     return MemStatus::NoSpace;
   }
   m.gpu = static_cast<uint32_t>(gpu);
@@ -131,8 +131,9 @@ MemStatus IntelGen4Mpeg2Decoder::allocate(uint64_t bytes, Mpeg2GpuMemory& out) {
 }
 
 void IntelGen4Mpeg2Decoder::release(Mpeg2GpuMemory& memory) {
-  // (unmap waits for idle where quirk 23 says so; the session's own batches have all completed)
-  if (memory.gpu != 0 && core_ != nullptr) (void)core_->unmap(memory.gpu);
+  // The session's own batches have all completed. Where quirk 23's idle wait cannot remove the entries, the core keeps the pages with
+  // them until it can (unmap_release), so no GGTT entry is left pointing at freed memory. Without the core the GGTT went with it.
+  if (memory.gpu != 0 && core_ != nullptr) (void)core_->unmap_release(memory.gpu, static_cast<driver::DmaBuffer&&>(memory.dma));
   memory.gpu = 0;
   memory.dma.release();
 }

@@ -129,4 +129,36 @@ inline constexpr uint32_t nvf_m2mf_upload_method_count(uint64_t bytes) { return 
 [[nodiscard]] NvFermiStatus nvf_m2mf_upload_methods(uint64_t dst, ArrayView<const uint8_t> data, bool flush,
                                                     ArrayView<NvFermiMethodWrite> out, uint32_t* count);
 
+// One side of an M2MF copy (13.2, NVC0Fermi.MethodsOther.md 0x9039): pitch memory (`pitch` bytes per line) or a block-linear surface of
+// section 9.4 (`width_bytes` x `height` x `depth`, slice `layer`, blocks of 2^block_height x 2^block_depth GOBs), the copy starting at
+// byte `x_bytes` of row `y`. The surface width is in bytes and the origin X in bytes, as the methods' names give them (Mesa's
+// nvc0_m2mf_transfer_rect writes width * cpp: status file).
+struct NvFermiM2mfSurface {
+  uint64_t address = 0;          // GPU VA below 1 << 40; block linear: a GOB (512-byte) multiple
+  bool pitch = true;
+  uint32_t pitch_bytes = 0;      // pitch: PITCH_IN / PITCH_OUT
+  uint32_t width_bytes = 0, height = 0, depth = 1, layer = 0;   // block linear: SET_*_WIDTH / HEIGHT / DEPTH / LAYER
+  uint8_t block_height = 0, block_depth = 0;                    // block linear: SET_*_BLOCK_SIZE HEIGHT / DEPTH (0 .. 5)
+  uint32_t x_bytes = 0, y = 0;   // block linear: SET_*_ORIGIN_BYTES_X (20 bits) / SAMPLES_Y (16 bits)
+};
+
+struct NvFermiM2mfCopy {
+  NvFermiM2mfSurface src, dst;
+  uint32_t line_bytes = 0;       // LINE_LENGTH_IN (1 ..)
+  uint32_t lines = 1;            // LINE_COUNT (1 ..)
+  bool flush = true;             // COMPLETION_TYPE FLUSH_ONLY (else FLUSH_DISABLE) when no semaphore is asked for
+  bool semaphore = false;        // COMPLETION_TYPE RELEASE_SEMAPHORE, one word: `payload` written to `semaphore_address`
+  uint64_t semaphore_address = 0;
+  uint32_t payload = 0;
+};
+
+// The methods of one copy, ending with LAUNCH_DMA: OFFSET_IN_UPPER / OFFSET_IN, OFFSET_OUT_UPPER / OFFSET_OUT, per side PITCH_IN /
+// PITCH_OUT (pitch) or the block size, width, height, depth, layer and origin (block linear), LINE_LENGTH_IN, LINE_COUNT, the semaphore
+// address and payload when asked for, then LAUNCH_DMA with both layouts and the completion. BadArgument for a zero line length or count,
+// an address or semaphore range reaching 1 << 40, a semaphore address that is not 4-aligned, a pitch side whose pitch is shorter than the
+// line or whose lines run past 1 << 40, a block-linear side that is not GOB-aligned, has a block size above 5, a zero extent, a layer
+// outside its depth or an origin outside its fields, or whose copy leaves the surface; NoSpace when `out` is too short.
+inline constexpr uint32_t kNvfM2mfCopyMaxMethods = 24;
+[[nodiscard]] NvFermiStatus nvf_m2mf_copy_methods(const NvFermiM2mfCopy& copy, ArrayView<NvFermiMethodWrite> out, uint32_t* count);
+
 }  // namespace hardware::nv_fermi

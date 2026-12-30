@@ -44,9 +44,12 @@ namespace hardware::amd_gfx9 {
 
 inline constexpr uint8_t kVramBar = 0;       // 4.1: BAR 0/1 (64-bit), the frame-buffer aperture
 inline constexpr uint8_t kDoorbellBar = 2;   // 4.1: BAR 2/3 (64-bit), the doorbell aperture
-// 4.3: the highest doorbell index of either layout is 0x1F7 (64-bit units); 4 KiB covers every doorbell this unit rings, and 4.1
+// 4.3: the highest doorbell index of either layout is 0x1F7 (64-bit units), which the first 4 KiB page covers; 10.12 puts the SDMA 4.0.x /
+// 4.1.x page queues in the second page ((sdma_engine << 1) + 0x400 dwords). 8 KiB covers every doorbell this unit rings, and 4.1
 // guarantees at least 2 MiB.
-inline constexpr uint64_t kDoorbellMapBytes = 0x1000;
+inline constexpr uint64_t kDoorbellMapBytes = 0x2000;
+// 4.1: the doorbell BAR is at least 2 MiB (the size 10.6 step 3.5 checks for the enlarged MEC doorbell range).
+inline constexpr uint64_t kMinDoorbellApertureBytes = 2ull << 20;
 inline constexpr uint64_t kVgaReservationBytes = 9ull << 20;   // 9.9: 8 MiB VGA emulator + 1 MiB frame buffer
 
 // The current size of a memory BAR from the Resizable BAR extended capability (ID 0x15; PCI Express base specification): the capability

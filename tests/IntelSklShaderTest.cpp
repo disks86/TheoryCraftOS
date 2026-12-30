@@ -192,7 +192,7 @@ void test_through_host() {
   CHECK(instance != nullptr);
   if (!instance) return;
   driver::IDriverInstance* base = instance;
-  CHECK(base->shader_backend() != nullptr && base->graphics_device() == nullptr);
+  CHECK(base->shader_backend() != nullptr && base->graphics_device() != nullptr);   // (J11: the 3D device runs on the same back end)
   host.stop_all();
 }
 

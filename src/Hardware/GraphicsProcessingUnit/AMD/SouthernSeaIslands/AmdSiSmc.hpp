@@ -23,7 +23,8 @@
 //   - big-endian SMC RAM access for the driver tables, a partial last word merged with what is there;
 //   - the message mailbox (8-bit results on GFX6, 16-bit SMU7 results on GFX7 and the APUs' SMU), with the GFX7 argument register;
 //   - the temperature readings.
-// The APUs (Kaveri, Kabini, Mullins) have no SMC image: only the mailbox and the temperature apply, and their SMU always runs.
+// The APUs (Kaveri, Kabini, Mullins) have no SMC image: their SMU always runs, and its RAM (the DPM tables of Dpm.md section 6) is reachable
+// from the start up to the end SouthernSeaIslands.Dpm.md 6.1 gives (0x40000), with the SMU7_Firmware_Header at 0x20000 as on the discrete parts.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
@@ -87,6 +88,8 @@ enum class Smu7HeaderField : uint8_t {
 inline constexpr uint32_t kSmu7HeaderBytes = 256;
 inline constexpr uint32_t kSmcHeaderGfx6 = 0x10000;
 inline constexpr uint32_t kSmcHeaderGfx7 = 0x20000;
+// Dpm.md 6.1: the end of the APUs' SMU RAM.
+inline constexpr uint32_t kSmcRamEndApu = 0x40000;
 // 8.4 GFX7: "running" needs SMC_PC_C at or above this.
 inline constexpr uint32_t kSmcFirmwareEntryGfx7 = 0x20100;
 // 8.4: the jump to the entry point written to SMC address 0, as a word assembled most significant byte first.
@@ -113,15 +116,19 @@ class AmdSiSmc {
   [[nodiscard]] bool wait_idle();
 
   // SMC RAM: [address, address + bytes) written big-endian, a partial last word merged with what is there. Fails (nothing written) unless the
-  // address is a multiple of 4 and the range lies below ram_limit(). ram_limit() is the end of the loaded image (0 before load()).
+  // address is a multiple of 4 and the range lies below ram_limit(). ram_limit() is the end of the loaded image (0 before load()); on the APUs
+  // it is kSmcRamEndApu from the start.
   [[nodiscard]] SmcStatus write_ram(uint32_t address, ConstByteView bytes);
+  // The same at any byte address (a single byte or 16-bit field of a table): the words the range touches are read, the bytes replaced in
+  // big-endian order, and written back. BadAddress (nothing written) when the range leaves ram_limit(). An empty range writes nothing.
+  [[nodiscard]] SmcStatus write_ram_bytes(uint32_t address, ConstByteView bytes);
   [[nodiscard]] SmcStatus read_ram_word(uint32_t address, uint32_t* value);
   [[nodiscard]] SmcStatus write_ram_word(uint32_t address, uint32_t value);
   uint32_t ram_limit() const { return ram_limit_; }
   // 8.4 GFX6: the table address the firmware header gives for `field`. BadAddress on GFX7 (whose header has another layout).
   [[nodiscard]] SmcStatus header_address(SmcHeaderField field, uint32_t* address);
-  // 8.4 GFX7 discrete: a word of the SMU7_Firmware_Header at 0x20000. BadAddress on GFX6 and when the loaded image does not hold the whole
-  // 256-byte header; NotPresent on the APUs.
+  // 8.4 GFX7: a word of the SMU7_Firmware_Header at 0x20000. BadAddress on GFX6 and when the loaded image does not hold the whole 256-byte
+  // header. On the APUs the header is the system firmware's, read from their SMU RAM (Dpm.md 6.2 step 1).
   [[nodiscard]] SmcStatus smu7_header_word(Smu7HeaderField field, uint32_t* value);
 
   // 6.4: sends `message` and waits for the result. GFX7 (and the APUs): `argument` goes to SMC_MSG_ARG_0 first when given.

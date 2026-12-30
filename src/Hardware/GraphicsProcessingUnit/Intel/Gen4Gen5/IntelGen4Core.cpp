@@ -86,7 +86,8 @@ IntelGen4Core::IntelGen4Core(const IntelGen4CoreConfig& config)
       render_(mmio_, group_, Engine::Render),
       video_(mmio_, group_, Engine::Video),
       render_sub_(mmio_, render_, gen_index(group_)),
-      video_sub_(mmio_, video_, gen_index(group_)) {}
+      video_sub_(mmio_, video_, gen_index(group_)),
+      deferred_(*config.allocator) {}
 
 IntelGen4Core::~IntelGen4Core() { stop(); }
 
@@ -102,6 +103,7 @@ MemStatus IntelGen4Core::fail(CoreStep step, MemStatus status) {
 // Every GGTT range back to scratch before its memory goes; then the memory, the GGTT and the GT object.
 void IntelGen4Core::release_memory() {
   if (ggtt_ && ggtt_->ready()) {
+    for (DeferredRelease& d : deferred_) (void)ggtt_->release(d.gpu);   // the GPU is stopped: the entries go, then the pages below
     if (user_end_ != 0) (void)ggtt_->release(user_start_);
     for (uint32_t i = 0; i < kEngines; ++i) {
       if (ring_ggtt_[i] != 0) (void)ggtt_->release(ring_ggtt_[i]);
@@ -116,6 +118,7 @@ void IntelGen4Core::release_memory() {
   }
   pipe_scratch_ggtt_ = 0;
   user_start_ = user_end_ = 0;
+  deferred_.clear();
   pipe_scratch_.release();
   gt_.reset();
   ggtt_.reset();
@@ -398,6 +401,7 @@ MemStatus IntelGen4Core::resume() {
   status = gt_->resume();
   if (status != MemStatus::Ok) [[unlikely]] return fail(CoreStep::Gt, status);
   state_ = State::Running;
+  retry_deferred_locked();   // what waited for the suspend to end
   return MemStatus::Ok;
 }
 
@@ -464,7 +468,10 @@ MemStatus IntelGen4Core::check_hang(bool* recovered) {
     hung[index(engine)] = true;
     any = true;
   }
-  if (!any) return MemStatus::Ok;
+  if (!any) {
+    retry_deferred_locked();
+    return MemStatus::Ok;
+  }
   const MemStatus status = recover_locked(hung);
   *recovered = status == MemStatus::Ok;
   return status;
@@ -513,6 +520,7 @@ MemStatus IntelGen4Core::map(ArrayView<const uint64_t> pages, bool snooped, bool
   kernel::ScopedMutex lock(mutex_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
   if (pages.size() == 0) [[unlikely]] return MemStatus::BadArgument;
+  retry_deferred_locked();
   intel_mem::GgttPlacement placement;
   placement.mappable = mappable;
   uint64_t at = 0;
@@ -530,11 +538,64 @@ MemStatus IntelGen4Core::map(ArrayView<const uint64_t> pages, bool snooped, bool
 MemStatus IntelGen4Core::unmap(uint64_t gpu_address) {
   kernel::ScopedMutex lock(mutex_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  return unmap_locked(gpu_address);
+}
+
+// Under mutex_, while running.
+MemStatus IntelGen4Core::unmap_locked(uint64_t gpu_address) {
   if (quirk_applies(kQuirkIdleBeforeGttRemoval, group_, config_.row->mobile, config_.vtd_active)) {
     const MemStatus waited = wait_idle_locked(kSuspendWaitUs);   // quirk 23: the entries stay while the GPU is busy
     if (waited != MemStatus::Ok) [[unlikely]] return waited;
   }
   return ggtt_->release(gpu_address);
+}
+
+MemStatus IntelGen4Core::unmap_release(uint64_t gpu_address, driver::DmaBuffer&& pages) {
+  driver::DmaBuffer taken(static_cast<driver::DmaBuffer&&>(pages));
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ == State::Stopped || !ggtt_) return MemStatus::Ok;   // the GGTT went with stop(): no entry points at the pages
+  MemStatus status = MemStatus::NotReady;                         // suspended: the shadow keeps the entries, resume restores them
+  if (state_ == State::Running) {
+    retry_deferred_locked();
+    status = unmap_locked(gpu_address);
+    if (status == MemStatus::Ok || status == MemStatus::BadArgument) return status;   // gone, or never ours: `taken` is freed
+  }
+  DeferredRelease* kept = deferred_.emplace_back();
+  if (kept == nullptr) [[unlikely]] {
+    // No room to remember it: the entries go back to scratch now (what unbind_user does on a timeout) so that freeing the pages
+    // cannot leave an entry pointing at them; the address range itself stays allocated, since releasing it is what had to wait.
+    (void)ggtt_->unbind(gpu_address, taken.size());
+    __atomic_add_fetch(&user_unbind_timeouts_, 1, __ATOMIC_RELAXED);
+    return status;
+  }
+  kept->gpu = gpu_address;
+  kept->pages = static_cast<driver::DmaBuffer&&>(taken);
+  return status;
+}
+
+uint64_t IntelGen4Core::deferred_releases() const {
+  kernel::ScopedMutex lock(mutex_);
+  return deferred_.count();
+}
+
+// Every ring has retired all it was given (no wait). Under mutex_.
+bool IntelGen4Core::rings_idle_locked() {
+  for (Engine engine : kAllEngines) {
+    if (!has(engine)) continue;
+    IntelGen4Submission& sub = submission(engine);
+    sub.retire();
+    if (sub.outstanding() != 0) return false;
+  }
+  return true;
+}
+
+// The kept ranges released once the GPU is idle (quirk 23 then needs no wait), their pages freed. Under mutex_, while running.
+void IntelGen4Core::retry_deferred_locked() {
+  if (deferred_.count() == 0 || !rings_idle_locked()) return;
+  for (uint64_t i = deferred_.count(); i-- > 0;) {
+    const MemStatus status = ggtt_->release(deferred_[i].gpu);
+    if (status == MemStatus::Ok || status == MemStatus::BadArgument) (void)deferred_.remove_at(i);
+  }
 }
 
 // ---------------------------------------------------------------- the i915 user range (17)

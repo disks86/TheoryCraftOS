@@ -38,6 +38,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/Optional.hpp"
 
 namespace hardware::amd_navi3x {
 
@@ -166,8 +167,9 @@ class AmdNavi3xNbio {
   // 7.2 step 2: on APUs with SMU 15.0.0, FB_READ_EN and FB_WRITE_EN again after PrepareMp1ForUnload.
   [[nodiscard]] NbioStatus restore_fb_enable();
   // 7.2 step 6 (discrete only): the PSP boot loader has run when MP0_SMN_C2PMSG_81 (MP0 segment 0, word 0x91) reads non-zero. On resume
-  // from S3 it is read twice 100 ms apart and a reset is needed when it changed.
-  [[nodiscard]] static bool needs_reset_before_init(amd_core::AmdCoreMmio& mmio, uint32_t mp0_segment0_base, bool s3_resume,
+  // from S3 it is read twice 100 ms apart and a reset is needed when it changed. Empty when the register's word index would overflow
+  // (an impossible segment base: the answer is unknown, not "no reset").
+  [[nodiscard]] static Optional<bool> needs_reset_before_init(amd_core::AmdCoreMmio& mmio, uint32_t mp0_segment0_base, bool s3_resume,
                                                     driver::ITimeSource& time);
   static constexpr uint32_t kMp0C2pmsg81 = 0x0091;
 
@@ -195,9 +197,9 @@ class AmdNavi3xNbio {
   // --- 6 / 15.1 HDP ---------------------------------------------------------------------------------------------------------------------
   // The CPU flush: write 0 to the remapped HDP_MEM_FLUSH_CNTL (or, without the remap, to the model's HDP_MEM_COHERENCY_FLUSH_CNTL), then
   // read the VRAM size register back so that the write has landed. kNotNeeded where the policy skips it.
-  HdpResult hdp_flush(const HdpFlushPolicy& policy);
+  [[nodiscard]] HdpResult hdp_flush(const HdpFlushPolicy& policy);
   // HDP 6 has no read-cache invalidate (AmdgpuCore.md 6.9: HDP 5.2, 6 and 7 need none): always kNotNeeded, nothing written.
-  static HdpResult hdp_invalidate() { return HdpResult::kNotNeeded; }
+  [[nodiscard]] static HdpResult hdp_invalidate() { return HdpResult::kNotNeeded; }
   // The flush on a ring: WAIT_REG_MEM "write, wait" on GPU_HDP_FLUSH_REQ / _DONE with the client's bit, poll interval 0x20. False (and
   // the writer refused) for an absent register or a bad client.
   [[nodiscard]] bool emit_hdp_flush(amd_core::AmdCorePm4Writer& writer, HdpClient client, uint32_t pipe);

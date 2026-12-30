@@ -127,8 +127,8 @@ void test_buffers() {
   CHECK(!gt.accepting() && gt.epoch() != epoch);
   CHECK(buffer.allocate(gt, 4096) == MemStatus::NotReady);
   kept.release();
+  instance->stop();   // (the instance's 3D device keeps its memory until then)
   CHECK(board.arena().live_device_allocations() == 0);
-  instance->stop();
 }
 
 void test_video_context() {
@@ -354,8 +354,8 @@ void test_life_cycle() {
   CHECK(context.submit(data.address(), &s) == MemStatus::Invalid);
   context.destroy();
   data.release();
+  instance->stop();   // (the instance's 3D device keeps its memory until then)
   CHECK(board.arena().live_device_allocations() == 0);
-  instance->stop();
   CHECK_RING(ring);
 }
 

@@ -28,10 +28,12 @@
 //   - NvTuringGsp owns the device and its inputs. start() boots it and registers the GSP's stall vector (the RM interrupt table's
 //     MC_ENGINE_IDX_GSP entry) with the instance's interrupt path: the fast routine is NvGspDevice::service_interrupt() (registers only),
 //     the deferred work drains the message queue when the routine saw SWGEN0. Events are counted (the device's client has no event objects
-//     of its own yet: channels, display and the 3D device are items E, H2 and M3).
-//   - suspend()/resume() run 15.2/15.3 over INvGspPreservedMemory. This unit has no VRAM objects of its own on the GSP path (its BAR1/BAR2
-//     page tables and instance blocks come with items E1 and M4), so the preserved list it adds is empty and there is nothing to copy:
-//     the non-WPR heap the GspRm unit preserves itself is all there is.
+//     of its own yet: display and the 3D device are items H2 and M3).
+//   - Then the kernel channels (NvTuringGspHost, item E6) are started on the device's client: a failure there leaves GSP-RM running and
+//     is reported by host_result(). RC_TRIGGERED for one of them kills it there.
+//   - suspend()/resume() run 15.2/15.3 over INvGspPreservedMemory. The host's channels and VRAM objects are taken down before the suspend
+//     and built again after the resume (as on the non-GSP path, item K2), so the preserved list this unit adds is empty and there is
+//     nothing to copy: the non-WPR heap the GspRm unit preserves itself is all there is.
 //   - A device left Failed (the GPU could not be brought down) keeps every buffer GSP was given: needs_reset() says so, and the owner
 //     resets the function before it destroys the object (GspRm R3).
 //
@@ -45,8 +47,10 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/GspRm/NvGspDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGspHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringVideoEngine.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -116,8 +120,8 @@ struct NvTuringGspResult {
 
 class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::INvGspPreservedMemory {
  public:
-  explicit NvTuringGsp(const NvTuringGspSetup& setup) : setup_(setup), section_(*setup.allocator), rom_(*setup.allocator) {}
-  ~NvTuringGsp() { detach(); }
+  explicit NvTuringGsp(const NvTuringGspSetup& setup) : setup_(setup), section_(*setup.allocator), rom_(*setup.allocator), host_(*setup.allocator) {}
+  ~NvTuringGsp();
   NvTuringGsp(const NvTuringGsp&) = delete;
   NvTuringGsp& operator=(const NvTuringGsp&) = delete;
 
@@ -143,6 +147,13 @@ class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::IN
   uint32_t vector() const { return vector_; }
   bool attached() const { return irq_ != nullptr; }
   driver::IRegisterSpace* bar0() const { return setup_.bar0; }
+  // The kernel channels on GSP-RM (null while they are not running) and how their start went.
+  NvTuringGspHost* host() { return host_.running() ? &host_ : nullptr; }
+  const NvTuringGspHostResult& host_result() const { return host_result_; }
+  // The video engine (owned by the caller, outliving this object) that is started on the host's NVDEC0 channel after every start of
+  // the host and stopped before every stop of it (13.1; GspRm.md 15.1 and 15.2). Set before start().
+  void set_video(NvTuringGspVideoEngine* engine) { video_ = engine; }
+  NvTuringFifoStatus video_result() const { return video_result_; }
 
   // What the events and the interrupt routine saw (read from any thread).
   uint64_t notifications() const { return __atomic_load_n(&notifications_, __ATOMIC_RELAXED); }
@@ -170,12 +181,19 @@ class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::IN
   [[nodiscard]] NvTuringGspStatus prepare_fwsec();
   [[nodiscard]] bool attach(NvTuringIrq& irq);
   void detach();
+  void start_host();
+  void stop_host();
+  void abandon_host();
 
   NvTuringGspSetup setup_;
   ByteBuffer section_;   // the FWSEC section: NvGspDeviceConfig keeps a view of it for every unload and suspend (FWSEC-SB)
   ByteBuffer rom_;       // the VBIOS copy, only while the section is taken out of it
   NvTuringFwsecInputs fwsec_;
   UniquePointer<nv_gsp::NvGspDevice> device_;
+  NvTuringGspHost host_;   // destroyed before the device (declared after it)
+  NvTuringGspHostResult host_result_;
+  NvTuringGspVideoEngine* video_ = nullptr;
+  NvTuringFifoStatus video_result_ = NvTuringFifoStatus::Unsupported;
   NvTuringIrq* irq_ = nullptr;
   uint32_t vector_ = 0;
   // Written by the fast routine (interrupt context) and the work; kept off the line of the life-cycle fields above.

@@ -22,13 +22,20 @@
 //
 // The instance sizes BAR0, BAR1 and the instance BAR (4.1), turns memory decoding and bus mastering on, opens BAR0 and the start of BAR1
 // through driver_register_space(), maps the instance BAR, sets up MSI through a message line where the image has one (polling otherwise)
-// and starts NvFermiDevice. It offers a probe (name, VRAM size, temperature). A failed start restores the command register and turns MSI
+// and the part of BAR1 after the USERD array that the scanout area uses (uncached: IRegisterMapper maps registers), and starts
+// NvFermiDevice. It offers a probe (name, VRAM size, temperature), the SM 2.x shader compiler (shader_backend()) and, when the display
+// came up, the display (display()), the 3D device (graphics_device()) and the video decoder (video_codec()). A failed start restores the command register and turns MSI
 // off. After a suspend the device starts again with the VBIOS init scripts run (VideoBios section 7).
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo/NvEvoDisplayDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiRegistration.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiShaders.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiVideo.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPreVoltaBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.hpp"
 #include "Hardware/Mmio.hpp"
 #include "Kernel/Thread.hpp"
@@ -58,6 +65,36 @@ bool msi_address(uint64_t* address) {
   *address = 0xfee00000ull | (apic_id << 12);
   return true;
 }
+#endif
+
+#if defined(NVF_GRAPHICS_DEVICE) || defined(NVF_VIDEO_CODEC)
+// The BAR1 ranges after the scanout window: the 3D device's CPU areas (at most kGraphicsBar1Bytes), then the video decoder's (at most
+// kVideoBar1Bytes, from kVideoBar1Start whatever the 3D device got, so the two never overlap).
+constexpr uint64_t kGraphicsBar1Start = kNvfBar1Window + kNvfScanoutBytes;
+constexpr uint64_t kGraphicsBar1Bytes = 64ull << 20;
+#if defined(NVF_VIDEO_CODEC)
+constexpr uint64_t kVideoBar1Start = kGraphicsBar1Start + kGraphicsBar1Bytes;
+constexpr uint64_t kVideoBar1Bytes = 32ull << 20;
+constexpr uint64_t kVideoBar1Minimum = 8ull << 20;
+#endif
+
+// The CPU's view of one range: one uncached mapping made when its user is first asked for.
+class NvFermiBar1Range final : public INvFermiBar1Window {
+ public:
+  void set(uint64_t start, ByteView view) {
+    start_ = start;
+    view_ = view;
+  }
+  ByteView bar1_view(uint64_t bar1, uint64_t bytes) override {
+    if (bar1 < start_ || bar1 - start_ > view_.size() || bytes > view_.size() - (bar1 - start_)) [[unlikely]] return ByteView();
+    return view_.subview(bar1 - start_, bytes);
+  }
+  bool mapped() const { return !view_.empty(); }
+
+ private:
+  uint64_t start_ = 0;
+  ByteView view_;
+};
 #endif
 
 class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
@@ -91,6 +128,36 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
     return ok;
   }
   IGpuProbe* probe() override { return device_ && device_->running() ? this : nullptr; }
+  // The display (section 12): the framebuffer and monitors of NvFermiDisplayEngine, while the device drives it.
+  IGraphicsProcessingUnit* display() override { return device_ && device_->running() ? device_->display_device() : nullptr; }
+  // The SM 2.x compiler of the chip (11.5: the ShaderIsa unit's NvIsaPreVoltaBackend for its generation), while the device runs.
+  gpu::IShaderBackend* shader_backend() override {
+    return device_ && device_->running() && backend_.has_value() ? &backend_.value() : nullptr;
+  }
+
+#if defined(NVF_GRAPHICS_DEVICE)
+  // The 3D device of I7 (NvFermiGraphicsDevice), made when first asked for while the device drives with PGRAPH up, presenting into the
+  // display's scanout area when the display runs. Null when it cannot run (no PGRAPH firmware, no BAR1 room) or after it was lost; it
+  // goes with stop() and suspend() and is made again after a resume.
+  graphics::IGraphicsDevice* graphics_device() override {
+    if (!device_ || !device_->running() || device_->tier() != NvFermiTier::Driving || !device_->engines_up().gr) return nullptr;
+    if (!graphics_ && !graphics_failed_) make_graphics();
+    if (!graphics_ || !graphics_->ready()) return nullptr;
+    update_present_surface();
+    return graphics_.get();
+  }
+#endif
+
+#if defined(NVF_VIDEO_CODEC)
+  // The video decoder of L2/L3 (NvFermiVideoCodec: H.264, VC-1 and MPEG-1/2 on MSVLD, MSPDEC and MSPPP), made when first asked for while the
+  // device drives with all three video engines up. Null when it cannot run (no video engines, on VP4 no vuc file, no BAR1 room); it is
+  // detached (every open session's hardware given back) and goes with stop() and suspend(), and is made again after a resume.
+  IVideoCodecDevice* video_codec() override {
+    if (!device_ || !device_->running() || device_->tier() != NvFermiTier::Driving) return nullptr;
+    if (!video_ && !video_failed_) make_video();
+    return video_ ? video_.get() : nullptr;
+  }
+#endif
 
   // IGpuProbe. The instance is started by the host before the pool asks, so start() here only reports.
   uint64_t vram_bytes() const override { return device_ && device_->running() ? device_->fb().vram.size : 0; }
@@ -119,6 +186,18 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
       return ByteView();
     }
     return mapped_bytes(region).first(bars.bar2.bytes);
+  }
+
+  // The CPU's view of BAR1 from kNvfBar1Window, as long as the largest scanout area (kNvfScanoutBytes) or what BAR1 has; empty when it
+  // cannot be mapped (the device then runs without its display).
+  ByteView map_scanout_bar(const NvFermiBarLayout& bars) {
+    const driver::DriverServices& services = context_.services;
+    if (services.registers == nullptr || bars.bar1.bytes <= kNvfBar1Window) return ByteView();
+    const uint64_t rest = bars.bar1.bytes - kNvfBar1Window;
+    const uint64_t bytes = rest < kNvfScanoutBytes ? rest : kNvfScanoutBytes;
+    MmioRegion region;
+    if (!services.registers->map_registers(bars.bar1.base + kNvfBar1Window, bytes, &region) || region.length() < bytes) return ByteView();
+    return mapped_bytes(region).first(bytes);
   }
 
   // MSI through a message line (4.3: one interrupt; x86-64 delivers only message interrupts, the other images none: 3.11). False: poll.
@@ -165,11 +244,13 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
     config.vbios.ids.vendor = context_.pci_device.vendor_id;
     config.vbios.ids.device = context_.pci_device.device_id;
     config.bars = bars;
+    bars_ = bars;
     config.firmware = services.firmware;   // NVIDIA's PGRAPH firmware (8.2); without it PGRAPH stays off
     // The driving tier needs the start of BAR1 (the USERD array) and the instance BAR; without them the device is a probe.
     if (bars.bar1.bytes >= kNvfBar1Window) {
       config.bar1 = driver::driver_register_space(services, bars.bar1.base, kNvfBar1Window, bar1_storage_);
       if (config.bar1 != nullptr) config.instance_view = map_instance_bar(bars);
+      if (config.bar1 != nullptr) config.bar1_scanout = map_scanout_bar(bars);
     }
     uint32_t line = 0;
     if (config.bar1 != nullptr && !config.instance_view.empty() && set_up_msi(&line)) {
@@ -181,10 +262,92 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
     if (device_->start(config) != NvFermiStatus::Ok) [[unlikely]] return refuse(device_->status());
     chipset_ = device_->chip().chipset;
     name_ = device_->chip().code_name;
+    nv_isa::Generation generation;
+    if (nvf_shader_generation(device_->chip(), &generation) == NvFermiStatus::Ok) backend_.emplace(*services.allocator, generation);
     return true;
   }
 
+#if defined(NVF_GRAPHICS_DEVICE)
+  void make_graphics() {
+    graphics_failed_ = true;   // one attempt per bring-up
+    const driver::DriverServices& services = context_.services;
+    const uint64_t aperture = device_->bar1_bytes();
+    if (services.registers == nullptr || aperture <= kGraphicsBar1Start + (8ull << 20)) [[unlikely]] return;
+    const uint64_t rest = aperture - kGraphicsBar1Start;
+    const uint64_t bytes = rest < kGraphicsBar1Bytes ? rest : kGraphicsBar1Bytes;
+    if (!bar1_range_.mapped()) {
+      MmioRegion region;
+      if (!services.registers->map_registers(bars_.bar1.base + kGraphicsBar1Start, bytes, &region) || region.length() < bytes) [[unlikely]]
+        return;
+      bar1_range_.set(kGraphicsBar1Start, mapped_bytes(region).first(bytes));
+    }
+    NvFermiGdConfig config;
+    config.bar1_start = kGraphicsBar1Start;
+    config.bar1_bytes = bytes;
+    // The block: a quarter of VRAM, at most 256 MiB, at least what the device needs.
+    const uint64_t quarter = (device_->vram_bytes() / 4) & ~uint64_t{(128 * 1024) - 1};
+    config.pool_bytes = quarter > (256ull << 20) ? (256ull << 20) : quarter < (16ull << 20) ? (16ull << 20) : quarter;
+    graphics_ = UniquePointer<NvFermiGraphicsDevice>::make(*services.allocator, *services.allocator, *device_, bar1_range_, config);
+    if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+      graphics_.reset();
+      return;
+    }
+    graphics_failed_ = false;
+  }
+  // The display's picture as present()'s target: the scanout area at the EVO pitch of the current width.
+  void update_present_surface() {
+    IGraphicsProcessingUnit* display = device_->display_device();
+    uint64_t vram = 0, bytes = 0;
+    if (display == nullptr || !device_->display_scanout(&vram, &bytes)) return;
+    NvFermiGdPresentSurface surface;
+    surface.vram_offset = vram;
+    surface.width = display->width();
+    surface.height = display->height();
+    surface.pitch = nv_evo::nv_evo_framebuffer_pitch(surface.width);
+    if (uint64_t{surface.pitch} * surface.height > bytes) return;
+    (void)graphics_->set_present_surface(surface);
+  }
+#endif
+
+#if defined(NVF_VIDEO_CODEC)
+  void make_video() {
+    video_failed_ = true;   // one attempt per bring-up
+    const driver::DriverServices& services = context_.services;
+    const uint64_t aperture = device_->bar1_bytes();
+    if (services.registers == nullptr || aperture < kVideoBar1Start + kVideoBar1Minimum) [[unlikely]] return;
+    const uint64_t rest = (aperture - kVideoBar1Start) & ~uint64_t{0xfff};
+    const uint64_t bytes = rest < kVideoBar1Bytes ? rest : kVideoBar1Bytes;
+    if (!video_range_.mapped()) {
+      MmioRegion region;
+      if (!services.registers->map_registers(bars_.bar1.base + kVideoBar1Start, bytes, &region) || region.length() < bytes) [[unlikely]]
+        return;
+      video_range_.set(kVideoBar1Start, mapped_bytes(region).first(bytes));
+    }
+    video_ = UniquePointer<NvFermiVideoCodec>::make(*services.allocator, *services.allocator, *device_, video_range_);
+    NvFermiVdConfig config;
+    config.bar1_start = kVideoBar1Start;
+    config.bar1_bytes = bytes;
+    config.firmware = services.firmware;   // the VP4 vuc files (Video.md 2)
+    if (!video_ || !video_->initialize(config)) {
+      video_.reset();
+      return;
+    }
+    video_failed_ = false;
+  }
+#endif
+
   void tear_down() {
+#if defined(NVF_VIDEO_CODEC)
+    // Before the device: every open session's channel and memory go back to a running device; the sessions then refuse their work.
+    if (video_) video_->detach();
+    video_.reset();
+    video_failed_ = false;
+#endif
+#if defined(NVF_GRAPHICS_DEVICE)
+    graphics_.reset();   // before the device: its channel and memory go back to a running device
+    graphics_failed_ = false;
+#endif
+    backend_.reset();
     if (device_) device_->stop();
     device_.reset();
 #if defined(__x86_64__)
@@ -206,6 +369,18 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
   Optional<PciMsi> msi_;
 #endif
   UniquePointer<NvFermiDevice> device_;
+  Optional<nv_isa::NvIsaPreVoltaBackend> backend_;
+  NvFermiBarLayout bars_;
+#if defined(NVF_GRAPHICS_DEVICE)
+  NvFermiBar1Range bar1_range_;
+  UniquePointer<NvFermiGraphicsDevice> graphics_;
+  bool graphics_failed_ = false;
+#endif
+#if defined(NVF_VIDEO_CODEC)
+  NvFermiBar1Range video_range_;
+  UniquePointer<NvFermiVideoCodec> video_;
+  bool video_failed_ = false;
+#endif
   const char* name_ = "NVIDIA Fermi";
   const char* status_ = "not started";
 };

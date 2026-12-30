@@ -268,6 +268,14 @@ QueueStatus map_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq, uint64_t mqd_
   return from_kiq(kiq.map_queue(m));
 }
 
+QueueStatus unmap_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq) {
+  amd_core::UnmapQueue u;
+  u.action = amd_core::UnmapAction::kPreempt;
+  u.engine = KiqEngine::kMes;
+  u.doorbell_slot = doorbell::slot(doorbell::kMesScheduler);
+  return from_kiq(kiq.unmap_queue(u));
+}
+
 QueueStatus unmap_kernel_queue(MapPath path, amd_core::AmdCoreMes* mes, amd_core::AmdCoreKiq* kiq, const KernelQueueSlot& slot, bool after_reset) {
   if (!valid_slot(slot)) [[unlikely]] return QueueStatus::kBadConfig;
   const uint32_t db = doorbell::slot(slot.doorbell_index);

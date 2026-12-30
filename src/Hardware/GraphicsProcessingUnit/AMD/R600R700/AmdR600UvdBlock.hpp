@@ -83,8 +83,13 @@ class IAmdR600UvdBlock {
   [[nodiscard]] virtual AmdR600UvdStatus start(IAmdR600UvdClocks& clocks) = 0;
   [[nodiscard]] virtual AmdR600UvdStatus ib_test(amd_radeon::AmdRadeonScheduler& scheduler, amd_radeon::AmdRadeonIbPool& pool,
                                                  IAmdR600UvdClocks& clocks) = 0;
+  // Section 17 (a client closed): a destroy message for `handle` from the kernel's message page. The caller holds the decode clocks.
+  [[nodiscard]] virtual AmdR600UvdStatus destroy_session(amd_radeon::AmdRadeonScheduler& scheduler, amd_radeon::AmdRadeonIbPool& pool,
+                                                         uint32_t handle) = 0;
   virtual void stop() = 0;
   virtual bool started() const = 0;
+  // The MC address of the VCPU buffer (its 256 MiB segment is the firmware segment of the stream checks); 0 before set_memory().
+  virtual uint64_t buffer_mc() const = 0;
   virtual amd_radeon::AmdRadeonRing& ring() = 0;
   virtual amd_radeon::AmdRadeonFenceRing& fences() = 0;
   virtual amd_radeon::IAmdRadeonCpPackets* packets() = 0;
@@ -97,5 +102,8 @@ class IAmdR600UvdBlock {
 class AmdR600Mmio;
 // An AmdR600UvdEngine over `mmio` (AmdR600Uvd.cpp), for code that cannot include AmdR600Uvd.hpp. Null when the allocation failed.
 [[nodiscard]] UniquePointer<IAmdR600UvdBlock> make_uvd_engine(AmdR600Mmio& mmio, allocators::IAllocator& allocator);
+// The chip's UPLL (AmdR600UvdClocks of AmdR600Clocks.hpp) over the BIOS SPLL reference (10 kHz units), for the same reason. Null when
+// the allocation failed.
+[[nodiscard]] UniquePointer<IAmdR600UvdClocks> make_uvd_clocks(AmdR600Mmio& mmio, allocators::IAllocator& allocator, uint32_t spll_reference);
 
 }  // namespace hardware::amd_r600

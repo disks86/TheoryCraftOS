@@ -22,6 +22,7 @@
 // healthy ones, unmapping in reverse order, every refusal and failure path; then the whole GC init of 7.3 (PSP load, RS64, Navi 31) run
 // end to end through AmdNavi3xGcInit / AmdNavi3xGcSteps with this host, its failure at the ring tests undone, suspend and resume.
 #include <stdio.h>
+#include <string.h>
 #include <memory>
 #include <vector>
 #include "FakeAmdNavi3xCp.hpp"
@@ -68,7 +69,8 @@ struct Smu final : ISmuFirmwareStart {
 
 // One CP queue: its ring, its CP model, its MQD memory.
 struct Engine {
-  std::vector<uint32_t> words = std::vector<uint32_t>(1024, 0);
+  explicit Engine(uint32_t ring_words = 2048) : words(ring_words, 0) {}   // room for the 11.2 clear state on gfx ring 0
+  std::vector<uint32_t> words;
   std::vector<uint32_t> ib = std::vector<uint32_t>(64, 0);
   std::vector<uint32_t> mqd = std::vector<uint32_t>(mqd::compute::kDwords, 0xFFFFFFFFu);
   std::unique_ptr<amd_core::AmdCoreRing> ring;
@@ -109,7 +111,7 @@ struct HostRig {
                                              wb_words, kWbGpu, e.ib, kIbGpu);
   }
 
-  explicit HostRig(bool mes_kiq = true, uint32_t compute_rings = 2) {
+  explicit HostRig(bool mes_kiq = true, uint32_t compute_rings = 2, uint32_t gfx0_words = 2048) {
     topology = kernel_queue_topology(chip, {false, false, compute_rings}).value();
     make_engine(kiq_engine, amd_core::RingType::kKiq, mes_kiq ? doorbell::kMesKiq : doorbell::kKiq, kKiqRingGpu);
     CHECK(kiq_engine.ring->init() == amd_core::RingError::kNone);
@@ -121,7 +123,7 @@ struct HostRig {
     for (uint32_t i = 0; i < topology.gfx_rings; ++i) slots.push_back(topology.gfx[i]);
     for (uint32_t i = 0; i < topology.compute_rings; ++i) slots.push_back(topology.compute[i]);
     for (size_t i = 0; i < slots.size(); ++i) {
-      engines.push_back(std::make_unique<Engine>());
+      engines.push_back(std::make_unique<Engine>(i == 0 ? gfx0_words : 2048));
       Engine& e = *engines.back();
       const bool gfx = slots[i].type == MesQueueType::kGfx;
       make_engine(e, gfx ? amd_core::RingType::kGfx : amd_core::RingType::kCompute, slots[i].doorbell_index, kRingGpu0 + 0x10000ull * i);
@@ -269,6 +271,16 @@ void test_map_and_rings() {
   // The high-priority rings (gfx pipe 1, compute ring 0) carry their priority.
   CHECK(rig.engines[1]->mqd[mqd::gfx::kCpGfxHqdQueuePriority] != 0);
   CHECK(rig.engines[2]->mqd[mqd::compute::kCpHqdPipePriority] == 2 && rig.engines[2]->mqd[mqd::compute::kCpHqdQueuePriority] == 15);
+  // 11.2: gfx ring 0 started with CP_MAX_CONTEXT 7, CP_DEVICE_ID 1 and the whole clear-state buffer (PREAMBLE begin, CONTEXT_CONTROL,
+  // the SET_CONTEXT_REG runs, PREAMBLE end, CLEAR_STATE); gfx ring 1 with CLEAR_STATE 0 only; the compute rings with nothing.
+  CHECK(rig.mmio.peek(at<gc::CpMaxContext>()) == 7 && rig.mmio.peek(at<gc::CpDeviceId>()) == 1);
+  const auto pre = rig.engines[0]->cp->packets_of(0x4A);
+  CHECK(pre.size() == 2 && pre[0].size() == 2 && pre[0][1] == kPreambleBeginClearState && pre[1][1] == kPreambleEndClearState);
+  CHECK(rig.engines[0]->cp->packets_of(0x28).size() == 1 && rig.engines[0]->cp->packets_of(0x12).size() == 1);
+  CHECK(!rig.engines[0]->cp->packets_of(0x69).empty());
+  const auto cs1 = rig.engines[1]->cp->packets_of(0x12);
+  CHECK(cs1.size() == 1 && cs1[0].size() == 2 && cs1[0][1] == 0 && rig.engines[1]->cp->packets_of(0x4A).empty());
+  CHECK(rig.engines[2]->cp->packets_of(0x12).empty() && rig.engines[0]->cp->bad == 0 && rig.engines[1]->cp->bad == 0);
   // A second map is refused.
   CHECK(!host.map_kernel_queues() && host.status() == GcHostStatus::kBadConfig);
 
@@ -313,6 +325,16 @@ void test_failures() {
     CHECK(!host.map_kernel_queues() && host.status() == GcHostStatus::kMap && host.queue_status() == QueueStatus::kKiqFailed);
     CHECK(host.mapped() == 0);
     for (const auto& e : rig.engines) CHECK(!e->ring->ready());
+  }
+  {
+    // Gfx ring 0 too small for the clear-state buffer: the step fails and every mapped ring is unmapped again.
+    HostRig rig(true, 2, 512);
+    AmdNavi3xGcHost host(rig.g, rig.time, rig.config);
+    CHECK(host.start_kiq());
+    CHECK(!host.map_kernel_queues() && host.status() == GcHostStatus::kClearState && host.submit_status() == SubmitStatus::kNoRoom);
+    CHECK(host.mapped() == 0 && rig.kiq_packets(0xA3).size() == rig.rings.size() && rig.engines[0]->cp->packets_of(0x4A).empty());
+    for (const auto& e : rig.engines) CHECK(!e->ring->ready());
+    CHECK(strcmp(gc_host_status_name(GcHostStatus::kClearState), "clear state not submitted") == 0);
   }
   {
     // A compute ring's EOP buffer that is not 256-byte aligned: the MQD is refused before any packet.

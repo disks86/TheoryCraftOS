@@ -18,7 +18,7 @@
 
 // The unit through the registry (DriverArchitecture.md 3.14) against the board model (FakeNvKeplerBoard): the PCI patterns of the
 // PciIds companion, the BAR walk of NVE0Kepler.md section 4, a DriverHost binding the function and starting it end to end (BAR0 lent,
-// the PRAMIN window and the apertures mapped, the bring-up of 7), the probe, the interrupt of 14.1 through a message line (fast routine,
+// the PRAMIN window and the apertures mapped, the bring-up of 7), the probe, the shader backend offered while the device runs, the interrupt of 14.1 through a message line (fast routine,
 // thread half pumped by service(), MSI re-arm) and through polling, device loss, suspend and resume, and the start failing at each PCI
 // step and for every allocation with the command register, PMC and memory given back. Single-threaded (KernelStubs); the threaded case
 // is NvKeplerInstanceThreadTest.
@@ -131,6 +131,11 @@ void bound_through_host(uint16_t chipset, uint16_t device, const char* name) {
   CHECK(probe != nullptr && probe->vram_bytes() == 128 * nvktest::kBoardMiB && probe->temperature_millicelsius() == 47000);
   CHECK(probe != nullptr && probe->start() && probe->resume());
   CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr && instance->video_codec() == nullptr);
+  // The chip's shader compiler (NvKeplerShaders.hpp): SM 3.0 on Kepler A, SM 3.5 on Kepler B; vertex and fragment programs.
+  hardware::gpu::IShaderBackend* backend = instance->shader_backend();
+  CHECK(backend != nullptr && backend->supports(hardware::gpu::ShaderBackendStage::Vertex) &&
+        backend->supports(hardware::gpu::ShaderBackendStage::Fragment));
+  if (backend != nullptr) CHECK(std::string(backend->name()).find("Kepler") != std::string::npos);
   // A message line was asked for; the host tests have no message address for a core (KernelStubs), so the message cannot be
   // programmed: the line is detached again and the device polls. The MSI re-arm is never written.
   CHECK(b.lines.message_lines_left == 7 && b.lines.total_attached() == 0);
@@ -393,11 +398,17 @@ void suspend_and_resume() {
   const uint64_t heap = b.arena.live_heap_allocations();
   const uint32_t starts = b.fecs.starts, saves = b.fecs.saves;
   // 15.8 with the state kept: the line detached, the device's objects kept, the PCI command register put back.
+  CHECK(instance->shader_backend() != nullptr);
+  // The board model runs no channel, so the 3D device's initial state never reaches its fence: the driver runs without it
+  // (NvKeplerGraphicsDeviceTest runs it with a GPU model).
+  CHECK(instance->graphics_device() == nullptr && same(instance->status(), "running"));
   CHECK(instance->suspend() && same(instance->status(), "suspended") && instance->probe() == nullptr);
+  CHECK(instance->shader_backend() == nullptr);   // offered only while the device runs
   CHECK(b.lines.total_attached() == 0 && b.pci.command() == 0 && b.bar0.peek(0x000140) == 0 && b.bar0.peek(0x000144) == 0);
   CHECK(b.arena.live_heap_allocations() > heap);   // the saved copy of the instance heap
   CHECK((b.bar0.peek(0x001714) & 0x80000000u) == 0);
   CHECK(instance->resume() && same(instance->status(), "running") && instance->probe() != nullptr);
+  CHECK(instance->shader_backend() != nullptr);
   CHECK(b.fecs.violations.empty() && b.fecs.starts == starts + 1 && b.fecs.saves == saves);   // the same golden image
   CHECK(b.arena.live_heap_allocations() == heap && b.pci.command() != 0);
   // A second sleep works the same way.
