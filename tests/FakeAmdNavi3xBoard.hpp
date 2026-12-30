@@ -123,6 +123,8 @@ struct DiscoveryVersions {
   uint8_t nbio[3] = {4, 3, 0};
   uint8_t mmhub[3] = {3, 0, 0};
   bool with_nbio = true;
+  uint8_t dce[3] = {0, 0, 0};          // the DCE_HWIP entry's version; 0.0.0: no display engine listed
+  std::vector<uint64_t> dce_bases;     // its segment bases (dwords)
 };
 
 inline std::vector<uint8_t> make_navi3x_discovery(const DiscoveryVersions& v = DiscoveryVersions()) {
@@ -137,6 +139,7 @@ inline std::vector<uint8_t> make_navi3x_discovery(const DiscoveryVersions& v = D
   die.ips.push_back({hw(Ip::kMmhub), 0, v.mmhub[0], v.mmhub[1], v.mmhub[2], 0, kMmhubBases});
   die.ips.push_back({hw(Ip::kMp0), 0, 13, 0, 0, 0, kMp0Bases});
   die.ips.push_back({hw(Ip::kMp1), 0, 13, 0, 0, 0, kMp1Bases});
+  if (v.dce[0] != 0) die.ips.push_back({hw(Ip::kDce), 0, v.dce[0], v.dce[1], v.dce[2], 0, v.dce_bases});
   b.dies.push_back(die);
   return b.build();
 }

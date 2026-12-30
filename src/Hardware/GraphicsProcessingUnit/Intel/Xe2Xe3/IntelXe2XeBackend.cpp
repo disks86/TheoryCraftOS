@@ -85,7 +85,7 @@ bool all_signaled(const List<FenceRef>& fences) {
 // --- Internal records
 
 struct IntelXe2XeBackend::Object {
-  explicit Object(allocators::IAllocator& a) : system(a), local(a) {}
+  explicit Object(allocators::IAllocator& a) : system(a), local(a), ccs(a) {}
   ~Object() { free_backing(); }
   Object(const Object&) = delete;
   Object& operator=(const Object&) = delete;
@@ -103,7 +103,9 @@ struct IntelXe2XeBackend::Object {
   Where where = Where::None;
   List<driver::DmaBuffer> system;
   List<Block> local;
+  List<driver::DmaBuffer> ccs;     // flat CCS saved when the object left local memory: one buffer per copy chunk (9.8)
   bool purgeable = false, purged = false;
+  bool evicted = false;            // moved to system memory for a suspend (15.3 step 4): goes back at resume
   uint32_t mappings = 0;           // mapping records (in every VM) that use it
   FenceRef ready;                  // the clear of its local memory (null: nothing to wait for)
 
@@ -111,6 +113,7 @@ struct IntelXe2XeBackend::Object {
     for (const Block& b : local) (void)vram->free(b.address, b.bytes);
     local.clear();
     system.clear();
+    ccs.clear();
     where = Where::None;
     ready = FenceRef();
   }
@@ -250,6 +253,13 @@ IntelXe2XeBackend::~IntelXe2XeBackend() {
     for (SharedPointer<Work>& w : lanes_.element(cursor)->value->work) finish_work_locked(*w, true);
   }
   lanes_.clear();
+  // Exec queues still alive lose their hardware contexts too (a preempting disable and deregistration in the submission backend),
+  // so no context outlives the page tables this destructor frees. The owner destroys the backend with the GuCs stopped or idle.
+  for (bool more = queues_.first(&cursor); more; more = queues_.next(&cursor)) {
+    Queue& q = *queues_.element(cursor)->value;
+    if (q.hw != 0 && !q.killed) parts_.submission->kill_queue(q.hw);
+    q.killed = true;
+  }
   queues_.clear();
   vms_.clear();
   dying_vms_.clear();
@@ -347,10 +357,12 @@ int32_t IntelXe2XeBackend::back_object_locked(const SharedPointer<Object>& held,
       r = allocate_system_locked(object);
       if (r == 0 || r == -err::kTooBig) return r;
     }
-    // Every allowed region was full: give back purgeable memory nobody maps and try once more.
+    // Every allowed region was full: give back purgeable memory nobody maps and try once more; then move idle objects out of
+    // local memory into system memory (9.8) to make room there.
     bool purged = false;
     if (local_ok) purged = purge_locked(true) || purged;
     if (system_ok) purged = purge_locked(false) || purged;
+    if (!purged && local_ok && r == -err::kNoSpc) purged = evict_for_locked(object);
     if (!purged) break;
   }
   return r;
@@ -378,10 +390,13 @@ int32_t IntelXe2XeBackend::allocate_system_locked(Object& object) {
   return 0;
 }
 
-int32_t IntelXe2XeBackend::allocate_local_locked(const SharedPointer<Object>& held) {
-  Object& object = *held;
+// Power-of-two blocks of local memory, largest first (no rounding waste, each block aligned to its size), for `object.size`; not
+// cleared. -ENOSPC when the region is full, -ENOMEM for bookkeeping, -E2BIG for an object larger than the region, -EIO when nothing
+// could clear or fill new local memory.
+int32_t IntelXe2XeBackend::allocate_local_blocks_locked(Object& object) {
   const bool visible_needed = (object.flags & ux::kDrmXeGemCreateFlagNeedsVisibleVram) != 0;
   IntelXe2Vram* vram = parts_.vram;
+  if (!vram) [[unlikely]] return -err::kInval;
   if (visible_needed && !config_.vram_all_visible) {
     // A small BAR: only the visible allocator's memory is reachable by the CPU.
     vram = parts_.visible_vram;
@@ -390,22 +405,21 @@ int32_t IntelXe2XeBackend::allocate_local_locked(const SharedPointer<Object>& he
   const VramStats stats = vram->stats();
   if (object.size > stats.total) [[unlikely]] return -err::kTooBig;
   if (!parts_.migrate || parts_.migrate->batch_slots() == 0) [[unlikely]] return -err::kIo;   // new local memory cannot be cleared
-  // Power-of-two blocks, largest first: no rounding waste, and each block aligned to its size.
   uint64_t left = object.size;
   uint32_t blocks = 0;
   for (uint64_t l = left; l != 0; l &= l - 1) ++blocks;
-  if (!object.local.reserve(blocks)) [[unlikely]] return -err::kNoMem;
+  if (!object.local.reserve(blocks + object.size / (kVramPageBytes << kVramMaxOrder))) [[unlikely]] return -err::kNoMem;
   object.vram = vram;
   while (left != 0) {
     const uint64_t bit = uint64_t{1} << (63 - __builtin_clzll(left));
     const uint64_t limit = kVramPageBytes << kVramMaxOrder;
     const uint64_t bytes = bit > limit ? limit : bit;
     uint64_t address = 0;
-    const VramStatus s = vram->allocate(bytes, 0, &address);
-    if (s != VramStatus::Ok) [[unlikely]] {
+    const VramStatus st = vram->allocate(bytes, 0, &address);
+    if (st != VramStatus::Ok) [[unlikely]] {
       for (const Object::Block& b : object.local) (void)vram->free(b.address, b.bytes);
       object.local.clear();
-      return s == VramStatus::OutOfMemory ? -err::kNoMem : -err::kNoSpc;
+      return st == VramStatus::OutOfMemory ? -err::kNoMem : -err::kNoSpc;
     }
     if (!object.local.push_back(Object::Block{address, bytes})) [[unlikely]] {   // (reserved: cannot fail)
       (void)vram->free(address, bytes);
@@ -416,6 +430,13 @@ int32_t IntelXe2XeBackend::allocate_local_locked(const SharedPointer<Object>& he
     left -= bytes;
   }
   object.where = Object::Where::Local;
+  return 0;
+}
+
+int32_t IntelXe2XeBackend::allocate_local_locked(const SharedPointer<Object>& held) {
+  Object& object = *held;
+  const int32_t blocks = allocate_local_blocks_locked(object);
+  if (blocks != 0) [[unlikely]] return blocks;
   const int32_t r = clear_local_locked(held);
   if (r != 0) [[unlikely]] {
     object.free_backing();
@@ -451,65 +472,79 @@ bool IntelXe2XeBackend::take_slot_locked(uint32_t* slot) {
   return true;
 }
 
+// One kernel job on the primary GT's migration queue (9.8): a free batch slot, `build(update, copy)` writing its two batches, the
+// submission (waiting for ring room up to kXeMoverWaitUs), and the job followed until it ends, holding `keep` (whose memory the job
+// uses) and its slot. Its fence in `*out`.
+template <typename Build>
+int32_t IntelXe2XeBackend::submit_mover_locked(const SharedPointer<Object>& keep, Build&& build, FenceRef* out) {
+  IntelXe2Migrate& migrate = *parts_.migrate;
+  IntelXe2Submission& sub = *parts_.submission;
+  const uint64_t migration = sub.migration_token(Gt::Primary);
+  if (migration == 0) [[unlikely]] return -err::kIo;
+  uint32_t slot = kNoSlot;
+  const uint64_t started = parts_.time->now_us();
+  while (!take_slot_locked(&slot)) {
+    // Every slot's job is still running: let completions come in (they go through the listener to retired_).
+    sub.poll();
+    retire_finished();
+    if (parts_.time->now_us() - started > kXeMoverWaitUs) [[unlikely]] return -err::kIo;
+    if (slots_used_ != 0) parts_.time->delay_us(kWaitStepUs);
+  }
+  ArrayView<uint32_t> words;
+  if (!migrate.batch_slot(slot).try_cast<uint32_t>(&words)) [[unlikely]] {
+    slots_used_ &= ~(1u << slot);
+    return -err::kIo;
+  }
+  Xe2CommandWriter update(words.first(kMigrateUpdateBytes / 4));
+  Xe2CommandWriter copy(words.subview(kMigrateUpdateBytes / 4, (kMigrateBatchSlotBytes - kMigrateUpdateBytes) / 4));
+  if (build(update, copy) != MigrateStatus::Ok) [[unlikely]] {
+    slots_used_ &= ~(1u << slot);
+    return -err::kIo;
+  }
+  migrate.batch_written(slot);
+  Xe2MigrationJob job;
+  job.update_batch = migrate.batch_slot_address(slot);
+  job.update_batch_ppgtt = true;
+  job.copy_batch = migrate.batch_slot_address(slot) + kMigrateUpdateBytes;
+  FenceRef fence = SharedPointer<IntelMemDmaFence>::make(allocator_, allocator_, true);
+  if (!fence) [[unlikely]] {
+    slots_used_ &= ~(1u << slot);
+    return -err::kNoMem;
+  }
+  uint64_t number = 0;
+  Xe2SubmitStatus st = sub.submit_migration(Gt::Primary, job, &number);
+  const uint64_t tried = parts_.time->now_us();
+  while (st == Xe2SubmitStatus::NoSpace && parts_.time->now_us() - tried <= kXeMoverWaitUs) {
+    sub.poll();
+    retire_finished();
+    parts_.time->delay_us(kWaitStepUs);
+    st = sub.submit_migration(Gt::Primary, job, &number);
+  }
+  if (st != Xe2SubmitStatus::Ok) [[unlikely]] {
+    slots_used_ &= ~(1u << slot);
+    return st == Xe2SubmitStatus::NoSpace ? -err::kIo : errno_of(st);
+  }
+  track_inflight(migration, number, fence, SharedPointer<Vm>(), keep, slot, 0, false);
+  *out = fence;
+  return 0;
+}
+
 // 9.8: the new local memory is set to zero (and its CCS cleared with flat CCS) by kernel clear jobs on the primary GT's migration queue,
 // chunk by chunk; the last job's fence becomes the object's `ready`.
 int32_t IntelXe2XeBackend::clear_local_locked(const SharedPointer<Object>& held) {
   Object& object = *held;
   IntelXe2Migrate& migrate = *parts_.migrate;
-  IntelXe2Submission& sub = *parts_.submission;
-  const uint64_t migration = sub.migration_token(Gt::Primary);
-  if (migration == 0) [[unlikely]] return -err::kIo;
   FenceRef last;
   for (const Object::Block& block : object.local) {
     uint64_t done = 0;
     while (done < block.bytes) {
       const uint64_t bytes = migrate_chunk_bytes(block.bytes - done, config_.flat_ccs);
-      uint32_t slot = kNoSlot;
-      const uint64_t started = parts_.time->now_us();
-      while (!take_slot_locked(&slot)) {
-        // Every slot's job is still running: let completions come in (they go through the listener to retired_).
-        sub.poll();
-        retire_finished();
-        if (parts_.time->now_us() - started > kXeMoverWaitUs) [[unlikely]] return -err::kIo;
-        if (slots_used_ != 0) parts_.time->delay_us(kWaitStepUs);
-      }
-      ArrayView<uint32_t> words;
-      if (!migrate.batch_slot(slot).try_cast<uint32_t>(&words)) [[unlikely]] {
-        slots_used_ &= ~(1u << slot);
-        return -err::kIo;
-      }
-      Xe2CommandWriter update(words.first(kMigrateUpdateBytes / 4));
-      Xe2CommandWriter copy(words.subview(kMigrateUpdateBytes / 4, (kMigrateBatchSlotBytes - kMigrateUpdateBytes) / 4));
-      const MigrateStatus built =
-          migrate.build_clear(update, copy, Xe2MigrateMemory::in_local(block.address + done), bytes, config_.flat_ccs);
-      if (built != MigrateStatus::Ok) [[unlikely]] {
-        slots_used_ &= ~(1u << slot);
-        return -err::kIo;
-      }
-      migrate.batch_written(slot);
-      Xe2MigrationJob job;
-      job.update_batch = migrate.batch_slot_address(slot);
-      job.update_batch_ppgtt = true;
-      job.copy_batch = migrate.batch_slot_address(slot) + kMigrateUpdateBytes;
-      FenceRef fence = SharedPointer<IntelMemDmaFence>::make(allocator_, allocator_, true);
-      if (!fence) [[unlikely]] {
-        slots_used_ &= ~(1u << slot);
-        return -err::kNoMem;
-      }
-      uint64_t number = 0;
-      Xe2SubmitStatus s = sub.submit_migration(Gt::Primary, job, &number);
-      const uint64_t tried = parts_.time->now_us();
-      while (s == Xe2SubmitStatus::NoSpace && parts_.time->now_us() - tried <= kXeMoverWaitUs) {
-        sub.poll();
-        retire_finished();
-        parts_.time->delay_us(kWaitStepUs);
-        s = sub.submit_migration(Gt::Primary, job, &number);
-      }
-      if (s != Xe2SubmitStatus::Ok) [[unlikely]] {
-        slots_used_ &= ~(1u << slot);
-        return s == Xe2SubmitStatus::NoSpace ? -err::kIo : errno_of(s);
-      }
-      track_inflight(migration, number, fence, SharedPointer<Vm>(), held, slot, 0, false);
+      const uint64_t at = block.address + done;
+      FenceRef fence;
+      const int32_t r = submit_mover_locked(held, [&](Xe2CommandWriter& update, Xe2CommandWriter& copy) {
+        return migrate.build_clear(update, copy, Xe2MigrateMemory::in_local(at), bytes, config_.flat_ccs);
+      }, &fence);
+      if (r != 0) [[unlikely]] return r;
       count(&Xe2XeBackendCounters::clears);
       last = fence;
       done += bytes;
@@ -517,6 +552,342 @@ int32_t IntelXe2XeBackend::clear_local_locked(const SharedPointer<Object>& held)
   }
   object.ready = last;
   return 0;
+}
+
+// --- Moving memory between regions (9.8)
+
+namespace {
+
+constexpr uint64_t ccs_bytes_of(uint64_t bytes) { return (bytes + kMigrateCcsRatio - 1) / kMigrateCcsRatio; }
+constexpr uint64_t page_count(uint64_t bytes) { return (bytes + kPage - 1) / kPage; }
+
+// The pieces an object of `size` bytes is copied in: its local blocks (powers of two, largest first, at most 1 GiB: the layout
+// allocate_local_blocks_locked gives every object of that size), each cut into chunks of migrate_chunk_bytes. The same plan in both
+// directions, so the CCS saved for chunk k on the way out is the CCS of chunk k on the way back. `fn(index, offset, bytes)`; false
+// from it stops the walk.
+template <typename Fn>
+bool for_each_chunk(uint64_t size, bool with_ccs, Fn&& fn) {
+  uint64_t offset = 0, left = size;
+  uint32_t index = 0;
+  const uint64_t limit = kVramPageBytes << kVramMaxOrder;
+  while (left != 0) {
+    const uint64_t bit = uint64_t{1} << (63 - __builtin_clzll(left));
+    const uint64_t block = bit > limit ? limit : bit;
+    uint64_t done = 0;
+    while (done < block) {
+      const uint64_t bytes = migrate_chunk_bytes(block - done, with_ccs);
+      if (!fn(index++, offset + done, bytes)) return false;
+      done += bytes;
+    }
+    offset += block;
+    left -= block;
+  }
+  return true;
+}
+
+}  // namespace
+
+// 0 when the object may move now; -EAGAIN while an exec job of a VM that maps it is unfinished or its clear runs; -EBUSY when a VM
+// keeps a stale record of it (its old memory may still be in a TLB until that VM goes).
+int32_t IntelXe2XeBackend::object_busy_locked(const Object& object) const {
+  if (object.ready && !object.ready->signaled()) return -err::kAgain;
+  int32_t r = 0;
+  const auto look = [&](const Vm& vm) {
+    bool maps = false;
+    for (const Mapping& m : vm.mappings) maps = maps || m.object.get() == &object;
+    for (const Mapping& m : vm.stale) {
+      if (m.object.get() == &object) r = -err::kBusy;
+    }
+    if (maps && vm.unfinished.count() != 0 && r == 0) r = -err::kAgain;
+  };
+  ObjectCursor cursor;
+  for (bool more = vms_.first(&cursor); more; more = vms_.next(&cursor)) look(*vms_.element(cursor)->value);
+  for (const SharedPointer<Vm>& vm : dying_vms_) look(*vm);
+  return r;
+}
+
+// Waits for every fence (the jobs of one queue end in order): 0, or -EIO when one failed or they took longer than kXeMoverWaitUs.
+int32_t IntelXe2XeBackend::wait_mover_locked(const List<FenceRef>& fences) {
+  if (fences.count() == 0) return 0;
+  const FenceRef& last = fences[fences.count() - 1];
+  const uint64_t started = parts_.time->now_us();
+  while (!last->signaled()) {
+    parts_.submission->poll();
+    retire_finished();
+    if (last->signaled()) break;
+    if (parts_.time->now_us() - started > kXeMoverWaitUs) [[unlikely]] return -err::kIo;
+    parts_.time->delay_us(kWaitStepUs);
+  }
+  for (const FenceRef& f : fences) {
+    if (!f->signaled() || f->failed()) [[unlikely]] return -err::kIo;
+  }
+  return 0;
+}
+
+int32_t IntelXe2XeBackend::move_object_locked(const SharedPointer<Object>& held, bool to_local, bool wait) {
+  Object& o = *held;
+  if (!o.backed()) [[unlikely]] return -err::kInval;
+  if ((o.where == Object::Where::Local) == to_local) return 0;
+  if (to_local && !parts_.vram) [[unlikely]] return -err::kInval;
+  if (!parts_.migrate || parts_.migrate->batch_slots() == 0) [[unlikely]] return -err::kIo;
+  // Idle first: nothing on the GPU may use the memory while it is copied.
+  int32_t busy = object_busy_locked(o);
+  const uint64_t started = parts_.time->now_us();
+  while (busy == -err::kAgain && wait) {
+    if (parts_.time->now_us() - started > kXeMoverWaitUs) [[unlikely]] break;
+    parts_.submission->poll();
+    retire_finished();
+    busy = object_busy_locked(o);
+    if (busy == -err::kAgain) parts_.time->delay_us(kWaitStepUs);
+  }
+  if (busy != 0) [[unlikely]] {
+    count(&Xe2XeBackendCounters::move_failures);
+    return -err::kBusy;
+  }
+  // The new memory, in a record of its own until the copy is done.
+  SharedPointer<Object> fresh = SharedPointer<Object>::make(allocator_, allocator_);
+  if (!fresh) [[unlikely]] return -err::kNoMem;
+  fresh->size = o.size;
+  fresh->placement = o.placement;
+  fresh->flags = o.flags;
+  fresh->cpu_caching = o.cpu_caching;
+  int32_t r = to_local ? allocate_local_blocks_locked(*fresh) : allocate_system_locked(*fresh);
+  if (r != 0) [[unlikely]] {
+    count(&Xe2XeBackendCounters::move_failures);
+    return r;
+  }
+  const bool with_ccs = config_.flat_ccs;
+  const bool save_ccs = with_ccs && !to_local;
+  const bool restore_ccs = with_ccs && to_local && o.ccs.count() != 0;
+  const bool clear_ccs = with_ccs && to_local && o.ccs.count() == 0;
+  // The CCS buffers of the way out: one per chunk.
+  if (save_ccs) {
+    uint32_t chunks = 0;
+    (void)for_each_chunk(o.size, true, [&](uint32_t, uint64_t, uint64_t) { ++chunks; return true; });
+    if (!fresh->ccs.reserve(chunks)) [[unlikely]] return -err::kNoMem;
+    const bool made = for_each_chunk(o.size, true, [&](uint32_t, uint64_t, uint64_t bytes) {
+      driver::DmaBuffer buffer;
+      if (!buffer.allocate(allocator_, page_count(ccs_bytes_of(bytes)) * kPage, kPage)) [[unlikely]] return false;
+      buffer.clean();
+      return fresh->ccs.push_back(util::move(buffer));
+    });
+    if (!made) [[unlikely]] {
+      count(&Xe2XeBackendCounters::move_failures);
+      return -err::kNoMem;
+    }
+  }
+  // Where a chunk lies on either side.
+  const auto local_at = [](const Object& obj, uint64_t offset) {
+    uint64_t base = 0;
+    for (const Object::Block& b : obj.local) {
+      if (offset < base + b.bytes) return b.address + (offset - base);
+      base += b.bytes;
+    }
+    return ~uint64_t{0};
+  };
+  const auto system_pages = [](const Object& obj, uint64_t offset, uint64_t bytes, List<uint64_t>& out) {
+    out.clear();
+    if (!out.reserve(page_count(bytes))) [[unlikely]] return false;
+    uint64_t base = 0;
+    for (const driver::DmaBuffer& c : obj.system) {
+      for (uint64_t at = 0; at < c.size(); at += kPage) {
+        const uint64_t object_offset = base + at;
+        if (object_offset >= offset && object_offset < offset + bytes) (void)out.push_back(c.bus() + at);
+      }
+      base += c.size();
+    }
+    return out.count() == page_count(bytes);
+  };
+  const Object& source = o;
+  const Object& destination = *fresh;
+  IntelXe2Migrate& migrate = *parts_.migrate;
+  List<FenceRef> fences(allocator_);
+  List<uint64_t> source_pages(allocator_), destination_pages(allocator_), ccs_pages(allocator_);
+  r = 0;
+  (void)for_each_chunk(o.size, with_ccs, [&](uint32_t index, uint64_t offset, uint64_t bytes) {
+    Xe2MigrateMemory from, to;
+    if (source.where == Object::Where::Local) {
+      from = Xe2MigrateMemory::in_local(local_at(source, offset));
+    } else if (system_pages(source, offset, bytes, source_pages)) {
+      from = Xe2MigrateMemory::in_system(source_pages.view());
+    } else {
+      r = -err::kNoMem;
+      return false;
+    }
+    if (destination.where == Object::Where::Local) {
+      to = Xe2MigrateMemory::in_local(local_at(destination, offset));
+    } else if (system_pages(destination, offset, bytes, destination_pages)) {
+      to = Xe2MigrateMemory::in_system(destination_pages.view());
+    } else {
+      r = -err::kNoMem;
+      return false;
+    }
+    MigrateCcs ccs = MigrateCcs::None;
+    ccs_pages.clear();
+    const List<driver::DmaBuffer>* ccs_list = save_ccs ? &destination.ccs : restore_ccs ? &source.ccs : nullptr;
+    if (ccs_list) {
+      const driver::DmaBuffer* buffer = ccs_list->get(index);
+      if (!buffer || !ccs_pages.reserve(page_count(ccs_bytes_of(bytes)))) [[unlikely]] {
+        r = -err::kNoMem;
+        return false;
+      }
+      for (uint64_t at = 0; at < buffer->size(); at += kPage) (void)ccs_pages.push_back(buffer->bus() + at);
+      ccs = save_ccs ? MigrateCcs::Save : MigrateCcs::Restore;
+    }
+    if (!fences.reserve(fences.count() + 2)) [[unlikely]] {
+      r = -err::kNoMem;
+      return false;
+    }
+    FenceRef fence;
+    if (clear_ccs) {
+      // Nothing was saved (the object never lived in local memory): the new CCS starts cleared, then the data is copied in.
+      r = submit_mover_locked(fresh, [&](Xe2CommandWriter& update, Xe2CommandWriter& copy) {
+        return migrate.build_clear(update, copy, to, bytes, true);
+      }, &fence);
+      if (r != 0) [[unlikely]] return false;
+      (void)fences.push_back(fence);
+    }
+    r = submit_mover_locked(fresh, [&](Xe2CommandWriter& update, Xe2CommandWriter& copy) {
+      return migrate.build_copy(update, copy, from, to, bytes, ccs, ccs_pages.view());
+    }, &fence);
+    if (r != 0) [[unlikely]] return false;
+    (void)fences.push_back(fence);
+    count(&Xe2XeBackendCounters::copies);
+    return true;
+  });
+  if (r == 0) r = wait_mover_locked(fences);
+  if (r != 0) [[unlikely]] {
+    // The new memory goes once its jobs have ended (their records hold it); the object keeps its old memory.
+    count(&Xe2XeBackendCounters::move_failures);
+    return r;
+  }
+  // Room for the records that may have to keep the old memory (a TLB invalidation that fails), before anything changes.
+  const auto maps = [&](const Vm& vm) {
+    for (const Mapping& m : vm.mappings) {
+      if (m.object.get() == &o) return true;
+    }
+    return false;
+  };
+  List<SharedPointer<Vm>> users(allocator_);
+  ObjectCursor cursor;
+  for (bool more = vms_.first(&cursor); more; more = vms_.next(&cursor)) {
+    const SharedPointer<Vm>& vm = vms_.element(cursor)->value;
+    if (maps(*vm) && !users.push_back(vm)) [[unlikely]] return -err::kNoMem;
+  }
+  for (const SharedPointer<Vm>& vm : dying_vms_) {
+    if (maps(*vm) && !users.push_back(vm)) [[unlikely]] return -err::kNoMem;
+  }
+  for (const SharedPointer<Vm>& vm : users) {
+    if (!vm->stale.reserve(vm->stale.count() + 1)) [[unlikely]] return -err::kNoMem;
+  }
+  // The object takes the new memory; `fresh` keeps the old until it is no longer reachable.
+  const Object::Where old_where = o.where;
+  IntelXe2Vram* old_vram = o.vram;
+  if (!o.system.swap(fresh->system) || !o.local.swap(fresh->local) || !o.ccs.swap(fresh->ccs)) [[unlikely]] return -err::kNoMem;
+  o.where = fresh->where;
+  o.vram = fresh->vram;
+  fresh->where = old_where;
+  fresh->vram = old_vram;
+  o.ready = FenceRef();
+  if (o.where == Object::Where::Local) fresh->ccs.clear();   // the saved CCS is back in the CCS
+  // Every mapping points at the new memory; the TLBs forget the old one before it goes.
+  for (const SharedPointer<Vm>& held_vm : users) {
+    Vm& vm = *held_vm;
+    uint64_t low = ~uint64_t{0}, high = 0;
+    for (Mapping& m : vm.mappings) {
+      if (m.object.get() != &o || m.zapped) continue;
+      (void)vm.pt.unmap(m.start, m.end - m.start);   // a whole record: never cuts a page
+      if (map_locked(vm, m) != 0) [[unlikely]] m.zapped = true;   // bound again at the next exec
+      low = m.start < low ? m.start : low;
+      high = m.end > high ? m.end : high;
+      count(&Xe2XeBackendCounters::remaps);
+    }
+    vm.tlb_dirty = true;
+    if (high == 0) continue;   // every record was zapped already: nothing in its TLBs
+    count(&Xe2XeBackendCounters::tlb_invalidations);
+    if (!parts_.tlb->invalidate_vm(vm.asid, low, high)) [[unlikely]] {
+      count(&Xe2XeBackendCounters::tlb_failures);
+      Mapping keep;
+      keep.object = fresh;   // the old memory stays until the VM goes
+      ++fresh->mappings;
+      (void)vm.stale.push_back(keep);   // (reserved)
+    }
+  }
+  count(&Xe2XeBackendCounters::moves);
+  return 0;
+}
+
+// Local memory is full: idle objects whose placement allows system memory are moved there (9.8), until `wanted` fits. True when
+// something moved.
+bool IntelXe2XeBackend::evict_for_locked(const Object& wanted) {
+  List<SharedPointer<Object>> victims(allocator_);
+  ObjectCursor cursor;
+  for (bool more = objects_.first(&cursor); more; more = objects_.next(&cursor)) {
+    const SharedPointer<Object>& o = objects_.element(cursor)->value;
+    if (o.get() == &wanted || o->where != Object::Where::Local || o->vram != parts_.vram) continue;
+    if (!(o->placement & (1u << config_.system_region)) || object_busy_locked(*o) != 0) continue;
+    if (!victims.push_back(o)) [[unlikely]] break;
+  }
+  bool moved = false;
+  for (const SharedPointer<Object>& o : victims) {
+    if (move_object_locked(o, false, false) != 0) continue;
+    count(&Xe2XeBackendCounters::evictions);
+    moved = true;
+    if (parts_.vram->stats().largest_free >= wanted.size) break;
+  }
+  return moved;
+}
+
+int32_t IntelXe2XeBackend::evict_local_memory() {
+  kernel::ScopedMutex guard(mutex_);
+  if (!parts_.vram) return 0;
+  List<SharedPointer<Object>> all(allocator_);
+  ObjectCursor cursor;
+  for (bool more = objects_.first(&cursor); more; more = objects_.next(&cursor)) {
+    const SharedPointer<Object>& o = objects_.element(cursor)->value;
+    if (o->where == Object::Where::Local && !all.push_back(o)) [[unlikely]] return -err::kNoMem;
+  }
+  int32_t first = 0;
+  for (const SharedPointer<Object>& o : all) {
+    const int32_t r = move_object_locked(o, false, true);   // whatever its placement: it is a save (15.3 step 4)
+    if (r == 0) {
+      o->evicted = true;
+      count(&Xe2XeBackendCounters::suspend_evictions);
+    } else if (first == 0) {
+      first = r;
+    }
+  }
+  return first;
+}
+
+int32_t IntelXe2XeBackend::restore_local_memory() {
+  kernel::ScopedMutex guard(mutex_);
+  List<SharedPointer<Object>> all(allocator_);
+  ObjectCursor cursor;
+  for (bool more = objects_.first(&cursor); more; more = objects_.next(&cursor)) {
+    const SharedPointer<Object>& o = objects_.element(cursor)->value;
+    if (o->evicted && !all.push_back(o)) [[unlikely]] return -err::kNoMem;
+  }
+  int32_t first = 0;
+  for (const SharedPointer<Object>& o : all) {
+    o->evicted = false;   // tried once: an object that cannot go back stays valid in system memory
+    if (o->where != Object::Where::System) continue;
+    const int32_t r = move_object_locked(o, true, true);
+    if (r == 0) count(&Xe2XeBackendCounters::suspend_restores);
+    if (r != 0 && first == 0) first = r;
+  }
+  return first;
+}
+
+uint64_t IntelXe2XeBackend::local_memory_in_use() {
+  kernel::ScopedMutex guard(mutex_);
+  uint64_t bytes = 0;
+  ObjectCursor cursor;
+  for (bool more = objects_.first(&cursor); more; more = objects_.next(&cursor)) {
+    const Object& o = *objects_.element(cursor)->value;
+    if (o.where == Object::Where::Local) bytes += o.size;
+  }
+  return bytes;
 }
 
 void IntelXe2XeBackend::destroy_object(uint64_t token) {
@@ -549,6 +920,21 @@ bool IntelXe2XeBackend::object_info(uint64_t token, ObjectInfo* out) {
   out->purged = (*o)->purged;
   out->size = (*o)->size;
   out->mappings = (*o)->mappings;
+  out->evicted = (*o)->evicted;
+  out->ccs_buffers = static_cast<uint32_t>((*o)->ccs.count());
+  return true;
+}
+
+bool IntelXe2XeBackend::kernel_chunks(uint64_t token, List<ByteView>& out) {
+  out.clear();
+  kernel::ScopedMutex guard(mutex_);
+  SharedPointer<Object>* o = objects_.find(token);
+  if (!o) [[unlikely]] return false;
+  const Object& object = **o;
+  if (object.where != Object::Where::System || object.placement != (1u << config_.system_region) || object.purgeable) [[unlikely]]
+    return false;
+  if (!out.reserve(object.system.count())) [[unlikely]] return false;
+  for (const driver::DmaBuffer& c : object.system) (void)out.push_back(c.view());
   return true;
 }
 
@@ -835,8 +1221,11 @@ int32_t IntelXe2XeBackend::bind(const intel_mem::XeBindJob& job, FenceRef* fence
           if (r != 0) [[unlikely]] return r;
         } else {
           const bool there = (object->where == Object::Where::Local) == (region == config_.local_region);
-          // Moving memory that is already backed to the other region is not implemented yet (checklist F9).
-          if (!there) [[unlikely]] return -err::kOpNotSupp;
+          if (!there) {
+            // Moved when the bind runs (run_bind_locked), after the VM's exec jobs like an unmap: the region must be allowed.
+            if (!(object->placement & (1u << region)) || (region == config_.local_region && !parts_.vram)) [[unlikely]] return -err::kInval;
+            work->barrier = true;
+          }
         }
       }
       if (object->ready) (void)work->waits.push_back(object->ready);
@@ -960,9 +1349,13 @@ int32_t IntelXe2XeBackend::run_bind_locked(Work& work) {
         mapped = true;
         break;
       }
-      case XeStepOp::Prefetch:
-        // The memory is in the asked-for region (bind() gave it there); its mappings are in place already.
+      case XeStepOp::Prefetch: {
+        // The memory is in the asked-for region (bind() gave it there), or moves there now (9.8) with its mappings.
+        const SharedPointer<Object>& object = work.objects[i];
+        const bool to_local = step.region == config_.local_region;
+        if (object && object->backed() && (object->where == Object::Where::Local) != to_local) r = move_object_locked(object, to_local, true);
         break;
+      }
     }
   }
   if (r != 0 && !touched && !tried) [[unlikely]] return r;   // refused before anything changed

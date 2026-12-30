@@ -35,7 +35,19 @@
 // hot-plug pin answers alone (no DDC traffic) when it agrees with the cached state of a probe that is not forced. A digital EDID on a DDC
 // line shared with a digital connector leaves the analog connector empty, and the reverse.
 //
-// Not driven (refused with Unsupported; status file): outputs behind a router or an external encoder (the Nutmeg and Travis DP bridges).
+// Outputs behind a DDC/data router (RadeonKmsCore 12.11): the router's DDC path is selected before every DDC read of the probe, its
+// clock/data path in the mode set's prepare (the hook RadeonKmsCore calls). Not driven (refused with Unsupported): a router whose I2C
+// line is unknown, and an external encoder ExternalEncoderControl cannot address (instance not 1 to 3, no encoder on the chip).
+//
+// Outputs behind a DisplayPort bridge (a Nutmeg DP-to-VGA or a Travis DP-to-LVDS chip; RadeonKmsCore 12.10, 12.12, Platform 5,
+// AtomBios.md 12.8 and 12.10): the digital encoder sends DisplayPort to the bridge (encoder mode DP whatever the connector), the bridge's
+// DPCD gives the link (a Nutmeg runs at 2.7 Gbit/s only, the lane count searched) and the panel mode (internal DP2 when the bridge sets
+// DPCD 0x00D bit 0, else internal DP1), and the bridge's AUX channel carries the monitor's EDID after the bridge's DDC_SETUP action
+// (ExternalEncoderControl 2.3). A VGA monitor behind the bridge is found by its EDID or, on a forced probe, by the bridge's
+// DACLOAD_DETECTION; a panel behind a Travis by the BIOS panel or its EDID. The external encoder's INIT, ENCODER_SETUP, ENABLE and
+// DISABLE run in RadeonKmsCore's sequences, the bridge goes to AdjustDisplayPll and SelectCRTC_Source, and a Travis driving a panel
+// before DCE5 takes the sink's D3 after the transmitter is off. Another external encoder (no DP bridge) gets its INIT, ENCODER_SETUP,
+// ENABLE and DISABLE the same way and is detected by its connector's rules.
 // Deep colour is off as in the reference driver's default (an HDMI sink gets 8 bits per colour).
 //
 // Locking: every call takes the mode-set lock (thread context; the ATOM tables may sleep). The display-state queries the device's power
@@ -75,6 +87,8 @@ class IAmdEvergreenDisplayLinks {
   // The DisplayPort AUX channel of a DP or eDP connector, as DPCD access and as I2C over AUX (null: none).
   virtual IDpcdAux* aux(uint32_t output) = 0;
   virtual II2cBus* aux_i2c(uint32_t output) = 0;
+  // The I2C line of the DDC/data router in front of the connector (null: none, or the router is not usable).
+  virtual II2cBus* router(uint32_t output) = 0;
 
  protected:
   ~IAmdEvergreenDisplayLinks() = default;
@@ -95,6 +109,7 @@ struct AmdEvergreenKmsConfig {
   uint32_t max_pixel_clock_khz = 400000;
   uint32_t default_dispclk_10khz = 0;      // FirmwareInfo 2.1+ (with the DP adjustment of AtomBios 12.11); 0: none
   uint32_t dp_external_clock = 0;          // the board's DP reference clock (10 kHz); 0 none
+  uint32_t dp_vco_10khz = 0;               // DCE6 (Aruba): the display clock DP audio's DTO runs from (`dp_vco_of`); 0 before DCE6
   uint32_t firmware_capability = 0;        // usFirmwareCapability (the engine/memory SS bits)
   bool gpu_backlight = false;              // ATOM_BIOS_INFO_BL_CONTROLLED_BY_GPU
   bool has_panel = false;                  // LCD_Info describes a panel of at least 320x240
@@ -105,6 +120,12 @@ struct AmdEvergreenKmsConfig {
   amd_radeon::RadeonSpreadSpectrum dcpll_spread;
   bool deep_colour = false;                // the reference driver's deep_color option (off by default)
 };
+
+// The DP VCO frequency the DCE6 audio DTO takes (RadeonKmsCore.Platform 3.4, "the DP VCO frequency"; 10 kHz): on DCE5 and later the
+// current display clock, which is FirmwareInfo 2.1's raw default display clock, raised to 600 MHz on DCE6 below 539 MHz (0 included)
+// as the radeon driver does for DisplayPort. `raw_default_dispclk` is ulDefaultDispEngineClkFreq before AtomBios 12.11's adjustment.
+// 0 before DCE6 (the DCE4 set's DP DTO runs from the link clock instead).
+uint32_t dp_vco_of(const AmdEvergreenChip& chip, uint32_t raw_default_dispclk);
 
 enum class KmsStatus : uint8_t {
   Ok,
@@ -187,6 +208,9 @@ class AmdEvergreenKms {
   uint32_t crtc_output(uint32_t crtc) const;   // the output a running CRTC drives (kMaxOutputs when off)
   // The CRTCs with a mode (bit per CRTC), and their modes as the watermark code sees them (one entry per CRTC of the chip).
   uint32_t active_crtcs() const;
+  // The shortest vertical blank of the running CRTCs in microseconds ((vtotal - vdisplay) x htotal / pixel clock, rounded down);
+  // 0xFFFFFFFF when none runs.
+  uint32_t min_vblank_us() const;
   void watermark_modes(ArrayView<WatermarkMode> out) const;
   // 12.5 with the clocks the power management runs at (the high and low states; equal without DPM).
   void set_clocks(const WatermarkClocks& high, const WatermarkClocks& low);
@@ -197,6 +221,10 @@ class AmdEvergreenKms {
   bool last_link_trained() const { return link_trained_; }
   // Audio calls of the mode sets that the audio block refused (the picture is up; the sound is not).
   uint32_t audio_errors() const { return audio_errors_; }
+  // DDC router switches that failed (the DDC read of that probe was skipped).
+  uint32_t router_errors() const { return router_errors_; }
+  // External-encoder DDC_SETUP calls that failed (the EDID read of that probe was skipped).
+  uint32_t bridge_errors() const { return bridge_errors_; }
 
  private:
   struct Sink {
@@ -225,7 +253,8 @@ class AmdEvergreenKms {
     IDpcdAux* dpcd() override;
     bool train_link(amd_radeon::IAmdRadeonDpTables& tables) override;
     void program_fmt(const amd_radeon::AtomEncoderState& state) override;
-    bool select_router_port() override { return true; }   // outputs behind a router are refused before any encoder call
+    // The router's clock/data path for this connector (true without a router or without a clock/data record).
+    bool select_router_port() override;
     void audio_dpms(bool on) override;
     void audio_mode_set() override;
     void hdmi_disable() override;
@@ -240,6 +269,16 @@ class AmdEvergreenKms {
   };
 
   bool detect_locked(uint32_t output, bool force);
+  // Detection through a DP bridge into `fresh` (see the header).
+  void detect_bridge(uint32_t output, bool force, Sink& fresh);
+  // The output's digital encoder with its external encoder, as the bridge's DDC_SETUP and DACLOAD_DETECTION take it: encoder mode DP
+  // for a DP bridge with the link of `caps` (the bridge's most lanes at its highest rate; 1.62 Gbit/s on one lane without a DPCD).
+  amd_radeon::AtomEncoderState bridge_state(uint32_t output, const Dpcd::Capabilities& caps) const;
+  // ExternalEncoderControl DDC_SETUP before a DDC read through the external encoder: run when the table is revision 2.3 (the first
+  // with the action); false when that table call failed (the read is then skipped).
+  [[nodiscard]] bool bridge_ddc_setup(uint32_t output, const Dpcd::Capabilities& caps);
+  // The connector's DDC line with its router switched to it (null when the switch failed or there is no line).
+  II2cBus* routed_ddc(uint32_t output);
   // The EDID on `bus` into the sink with its facts; false (the sink's EDID cleared) when none checks.
   [[nodiscard]] bool read_edid(II2cBus* bus, Sink& sink);
   amd_radeon::AtomEncoderState panel_state(uint32_t output) const;
@@ -279,6 +318,8 @@ class AmdEvergreenKms {
   bool dmif_done_ = true;
   bool link_trained_ = false;
   uint32_t audio_errors_ = 0;
+  uint32_t router_errors_ = 0;
+  uint32_t bridge_errors_ = 0;
 };
 
 }  // namespace hardware::amd_evergreen

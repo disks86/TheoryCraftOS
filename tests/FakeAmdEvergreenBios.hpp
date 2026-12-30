@@ -19,7 +19,9 @@
 // A made-up Evergreen board BIOS for the display tests (AtomBios.md 12.2 to 12.4, 12.11; the public ATOM layouts): an Object_Header
 // with a DVI-I (DAC1 and UNIPHY link A paths), an HDMI on UNIPHY link B, a DisplayPort on UNIPHY1 (with an encoder capability record:
 // HBR2), a VGA on DAC2 and an S-Video connector (not an output); GPIO_I2C_Info with three DDC lines, GPIO_Pin_LUT with three hot-plug
-// pins on DC_GPIO_HPD_A, and FirmwareInfo 1.4. Also an EDID builder, and the sinks the tests put on a DDC line or an AUX channel.
+// pins on DC_GPIO_HPD_A, and FirmwareInfo 1.4. With `bridges` the VGA is driven through a Nutmeg DP-to-VGA bridge on UNIPHY2 link A
+// in place of DAC2, and an LVDS connector through a Travis DP-to-LVDS bridge on UNIPHY2 link B (its own fourth DDC line, the bridge's
+// AUX). Also an EDID builder, and the sinks the tests put on a DDC line or an AUX channel.
 #pragma once
 #include <stdint.h>
 #include <vector>
@@ -46,6 +48,11 @@ struct TableBytes {
 constexpr uint16_t kConnDviI = 0x3101, kConnVga = 0x3105, kConnHdmi = 0x310C, kConnDp = 0x3113, kConnSvideo = 0x3107;
 constexpr uint16_t kEncDac1 = 0x2115, kEncUniphyA = 0x211E, kEncDac2 = 0x2116, kEncUniphyB = 0x221E, kEncUniphy1 = 0x2120, kEncTv = 0x2118;
 constexpr uint16_t kGpu = 0x1100;
+constexpr uint16_t kConnLvds = 0x310E, kEncUniphy2 = 0x2121, kEncUniphy2B = 0x2221, kEncNutmeg = 0x2122, kEncTravis = 0x2123;
+constexpr uint16_t kLcd1 = 0x0002;
+constexpr uint16_t kDdc4 = 0x1924;
+constexpr uint8_t kLine4 = 0x93;
+constexpr uint16_t kRouter = 0x4101;   // a router object (type 4)
 constexpr uint16_t kCrt1 = 0x0001, kTv1 = 0x0004, kDfp1 = 0x0008, kCrt2 = 0x0010, kDfp2 = 0x0080, kDfp3 = 0x0200;
 // DDC lines (dword indices of the line's MASK register; EN, Y and A follow it) and their ids.
 constexpr uint16_t kDdc1 = 0x1918, kDdc2 = 0x191C, kDdc3 = 0x1920;
@@ -58,11 +65,20 @@ struct BoardOptions {
   bool dvi_digital_path = true;
   uint32_t reference_10khz = 2700;
   uint16_t max_pixel_clock_10khz = 40000;
+  // The HDMI path goes through a DDC/data router (an Apple board's GPIO expander) whose destinations are the DVI-I and the HDMI
+  // connector; `router_i2c` false leaves out its I2C record, `router_line` is the GPIO_I2C_Info line of that record.
+  bool hdmi_router = false;
+  bool router_i2c = true;
+  uint8_t router_line = 0x91;
+  // The Nutmeg VGA and the Travis LVDS (see the header); the bridges' object ids (their instance in bits 10:8).
+  bool bridges = false;
+  uint16_t nutmeg = kEncNutmeg;
+  uint16_t travis = kEncTravis;
 };
 
 inline TableBytes object_header(const BoardOptions& o) {
   TableBytes h(0x200);
-  h.u16(0x04, kCrt1 | kTv1 | kDfp1 | kCrt2 | kDfp2 | kDfp3);
+  h.u16(0x04, static_cast<uint16_t>(kCrt1 | kTv1 | kDfp1 | kCrt2 | kDfp2 | kDfp3 | (o.bridges ? kLcd1 : 0)));
   h.u16(0x06, 0x100);   // connectors
   h.u16(0x0A, 0x0C0);   // encoders
   h.u16(0x0E, 0x020);   // paths
@@ -78,10 +94,36 @@ inline TableBytes object_header(const BoardOptions& o) {
   };
   add_path(kCrt1, kConnDviI, kEncDac1);
   if (o.dvi_digital_path) add_path(kDfp1, kConnDviI, kEncUniphyA);
-  add_path(kDfp2, kConnHdmi, kEncUniphyB);
+  if (o.hdmi_router) {
+    h.u16(at, kDfp2);
+    h.u16(at + 2, 12);
+    h.u16(at + 4, kConnHdmi);
+    h.u16(at + 6, kGpu);
+    h.u16(at + 8, kEncUniphyB);
+    h.u16(at + 10, kRouter);
+    at += 12;
+    ++count;
+  } else {
+    add_path(kDfp2, kConnHdmi, kEncUniphyB);
+  }
   add_path(kDfp3, kConnDp, kEncUniphy1);
-  add_path(kCrt2, kConnVga, kEncDac2);
+  auto add_bridge_path = [&](uint16_t tag, uint16_t conn, uint16_t encoder, uint16_t bridge) {
+    h.u16(at, tag);
+    h.u16(at + 2, 12);
+    h.u16(at + 4, conn);
+    h.u16(at + 6, kGpu);
+    h.u16(at + 8, encoder);
+    h.u16(at + 10, bridge);
+    at += 12;
+    ++count;
+  };
+  if (o.bridges) {
+    add_bridge_path(kCrt2, kConnVga, kEncUniphy2, o.nutmeg);
+  } else {
+    add_path(kCrt2, kConnVga, kEncDac2);
+  }
   add_path(kTv1, kConnSvideo, kEncTv);
+  if (o.bridges) add_bridge_path(kLcd1, kConnLvds, kEncUniphy2B, o.travis);
   h.u8(0x20, static_cast<uint8_t>(count));
   // Encoders: UNIPHY1 has an encoder capability record (type 20: HBR2 capable and enabled).
   const uint16_t encoders[] = {kEncDac1, kEncUniphyA, kEncDac2, kEncUniphyB, kEncUniphy1, kEncTv};
@@ -94,10 +136,11 @@ inline TableBytes object_header(const BoardOptions& o) {
   h.u8(0x0F6, 0xFF); h.u8(0x0F7, 2);
   h.u8(0x0F8, 0xFF); h.u8(0x0F9, 2);
   // Connectors with I2C (type 1) and HPD (type 2) records.
-  h.u8(0x100, 5);
-  const uint16_t connectors[] = {kConnDviI, kConnVga, kConnHdmi, kConnDp, kConnSvideo};
-  const uint16_t records[] = {0x130, 0x140, 0x150, 0x160, 0x170};
-  for (uint32_t i = 0; i < 5; ++i) {
+  const uint32_t connector_count = o.bridges ? 6 : 5;
+  h.u8(0x100, static_cast<uint8_t>(connector_count));
+  const uint16_t connectors[] = {kConnDviI, kConnVga, kConnHdmi, kConnDp, kConnSvideo, kConnLvds};
+  const uint16_t records[] = {0x138, 0x148, 0x158, 0x168, 0x178, 0x188};
+  for (uint32_t i = 0; i < connector_count; ++i) {
     h.u16(0x104 + 8 * i, connectors[i]);
     h.u16(0x108 + 8 * i, records[i]);
   }
@@ -110,16 +153,36 @@ inline TableBytes object_header(const BoardOptions& o) {
     }
     h.u8(r, 0xFF); h.u8(r + 1, 2);
   };
-  i2c_hpd(0x130, kLine1, 7);    // DVI-I: DDC1, HPD1
-  i2c_hpd(0x140, kLine2, -1);   // VGA: DDC2, no pin
-  i2c_hpd(0x150, kLine3, 9);    // HDMI: DDC3, HPD2
-  i2c_hpd(0x160, kLine3, 10);   // DP: DDC3 (its AUX id), HPD3
-  h.u8(0x170, 0xFF); h.u8(0x171, 2);
+  i2c_hpd(0x138, kLine1, 7);    // DVI-I: DDC1, HPD1
+  i2c_hpd(0x148, kLine2, -1);   // VGA: DDC2 (the Nutmeg's AUX with `bridges`), no pin
+  i2c_hpd(0x158, kLine3, 9);    // HDMI: DDC3, HPD2
+  i2c_hpd(0x168, kLine3, 10);   // DP: DDC3 (its AUX id), HPD3
+  h.u8(0x178, 0xFF); h.u8(0x179, 2);
+  if (o.bridges) i2c_hpd(0x188, kLine4, -1);   // LVDS: DDC4 (the Travis's AUX), no pin
+  if (o.hdmi_router) {
+    // The router object table: one router, its source and destination list, then its records (I2C at 0xE8, the DDC mux on pins 0x03
+    // with states 0x02 for the DVI-I and 0x01 for the HDMI connector, the clock/data mux on pins 0x0C with 0x08 and 0x04).
+    h.u16(0x08, 0x1A0);
+    h.u8(0x1A0, 1);
+    h.u16(0x1A4, kRouter); h.u16(0x1A6, 0x1B0); h.u16(0x1A8, 0x1C0);
+    h.u8(0x1B0, 1); h.u16(0x1B1, kGpu);
+    h.u8(0x1B3, 2); h.u16(0x1B4, kConnDviI); h.u16(0x1B6, kConnHdmi);
+    uint32_t r = 0x1C0;
+    if (o.router_i2c) {
+      h.u8(r, 1); h.u8(r + 1, 4); h.u8(r + 2, o.router_line); h.u8(r + 3, 0xE8);
+      r += 4;
+    }
+    h.u8(r, 0x0E); h.u8(r + 1, 6); h.u8(r + 2, 0); h.u8(r + 3, 0x03); h.u8(r + 4, 0x02); h.u8(r + 5, 0x01);
+    r += 6;
+    h.u8(r, 0x0F); h.u8(r + 1, 6); h.u8(r + 2, 0); h.u8(r + 3, 0x0C); h.u8(r + 4, 0x08); h.u8(r + 5, 0x04);
+    r += 6;
+    h.u8(r, 0xFF); h.u8(r + 1, 2);
+  }
   return h;
 }
 
-inline std::vector<uint8_t> gpio_i2c_body() {
-  std::vector<uint8_t> b(3 * 27, 0);
+inline std::vector<uint8_t> gpio_i2c_body(bool fourth_line = false) {
+  std::vector<uint8_t> b((fourth_line ? 4 : 3) * 27, 0);
   auto entry = [&](uint32_t i, uint16_t mask_reg, uint8_t id) {
     uint8_t* e = b.data() + i * 27;
     // Clock and data share each register: MASK, EN, Y, A at +0, +1, +2, +3.
@@ -136,6 +199,7 @@ inline std::vector<uint8_t> gpio_i2c_body() {
   entry(0, kDdc1, kLine1);
   entry(1, kDdc2, kLine2);
   entry(2, kDdc3, kLine3);
+  if (fourth_line) entry(3, kDdc4, kLine4);
   return b;
 }
 
@@ -166,7 +230,7 @@ inline std::vector<uint8_t> firmware_info_body(const BoardOptions& o) {
 inline std::vector<uint8_t> evergreen_board_image(const BoardOptions& o = BoardOptions()) {
   namespace data = hardware::amd_atom::data;
   amdatomtest::ImageBuilder ib;
-  (void)ib.data(data::kGPIO_I2C_Info, gpio_i2c_body());
+  (void)ib.data(data::kGPIO_I2C_Info, gpio_i2c_body(o.bridges));
   (void)ib.data(data::kGPIO_Pin_LUT, pin_lut_body());
   if (o.object_table) (void)ib.data(data::kObject_Header, object_header(o).body(), 1, 3);
   if (o.firmware_info) (void)ib.data(data::kFirmwareInfo, firmware_info_body(o), 1, 4);

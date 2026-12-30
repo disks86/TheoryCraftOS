@@ -24,6 +24,7 @@
 // the interrupt classification and the MP1 acknowledge, BACO from the table and the strap, Cyan Skillfish, and failures at each step
 // (PMFW not running, a refused message, no memory, a broken table) with everything given back.
 #include <stdio.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <vector>
@@ -608,7 +609,72 @@ void test_video_power() {
   }
 }
 
+void test_display_smu() {
+  using Clk = fw::swsmu::Clock;
+  const auto id = [](Clk c) { return FakeAmdNavi1xSmu11::clock_id(c); };
+  {
+    Bench b;
+    DisplaySmuClocks c;
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::NotSupported && c.memory_levels == 0);
+    PowerReport report;
+    CHECK(b.power->start(b.ps, &report) == fw::SmuStatus::Ok);
+    // UCLK has no DC-mode answer (GetMaxDpmFreq: 750); SOCCLK 900, DCEFCLK 650, DISPCLK 1200, PHYCLK 810; PIXCLK answers 0 twice.
+    b.fw11->dc_max[id(Clk::Socclk)] = 900;
+    b.fw11->dc_max[id(Clk::Dcefclk)] = 650;
+    b.fw11->dc_max[id(Clk::Dispclk)] = 1200;
+    b.fw11->dc_max[id(Clk::Phyclk)] = 810;
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::Ok);
+    CHECK(c.memory_levels == 3 && c.memory_level_khz[0] == 100000 && c.memory_level_khz[1] == 500000 && c.memory_level_khz[2] == 750000);
+    CHECK(c.have_maxima && c.max_memclk_khz == 750000 && c.max_socclk_khz == 900000 && c.max_dcfclk_khz == 650000);
+    CHECK(c.max_dispclk_khz == 1200000 && c.max_phyclk_khz == 810000 && c.max_dppclk_khz == 0 && c.max_dscclk_khz == 0);
+    CHECK(b.fw11->sent_with(Msg::GetDcModeMaxDpmFreq, uint32_t{id(Clk::Uclk)} << 16) && b.fw11->sent_with(Msg::GetMaxDpmFreq, uint32_t{id(Clk::Uclk)} << 16));
+    CHECK(b.fw11->sent_with(Msg::GetDcModeMaxDpmFreq, uint32_t{id(Clk::Pixclk)} << 16));
+    // UCLK above SOCCLK is capped at it.
+    b.fw11->dc_max[id(Clk::Uclk)] = 1000;
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::Ok && c.max_memclk_khz == 900000);
+    // A refused message fails the whole answer.
+    b.fw11->responses[b.fw11->number(Msg::GetDcModeMaxDpmFreq)] = 0xFF;
+    CHECK(b.power->display_clocks(&c) != fw::SmuStatus::Ok && !c.have_maxima && c.memory_levels == 0);
+    b.fw11->responses.clear();
+
+    // The watermark table goes to TABLE_WATERMARKS through the driver table.
+    std::vector<uint8_t> table(smu::watermarks::kBytes);
+    for (size_t i = 0; i < table.size(); ++i) table[i] = static_cast<uint8_t>(i * 7);
+    CHECK(b.power->write_watermarks(ConstByteView(table.data(), table.size())) == fw::SmuStatus::Ok);
+    CHECK(b.fw11->sent_with(Msg::TransferTableDram2Smu, smu::table::kWatermarks));
+    const auto up = b.fw11->uploaded.find(smu::table::kWatermarks);
+    CHECK(up != b.fw11->uploaded.end() && up->second.size() >= table.size() && std::equal(table.begin(), table.end(), up->second.begin()));
+    CHECK(b.power->write_watermarks(ConstByteView(table.data(), table.size() - 1)) == fw::SmuStatus::InvalidArgument);
+    b.fw11->responses[b.fw11->number(Msg::TransferTableDram2Smu)] = 0xFF;
+    CHECK(b.power->write_watermarks(ConstByteView(table.data(), table.size())) != fw::SmuStatus::Ok);
+    b.fw11->responses.clear();
+    b.power->stop();
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::NotSupported);
+    CHECK(b.power->write_watermarks(ConstByteView(table.data(), table.size())) == fw::SmuStatus::NotSupported);
+  }
+  {
+    // Without DPM on UCLK, SOCCLK and DCEFCLK: the boot clocks; DISPCLK and PHYCLK unlimited; nothing asked.
+    Bench b;
+    b.fw11->refuse = (uint64_t{1} << feat::kDpmUclk) | (uint64_t{1} << feat::kDpmSocclk) | (uint64_t{1} << feat::kDpmDcefclk);
+    PowerReport report;
+    CHECK(b.power->start(b.ps, &report) == fw::SmuStatus::Ok);
+    const size_t sent = b.fw11->sent.size();
+    DisplaySmuClocks c;
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::Ok && b.fw11->sent.size() == sent);
+    CHECK(c.memory_levels == 1 && c.memory_level_khz[0] == 500000);
+    CHECK(c.max_memclk_khz == 500000 && c.max_socclk_khz == 600000 && c.max_dcfclk_khz == 300000);
+    CHECK(c.max_dispclk_khz == 0xFFFFFFFFu && c.max_phyclk_khz == 0xFFFFFFFFu);
+    b.power->stop();
+  }
+  {
+    Bench b(Chip::kCyanSkillfish, 0x13FE);
+    DisplaySmuClocks c;
+    CHECK(b.power->display_clocks(&c) == fw::SmuStatus::NotSupported);
+  }
+}
+
 int main() {
+  test_display_smu();
   test_video_power();
   test_info_power();
   test_bring_up_order();

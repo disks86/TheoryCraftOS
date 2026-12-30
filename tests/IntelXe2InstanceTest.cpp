@@ -183,6 +183,8 @@ void test_dead_device() {
   IntelXe2Instance instance(context);
   CHECK(!instance.start() && strcmp(instance.status(), "failed: identification (GMD_ID)") == 0);
   CHECK(instance.probe() == nullptr && instance.stack() == nullptr && b.function_untouched());
+  CHECK(instance.shader_backend() == nullptr && instance.graphics_device() == nullptr);
+  CHECK(instance.graphics_status() == Xe2RenderStatus::NotReady);
   CHECK(strcmp(instance.name(), "Intel Lunar Lake graphics (Xe2)") == 0);
 }
 
@@ -222,6 +224,8 @@ void test_survivability() {
   if (!instance) return;
   CHECK(strcmp(instance->status(), "survivability mode") == 0 && strcmp(instance->name(), "Intel Arc Battlemage (Xe2)") == 0);
   CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
+  CHECK(static_cast<IntelXe2Instance*>(instance)->graphics_status() == Xe2RenderStatus::NotReady);   // no xe backend in the mode
+  CHECK(instance->shader_backend() == nullptr);   // nothing runs in the mode (11.6's compiler comes with a running device)
   // The services 15.6 lets run in the mode: the SoC remapper and telemetry; no flash without FDO mode, no I2C controller in this model
   // (its endpoint record reads 0), and no local-memory manager.
   IntelXe2Stack* stack = static_cast<IntelXe2Instance*>(instance)->stack();   // the factory's instances are IntelXe2Instance

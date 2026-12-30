@@ -602,6 +602,29 @@ inline constexpr TableField kMmHubPadding{0x058, 32, 8};   // uint32_t[8]
 }  // namespace metrics_nv12
 inline constexpr uint32_t kMetricsUnionBytes = 120;   // SmuMetrics_NV1X_t
 
+// Section 3: the watermark-range table (TABLE_WATERMARKS) and the clock domains of its rows (WM_CLOCK_e).
+namespace watermark_row {
+inline constexpr uint32_t kBytes = 44;
+inline constexpr TableField kMinClock{0x000, 2, 1};   // uint16_t
+inline constexpr TableField kMaxClock{0x002, 2, 1};   // uint16_t
+inline constexpr TableField kMinUclk{0x004, 2, 1};   // uint16_t
+inline constexpr TableField kMaxUclk{0x006, 2, 1};   // uint16_t
+inline constexpr TableField kWmSetting{0x008, 1, 1};   // uint8_t
+inline constexpr TableField kPadding{0x009, 3, 3};   // uint8_t[3]
+inline constexpr TableField kMmHubPadding{0x00C, 32, 8};   // uint32_t[8]
+}  // namespace watermark_row
+namespace watermarks {
+inline constexpr uint32_t kBytes = 384;
+inline constexpr TableField kWatermarkRow{0x000, 352, 8};   // WatermarkRowGeneric_t[8]
+inline constexpr TableField kMmHubPadding{0x160, 32, 8};   // uint32_t[8]
+}  // namespace watermarks
+namespace wm_clock {
+inline constexpr uint8_t kSocclk = 0;
+inline constexpr uint8_t kDcefclk = 1;
+inline constexpr uint8_t kCount = 2;
+}  // namespace wm_clock
+inline constexpr uint32_t kNumWmRanges = 4;
+
 // Section 4: the video-BIOS power-play table (smu_11_0_powerplay_table) and its constants.
 namespace powerplay {
 inline constexpr uint32_t kTableFormatRevision = 0xC;

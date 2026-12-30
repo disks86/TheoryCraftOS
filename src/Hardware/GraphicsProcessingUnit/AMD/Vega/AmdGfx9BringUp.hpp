@@ -46,8 +46,13 @@
 // Fini and the unwinding of a failed step ungate first (15.3 runtime step 1: GFXOFF disallowed synchronously), so that every register
 // access that follows reaches a powered graphics core; the disallow / allow calls stay paired over init, fini, suspend and resume.
 //
+// Late init (7.5 step 8, 7.1 step 6, 9.7, 15.8 / 18 step 11): the CP fault interrupts, the self-ring aperture, the VM fault interrupts
+// of every hub (their entries go from the IH to the fault path AmdGfx9Faults, 9.7 / 18 step 13), and on the GFX RAS chips at cold boot
+// (not on a resume or after a reset) the GDS clear on compute ring 0 and the reset of the GFX counters (Aldebaran: also the MMHUB 1.7
+// counters and the error-status registers). Once everything is up the TLB flushes of 9.6 go through the KIQ (AmdGfx9Gmc::attach_kiq).
+//
 // What is not part of this class: identification, the BAR mapping and the memory placement (18 steps 1-2, AmdGfx9Device), video (step
-// 9, I1), the RAS late init (step 11), the cleaner shader (10.10: its binary is not in the document, gap G-CLEANERBIN), and the GC
+// 9, I1), the GPR initialisation and fault cleaner of step 11 (G-RASSHADERS), the cleaner shader (10.10: its binary is not in the document, gap G-CLEANERBIN), and the GC
 // 9.4.3 bring-up (O2). GC 9.4.2 (Aldebaran) stops at step 4 (gap G-MMHUB17).
 //
 // Locking: none of its own. init, fini, suspend and resume run from the device's power path one at a time; the rings it exposes are then
@@ -60,11 +65,13 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSubmit.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Cp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Faults.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9GfxFini.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9GfxPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Gmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Ih.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Nbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Ras.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Rlc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Sdma.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -116,6 +123,11 @@ class IAmdGfx9BringUpPlatform {
   [[nodiscard]] virtual bool allocate(uint64_t bytes, uint64_t alignment, BringUpBuffer* out) = 0;
   // Gives a buffer back; `buffer` is cleared. An invalid buffer is ignored.
   virtual void release(BringUpBuffer& buffer) = 0;
+  // 8.4 / 7.7 step 6: puts the CP jump tables (built in the GTT buffer `table`) where the RLC can reach them and gives their MC address.
+  // RLC_JUMP_TABLE_RESTORE holds address >> 8 in 32 bits, so the copy must lie below 1 TiB of the MC space and be 256-byte aligned; the
+  // GART sits at the top of the 48-bit space on GFX9 (AmdgpuCore.md 9.2 "best fit"), so the device copies the table into VRAM. Called
+  // on every RLC resume (the VRAM copy may have been lost). False: no such memory (the bring-up stops at the RLC step).
+  [[nodiscard]] virtual bool place_cp_table(ArrayView<const uint32_t> table, uint64_t* mc_address) = 0;
   // Step 6: start the PSP and load the SMU and engine images (8.2), start the SMU; or provide the images for the direct load. `resume`
   // is set on a resume. False: the microcode is not there (the bring-up stops and undoes steps 3-5).
   [[nodiscard]] virtual bool load_microcode(bool resume, MicrocodeState* out) = 0;
@@ -145,7 +157,8 @@ struct BringUpParams {
   uint64_t doorbell_aperture_bytes = 0;      // BAR 2's size (10.6 step 3.5, the enlarged range)
   uint32_t cpu_page_bytes = 4096;            // 7.1 step 2
   uint32_t compute_rings = kMaxKernelComputeRings;   // 10.1: 1 to 8 kernel compute rings
-  bool retry_faults = false;                 // 9.7 (the retry-fault path is D8; off by default)
+  bool retry_faults = false;                 // 9.7 / AmdgpuCore.md 9.10 (off by default; the fault path handles them, AmdGfx9Faults)
+  bool gfx_ras = false;                      // 15.8: RAS on the GFX block (Vega 20, Arcturus, Aldebaran): the step 11 late init
   bool tcp_hash_64k = false, tcp_hash_2m = false, tcp_hash_1g = false;   // 7.5 step 4 (DF settings; GC 9.4.1 / 9.4.2)
   bool compiler_inserts_barrier_wait = true; // 7.5 step 3.9 (GC 9.4.1)
   bool clock_gating = true;                  // step 10
@@ -189,12 +202,16 @@ struct BringUpReport {
   uint32_t pg_flags = 0;                     // the power-gating set the RLC resume and the gate used (power_gating_flags)
   bool gfxoff_enabled = false;               // the GFXOFF setup allowed GFXOFF (15.5)
   bool power_gated = false;                  // the 15.3 gate ran (GFXOFF re-allowed through the control)
+  bool ras_gds_cleared = false;              // 15.8: the GDS clear ran on compute ring 0 (cold boot of a GFX RAS chip with GDS)
+  bool ras_gds_skipped = false;              // 15.8: compute ring 0 was not ready, so the GDS clear did not run
+  bool ras_counters_reset = false;           // 15.8 / 18 step 11: the GFX (and Aldebaran MMHUB) counters were reset
 };
 
 class AmdGfx9BringUp {
  public:
   AmdGfx9BringUp(allocators::IAllocator& allocator, amd_core::AmdCoreMmio& mmio, AmdGfx9Gc& gc, AmdGfx9Nbio& nbio, AmdGfx9Gmc& gmc,
-                 driver::IRegisterSpace* doorbells, IAmdGfx9BringUpPlatform& platform, ISdmaPowerControl* sdma_power = nullptr);
+                 driver::IRegisterSpace* doorbells, IAmdGfx9BringUpPlatform& platform, ISdmaPowerControl* sdma_power = nullptr,
+                 IAmdGfx9VmOwner* vm_owner = nullptr);
   ~AmdGfx9BringUp();
   AmdGfx9BringUp(const AmdGfx9BringUp&) = delete;
   AmdGfx9BringUp& operator=(const AmdGfx9BringUp&) = delete;
@@ -232,6 +249,9 @@ class AmdGfx9BringUp {
   AmdGfx9Ih* ih() { return ih_.get(); }
   AmdGfx9Sdma& sdma() { return sdma_; }
   AmdGfx9Cp& cp() { return cp_; }
+  // 9.7: the fault path the IH hands its VM fault entries to (the owner's soft-ring worker runs faults().drain()).
+  AmdGfx9Faults& faults() { return faults_; }
+  AmdGfx9Ras& ras() { return ras_; }
   AmdGfx9GfxPower& power() { return power_; }
   ArrayView<const KernelQueue> kernel_queues() const { return ArrayView<const KernelQueue>(queues_, queue_count_); }
   // 10.2: the buffers (for the device's own use and for tests).
@@ -262,6 +282,7 @@ class AmdGfx9BringUp {
   [[nodiscard]] bool step_sdma(BringUpReport* report);
   void step_clock_gating(BringUpReport* report);
   [[nodiscard]] bool step_power_gating(BringUpReport* report);
+  [[nodiscard]] bool step_ras_late_init(BringUpReport* report);
   [[nodiscard]] bool gating_used() const;
   [[nodiscard]] GcStatus ungate();
   [[nodiscard]] uint32_t scratch_register() const;
@@ -282,6 +303,8 @@ class AmdGfx9BringUp {
   AmdGfx9Rlc rlc_;
   AmdGfx9Sdma sdma_;
   AmdGfx9GfxFini gfx_fini_;
+  AmdGfx9Ras ras_;
+  AmdGfx9Faults faults_;
 
   BringUpParams params_;
   MicrocodeState microcode_;

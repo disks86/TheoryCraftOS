@@ -98,6 +98,9 @@ class AmdEvergreenVce {
   void process_fences();
   // Waits up to `timeout_us` for each attached ring's last fence.
   void wait_fences(uint64_t timeout_us);
+  // Medium-grain clock gating of the block (off while VCE encodes; the Trinity DPM drives it through the device). Nothing without the
+  // engine.
+  void set_mgcg(bool enable);
   bool started() const { return started_; }
   amd_radeon::AmdRadeonVce* engine() { return engine_.get(); }
   uint32_t key_select() const;

@@ -21,6 +21,7 @@
 #   AmdSiSmcLayouts.hpp the SMC message identifiers and flags of SouthernSeaIslands.Smc.md section 1 and the byte offsets, element counts and
 #                       sizes of every table structure of its sections 2 (smc::si), 3 (smc::ci) and 4 (smc::kv)
 #   AmdSiCiPowerTune.hpp the GFX7 discrete PowerTune defaults of SouthernSeaIslands.PowerTune.md section 5 (ci_pt_defaults)
+#   AmdSiSiPowerTune.hpp the GFX6 CAC register lists, PowerTune data and DTE data of SouthernSeaIslands.PowerTune.md sections 2 to 4
 import os, re, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -1001,6 +1002,167 @@ def emit_ci_powertune(sets, values):
     return '\n'.join(out)
 
 
+# --- GFX6 PowerTune tables -----------------------------------------------------------------------------------------------------------------
+
+SI_PT_FIELDS = [('cac_window', 'uint32_t'), ('l2_lta_window_size_default', 'uint8_t'), ('lts_truncate_default', 'uint8_t'),
+                ('shift_n_default', 'uint8_t'), ('operating_temp', 'uint8_t'), ('at', 'int64_t'), ('bt', 'int64_t'), ('av', 'int64_t'),
+                ('bv', 'int64_t'), ('t_slope', 'int64_t'), ('t_intercept', 'int64_t'), ('t_ref', 'uint32_t'), ('fixed_kt', 'int64_t'),
+                ('lkge_lut_v0_percent', 'uint32_t')]
+SI_DTE_SCALARS = [('k', 'uint32_t', 1 << 32), ('t0', 'uint32_t', 1 << 32), ('max_t', 'uint32_t', 1 << 32), ('window_size', 'uint8_t', 256),
+                  ('temp_select', 'uint8_t', 256), ('dte_mode', 'uint8_t', 256), ('tdep_count', 'uint32_t', 1 << 32),
+                  ('t_threshold', 'uint32_t', 1 << 32)]
+SI_DTE_ARRAYS = [('tau', 'uint32_t', 5, 1 << 32), ('r', 'uint32_t', 5, 1 << 32), ('t_limits', 'uint8_t', 16, 256),
+                 ('tdep_tau', 'uint32_t', 16, 1 << 32), ('tdep_r', 'uint32_t', 16, 1 << 32)]
+
+
+def si_powertune():
+    text = read('SouthernSeaIslands.PowerTune.md')
+
+    def section(head, nxt):
+        start = text.find(head)
+        end = text.find(nxt, start)
+        if start < 0 or end < 0:
+            fail('PowerTune companion: no section "%s"' % head)
+        return text[start:end]
+
+    # Section 2: the CAC register lists.
+    lists = []
+    current = None
+    for line in section('## 2. GFX6 CAC register lists', '## 3.').splitlines():
+        m = re.match(r'### `(\w+)` \((\d+) entries\)', line)
+        if m:
+            current = {'name': m.group(1), 'count': int(m.group(2)), 'rows': []}
+            lists.append(current)
+            continue
+        if current is None or not line.startswith('|'):
+            continue
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if cells[0] in ('Register',) or cells[0].startswith('---'):
+            continue
+        r = re.fullmatch(r'(CGIND|MMR) (0x[0-9A-Fa-f]+)(?: \(.*\))?', cells[0])
+        if not r or len(cells) != 5:
+            fail('PowerTune %s: row %s' % (current['name'], line))
+        kind = 1 if r.group(1) == 'CGIND' else 0
+        offset, mask, shift, value = int(r.group(2), 16), int(cells[1], 16), int(cells[3]), int(cells[4], 16)
+        if mask >> 32 or value >> 32 or shift > 31:
+            fail('PowerTune %s: value out of range in %s' % (current['name'], line))
+        current['rows'].append((offset, mask, shift, value, kind))
+    for l in lists:
+        if len(l['rows']) != l['count']:
+            fail('PowerTune %s: %d rows, heading says %d' % (l['name'], len(l['rows']), l['count']))
+    if len(lists) < 20:
+        fail('PowerTune section 2 looks short: %d lists' % len(lists))
+
+    # Section 3: the PowerTune data sets.
+    sets, data = None, {}
+    for line in section('## 3. GFX6 PowerTune data', '## 4.').splitlines():
+        if not line.startswith('|'):
+            continue
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if cells[0] == 'Field':
+            sets = [c.strip('`') for c in cells[1:]]
+            data = {s: {} for s in sets}
+            continue
+        if sets is None or cells[0].startswith('---'):
+            continue
+        for s, cell in zip(sets, cells[1:]):
+            if cells[0] == 'dc_cac[0..7]':
+                nums = [int(v.strip(), 0) for v in cell.split(',')]
+                if len(nums) != 8:
+                    fail('PowerTune %s dc_cac: %s' % (s, cell))
+                data[s]['dc_cac'] = nums
+            elif cells[0] == 'enable_powertune_by_default':
+                data[s]['enable'] = {'true': True, 'false': False}[cell]
+            else:
+                v = re.match(r'(-?0x[0-9A-Fa-f]+|-?\d+)', cell)
+                if not v:
+                    fail('PowerTune %s %s: %s' % (cells[0], s, cell))
+                data[s][cells[0]] = int(v.group(1), 0)
+    if sets is None or len(sets) != 6:
+        fail('PowerTune section 3: expected six data sets')
+    for s in sets:
+        for name, kind in SI_PT_FIELDS:
+            if name not in data[s]:
+                fail('PowerTune data %s: %s missing' % (s, name))
+            if kind.startswith('uint') and not 0 <= data[s][name] < (1 << int(kind[4:-2])):
+                fail('PowerTune data %s: %s out of range' % (s, name))
+        if 'dc_cac' not in data[s] or 'enable' not in data[s]:
+            fail('PowerTune data %s incomplete' % s)
+
+    # Section 4: the DTE data sets.
+    dte, name = {}, None
+    for line in section('## 4. GFX6 DTE data', '## 5.').splitlines():
+        m = re.match(r'### `dte_data_(\w+)`', line)
+        if m:
+            name = m.group(1)
+            dte[name] = {}
+            continue
+        if name is None or not line.startswith('|'):
+            continue
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if cells[0] in ('Field',) or cells[0].startswith('---'):
+            continue
+        if cells[0] == 'enable_dte_by_default':
+            dte[name]['enable'] = {'true': True, 'false': False}[cells[1]]
+        elif ',' in cells[1]:
+            dte[name][cells[0]] = [int(v.strip(), 0) for v in cells[1].split(',')]
+        else:
+            dte[name][cells[0]] = int(cells[1], 0)
+    if len(dte) != 16:
+        fail('PowerTune section 4: expected 16 DTE sets, found %d' % len(dte))
+    for s, d in dte.items():
+        for field, _, limit in SI_DTE_SCALARS:
+            if not isinstance(d.get(field), int) or not 0 <= d[field] < limit:
+                fail('DTE %s: %s missing or out of range' % (s, field))
+        for field, _, count, limit in SI_DTE_ARRAYS:
+            if not isinstance(d.get(field), list) or len(d[field]) != count or any(not 0 <= v < limit for v in d[field]):
+                fail('DTE %s: %s missing or out of range' % (s, field))
+        if 'enable' not in d:
+            fail('DTE %s: enable missing' % s)
+    return lists, sets, data, dte
+
+
+def emit_si_powertune(lists, sets, data, dte):
+    out = [LICENSE, '',
+           '// The GFX6 PowerTune tables of docs/Hardware/AMD/SouthernSeaIslands.PowerTune.md: the CAC register lists of section 2, the',
+           '// PowerTune data of section 3 (si_powertune_data) and the DTE data of section 4 (si_dte_data). Generated by generate_tables.py beside',
+           '// this file; do not edit. A list holds its entries without the 0xFFFFFFFF terminator; an empty list is an empty view.',
+           '#pragma once', '#include <stdint.h>', '#include "Utility/ArrayView.hpp"', '', 'namespace hardware::amd_si::tables {', '',
+           '// One read-modify-write (Dpm.md 4.2): the field `mask` of the register gets (value << shift) & mask.',
+           'enum class SiCacSpace : uint8_t { Mmr = 0, Cgind = 1 };',
+           'struct SiCacEntry {', '  uint32_t offset;', '  uint32_t mask;', '  uint32_t shift;', '  uint32_t value;', '  SiCacSpace space;', '};', '',
+           'struct SiPowerTuneData {']
+    out += ['  %s %s;' % (kind, name) for name, kind in SI_PT_FIELDS]
+    out += ['  uint32_t dc_cac[8];', '  bool enable_powertune_by_default;', '};', '', 'struct SiDteData {']
+    out += ['  %s %s[%d];' % (kind, name, count) for name, kind, count, _ in SI_DTE_ARRAYS]
+    out += ['  %s %s;' % (kind, name) for name, kind, _ in SI_DTE_SCALARS]
+    out += ['  bool enable_dte_by_default;', '};', '']
+    for l in lists:
+        ident = 'kSi' + pascal(l['name'])
+        if l['rows']:
+            out.append('inline constexpr SiCacEntry %sEntries[] = {' % ident)
+            for offset, mask, shift, value, kind in l['rows']:
+                out.append('    {0x%X, 0x%08X, %d, 0x%X, SiCacSpace::%s},' % (offset, mask, shift, value, 'Cgind' if kind else 'Mmr'))
+            out.append('};')
+            out.append('inline constexpr ArrayView<const SiCacEntry> %s(%sEntries);' % (ident, ident))
+        else:
+            out.append('inline constexpr ArrayView<const SiCacEntry> %s{};' % ident)
+    out.append('')
+    for s in sets:
+        d = data[s]
+        out.append('inline constexpr SiPowerTuneData kSiPowerTune%s = {' % pascal(s))
+        out.append('    ' + ', '.join(str(d[name]) for name, _ in SI_PT_FIELDS) + ',')
+        out.append('    {' + ', '.join(str(v) for v in d['dc_cac']) + '}, %s};' % ('true' if d['enable'] else 'false'))
+    out.append('')
+    for s, d in dte.items():
+        out.append('inline constexpr SiDteData kSiDte%s = {' % pascal(s))
+        for field, _, _, _ in SI_DTE_ARRAYS:
+            out.append('    {' + ', '.join(str(v) for v in d[field]) + '},')
+        out.append('    ' + ', '.join(str(d[field]) for field, _, _ in SI_DTE_SCALARS) + ', %s};' % ('true' if d['enable'] else 'false'))
+    out += ['', '}  // namespace hardware::amd_si::tables', '']
+    return '\n'.join(out)
+
+
 def write(name, text):
     path = os.path.join(here, name)
     with open(path, 'w', encoding='utf-8') as f:
@@ -1039,6 +1201,9 @@ def main():
     pt_sets, pt_values = ci_powertune()
     write('AmdSiCiPowerTune.hpp', emit_ci_powertune(pt_sets, pt_values))
     print('AmdSiCiPowerTune.hpp: %s' % ', '.join(pt_sets))
+    si_lists, si_sets, si_data, si_dte = si_powertune()
+    write('AmdSiSiPowerTune.hpp', emit_si_powertune(si_lists, si_sets, si_data, si_dte))
+    print('AmdSiSiPowerTune.hpp: %d CAC lists, %d PowerTune sets, %d DTE sets' % (len(si_lists), len(si_sets), len(si_dte)))
     print('AmdSiSmcLayouts.hpp: %d messages and flags, %d / %d / %d structures' % (len(smc_order), len(smc_sections['si']), len(smc_sections['ci']), len(smc_sections['kv'])))
     print('AmdSiStateRegisters.hpp: %d GFX6 and %d GFX7 registers, %d enumerations' % (len(state['gfx6']), len(state['gfx7']), len(state_enums)))
     print('AmdSiRegisters.hpp: %d GFX6 and %d GFX7 rows (%d macros skipped); AmdSiTables.hpp: %d PCI IDs, %d names, %d tables; AmdSiTileModes.hpp: %d tables; '

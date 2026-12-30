@@ -31,6 +31,7 @@
 #include "FakeDriverTime.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xGpuMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPte.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPreOsFramebuffer.hpp"
 #include "RegisterModel.hpp"
 
 using namespace hardware::amd_navi2x;
@@ -522,6 +523,107 @@ void test_threads() {
   CHECK_EQ(tlb.flushes.load(), 4 * 150);   // one per GTT allocation and one per GTT release, half of them GTT
 }
 
+// 9.1: the pre-OS frame buffer from D1VGA_CONTROL, HUBP0's viewport height and HUBPREQ0's pitch, at the discovery table's display bases.
+void test_preos_framebuffer() {
+  Navi2xIdentity id;
+  id.display_pipes = 6;
+  id.dcn_bases[0] = 0x12;
+  id.dcn_bases[1] = 0x100;    // not the usual 0xC0: the bases come from the table
+  id.dcn_bases[2] = 0x3500;
+  id.dcn_base_count = 3;
+  const uint64_t vga = (0x100 + 0x000C) * 4, viewport = (0x3500 + 0x05EA) * 4, pitch = (0x3500 + 0x0607) * 4;
+  CHECK_EQ(dcn::kD1VgaControl.offset, 0x000C);
+  CHECK_EQ(dcn::kHubp0PriViewportDimension.offset, 0x05EA);
+  CHECK_EQ(dcn::kHubpreq0SurfacePitch.offset, 0x0607);
+  {
+    // VGA mode: the 9 MiB VGA allocation, without reading the pipe.
+    Rig rig;
+    rig.bar.poke(vga, 0x00000101);   // D1VGA_MODE_ENABLE and D1VGA_TIMING_SELECT
+    PreOsFbReport r;
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK(r.measured);
+    CHECK(r.vga_mode);
+    CHECK_EQ(r.scanout_bytes, 9 * kMiB);
+    CHECK_EQ(r.stolen.first_bytes, 9 * kMiB);
+    CHECK_EQ(r.stolen.rest_bytes, 0);
+    CHECK_EQ(rig.bar.read_count(viewport), 0);
+    CHECK_EQ(rig.bar.read_count(pitch), 0);
+    CHECK_EQ(rig.bar.write_count(), 0);   // measuring writes nothing
+  }
+  {
+    // A 3840 x 2160 surface: height x pitch x 4, the part past 9 MiB reserved right after it. The other fields of the two registers (the
+    // viewport width, the meta pitch) and the other VGA bits do not count.
+    Rig rig;
+    rig.bar.poke(vga, 0x03010300);   // D1VGA_MODE_ENABLE clear, the other fields set
+    rig.bar.poke(viewport, (2160u << 16) | 3840u | 0xC000C000u);
+    rig.bar.poke(pitch, (0x1234u << 16) | 3840u | 0xC000C000u);
+    PreOsFbReport r;
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK(r.measured);
+    CHECK(!r.vga_mode);
+    CHECK_EQ(r.viewport_height, 2160);
+    CHECK_EQ(r.pitch, 3840);
+    CHECK_EQ(r.scanout_bytes, 2160ull * 3840 * 4);
+    CHECK_EQ(r.stolen.first_bytes, 9 * kMiB);
+    CHECK_EQ(r.stolen.total(), 2160ull * 3840 * 4);
+    // A smaller surface lies inside the first 9 MiB.
+    rig.bar.poke(viewport, 768u << 16);
+    rig.bar.poke(pitch, 1024u);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK_EQ(r.stolen.first_bytes, 768ull * 1024 * 4);
+    CHECK_EQ(r.stolen.rest_bytes, 0);
+    // Nothing scanned out: nothing kept.
+    rig.bar.poke(viewport, 0);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK(r.measured);
+    CHECK_EQ(r.stolen.total(), 0);
+    // The largest the fields allow, and VRAM that would keep less than 8 MiB: nothing is reserved (AmdgpuCore.md 9.2 step 4).
+    rig.bar.poke(viewport, 0x3FFFu << 16);
+    rig.bar.poke(pitch, 0x3FFFu);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK_EQ(r.scanout_bytes, 0x3FFFull * 0x3FFF * 4);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 0x3FFFull * 0x3FFF * 4 + 8 * kMiB - 1, &r) == PreOsFbStatus::kOk);
+    CHECK_EQ(r.stolen.total(), 0);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 0x3FFFull * 0x3FFF * 4 + 8 * kMiB, &r) == PreOsFbStatus::kOk);
+    CHECK_EQ(r.stolen.total(), 0x3FFFull * 0x3FFF * 4);
+  }
+  {
+    // A virtual function, and a headless part: no register is read and nothing kept.
+    Rig rig;
+    rig.bar.poke(vga, 1);
+    PreOsFbReport r;
+    CHECK(measure_preos_framebuffer(rig.mmio, id, true, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK(!r.measured);
+    CHECK_EQ(r.stolen.total(), 0);
+    Navi2xIdentity headless = id;
+    headless.display_pipes = 0;
+    CHECK(measure_preos_framebuffer(rig.mmio, headless, false, 16 * kGiB, &r) == PreOsFbStatus::kOk);
+    CHECK(!r.measured);
+    CHECK_EQ(rig.bar.read_count(vga), 0);
+  }
+  {
+    // A display entry without segment 2, and a device that is gone.
+    Rig rig;
+    Navi2xIdentity short_bases = id;
+    short_bases.dcn_base_count = 2;
+    PreOsFbReport r;
+    CHECK(measure_preos_framebuffer(rig.mmio, short_bases, false, 16 * kGiB, &r) == PreOsFbStatus::kNoBases);
+    CHECK_EQ(r.stolen.total(), 0);
+    CHECK_EQ(rig.bar.read_count(vga), 0);
+    rig.bar.set_dead(true);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kRegisterFault);
+    CHECK(!r.measured);
+    CHECK_EQ(r.stolen.total(), 0);
+    // Only the pipe registers read all ones (the VGA register still answers).
+    rig.bar.set_dead(false);
+    rig.bar.poke(viewport, 0xFFFFFFFFu);
+    CHECK(measure_preos_framebuffer(rig.mmio, id, false, 16 * kGiB, &r) == PreOsFbStatus::kRegisterFault);
+    CHECK(!r.measured);
+    CHECK_EQ(r.stolen.total(), 0);
+    CHECK(preos_fb_status_name(PreOsFbStatus::kNoBases)[0] != '?');
+  }
+}
+
 }  // namespace
 
 // A resume with VRAM lost: the table and the scratch page written again from the live GTT buffers; and the teardown's shut_down().
@@ -583,6 +685,7 @@ int main() {
   test_hub_adapter();
   test_threads();
   test_restore_and_shut_down();
+  test_preos_framebuffer();
   if (g_failed) {
     printf("AmdNavi2xGpuMemoryTest: %d failures\n", g_failed);
     return 1;

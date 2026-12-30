@@ -420,6 +420,31 @@ void test_firmware_versions() {
   }
 }
 
+// 16.5 `amdgpu_user_queue` = 2: the GC block keeps one gfx ring and no compute ring, and SET_HW_RESOURCES gives the MES every VMID but
+// the GART's 0 on both hubs (9.1) and every HQD of each compute pipe (10.2: no kernel compute ring to keep back).
+void test_kernel_queues_disabled() {
+  Device d;
+  d.gc_config.kernel_queues_disabled = true;
+  d.mes_config.kernel_queues_disabled = true;
+  const amd_core::BringUpResult r = d.bringup.init();
+  CHECK(r.ok && d.mesb.running() && d.gcb.ring_count() == 1 && d.gcb.topology().compute_rings == 0);
+  if (!r.ok) print_failure(d, r);
+  const amd_core::MesHwResources& res = d.mesb.hw_resources();
+  CHECK(res.vmid_mask_gfxhub == 0xFFFE && res.vmid_mask_mmhub == 0xFFFE);
+  const uint32_t all = (1u << d.chip.compute_queues_per_pipe) - 1;
+  for (uint32_t p = 0; p < 8; ++p) CHECK(res.compute_hqd_mask[p] == (p < d.chip.compute_pipes ? all : 0u));
+  const auto cmds = d.mes.commands();
+  CHECK(!cmds.empty() && cmds[0].opcode == 0 && cmds[0].dword(0x04) == 0xFFFE && cmds[0].dword(0x08) == 0xFFFE && cmds[0].dword(0x14) == all);
+  d.bringup.fini();
+  check_released(d, __LINE__);
+  // The MES block alone (kernel compute rings kept by the GC block): only the VMIDs change.
+  Device e;
+  e.mes_config.kernel_queues_disabled = true;
+  CHECK(e.bringup.init().ok && e.mesb.hw_resources().vmid_mask_gfxhub == 0xFFFE && e.mesb.hw_resources().compute_hqd_mask[0] == 0xE);
+  e.bringup.fini();
+  check_released(e, __LINE__);
+}
+
 void test_event_log() {
   for (bool mes_kiq : {true, false}) {
     Device d(mes_kiq);
@@ -577,6 +602,7 @@ int main() {
   test_bring_up();
   test_legacy_kiq();
   test_firmware_versions();
+  test_kernel_queues_disabled();
   test_event_log();
   test_failures();
   test_refusals();

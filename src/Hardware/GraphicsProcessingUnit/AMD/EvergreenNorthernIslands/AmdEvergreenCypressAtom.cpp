@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressAtom.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenBtcDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomSpreadSpectrum.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomVoltage.hpp"
@@ -31,7 +32,8 @@ using amd_radeon::AtomCall;
 
 bool AmdEvergreenCypressAtom::dividers(uint32_t type, uint32_t clock, bool strobe_mode, CyDividers* out) {
   *out = CyDividers();
-  if (clock == 0 || clock > cy_atom::kClockMask) [[unlikely]] {
+  // A clock of 0 is passed on: the Cayman SPLL table (15.7.2) starts at sclk 0 x 512 and asks the table for its dividers.
+  if (clock > cy_atom::kClockMask) [[unlikely]] {
     last_ = AtomCall::BadArgument;
     return false;
   }
@@ -280,6 +282,7 @@ bool cy_state_from_power_state(const PowerState& state, uint16_t max_vddc_mv, Cy
   out->disallow_on_dc = (state.caps & power_state::kCapsDisallowOnDc) != 0;
   out->vclk_10khz = state.vclk_10khz;
   out->dclk_10khz = state.dclk_10khz;
+  out->uvd = btc_is_uvd_state(state.classification, state.classification2);
   return true;
 }
 

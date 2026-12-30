@@ -52,6 +52,8 @@ amd_fw::Chip fw_chip(Chip chip);
 inline constexpr uint16_t kRvMsgGetSmuVersion = 0x02;
 inline constexpr uint16_t kRvMsgEnableGfxOff = 0x07;
 inline constexpr uint16_t kRvMsgDisableGfxOff = 0x08;
+inline constexpr uint16_t kRvMsgPowerDownVcn = 0x0B;
+inline constexpr uint16_t kRvMsgPowerUpVcn = 0x0C;
 inline constexpr uint16_t kRvMsgPowerDownSdma = 0x0D;
 inline constexpr uint16_t kRvMsgPowerUpSdma = 0x0E;
 inline constexpr uint16_t kRvMsgPowerGateMmHub = 0x35;
@@ -95,6 +97,11 @@ class AmdGfx9ApuSmu final : public ISdmaPowerControl, public IGfxoffControl {
   [[nodiscard]] ApuSmuStatus power_gate_mmhub();
   // 13.1.2.
   [[nodiscard]] ApuSmuStatus sdma_power(bool up);
+  // 13.2 / VideoCodecs.md 4.4, 7.1 step 4: PowerUpVcn / PowerDownVcn with argument 0 (FirmwarePspSmu.md 7.6 "Raven run time"; the renoir
+  // map of FirmwarePspSmu.SwsmuMaps.md on the Renoir family). JPEG 1.0 of the Raven family is powered with VCN.
+  [[nodiscard]] ApuSmuStatus vcn_power(bool up);
+  // PowerUpJpeg / PowerDownJpeg (argument 0): the Renoir family's JPEG 2.0 only; kNotSupported on the Raven family.
+  [[nodiscard]] ApuSmuStatus jpeg_power(bool up);
   // 15.6 / FirmwarePspSmu.md 15.9: the mode-2 reset, DeviceDriverReset (Raven family, 0x1E) or GfxDeviceDriverReset (Renoir family,
   // renoir map) with argument 2, waited for like every other message (the asynchronous form is the 13.0.6 class only).
   [[nodiscard]] ApuSmuStatus mode2_reset();
@@ -121,7 +128,8 @@ class AmdGfx9ApuSmu final : public ISdmaPowerControl, public IGfxoffControl {
 
  private:
   enum class Request : uint8_t {
-    kEnableGfxoff, kDisableGfxoff, kPowerUpSdma, kPowerDownSdma, kPowerGateMmhub, kGetSmuVersion, kMode2Reset,
+    kEnableGfxoff, kDisableGfxoff, kPowerUpSdma, kPowerDownSdma, kPowerGateMmhub, kGetSmuVersion, kMode2Reset, kPowerUpVcn,
+    kPowerDownVcn, kPowerUpJpeg, kPowerDownJpeg,
   };
   [[nodiscard]] ApuSmuStatus send(Request request, uint32_t* result = nullptr, uint32_t argument = 0);
   ApuSmuStatus record(ApuSmuStatus status);
@@ -141,6 +149,43 @@ class AmdGfx9ApuSmu final : public ISdmaPowerControl, public IGfxoffControl {
   ApuSmuStatus last_error_ = ApuSmuStatus::kOk;
   amd_fw::SmuStatus smu_status_ = amd_fw::SmuStatus::Ok;
   uint32_t failures_ = 0;
+};
+
+// The PPSMC numbers of PrepareMp1ForUnload on the discrete RAS chips (FirmwarePspSmu.SmuMessages.md vega20_ppsmc.h; the arcturus_ppt
+// map of FirmwarePspSmu.SwsmuMaps.md gives 0x2C, carried by FirmwarePspSmu's map).
+inline constexpr uint16_t kVega20MsgPrepareMp1ForUnload = 0x40;
+
+// The one SMU message the discrete chips need from this unit before their SMU is started (FirmwarePspSmu.md 7.2 step 10, the hook
+// IPspLoadHooks::prepare_mp1_for_unload): in a reset with RAS on MP0 11.0.2 (Vega 20) and 11.0.4 (Arcturus) the PSP reloads the SMU
+// firmware, and the running PMFW is told first (PrepareMp1ForUnload, no argument). The SMU firmware the PSP loaded at the previous
+// start is still running at that point, so its mailbox answers without the driver tables of 7.3 (G-SMUVRAM concerns those tables only).
+//   - Vega 20 (MP1 11.0.2, powerplay vega20_smumgr): FirmwarePspSmu's powerplay mailbox (6.7) with message 0x40;
+//   - Arcturus (MP1 11.0.2, swsmu arcturus_ppt): the swsmu mailbox (6.5) with the arcturus map.
+// Any other chip is refused with kNotSupported (the loader never asks there). The mailbox has its own lock.
+class AmdGfx9DgpuSmu {
+ public:
+  // `polls` 0: the family's own count (powerplay 1 000 000, swsmu 2 000 000 polls of 1 us, FirmwarePspSmu.md 6.1).
+  AmdGfx9DgpuSmu(amd_fw::IAmdFwDevice& device, driver::ITimeSource& time, Chip chip, uint64_t polls = 0);
+  AmdGfx9DgpuSmu(const AmdGfx9DgpuSmu&) = delete;
+  AmdGfx9DgpuSmu& operator=(const AmdGfx9DgpuSmu&) = delete;
+
+  // Vega 20 and Arcturus.
+  static bool supported(Chip chip) { return chip == Chip::kVega20 || chip == Chip::kArcturus; }
+  // Resolves the mailbox (kNotSupported on another chip, kNoMailbox when it cannot be addressed). Sends nothing.
+  [[nodiscard]] ApuSmuStatus init();
+  bool ready() const { return legacy_.has_value() || swsmu_.has_value(); }
+  // PrepareMp1ForUnload, waited for. kSmuFailed when the SMU refused or did not answer (smu_status() says which).
+  [[nodiscard]] ApuSmuStatus prepare_mp1_for_unload();
+  amd_fw::SmuStatus smu_status() const { return smu_status_; }
+
+ private:
+  amd_fw::IAmdFwDevice& device_;
+  driver::ITimeSource& time_;
+  Chip chip_;
+  uint64_t polls_;
+  Optional<amd_fw::LegacyMailbox> legacy_;
+  Optional<amd_fw::SwsmuMailbox> swsmu_;
+  amd_fw::SmuStatus smu_status_ = amd_fw::SmuStatus::Ok;   // written on the single load path only
 };
 
 }  // namespace hardware::amd_gfx9

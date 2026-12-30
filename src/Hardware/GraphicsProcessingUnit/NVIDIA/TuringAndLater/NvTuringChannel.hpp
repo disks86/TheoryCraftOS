@@ -249,6 +249,14 @@ class NvTuringChannel {
   // (reclaiming from GPGet first), BadArgument for a segment the entry cannot carry, Killed after recovery.
   [[nodiscard]] NvTuringFifoStatus submit(driver::IRegisterSpace& bar0, driver::ITimeSource& time, uint64_t va, uint32_t words, bool subroutine,
                                           bool no_prefetch);
+  // The same for a list of entries given as they are (user pushes with their SET_PB_SEGMENT_EXTENDED_BASE control entries, then the
+  // kernel's fence entry: the EXEC of 17): every entry is encoded first, so an entry the class cannot carry (BadArgument) writes nothing;
+  // then the room for all of them is reserved (NoRoom after 2 s, or for more entries than the ring holds), they are written and GPPut is
+  // moved once, with the doorbell.
+  [[nodiscard]] NvTuringFifoStatus submit_entries(driver::IRegisterSpace& bar0, driver::ITimeSource& time,
+                                                  ArrayView<const nv_memfifo::NvMemFifoGpEntry> entries);
+  // The ring's size in entries (0 before create()).
+  uint32_t gpfifo_entries() const { return live_ ? config_.gpfifo_entries : 0; }
   // 10.10: appends the kernel's fence for the next sequence number to `push` (host methods on subchannel 0) and returns that number. The
   // number is taken only when the whole fence fits. Killed after recovery.
   [[nodiscard]] NvTuringFifoStatus emit_fence(nv_memfifo::NvMemFifoPushWriter& push, uint32_t* sequence);

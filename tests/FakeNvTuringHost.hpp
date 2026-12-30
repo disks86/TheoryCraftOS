@@ -30,7 +30,10 @@
 //     runlist that holds it (10.6 entries carry the instance block and USERD), reads GP_BASE and LIMIT2 from RAMFC (10.2), GPPut from USERD
 //     (10.3), fetches every GPFIFO entry (10.4) and push buffer through the channel's page tables, decodes the method headers (10.5) into a
 //     method log, executes the host semaphore release (SEM_ADDR_LO/HI, SEM_PAYLOAD_LO, SEM_EXECUTE RELEASE: 10.10), and writes GPGet back;
-//     on the GSP-RM path the channel is found in what the test's RM model registered with rm_channel() instead of a runlist.
+//     on the GSP-RM path the channel is found in what the test's RM model registered with rm_channel() instead of a runlist;
+//   - the copy engine's pitch-linear LAUNCH_DMA on subchannel 4 (11.8): OFFSET_IN/OUT, PITCH_IN/OUT, LINE_LENGTH_IN, LINE_COUNT with
+//     MULTI_LINE_ENABLE, and REMAP_ENABLE with CONST_A/CONST_B sources of 4-byte components (the VRAM clear) or a plain byte copy, both
+//     through the channel's page tables.
 //
 // Assumptions of this model (the document leaves them open): a doorbell is consumed at once, as if the PBDMA ran instantly; a channel
 // whose RAMFC signature (0x010) is not 0x0000face is not run and counted as a bad channel; BAR bind and TLB flush registers complete at
@@ -174,6 +177,8 @@ class FakeNvTuringHost {
   uint32_t doorbells() const { return doorbells_.load(); }
   uint32_t bad_channels() const { return bad_channels_.load(); }
   uint32_t entries_run() const { return entries_run_.load(); }
+  uint32_t ce_launches() const { return ce_launches_.load(); }
+  uint32_t ce_faults() const { return ce_faults_.load(); }
   // A doorbell does nothing while held (a stuck engine).
   std::atomic<bool> hold{false};
 
@@ -416,6 +421,10 @@ class FakeNvTuringHost {
         const uint32_t op = h >> 29, subc = (h >> 13) & 7, method = (h & 0xfff) << 2, count = (h >> 16) & 0x1fff;
         auto deliver = [&](uint32_t m, uint32_t v) {
           methods_.push_back(Method{chid, subc, m, v});
+          if (subc == 4) {
+            ce_[chid][m] = v;
+            if (m == 0x300) launch_dma(pdb_lo, pdb_hi, ce_[chid], v);
+          }
           if (m == 0x05c) sem = (sem & ~0xffffffffull) | (v & ~3u);
           if (m == 0x060) sem = (sem & 0xffffffffull) | (uint64_t(v & 0xff) << 32);
           if (m == 0x064) payload = v;
@@ -441,6 +450,45 @@ class FakeNvTuringHost {
     vram_store(userd + 0x88, get);
   }
 
+  // 11.8: a pitch-linear copy or remapped constant fill (the methods of the Commands companion, copy classes 0x300-0x708).
+  void launch_dma(uint32_t pdb_lo, uint32_t pdb_hi, std::map<uint32_t, uint32_t>& st, uint32_t launch) {
+    if ((launch & 3) == 0) return;   // DATA_TRANSFER_TYPE NONE (a semaphore-only launch)
+    ++ce_launches_;
+    const uint64_t in = (uint64_t(st[0x400] & 0x1ffff) << 32) | st[0x404];
+    const uint64_t out = (uint64_t(st[0x408] & 0x1ffff) << 32) | st[0x40c];
+    const uint32_t pitch_in = st[0x410], pitch_out = st[0x414], length = st[0x418];
+    const uint32_t lines = (launch & (1u << 9)) ? st[0x41c] : 1;
+    const bool remap = (launch & (1u << 10)) != 0;
+    const uint32_t comp = remap ? ((st[0x708] >> 16) & 3) + 1 : 1;
+    const uint32_t dst_x = st[0x708] & 7;
+    for (uint32_t l = 0; l < lines; ++l) {
+      for (uint64_t c = 0; c < length; ++c) {
+        Physical d;
+        if (!walk(pdb_lo, pdb_hi, out + uint64_t(l) * pitch_out + c * comp, &d)) {
+          ++ce_faults_;
+          return;
+        }
+        if (remap) {
+          if (comp != 4 || (dst_x != 4 && dst_x != 5)) return;   // only the constant fill of 4-byte components is modelled
+          store(d, 0, dst_x == 4 ? st[0x700] : st[0x704]);
+          continue;
+        }
+        Physical src;
+        if (!walk(pdb_lo, pdb_hi, in + uint64_t(l) * pitch_in + c, &src)) {
+          ++ce_faults_;
+          return;
+        }
+        const uint32_t sw = load(Physical{src.system, src.address & ~3ull}, 0);
+        const uint8_t byte = uint8_t(sw >> (8 * (src.address & 3)));
+        const Physical da{d.system, d.address & ~3ull};
+        uint32_t dw = load(da, 0);
+        const uint32_t shift = 8 * (d.address & 3);
+        dw = (dw & ~(0xffu << shift)) | (uint32_t(byte) << shift);
+        store(da, 0, dw);
+      }
+    }
+  }
+
   struct Runlist {
     uint64_t address = 0;
     bool vram = true;
@@ -458,7 +506,8 @@ class FakeNvTuringHost {
   std::map<uint32_t, Runlist> runlists_;
   std::vector<Method> methods_;
   std::atomic<uint32_t> enables_[8] = {};
-  std::atomic<uint32_t> doorbells_{0}, bad_channels_{0}, entries_run_{0};
+  std::atomic<uint32_t> doorbells_{0}, bad_channels_{0}, entries_run_{0}, ce_launches_{0}, ce_faults_{0};
+  std::map<uint32_t, std::map<uint32_t, uint32_t>> ce_;
 };
 
 }  // namespace nvturingtest

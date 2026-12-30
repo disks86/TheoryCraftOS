@@ -89,9 +89,14 @@ class Env final : public IAmdEvergreenCypressPmEnvironment {
     std::lock_guard<std::mutex> g(mutex);
     updates.push_back({high, low});
   }
+  uint32_t vblank_time_us() override {
+    std::lock_guard<std::mutex> g(mutex);
+    return vblank_us;
+  }
   std::mutex mutex;
   bool idle = true;
   uint32_t crtcs = 1;
+  uint32_t vblank_us = 0xFFFFFFFFu;
   uint32_t idle_waits = 0;
   std::vector<std::pair<WatermarkClocks, WatermarkClocks>> updates;
 };

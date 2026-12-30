@@ -38,8 +38,8 @@
 // Power management (15.7, 7.1 step 8): on Cedar .. Hemlock with DPM selected, the Cypress DPM (AmdEvergreenCypressPm) is set up and
 // enabled at step 8, late-enabled after the ring tests, disabled at suspend and stop, and enabled again at resume before the start-up;
 // when it does not start (or does not resume) the profile method (AmdEvergreenPm) runs instead, as in the radeon driver. Palm, Sumo and
-// Sumo2 run the Sumo DPM (AmdEvergreenSumoPm) the same way. BTC, Cayman and Aruba run the profile method until their DPM is wired
-// (status file, K9, K10, K12).
+// Sumo2 run the Sumo DPM (AmdEvergreenSumoPm) the same way, Barts, Turks and Caicos the Cypress DPM with the BTC additions, and Cayman
+// the NI DPM (AmdEvergreenCaymanPm), and Aruba the Trinity DPM (AmdEvergreenTrinityPm).
 //
 // Locking: start(), stop(), suspend() and resume() are called by the driver host one at a time. poll() and the interrupt routine may
 // run on other cores at any time between start() and stop(): the fast routine (AmdEvergreenIh) is lock-free, and poll() only processes
@@ -59,8 +59,10 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenKms.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPcie.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCaymanPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenSumoPm.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenTrinityPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPowerStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenReset.hpp"
@@ -172,7 +174,8 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
                                  public amd_radeon::IAmdRadeonInfoState,
                                  public IAmdEvergreenDisplayClocks,
                                  private IAmdEvergreenPmEnvironment,
-                                 private IAmdEvergreenCypressPmEnvironment {
+                                 private IAmdEvergreenCypressPmEnvironment,
+                                 private IAmdEvergreenVceClockControl {
  public:
   // Fixed GTT offsets of the driver's own system-memory buffers (7.1 step 9, 10.1).
   static constexpr uint64_t kGttWriteback = 0, kGttIh = 64u << 10, kGttGfxRing = 128u << 10, kGttDma0Ring = kGttGfxRing + kGfxRingBytes,
@@ -275,6 +278,19 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   SumoPmStatus sumo_pm_status() const { return sumo_pm_status_; }
   SumoPmStatus sumo_last_change() const { return sumo_last_; }
   [[nodiscard]] SumoPmStatus sumo_apply();
+  // 15.7.2 NI DPM (Cayman when select_pm_method chooses DPM): as the Cypress DPM above.
+  AmdEvergreenCaymanPm* cayman_pm() { return ni_pm_.get(); }
+  NiPmStatus cayman_pm_status() const { return ni_pm_status_; }
+  NiPmStatus cayman_last_change() const { return ni_last_; }
+  [[nodiscard]] NiPmStatus cayman_apply();
+  // 15.7.4 Trinity DPM (Aruba when select_pm_method chooses DPM): as the Cypress DPM above.
+  AmdEvergreenTrinityPm* trinity_pm() { return tn_pm_.get(); }
+  TnPmStatus trinity_pm_status() const { return tn_pm_status_; }
+  TnPmStatus trinity_last_change() const { return tn_last_; }
+  [[nodiscard]] TnPmStatus trinity_apply();
+  // VCE starts or stops encoding (Trinity DPM: the VCE state's floors and clocks; AmdEvergreenTrinityPm::set_vce_active). NotEnabled
+  // without the Trinity DPM or while suspended; NoVce when the VCE rings do not run or the BIOS has no VCE state.
+  [[nodiscard]] TnPmStatus trinity_set_vce_active(bool active);
   bool interrupts_attached() const { return line_attached_; }
   // GTT address of a GTT offset.
   uint64_t gtt_address(uint64_t offset) const { return layout_.address.gtt_start + offset; }
@@ -348,7 +364,11 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   // IAmdEvergreenPmEnvironment.
   bool wait_rings_idle() override;
   uint32_t active_crtc_mask() override { return display_ ? display_->active_crtcs() : 0; }
+  uint32_t vblank_time_us() override { return display_ ? display_->min_vblank_us() : 0xFFFFFFFFu; }
   void bandwidth_update(const WatermarkClocks& clocks) override;
+  // IAmdEvergreenVceClockControl (attached to the Trinity DPM while the VCE rings run).
+  void vce_mgcg(bool enable) override;
+  [[nodiscard]] bool vce_clocks(uint32_t evclk_10khz, uint32_t ecclk_10khz) override;
   void halt_engines();           // 15.8 steps 3-7
   void release();                // every buffer and object
   void detach_line();
@@ -425,6 +445,12 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
   UniquePointer<AmdEvergreenSumoPm> sumo_pm_;
   SumoPmStatus sumo_pm_status_ = SumoPmStatus::NotEnabled;
   SumoPmStatus sumo_last_ = SumoPmStatus::Unchanged;
+  UniquePointer<AmdEvergreenCaymanPm> ni_pm_;
+  NiPmStatus ni_pm_status_ = NiPmStatus::NotEnabled;
+  NiPmStatus ni_last_ = NiPmStatus::Unchanged;
+  UniquePointer<AmdEvergreenTrinityPm> tn_pm_;
+  TnPmStatus tn_pm_status_ = TnPmStatus::NotEnabled;
+  TnPmStatus tn_last_ = TnPmStatus::Unchanged;
 
   // Interrupts.
   UniquePointer<AmdEvergreenIrqHardware> irq_hw_;

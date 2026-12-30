@@ -484,6 +484,8 @@ void test_navi10_psp_load() {
   CHECK(device.facts().firmware_loaded_by_psp && !device.facts().reset_on_start && device.psp_firmware() != nullptr);
   // 7.1 step 4: the IH first (bare metal), then the PSP: the sOS stages, the TMR, every image, the RLC autoload, the ASD.
   CHECK(ih_before_psp);
+  // DriverArchitecture.md 4.2: display() is offered only when the screen lit a display (this board model has no display engine running).
+  CHECK((device.display() != nullptr) == device.facts().screen_lit && (device.facts().display_running || !device.facts().screen_lit));
   CHECK(contains(b.psp->stages, kLoadSosdrv) && b.psp->sos_running() && b.psp->ring_alive && b.psp->ring_creates == 1);
   CHECK(b.psp->count(kLoadToc) == 1 && b.psp->count(kSetupTmr) == 1 && b.psp->count(kAutoload) == 1 && b.psp->count(kLoadAsd) == 1);
   CHECK(b.psp->count(kLoadIpFw) >= 12);
@@ -517,21 +519,45 @@ void test_navi10_psp_load() {
     device.memory()->release(extra);
   }
 
+  // DriverArchitecture.md 4.3: the 3D device on the graphics ring; a pass with a clear runs as one IB on the ring and its fence arrives.
+  CHECK(device.facts().graphics_device_ready && device.graphics_device() != nullptr);
+  if (graphics::IGraphicsDevice* gd = device.graphics_device()) {
+    graphics::ImageDesc desc;
+    desc.extent = {16, 16};
+    graphics::IImage* image = gd->create_image(desc);
+    graphics::ICommandBuffer* commands = gd->create_command_buffer();
+    CHECK(image != nullptr && commands != nullptr);
+    const size_t ibs = b.cp(kGfxRingIndex)->of(0x3F).size();
+    graphics::RenderPassBegin pass;
+    pass.color = image;
+    commands->begin();
+    commands->begin_render_pass(pass);
+    commands->end_render_pass();
+    CHECK(commands->end() && gd->submit(commands));
+    CHECK(b.cp(kGfxRingIndex)->of(0x3F).size() == ibs + 1 && b.cp(kGfxRingIndex)->bad_packets == 0);
+    gd->destroy_command_buffer(commands);
+    gd->destroy_image(image);
+  }
+
   // Suspend: the PSP's ring stops before the hubs; resume finds the sOS alive and resets the chip (15.1) before loading again.
   CHECK(device.suspend() && status_is(device, "suspended") && !b.psp->ring_alive && b.psp->ring_destroys == 1);
+  CHECK(device.graphics_device() == nullptr && !device.facts().graphics_device_ready);
   CHECK(device.gfx() == nullptr && !device.facts().graphics_running);
   CHECK(!device.gmc()->enabled());
+  CHECK(device.display() == nullptr && !device.facts().screen_lit);
   b.cps.clear();   // the CPs lost their state with the power; the new rings may sit in the memory of the old ones
   CHECK(device.resume());
   CHECK(status_is(device, kStatusGraphicsRunning));
   CHECK(b.psp->mode1_resets == 1 && device.facts().reset_on_start && device.facts().reset_method == ResetMethod::kMode1);
   CHECK(b.psp->ring_alive && b.psp->ring_creates >= 2);
   CHECK(device.gfx() != nullptr && device.gfx()->running() && b.cp_models == 20 && b.orphan_doorbells == 0);   // new rings, new models
+  CHECK(device.graphics_device() != nullptr);   // built again over the new graphics ring
 
   // Stop: the ring is stopped before its memory goes back.
   const int destroys = b.psp->ring_destroys;
   device.stop();
   CHECK(status_is(device, "stopped") && !b.psp->ring_alive && b.psp->ring_destroys == destroys + 1 && device.gfx() == nullptr);
+  CHECK(device.graphics_device() == nullptr);
   CHECK((b.d.bar.peek(g::kCpMeCntl) & g::kCpMeCntl_MeHalt.mask()) != 0);   // graphics halted before its rings went
   CHECK(b.arena.live_device_allocations() == 0 && b.arena.live_heap_allocations() == 0);
 }
@@ -784,6 +810,7 @@ void test_start_cyan_skillfish() {
   CHECK(device.start());
   printf("  status: %s\n", device.status());
   CHECK(status_is(device, kStatusSmuNoGcLayout) && device.facts().power_running);
+  CHECK(device.info() == nullptr);   // no GC configuration: no INFO device
   // 15.3: Cyan Skillfish has no clock-gating feature: the late step writes none of the gating registers.
   CHECK(device.facts().clock_gating);
   for (const uint64_t r : {uint64_t{g::kSdma0ClkCtrl}, uint64_t{g::kRlcCgcgCglsCtrl}, uint64_t{g::kRlcCgttMgcgOverride},
@@ -1107,12 +1134,24 @@ void test_navi10_clock_gating() {
 
 // 7.1 step 7 on Navi 10 (15.6): the video BIOS from the VRAM copy, the power-play table built from it, the SMU 11 bring-up, the power
 // interrupt sources, GFXOFF allowed at the end (PCI revision 0xC2), the temperature from the metrics table, and the reverse on stop().
-void test_navi10_power() {
+// The video BIOS of the Navi 10 board: powerplayinfo (format 12, BACO) and smc_dpm_info 4.5; with `atomfirmware`, a 2.x ROM header with
+// firmware_info 3.1 (boot clocks, BIOS_SCRATCH at the amdgpu base) and, with `asic_init`, an ASIC_Init that sets up the memory
+// controller the way the board resets it (RCC_CONFIG_MEMSIZE 64 MiB, the frame buffer at MC 0x80_0000_0000) and sets BIOS_SCRATCH_7 bit 9.
+constexpr uint32_t kBiosScratch0 = 0x5C9;
+constexpr uint32_t kBiosScratch7Byte = (kBiosScratch0 + 7) * 4;
+std::vector<uint8_t> navi10_vbios(bool atomfirmware, bool asic_init) {
   namespace ppt = smu::powerplay;
-  Navi10Board b;
-  b.pci.revision = 0xC2;
-  // The image: powerplayinfo (format 12, BACO) and smc_dpm_info 4.5, in the VRAM copy at offset 0.
-  amdatomtest::ImageBuilder image;
+  using namespace amdatomtest;
+  ImageBuilder image;
+  if (atomfirmware) {
+    image.bytes()[ImageBuilder::kRomHeader + 2] = 2;
+    std::vector<uint8_t> info(72 - 4, 0);
+    const uint32_t fields[] = {0x00010203, 100000, 87500, 0, 0, kBiosScratch0};   // revision, sclk, mclk (10 kHz), capability, -, scratch
+    for (uint32_t i = 0; i < 6; ++i) {
+      for (uint32_t k = 0; k < 4; ++k) info[4 * i + k] = static_cast<uint8_t>(fields[i] >> (8 * k));
+    }
+    image.data(hardware::amd_atom::data::kFirmwareInfo, info, 3, 1);
+  }
   std::vector<uint8_t> pp(ppt::kBytes - 4, 0);
   pp[ppt::kPlatformCaps.offset - 4] = static_cast<uint8_t>(ppt::kPpPlatformCapBaco);
   pp[ppt::kSoftwareShutdownTemp.offset - 4] = 100;
@@ -1120,8 +1159,43 @@ void test_navi10_power() {
   pp[ppt::kSmcPptable.offset - 4 + smu::pptable::kPcieLaneCount.offset + 1] = 6;
   image.data(hardware::amd_atom::data::kpowerplayinfo, pp, 12, 0);
   image.data(hardware::amd_atom::data::ksmc_dpm_info, std::vector<uint8_t>(smu::smc_dpm_info_v4_5::kBytes - 4, 0x11), 4, 5);
-  const std::vector<uint8_t> rom = image.build();
-  std::copy(rom.begin(), rom.end(), b.mapper.vram.begin());
+  if (asic_init) {
+    const uint32_t memsize = reg::nbio::kRccDev0Epf0RccConfigMemsize / 4, fb = g::kGcmcVmFbLocationBase / 4, s7 = kBiosScratch0 + 7;
+    image.command(hardware::amd_atom::command::kASIC_Init,
+                  {kMove + kDReg, attr(kSImm), lo(memsize), hi(memsize), 64, 0, 0, 0,
+                   kMove + kDReg, attr(kSImm), lo(fb), hi(fb), 0x00, 0x80, 0, 0,
+                   kOr + kDReg, attr(kSImm, 1, 0), lo(s7), hi(s7), 0x00, 0x02, kEot},
+                  0, 64);
+  }
+  return image.build();
+}
+
+// The SMUIO ROM index/data port of the board (AtomBios.md 7.1.2, SMUIO 11.0.0 at its 5.1 base) serving `rom`; `reads` counts data reads.
+struct RomPort {
+  std::vector<uint8_t> rom;
+  uint32_t address = 0;
+  uint64_t reads = 0;
+};
+void serve_rom(Navi10Board& b, RomPort& port) {
+  uint32_t index = 0, data = 0;
+  CHECK(hardware::amd_atom::smuio_rom_port_offsets({11, 0, 0}, &index, &data));
+  index += reg::smuio::kSegmentBases[0];
+  data += reg::smuio::kSegmentBases[0];
+  b.d.bar.define(uint64_t{index} * 4).on_write([&port](uint64_t v) { port.address = static_cast<uint32_t>(v); });
+  b.d.bar.define(uint64_t{data} * 4).on_read([&port](uint64_t) -> uint64_t {
+    uint32_t word = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint64_t at = uint64_t{port.address} + i;
+      if (at < port.rom.size()) word |= uint32_t{port.rom[at]} << (8 * i);
+    }
+    port.address += 4;
+    ++port.reads;
+    return word;
+  });
+}
+
+// The SMU 11 model's levels and replies for a Navi 10 power bring-up.
+void navi10_smu_levels(Navi10Board& b) {
   b.smu->memory = [&b](uint64_t gpu) { return b.resolve(gpu, 0x1000); };
   b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Gfxclk)] = {500, 1900};
   b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Uclk)] = {100, 875};
@@ -1130,11 +1204,35 @@ void test_navi10_power() {
   b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Vclk)] = {200};
   b.smu->levels[navi1xtest::FakeAmdNavi1xSmu11::clock_id(hardware::amd_fw::swsmu::Clock::Dclk)] = {150};
   b.smu->umc_reply = kUmcWaNewMcFirmware;
+}
+
+void test_navi10_power() {
+  Navi10Board b;
+  b.pci.revision = 0xC2;
+  // The image in the VRAM copy at offset 0 (a legacy ROM header: BIOS_SCRATCH at 0x5C9), the card posted by the system firmware.
+  const std::vector<uint8_t> rom = navi10_vbios(false, false);
+  std::copy(rom.begin(), rom.end(), b.mapper.vram.begin());
+  b.d.bar.poke(kBiosScratch7Byte, 0x200);
+  navi10_smu_levels(b);
   AmdNavi1xDevice device(b.context());
   b.device = &device;
   CHECK(device.start());
   printf("  navi10 power status: %s\n", device.status());
   CHECK(status_is(device, kStatusGraphicsAndSmuRunning));
+  CHECK(device.facts().post.ok() && !device.facts().post.needed && !device.facts().post.posted);   // BIOS_SCRATCH_7 bit 9 was set
+  // Section 17: the INFO device over the state reached (graphics, SDMA and the SMU running).
+  {
+    ac::IAmdInfoDevice* info = device.info();
+    CHECK(info != nullptr && info->accel_working() && info->dpm_enabled());
+    ac::AmdInfoDeviceState state;
+    if (info != nullptr) info->device_state(state);
+    CHECK(state.family == 0x8F && state.device_id == 0x731F && state.pci_rev == 0xC2 && state.max_shader_engines == 2);
+    CHECK(state.max_pfn != 0 && state.cu_active_number != 0);
+    CHECK(info != nullptr && info->memory().real_vram == (64ull << 20) && info->memory().gtt_size != 0);
+    CHECK(info != nullptr && info->vbios().size() >= rom.size());
+    for (uint32_t ip = 0; ip < 10; ++ip) CHECK(info != nullptr && info->user_rings(ip) == 0);
+    CHECK(info != nullptr && info->firmware(ac::InfoFirmware::kMe, 0).version == device.firmware()->versions().me);
+  }
   // 13: the PSP model answers no address for the VCN image, so the video engines stay off and the rest runs; no PowerUpVcn was sent.
   CHECK(!device.facts().video_running && device.facts().video.step == VideoStep::kNoFirmware);
   CHECK(b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::PowerUpVcn) == 0);
@@ -1152,6 +1250,7 @@ void test_navi10_power() {
   CHECK(device.probe() != nullptr && device.probe()->temperature_millicelsius() == 52000);
   // stop(): GFXOFF disallowed before the engines halt, the MP1 interrupt masked.
   device.stop();
+  CHECK(device.info() == nullptr);
   CHECK(b.smu->count(navi1xtest::FakeAmdNavi1xSmu11::Message::DisallowGfxOff) >= 1);
   CHECK((b.d.bar.peek(reg::mp::kMp1SmnIhSwIntCtrl) & 1) == 1);
   CHECK(b.arena.live_device_allocations() == 0);
@@ -1166,6 +1265,125 @@ void test_navi10_no_vbios() {
   CHECK(device.start());
   CHECK(status_is(device, kStatusGraphicsRunning) && !device.facts().vbios_found && !device.facts().power_running);
   CHECK(device.probe()->temperature_millicelsius() == -1 && b.smu->sent.empty());
+  // INFO without the SMU: no DPM, no image, the counter clock unknown.
+  ac::IAmdInfoDevice* info = device.info();
+  ac::AmdInfoDeviceState state;
+  if (info != nullptr) info->device_state(state);
+  CHECK(info != nullptr && !info->dpm_enabled() && info->vbios().empty() && state.xclk_10khz == 0);
+}
+
+// 7.1 step 3 on the Navi 10 board: a secondary card the system firmware never posted (BIOS_SCRATCH_7 bit 9 clear, no frame-buffer
+// location; RCC_CONFIG_MEMSIZE and the discovery table are there before the post, as the PSP bootloader leaves them). The VRAM copy
+// holds no image, so the video BIOS comes through the ROM port; ASIC_Init sets up the memory controller, and the rest of section 7 runs
+// on it; then the failures.
+void test_navi10_post() {
+  {
+    Navi10Board b;
+    b.pci.revision = 0xC2;
+    RomPort port;
+    port.rom = navi10_vbios(true, true);
+    serve_rom(b, port);
+    b.d.bar.poke(g::kGcmcVmFbLocationBase, 0);
+    navi10_smu_levels(b);
+    AmdNavi1xDevice device(b.context());
+    b.device = &device;
+    CHECK(device.start());
+    printf("  navi10 post status: %s\n", device.status());
+    CHECK(status_is(device, kStatusGraphicsAndSmuRunning));
+    CHECK(device.facts().vbios_found && device.facts().vbios_source == static_cast<uint8_t>(hardware::amd_atom::AtomSource::RomPort));
+    CHECK(device.facts().post.needed && device.facts().post.posted && device.facts().post.scratch_base == kBiosScratch0);
+    CHECK(b.d.bar.peek(reg::nbio::kRccDev0Epf0RccConfigMemsize) == 64 && b.d.bar.peek(g::kGcmcVmFbLocationBase) == 0x8000);
+    CHECK((b.d.bar.peek(kBiosScratch7Byte) & 0x200) != 0 && port.reads > 0);
+    CHECK(device.facts().vram_bytes == 64ull << 20 && device.facts().power_running);
+    device.stop();
+    CHECK(b.arena.live_device_allocations() == 0);
+    // A second start finds the card posted (bit 9 set): no second ASIC_Init.
+    b.cps.clear();
+    b.psp->restart();
+    CHECK(device.start() && !device.facts().post.needed && !device.facts().post.posted);
+    device.stop();
+  }
+  {
+    // An image without ASIC_Init: the post fails and start() with it.
+    Navi10Board b;
+    RomPort port;
+    port.rom = navi10_vbios(true, false);
+    serve_rom(b, port);
+    AmdNavi1xDevice device(b.context());
+    b.device = &device;
+    CHECK(!device.start());
+    printf("  no ASIC_Init: %s\n", device.status());
+    CHECK(strncmp(device.status(), "post: ASIC_Init: ", 17) == 0 && device.facts().post.step == PostStep::kAsicInit);
+    CHECK(b.arena.live_device_allocations() == 0 && b.arena.live_heap_allocations() == 0);
+  }
+  {
+    // Every allocation failing in turn up to a start that posts (nothing leaked on the way).
+    bool started = false;
+    for (uint32_t n = 0; n < 400 && !started; ++n) {
+      Navi10Board b;
+      b.pci.revision = 0xC2;
+      RomPort port;
+      port.rom = navi10_vbios(true, true);
+      serve_rom(b, port);
+      b.d.bar.poke(g::kGcmcVmFbLocationBase, 0);
+      navi10_smu_levels(b);
+      AmdNavi1xDevice device(b.context());
+      b.device = &device;
+      b.arena.fail_after(n);
+      started = device.start();
+      b.arena.clear_failures();
+      if (started) {
+        CHECK(device.facts().post.posted);
+        device.stop();
+      }
+      CHECK(b.arena.live_device_allocations() == 0);
+    }
+    CHECK(started);
+  }
+}
+
+// 15.1 BACO at start, end to end: a chip a previous driver left running, whose power-play table has the BACO capability, whose strap says
+// PX-capable and whose firmware runs the BACO feature. The SMU enters and leaves BACO (the PSP stops with the chip, the memory
+// controller loses its set-up), and the second pass posts the card unconditionally (AtomBios.md 7.4 rule 5) from the ROM port.
+void test_navi10_baco() {
+  Navi10Board b;
+  b.pci.revision = 0xC2;
+  RomPort port;
+  port.rom = navi10_vbios(true, true);
+  serve_rom(b, port);
+  std::copy(port.rom.begin(), port.rom.end(), b.mapper.vram.begin());   // the VRAM copy of the running chip
+  b.d.bar.poke(kBiosScratch7Byte, 0x200);
+  b.d.bar.poke(kRccBifStrap0, 1u << 7);   // STRAP_PX_CAPABLE
+  navi10_smu_levels(b);
+  b.smu->enabled = uint64_t{1} << smu::feature::kBaco;
+  b.psp->leave_running();
+  using Msg = navi1xtest::FakeAmdNavi1xSmu11::Message;
+  int enters = 0, exits = 0;
+  b.smu->on_sent = [&](uint32_t n) {
+    if (n == b.smu->number(Msg::EnterBaco)) {
+      ++enters;
+      // The chip powers off: the PSP and the memory controller with it (and the VRAM copy).
+      b.psp->restart();
+      b.d.bar.poke(g::kGcmcVmFbLocationBase, 0);
+      b.d.bar.poke(kBiosScratch7Byte, 0x200);   // the scratch registers keep their stale "posted"
+      std::fill(b.mapper.vram.begin(), b.mapper.vram.begin() + static_cast<long>(port.rom.size()), 0);
+    } else if (n == b.smu->number(Msg::ExitBaco)) {
+      ++exits;
+    }
+  };
+  AmdNavi1xDevice device(b.context());
+  b.device = &device;
+  CHECK(device.start());
+  printf("  navi10 BACO status: %s\n", device.status());
+  CHECK(enters == 1 && exits == 1 && b.psp->mode1_resets == 0);
+  CHECK(device.facts().reset_on_start && device.facts().reset_method == ResetMethod::kBaco);
+  // The second pass: posted although bit 9 read set (rule 5), from the ROM port since the copy is gone.
+  CHECK(device.facts().post.needed && device.facts().post.posted);
+  CHECK(device.facts().vbios_source == static_cast<uint8_t>(hardware::amd_atom::AtomSource::RomPort));
+  CHECK(b.d.bar.peek(g::kGcmcVmFbLocationBase) == 0x8000 && device.facts().power_running);
+  CHECK(status_is(device, kStatusGraphicsAndSmuRunning));
+  device.stop();
+  CHECK(b.arena.live_device_allocations() == 0);
 }
 
 int main() {
@@ -1181,6 +1399,8 @@ int main() {
   test_navi10_clock_gating();
   test_navi10_power();
   test_navi10_no_vbios();
+  test_navi10_post();
+  test_navi10_baco();
   if (g_failed != 0) {
     printf("AmdNavi1xDeviceTest: %d failed\n", g_failed);
     return 1;

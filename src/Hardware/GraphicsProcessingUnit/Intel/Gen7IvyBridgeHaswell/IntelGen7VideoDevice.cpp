@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7VideoDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7AvcDecoder.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7AvcEncoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7JpegDecoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Mpeg2Decoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Vc1Decoder.hpp"
@@ -33,7 +34,7 @@ const char* IntelGen7VideoDevice::name() const {
 }
 
 const char* IntelGen7VideoDevice::engine_summary() const {
-  return ready() ? "Gen7 MFX on the BSD ring: MPEG-2, H.264, VC-1 and Motion JPEG decode" : "Gen7 MFX: not running";
+  return ready() ? "Gen7 MFX on the BSD ring: MPEG-2, H.264, VC-1 and Motion JPEG decode; H.264 encode with VME on the render ring" : "Gen7 MFX: not running";
 }
 
 bool IntelGen7VideoDevice::initialize() {
@@ -55,8 +56,8 @@ bool IntelGen7VideoDevice::initialize() {
   info_.decode_codecs =
       codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Mjpeg);
   info_.accelerated_decode_codecs = info_.decode_codecs;
-  info_.encode_codecs = 0;
-  info_.accelerated_encode_codecs = 0;
+  info_.encode_codecs = codec_mask(VideoCodec::H264);
+  info_.accelerated_encode_codecs = info_.encode_codecs;
   info_.max_width = mfx::kMaxDimension;
   info_.max_height = mfx::kMaxDimension;
   return true;
@@ -99,9 +100,12 @@ UniquePointer<IVideoDecoder> IntelGen7VideoDevice::create_decoder(const DecoderC
   return UniquePointer<IVideoDecoder>();
 }
 
-// The unit has no encoder session (status file I3).
+// H.264 on the session of status file I3 (VME on the render engine, PAK on the video engine); other codecs and configurations the
+// session refuses give an empty pointer (the system's software encoder serves them).
 UniquePointer<IVideoEncoder> IntelGen7VideoDevice::create_encoder(const EncoderConfig& config) {
-  (void)config;
+  if (!ready() || config.codec != VideoCodec::H264) return UniquePointer<IVideoEncoder>();
+  UniquePointer<IntelGen7AvcEncoder> session = UniquePointer<IntelGen7AvcEncoder>::make(allocator_, allocator_, engine_, config);
+  if (session && session->prepare()) return UniquePointer<IVideoEncoder>(util::move(session));
   return UniquePointer<IVideoEncoder>();
 }
 

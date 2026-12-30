@@ -25,8 +25,12 @@
 //     it (AmdGfx9Memory);
 //   - the video BIOS (AmdGfx9Vbios: the VRAM copy or the ROM port) with the memory type and width of 9.8;
 //   - the probe (IGpuProbe): VRAM size and the temperature of 15.7 (AmdGfx9FwDevice).
-// The engine bring-up of section 18 steps 3-11 (NBIO, GMC hardware init, IH, PSP, GC, SDMA) runs from here once the PSP load (8.2) is
-// wired (status file, P1). Until then the instance changes no register: it reads, and it writes only VRAM it reserved (the GART table).
+// The engine bring-up of section 18 steps 3-11 (NBIO, GMC hardware init, IH, PSP load of 8.2, GC, SDMA) runs from start() when the
+// platform gives firmware files and no blocker remains (facts().engine_blocker); without them the instance changes no register: it
+// reads, and it writes only VRAM it reserved (the GART table). Step 9 (video) follows a successful bring-up on the chips whose video
+// engine is built (AmdGfx9Video: the Raven family's VCN 1.0, the UVD 7 of Vega 10/12/20); it is stopped before the engines on every
+// stop, suspend and reset, and started again after them. A video engine that does not come up leaves the rest running (facts().video
+// says why, decision D60).
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
@@ -43,6 +47,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Nbio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Reset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Vbios.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Video.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9VramAccess.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
@@ -80,6 +85,8 @@ struct DeviceFacts {
   amd_atom::AtomError vbios_error = amd_atom::AtomError::NoImage;   // why no image was used (when not vbios_read)
   VbiosFacts vbios;
   VramWidth vram_width;
+  // 9.8 / D57: whether RAS is used and the RAS TA's set-up (gfx9_ras_config).
+  Gfx9RasConfig ras;
   // 18 steps 3-10: the engine bring-up (AmdGfx9BringUp) and where it stopped.
   bool engines_tried = false;
   bool engines_running = false;
@@ -87,6 +94,10 @@ struct DeviceFacts {
   GcConfig gc_config;
   BringUpReport bring_up;
   MicrocodeError microcode = MicrocodeError::kNone;
+  // 18 step 9: the video engine (AmdGfx9Video) and where its start stopped.
+  bool video_tried = false;
+  bool video_running = false;
+  VideoReport video;
 };
 
 // A full reset (15.6, AmdgpuCore.md 15.4).
@@ -142,6 +153,13 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   AmdGfx9Gart& gart() { return gart_; }
   AmdGfx9FwDevice* fw_device() { return fw_ ? fw_.get() : nullptr; }
   AmdGfx9BringUp* engines() { return bring_up_ && bring_up_->running() ? bring_up_.get() : nullptr; }
+  // The bring-up object whether or not it runs (null before start_engines made it): the rings exist while its init runs, which is
+  // when a ring owner (or a test's engine model) must already find them by their doorbells.
+  AmdGfx9BringUp* bring_up_object() { return bring_up_ ? bring_up_.get() : nullptr; }
+  // The video engine while it runs (null otherwise).
+  AmdGfx9Video* video() { return video_ && video_->running() ? video_.get() : nullptr; }
+  // The device's engine platform (the PSP load, the TAs, the SMU hooks), or null when the engines were not started.
+  AmdGfx9DeviceEngines* engine_platform() { return engine_platform_ ? engine_platform_.get() : nullptr; }
   driver::IRegisterSpace* doorbells() { return doorbells_; }
   const amd_core::DiscoveryTable* discovery_table() const { return discovery_ ? discovery_.get() : nullptr; }
   // The opened video BIOS, or null when none was found (facts().vbios_error says why).
@@ -163,6 +181,9 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   // 18 steps 3-10 once memory is placed: the engines, or the status text of where they stopped (the probe goes on either way).
   void start_engines();
   void stop_engines(GfxFiniReason reason);
+  // 18 step 9 after a successful bring-up (or its resume); stop before any fini. `keep_buffers` on a suspend or reset.
+  void start_video();
+  void stop_video(bool keep_buffers);
   void set_engine_status(const char* what, const char* detail);
   // The first 64 bytes of the GART table (the reset magic, AmdgpuCore.md 15.3). False without placed memory or when VRAM does not read.
   [[nodiscard]] bool read_gart_magic(uint8_t (&bytes)[amd_core::kResetMagicBytes]);
@@ -193,6 +214,7 @@ class AmdGfx9Device final : public driver::IDriverInstance, public IGpuProbe, pr
   UniquePointer<AmdGfx9FwDevice> fw_;
   UniquePointer<AmdGfx9DeviceEngines> engine_platform_;
   UniquePointer<AmdGfx9BringUp> bring_up_;
+  UniquePointer<AmdGfx9Video> video_;
   FixedString<96> status_text_;
   DeviceFacts facts_;
   uint32_t vram_lost_count_ = 0;

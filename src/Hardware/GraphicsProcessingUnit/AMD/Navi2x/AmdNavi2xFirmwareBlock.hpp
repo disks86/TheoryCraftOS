@@ -27,6 +27,7 @@
 #include "Hardware/Driver/FirmwareSource.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPspReset.hpp"
@@ -52,6 +53,11 @@ class IAmdNavi2xPspBlock : public amd_core::IAmdBlock {
   // The VCN image software init staged (its ucode_size_bytes and ucode_version). False: no VCN file was read.
   [[nodiscard]] virtual bool vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const = 0;
   [[nodiscard]] virtual bool load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) = 0;
+  // 12 / DisplayCore.md 8.1: the DMCUB file software init read (the whole file, of which the PSP loads inst_const), empty when none was
+  // read; valid until software fini. And the PSP version the DMCUB is told (DMCUB_SCRATCH15, 8.1 step 7): the sOS FW_VERSION of the
+  // file that was read (0 when none was).
+  virtual ConstByteView dmcub_file() const = 0;
+  virtual uint32_t psp_version() const = 0;
 
  protected:
   constexpr IAmdNavi2xPspBlock() = default;
@@ -74,9 +80,35 @@ struct PspFirmwareRequest {
 
 // Told the versions of the files the PSP read in its software init (8), before any hardware init runs: the graphics core's cleaner-shader
 // gate (7.10) and the SDMA gating gates (8) depend on them.
+//
+// `entries` are the FW_VERSION answers (AmdgpuCore.Uapi.md AMDGPU_INFO_FW_*) of the files that were read, in the reference driver's form
+// (status file, "FW_VERSION of the PSP files"): a file with a common header only gives its ucode_version; the standalone PSP v1 files
+// (ASD, TOC, CAP, a v1 sOS container) give the header's ucode_version and, as the feature, the first word after the header; a v2 sOS
+// container and every TA descriptor give the descriptor's version as both; the RLC parts their header fields; DMCUB its ucode_version
+// and feature 0. `read[i]` says whether entry i comes from a file (an image the chip does not have stays zero and unread).
+inline constexpr uint32_t kPspFileFirmwareKinds = static_cast<uint32_t>(amd_core::InfoFirmware::kVpe) + 1;
+struct PspFileVersions {
+  CpFirmwareVersions cp;        // the graphics core's gates (7.10, 8, 11.7, 16)
+  uint32_t sdma_version = 0;    // the one SDMA 5.2 image's ucode version (the gating gates of 8)
+  amd_core::AmdInfoFirmware entries[kPspFileFirmwareKinds] = {};
+  bool read[kPspFileFirmwareKinds] = {};
+
+  void set(amd_core::InfoFirmware which, uint32_t version, uint32_t feature) {
+    const uint32_t i = static_cast<uint32_t>(which);
+    if (i >= kPspFileFirmwareKinds) [[unlikely]] return;
+    entries[i] = amd_core::AmdInfoFirmware{version, feature};
+    read[i] = true;
+  }
+  // The entry of a file that was read; null otherwise.
+  const amd_core::AmdInfoFirmware* find(amd_core::InfoFirmware which) const {
+    const uint32_t i = static_cast<uint32_t>(which);
+    return i < kPspFileFirmwareKinds && read[i] ? &entries[i] : nullptr;
+  }
+};
+
 class IFirmwareVersionSink {
  public:
-  virtual void firmware_read(const CpFirmwareVersions& cp, uint32_t sdma_version) = 0;
+  virtual void firmware_read(const PspFileVersions& versions) = 0;
 
  protected:
   constexpr IFirmwareVersionSink() = default;

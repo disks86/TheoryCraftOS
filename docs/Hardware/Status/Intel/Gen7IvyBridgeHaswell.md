@@ -160,6 +160,26 @@ position, five profiles and sizes, every truncation refused). The check passes c
 I3's motion estimation on the render engine and the encoder session behind `create_encoder()`, not reached in the six passes (no
 outside cause), and MPEG-2's PAK object, whose inline layout is not in the document (open gap).
 
+Wave 2, third round, implementation pass 1 (of 6): I3 step 1, motion estimation on the render engine (`IntelGen7Vme`). Two kernels
+written with the ExecutionUnitIsa encoder (an intra kernel and an inter kernel; on Ivy Bridge and Bay Trail the Gen7 intra and mixed
+VME messages with the QP look-up index of Media 3.1 in the descriptor, on Haswell IME on the VME and SIC on the CRE with the cost table
+and search path from the CURBE), each reading the neighbour pixels of Media 3.5 with media block reads (the top row, the left column, on
+Haswell the chroma neighbours) and writing its 16- or 160-byte record with media block writes. `build_vme_batch` fills the state block
+(binding table: the source and references as VME surfaces, the record buffer, the source as a media surface; two interface
+descriptors; the CURBE; the VME state of 8 x 32 dwords on Gen7), the second-level batch of W x H MEDIA_OBJECTs of 64 bytes with the
+per-macroblock inline data plus the end entry, and the first-level batch (PIPELINE_SELECT media, STATE_BASE_ADDRESS, MEDIA_VFE_STATE
+with 60 threads and 16 URB entries of 59 rows, MEDIA_CURBE_LOAD, MEDIA_INTERFACE_DESCRIPTOR_LOAD, the jump), validated whole before
+a dword is written. `vme_macroblock` turns a record into an `AvcPakMacroblock` (the intra modes, or the inter mode with the record's
+32 vectors, choosing by `avc_pak_choose_intra`). IntelGen7VmeTest checks the constants at the document's positions, every dword of the
+batch, the descriptors, binding table and surface states on all three chips, then decodes the kernels from their binary and runs
+them per MEDIA_OBJECT on a media-pipeline and VME model of its own (tests/FakeIntelGen7Eu.hpp, written from the Media and Vme
+companions), which checks each message against the pictures; I and P pictures, Y-tiled with and without the bit-6 swizzle, odd sizes,
+slices; the vectors found against a shifted reference; every refusal, NoSpace with nothing written. Then the encoder session,
+`IntelGen7AvcEncoder` behind `IntelGen7VideoDevice::create_encoder()` (VME on the render ring in a render context of the session's
+own, PAK on the video ring, step 5's re-encode), with IntelGen7AvcEncodeTest decoding its packets with the CPU decoder. I3 is done
+for AVC; MPEG-2 encode stays an open gap (no document lays out its PAK object). The check passes clean (61 sources, 0 warnings,
+53 tests).
+
 ## Checklist
 
 Section numbers are those of the hardware document. An item is ticked only when the document's behaviour for it is implemented in full
@@ -462,7 +482,7 @@ and covered by a host test (exact register or command sequences, every timeout, 
       beyond 4096, or beyond the 7-bit Ivy Bridge / Bay Trail and 8-bit Haswell position and count fields) or a suspended engine
       is decoded on the CPU, whole sequences at a time. `IntelGen7VideoDevice` (`IVideoCodecDevice`): info() lists the codecs that
       have a session (MPEG-2, accelerated), create_decoder() refuses the others, sizes past 4096 and codec configurations,
-      create_encoder() refuses everything (I3); sessions share the engine (SharedPointer) and may outlive the device.
+      create_encoder() serves H.264 since I3; sessions share the engine (SharedPointer) and may outlive the device.
       `IntelGen7Instance::video_codec()` (set_video(), video_error()). IntelGen7VideoTest: the tile walk and swizzle values, layout
       refusals, the round trip; the device's info and refusals on all chips; 14 streams through the instance on Ivy Bridge, Bay
       Trail, Haswell before B0 and B0+ (short and long forms), two of them swizzled, against the MFX stand-in that checks every
@@ -576,19 +596,33 @@ and covered by a host test (exact register or command sequences, every timeout, 
       streams decoded on the CPU with no batch; a hung batch (grey, counted, the heartbeat's reset, the stream again), a suspended
       engine (the CPU takes the sequence), the instance stopping under an open session, every allocation of the first three
       pictures failing in turn with nothing left behind, a bad sequence header.
-- [ ] I3 Video encode (VME on the render engine, PAK on BSD).
+- [x] I3 Video encode (VME on the render engine, PAK on BSD).
       Done (second round, pass 6): the PAK half for AVC (`IntelGen7Mfc`, `IntelGen7AvcHeaders`, IntelGen7MfcTest): every encode
       command and both batches of steps 2 and 3, validated whole before a dword is written; the packed SPS / PPS / slice headers
       (Baseline, Main, High; frame cropping; P and B slices with the reference-count override; IDR and sliding-window marking;
       CABAC init; deblocking control) read back by the CPU parser; the coded size of step 4 (the first five zero bytes, or
       00 00 00 00 B0 for MPEG-2; Overflow without the marker); MFC_MPEG2_SLICEGROUP_STATE.
-      Still open (not reached; no outside cause): step 1, the VME kernels on the render engine's media pipeline (written with the
-      ExecutionUnitIsa encoder from ExecutionUnitIsa.Media.md section 3 and ExecutionUnitIsa.Vme.md: PIPELINE_SELECT media,
-      MEDIA_VFE_STATE with 60 threads and 16 URB entries, the VME state of 8 x 32 dwords per QP band, a MEDIA_OBJECT per macroblock,
-      the 16- / 160-byte records) and the conversion of their records into `AvcPakMacroblock`; the encoder session (`IVideoEncoder`:
-      the source picture tiled into an NV12 surface, the reconstructed references, the two batches on the render and video rings,
-      the coded size read back, rate control's re-encode with `non_first_pass`) and `IntelGen7VideoDevice::create_encoder()`, with
-      a test whose coded stream decodes with the CPU decoder. MPEG-2 encode stops at the PAK object (open gap below).
+      Done (third round, pass 1): step 1 (`IntelGen7Vme`, IntelGen7VmeTest): the intra and inter VME kernels written with the
+      ExecutionUnitIsa encoder (Gen7 intra / mixed messages; Haswell IME + SIC), the media batch (PIPELINE_SELECT media,
+      MEDIA_VFE_STATE with 60 threads and 16 URB entries of 59 rows, CURBE, two interface descriptors, the VME state of 8 x 32
+      dwords), the second level of W x H + 1 MEDIA_OBJECT entries of 64 bytes, the 16- / 160-byte records and their conversion into
+      `AvcPakMacroblock`; run on a media-pipeline and VME model, not on hardware.
+      Done (third round, pass 1): the session (`IntelGen7AvcEncoder`, IntelGen7AvcEncodeTest): `IntelGen7VideoDevice::create_encoder()`
+      serves H.264 (info().encode_codecs); each picture converted to limited-range 4:2:0, padded to whole macroblocks and tiled into
+      the NV12 source; the VME batch on the render ring in the session's own render context (`IntelGen7VideoEngine::
+      create_render_context()` / `run_render()`: an image from the golden image, the privileged start-up batch with the media L3
+      split, the context released at the engine's shutdown so a session outliving the device holds nothing of the GT); the PAK
+      batches on the video ring with the packed SPS / PPS / slice header; two reconstructed pictures (current and reference) with
+      their direct MV buffers; the section 7 scratch sizes; the coded size by the end marker; step 5's re-encode at QP + 6 with
+      non_first_pass while the coded picture overflows its buffer, refused past QP 51. Main profile CAVLC, IDR and P pictures, one
+      slice, CQP from the quality. The test: every chip and form, Y-tiled with and without the swizzle, the packets decoded by the
+      CPU decoder identical to the engine's reconstructions (an MFC stand-in coding with the CPU's H264PictureEncoder from the
+      surfaces and the PAK objects' vectors) and above 32 dB against the source, the VME vectors equal to the motion, Bgra8888 input
+      with cropping, the step 5 passes, the refusals, hung VME and PAK batches, a suspended engine, a session outliving its device,
+      every device and heap allocation failing in turn with nothing left behind.
+      Open gap (real cause, not reached work): MPEG-2 encode stops at MFC_MPEG2_SLICEGROUP_STATE, because no document lays out
+      MFC_MPEG2_PAK_OBJECT's inline dwords or MPEG2_PIC_STATE's encode values (open gap "MPEG-2 encode PAK object"); B pictures are not
+      coded (EncoderConfig::b_frames is ignored, which the interface allows; the VME kernels search list 0 only).
 - [x] I4 VEBOX on Haswell (CSC, denoise, deinterlace).
       Done: `IntelGen7Vebox` (VEB_STATE, VEB_SURFACE_STATE and VEB_DNDI_IECP_STATE with every field checked; the DN/DI table from
       the generated defaults with MCDI enable, progressive DN and the field-order bit; the IECP table cleared, then STD/STE with the
@@ -727,10 +761,12 @@ and covered by a host test (exact register or command sequences, every timeout, 
 | 13 MFX decode batches (Video companion 1 to 4, 6) | `IntelGen7Mfx.hpp/.cpp` | IntelGen7MfxTest | AVC, MPEG-2, VC-1 and JPEG batches complete against the companions |
 | 13 the video engine's address space, buffers, submission, NV12 tiling (Video companion 1, 2) | `IntelGen7VideoEngine.hpp/.cpp` | IntelGen7VideoTest | complete against the board model and the MFX stand-in |
 | 13 AVC decode session (Video companion 2, 3) | `IntelGen7AvcDecoder.hpp/.cpp` | IntelGen7AvcTest | complete against the MFX stand-in (20 streams, every chip and form) |
-| 13 MPEG-2 decode session (Video companion 4), the video device (`IVideoCodecDevice`) | `IntelGen7Mpeg2Decoder.hpp/.cpp`, `IntelGen7VideoDevice.hpp/.cpp` | IntelGen7VideoTest | MPEG-2 complete against the MFX stand-in; the device serves MPEG-2, H.264, VC-1 and Motion JPEG; no encoder (I3) |
+| 13 MPEG-2 decode session (Video companion 4), the video device (`IVideoCodecDevice`) | `IntelGen7Mpeg2Decoder.hpp/.cpp`, `IntelGen7VideoDevice.hpp/.cpp` | IntelGen7VideoTest | MPEG-2 complete against the MFX stand-in; the device serves MPEG-2, H.264, VC-1 and Motion JPEG decode and H.264 encode |
 | 13 VC-1 decode session (Video companion 2, 5) | `IntelGen7Vc1Decoder.hpp/.cpp` | IntelGen7Vc1Test | complete for progressive sequences against the MFX stand-in (19 streams, every chip and form); interlaced sequences on the CPU (R16) |
 | 13 JPEG file reader and Motion JPEG session (Video companion 6) | `IntelGen7JpegParse.hpp/.cpp`, `IntelGen7JpegDecoder.hpp/.cpp`, `tests/data/IntelGen7/make_jpeg.py` | IntelGen7JpegTest | complete against the MFX stand-in (14 pictures, every chip and form); the samplings and scans of the open gaps go to the CPU |
-| 13 AVC encode packing (Video companion 7 steps 2 to 4) and the packed headers | `IntelGen7Mfc.hpp/.cpp`, `IntelGen7AvcHeaders.hpp/.cpp`, `IntelGen7MfxCommand.hpp` (the command builder shared with `IntelGen7Mfx`) | IntelGen7MfcTest | the PAK batches, headers and coded size complete; no VME kernels and no encoder session yet (I3) |
+| 13 AVC encode packing (Video companion 7 steps 2 to 4) and the packed headers | `IntelGen7Mfc.hpp/.cpp`, `IntelGen7AvcHeaders.hpp/.cpp`, `IntelGen7MfxCommand.hpp` (the command builder shared with `IntelGen7Mfx`) | IntelGen7MfcTest | the PAK batches, headers and coded size complete |
+| 13 AVC motion estimation on the render engine (Video companion 7 step 1) | `IntelGen7Vme.hpp/.cpp` | IntelGen7VmeTest | the kernels, the media batch and the record conversion complete |
+| 13 AVC encode session (Video companion 7 steps 1 to 5), the render contexts of the video sessions | `IntelGen7AvcEncoder.hpp/.cpp`, `IntelGen7VideoEngine.hpp/.cpp` (`create_render_context`, `run_render`) | IntelGen7AvcEncodeTest | Main profile CAVLC I and P pictures, CQP with step 5's overflow re-encode; no B pictures, no MPEG-2 encode (open gap) |
 | 13 VEBOX (Video companion 8, 9) | `IntelGen7Vebox.hpp/.cpp`, `tests/FakeIntelGen7Vebox.hpp` | IntelGen7VeboxTest | complete against the VEBOX model (CSC pass executed; DN/DI output never computed: the filters' arithmetic is not in any source) |
 | 11 surface layout | `IntelGen7Surface.hpp/.cpp` | IntelGen7SurfaceTest | complete for the layouts of section 11 |
 | 11 compute dispatch | `IntelGen7Compute.hpp/.cpp` | IntelGen7ComputeTest | complete for GPGPU_WALKER dispatch |
@@ -857,6 +893,12 @@ that unit's own EU model.
 | MFX memory-object control | The address dwords' cacheability (Gen7) and MOCS (Haswell attribute dwords) are left 0, the page table entry's caching, as the source writes them. |
 | PIPE_CONTROL rule conflicts | Section 11's rules can contradict each other for some requests (a CS stall with only a depth stall is fine; a CS stall with nothing gets stall-at-scoreboard, which must not meet a depth stall or a render-target flush). The rule function splits a request into the commands the rules allow, in a fixed order (flushes first, then stalls, then the post-sync write), and rejects what no split can satisfy (global snapshot count reset; store-data-index without a post-sync operation). |
 | Bit-6 swizzle of the CPU's tile walk | Section 9 says a driver that reads tiled pages directly must apply the same swap as the memory controller, not which one. The video engine's detile / tile walk takes bit 6 xor bit 9 of the offset for Y tiling (the 4 KiB-aligned buffers make it the physical address's), the rule Linux names I915_BIT_6_SWIZZLE_9 for Y tiles (not from the document). Unverified on a swizzling machine. |
+| VME surface state (advanced form) | The Media companion names the VME's surfaces but not the 8-dword advanced SURFACE_STATE they take (the media pipeline's "surface state 2"). The unit writes DW0 the base, DW1 width - 1 in bits 17:4 and height - 1 in 31:18, DW2 the tile walk (bit 0), tiled (bit 1), pitch - 1 in bits 20:3, MOCS in 25:22, interleaved chroma (bit 27) and the format (bits 31:28, 4 for planar 4:2:0), DW3 the Cb row in bits 14:0, the rest 0: the layout of intel-vaapi-driver's `gen7_surface_state2` (i965_structs.h, read in the reference tree to settle the fact). The companion should carry it. Unverified on hardware. |
+| Gen7 VME cost tables and search path | The Vme companion gives the message fields, not the values a driver puts in them. The unit uses the Gen6 encoder's VME state values of Gen6SandyBridge.Video.md (0x4A mode and MV costs, 0x21110100 / 0x61514131) for every QP band and on Haswell's cost table, and a search path of its own: a square spiral of 56 unit steps (8 x 8 positions) from the window's centre. The VA driver's per-QP tables were not consulted. Encoding quality is unmeasured against hardware. |
+| VME records into PAK objects | Which bits of the VME response's DW0 the PAK object's inter-mode dword takes (sub-shape and sub-prediction modes, bytes 25-26 of UNIOutput) is not in either companion; the unit passes DW0 as the PAK object's mode dword and bytes 1-2 of DW6 as its sub-modes. Unverified on hardware. |
+| VME reference window | The 48 x 40 window's origin is the unit's choice: (-16, -12) from the macroblock, moved so the window stays inside the picture where the picture is large enough. The vectors therefore reach at most 16 pixels sideways and 12 up or down. |
+| Encoder rate control | EncoderConfig has a quality and no bit rate, so the session codes at a fixed QP from the quality (as the Gen9+ VDEnc session of the tree does). Step 5's "the coded size violates the HRD model" is applied to the one limit the session has: the coded buffer (the raw picture plus 64 KiB). A picture that overflows it is coded again at QP + 6 with AVC_IMG_STATE's non-first-pass bit until it fits or QP 51 still does not (the picture is then refused). The VME results are reused for the further passes. |
+| Encoder level and output delay | The SPS carries no VUI, so a decoder sizes its picture buffer from the level (`avc_encoder_level`: the lowest level of Table A-1 whose MaxFS takes the picture) and may hold pictures back before output; the session itself holds nothing back. Writing `max_dec_frame_buffering` needs a VUI writer in `IntelGen7AvcHeaders`. |
 | MPEG-2 quantiser matrices | Section 4 step 3 sends the two QM states "when the stream loads matrices"; the engine keeps nothing between batches, so the session sends the matrices in force (loaded or default) with every picture. Equivalent for a stream that loads them; unverified whether the engine has defaults of its own. |
 | AVC tail phantom in a session | Section 3 step 7 adds a phantom slice when the slices stop before the end of the picture. Where a slice ends is only known once its macroblocks are decoded, which neither the stream parser nor the engine's long-format interface tells the driver, so the session never asks for the tail phantom (`AvcDecodeJob::tail_missing` false); a picture missing its last slices is decoded as far as its slices go. The head phantom (first slice not at macroblock 0) is emitted. |
 | Direct MVs of "non-existing" frames | The document does not say what the engine expects in the direct MV buffer of a frame inferred for a gap in frame_num; the session zeroes it (the CPU decoder reads such a frame as intra, 8.2.5.2 leaves the motion open). Unverified on hardware. |
@@ -926,17 +968,22 @@ IntelGen7HangTest (threads), IntelGen7DepthTest, IntelGen7FastClearTest, IntelGe
 encoder, the 3D device on the board model), IntelGen7VideoTest (the MPEG-2 sessions on the board model with the MFX stand-in; reads the
 conformance streams `tests/data/mpeg2_*.m2v`), IntelGen7AvcTest (the H.264 sessions on the board model with the AVC stand-in; reads
 `tests/data/h264_*.h264`), IntelGen7Vc1Test (the VC-1 sessions, `tests/data/vc1_*`), IntelGen7JpegTest (the JPEG reader and the
-Motion JPEG session), IntelGen7MfcTest (the AVC PAK batches and packed headers). The threaded tests (Access, Serialized, Stolen, Parity,
+Motion JPEG session), IntelGen7MfcTest (the AVC PAK batches and packed headers), IntelGen7VmeTest (the VME kernels and media batch
+on the media-pipeline and VME model of `tests/FakeIntelGen7Eu.hpp`), IntelGen7AvcEncodeTest (the H.264 encoder session on the board
+model: the VME model on the render ring, an MFC stand-in coding with the CPU's H264PictureEncoder on the video ring, the packets decoded
+by the CPU decoder). The threaded tests (Access, Serialized, Stolen, Parity,
 Interrupts, Reset, ErrorState, Completion, Rps, Pmu, Hang) were also built by hand with `-fsanitize=thread` under
 `build/hosttmp/IntelGen7` (TMPDIR there): no reports.
 
-Last check output (wave 2, second round, independent review after pass 6; `--clean`):
+Last check output (wave 2, third round, independent review after pass 1; `--clean`, 61 sources, 0 warnings; IntelGen7InterruptsTest
+and IntelGen7CompletionTest rebuilt with `-fsanitize=thread` under `build/hosttmp/IntelGen7/tsan`: no reports):
 
 ```
-compile x86_64: ok (59 sources, 0 warnings)
+compile x86_64: ok (61 sources, 0 warnings)
 test IntelGen7PlatformTest: passed
-... (48 more tests: passed)
-test IntelGen7AvcTest: passed
+... (49 more tests: passed)
 test IntelGen7Vc1Test: passed
+test IntelGen7VmeTest: passed
+test IntelGen7AvcEncodeTest: passed
 driver-unit-check: IntelGen7 passed
 ```

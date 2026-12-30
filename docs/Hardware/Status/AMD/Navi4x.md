@@ -91,6 +91,63 @@ recorded GFXOFF (15.2, H2c) as open. Still open from the document: H2c GFXOFF, H
 `graphics_device()`, and the section 17 user-space interface (buffer objects, command submission with the 10.2 job framing and the
 cleaner shader, user queues), which none of the passes has started.
 
+Wave 2d pass 1 started section 17 and finished H2c. GFXOFF (15.2) is on: `AmdNavi4xGfxOff` counts the holds on the graphics core,
+the SMU sends AllowGfxOff (0x28) at the end of the bring-up and DisallowGfxOff (0x29) before every direct access (the TLB's direct
+GFXHUB flush, READ_MMR_REG, the INFO register reads) and before stop and suspend; the RLC starts with the SMU handshake when GFXOFF
+is used. Once the MES runs, TLB flushes go to it (6.7, 9.4: MISC write-then-wait on the KIQ pipe with unified MES; INV_TLBS by PASID
+from unified MES 0x84), and the GART flushes after letting its table lock go. The kernel-to-user side has the GFX12 job frame of
+10.2 (`AmdNavi4xJob`: COND_EXEC, pipeline sync, RUN_CLEANER_SHADER under isolation, the 9.4 ring flush with PFP_SYNC_ME and the PASID
+lookup write, CONTEXT_CONTROL, ACQUIRE_MEM, FRAME_CONTROL with TMZ, the IBs, the user fence), the scheduler ring over each kernel
+ring, the CS device (`AmdNavi4xCsDevice`, amd_core's `IAmdCsDevice`: VMIDs 1..7, one scheduler per graphics and compute ring, kept
+across suspend) owned by the engines, and the user-queue descriptors of 10.3 with the 8.1 gates (`AmdNavi4xUserq`). What is still open
+of section 17 is the per-process glue (render-node files, GEM / VA / user-queue platforms, the ioctl dispatch and the scheduler
+thread): integration request R9.
+
+Wave 2 implementation pass 2 wired the job time-outs (H4d): the CS schedulers now take `AmdNavi4xRingRecovery` as their time-out
+handler, which resets the hung kernel ring at the queue level (MES RESET or the register form), then at the pipe level, and otherwise
+kills the ring's schedulers and asks for the full reset, which `AmdNavi4xDevice::reset_gpu()` performs (mode 1, ASIC_Init, the bring-up
+again). GPU_RESET_COUNTER moves with each recovered ring and each full reset. It also fixed the ring recovery itself: completing a
+ring's fences after a queue reset now writes the fence memory too, since the jobs emitted again wait on it in their pipeline sync (the
+CP would otherwise have waited forever for the job that died with the queue).
+
+Wave 2 implementation pass 3 started H7c with its lowest layer (H7c-1): generate_registers.py now also writes the GFX12 graphics
+registers, descriptor fields and enumerations (`AmdNavi4xGfxRegisters.hpp`), and `AmdNavi4xGdState` encodes the section 11 state from
+them (preamble, geometry rings, targets, viewport, fixed-function state, descriptors, draw packets). The queue, the `IGraphicsDevice` and
+the instance hook (H7c-2 to H7c-4) are still open. amd_core's PM4 writer refuses the GFX12 user-configuration registers above 0x31000,
+so the register lists form their own packets (integration request R11).
+
+Wave 2 implementation pass 4 added the queue the 3D device runs on (H7c-2, `AmdNavi4xGdRingQueue`): GART memory in 64 KiB aligned
+runs inside the shader window of 11.2 (CPU-visible blocks from 4 MiB chunks or one DMA buffer each, GPU-only memory such as the 10.5
+MiB geometry-ring buffer of four shader engines in 2 MiB DMA buffers mapped back to back), and one kernel IB per run on the graphics
+ring in the 10.2 frame with a fenced wait (a time-out leaves the queue lost and keeps every block). The graphics ring is shared with
+the CS scheduler: the CS ring now reads its pipeline-sync value and the context-switch decision inside the ring's lock
+(`submit_fenced` reports the number of a fence published alone), and switches context after a kernel job
+(`AmdNavi4xCpRing::note_kernel_job`). The `IGraphicsDevice` and the instance hook (H7c-3, H7c-4) are still open.
+
+Wave 2 implementation pass 5 finished H7c. `AmdNavi4xGraphicsDevice` is the `graphics::IGraphicsDevice` for GFX12 (H7c-3): TGSI
+shaders compiled by GcnIsa's `AmdIsaShaderBackend` for the GFX12 target (the unit now `needs:` GcnIsa), the NGG vertex stage and the
+pixel stage encoded by `AmdNavi4xGdStages` (stage enables, subgroup sizing, the parameter exports and the pixel-input link by semantic,
+the viewport floats in software floating point), pipelines kept as register lists, and every submit one IB on H7c-2's queue: the
+preamble and geometry rings, per pass the targets and a clear drawn with the device's own two shaders, the draws with their
+descriptor table and constants in a per-submit data block, and the end-of-pass flush. `AmdNavi4xDevice::graphics_device()` (H7c-4)
+makes the device and its ring queue on the engines' graphics ring and GART when they come up and destroys both before they stop,
+suspend or reset; AmdNavi4xDeviceTest clears a target through it on the CP model after start, after resume and after a full reset.
+Still open: H7d-4 (the waits on R9 and R10), H6c display, H5c-2 the VF bring-up and H6b-2.
+
+Pass 6 started the display (H6c, split into three parts) with H6c-1, the DCN 4.0.1 display engine on DisplayCore: the display VBIOS
+adapter (`AmdNavi4xDisplayVbios`: the command tables, the 12.16 clocks, the board's links on PHYs A..D with their HPD pins) and the
+engine (`AmdNavi4xDisplayEngine`: identity from the discovery DCE entry, the DMCUB on the PSP and backdoor paths, 7.2 steps 1 to 15,
+the SMU 14 watermark table through the display mailbox, HPD pins with their debounce, the outbox interrupt and its notifications,
+vblank, suspend/resume/reset). DisplayCore's own 7.2 sequence stops at step 5 on DCN 4.0.1 (no DIG back-end programming for that
+version), so the engine composes the steps from DisplayCore's step functions and does steps 5 and 6 on the DCN 4.0.1 DIO registers
+itself (integration request R12 moves them into DisplayCore). The unit now `needs:` DisplayCore; to keep every other test from
+compiling DisplayCore's 54 sources, the test lines that used `@needs` name the sources of the four earlier needs instead (only
+AmdNavi4xDeviceTest, which links `@unit`, keeps `@needs`). Still open: H6c-2 (the device wiring), H6c-3 (`display()`), H7d-4 (R9,
+R10), H5c-2 and H6b-2.
+
+The review after pass 6 found the configuration-space steps 5 and 9 of 15.3 (LTR) never done (the engines passed "no LTR" and nothing
+wrote Device Control 2 or the LTR capability) and added them (`AmdNavi4xPcieConfig`, checklist C5).
+
 ## Parts
 
 | Section of the document | File | Host test | State |
@@ -102,7 +159,7 @@ cleaner shader, user queues), which none of the passes has started.
 | 4 register addressing, RSMU; 6.1 GRBM_GFX_CNTL; 6.2 GRBM_GFX_INDEX; 6.3 safe mode; 6.6 SMUIO; 6.8 time-outs | `AmdNavi4xMmio.hpp/.cpp` | AmdNavi4xMmioTest (threads) | complete |
 | 4 doorbell layout | `AmdNavi4xDoorbell.hpp` | AmdNavi4xNbifTest, AmdNavi4xGfxTest | complete |
 | 7.3 steps 2-5, 7, 11; 7.3.1; 7.3.2 steps 1, 3-5; 7.6; 8.3 start addresses; 15.1 graphics clock gating | `AmdNavi4xGfx.hpp/.cpp` | AmdNavi4xGfxTest | register sequences complete (callers in checklist F) |
-| 4 S2A doorbell routing, HDP remap/flush, self-ring; 6.5 HDP power; 7.1 SOS check; 7.2 strap; 14.2 step 2; 15.3 ASPM | `AmdNavi4xNbif.hpp/.cpp` | AmdNavi4xNbifTest | complete against the model |
+| 4 S2A doorbell routing, HDP remap/flush, self-ring; 6.5 HDP power; 7.1 SOS check; 7.2 strap; 14.2 step 2; 15.3 ASPM with the configuration-space steps 5 and 9 (`AmdNavi4xPcieConfig`) | `AmdNavi4xNbif.hpp/.cpp` | AmdNavi4xNbifTest | complete against the model |
 | 8.3 IMU and RLC direct load, 8.4 steps 4-5, 8.5 | `AmdNavi4xImu.hpp/.cpp` | AmdNavi4xImuTest | complete against the model |
 | 6.4 SQ_IND_INDEX/DATA wave reads; 15.6 user-readable registers (READ_MMR_REG source) | `AmdNavi4xDebug.hpp/.cpp` | AmdNavi4xDebugTest (threads) | complete against the model |
 | 9.3 hub enable/disable (GFXHUB 12.0, MMHUB 4.1.0), 9.4 engine 17 flush, 9.5 fault status and client names, 15.1 MMHUB/ATHUB gating, IH VMID-PASID table | `AmdNavi4xVmHub.hpp/.cpp` | AmdNavi4xMemoryTest (threads) | complete against the model |
@@ -112,8 +169,12 @@ cleaner shader, user queues), which none of the passes has started.
 | 2, 7.1 inputs, 17 device facts: BAR sizing and mapping, discovery, identification, S3 resume check; the bring-up from `start()`, MSI on x86-64, suspend/resume of the engines; the video BIOS board facts into the bring-up (BIOS scratch base, boot clocks, ECC into the RAS coverage, RAS TA inputs); BACO runtime suspend/resume | `AmdNavi4xDevice.hpp/.cpp` | AmdNavi4xDeviceTest (every start error, allocation failure at every index, the whole bring-up against the card model, a missing file named, suspend/resume, a security OS alive across the sleep, a board with ECC memory and smu_info, runtime suspend/resume with and without audio, a system sleep while in BACO) | complete against the model |
 | 13.1, 18 step 15, 9.3 step 2: VCN 5.0.0 / JPEG 5.0.0 bring-up on the VideoCodecs sequences (firmware to the PSP or the VCPU buffer, SMU power messages, rings with doorbells and S2A, ring and IB tests, IH routing, stop/suspend/resume); the identity system aperture; dynamic power gating of VCN and (Navi 48) JPEG with the PSP's SRAM-image loads or the LMA window; hang recovery (VideoCodecs 15.5) | `AmdNavi4xVideo.hpp/.cpp`, `AmdNavi4xPsp` (`AmdVideoPsp`), `AmdNavi4xEngines` (`video_up`, `video_report`, `video_psp`), `AmdNavi4xMemory` (`MemoryPlan::agp_identity`), `AmdNavi4xInterrupts` (VCN handlers) | AmdNavi4xVideoTest, AmdNavi4xPspTest, AmdNavi4xMemoryTest | complete against the model |
 | H6b, contract 4.5: the upper video interface: `AmdVideoCodecDevice` on the unified ring of the first running instance (signature, the instance's codec-disable fuses, the firmware's encoder interface version), decode and encode work memory in CPU-visible VRAM, sessions ended before every stop / suspend / reset and reopened after, engine-backed pictures and packets copied into the session object, the interface outliving the instance safely; `video_codec()` of the registered instance | `AmdNavi4xVideoCodec.hpp/.cpp`, `AmdNavi4xVideo` (`IAmdNavi4xVideoClient`, `IAmdNavi4xVideoWork`, `codec_instance`), `AmdNavi4xEngines` (`set_video_client`, `allocate_video_work`), `AmdNavi4xDevice` (`VideoClientFactory`, `video_codec()`), `AmdNavi4xRegistration` | AmdNavi4xVideoCodecTest (H.264 on the engine equal to the CPU's pictures, the fused-off codec and encoding on the CPU, suspend/resume, stop, a VCN reset, no memory, no encode memory, no mapper, a hung self-test, no instance, a failed bring-up, a session outliving the interface, two decoding threads across three suspend/resume cycles), AmdNavi4xVideoTest (`test_engines_client`: the hooks and the work memory through the engines on the whole-card rig), AmdNavi4xDeviceTest (`test_video_codec`, the probe-only instance) | complete against the model |
+| 12 / H6c-1: the DCN 4.0.1 display engine (DisplayCore.md 7.2, 8.1, 12.8, 12.9.2, 12.15, 14, 15.1, 15.6): display VBIOS tables, clocks and links; identity, IH sources, DMCUB start on both load paths, 7.2 composed from DisplayCore's steps with steps 5 and 6 on the DIO registers, the SMU 14 watermark table, HPD, outbox, vblank, suspend/resume | `AmdNavi4xDisplayVbios.hpp/.cpp`, `AmdNavi4xDisplayEngine.hpp/.cpp` | AmdNavi4xDisplayEngineTest (`FakeAmdNavi4xDisplay.hpp` on DisplayCore's DMCUB, mailbox and VBIOS fakes; threads) | complete against the model; not yet started by the device (H6c-2) |
 | 7.2 order, 7.3 steps 1-11 per load path, 7.4 in place, 7.5, 15.1 gating, 15.5 suspend/resume, 14.3 end-of-pipe routing to the rings' fences; 15.4 BACO runtime PM (`runtime_suspend`/`runtime_resume`: the S3 order then EnterBaco / ArmD3, ExitBaco and the BIOS scratch registers, resume without the S3 check and without loading the PMFW again) | `AmdNavi4xEngines.hpp/.cpp` | AmdNavi4xEnginesTest (the three load paths, unified and separate MES, every missing file named, a bad file, refused configurations, a failure in every block undone, allocation failure at every point, suspend/resume with the GART table lost, reset needed on resume, interrupts serviced while two threads submit, runtime PM unavailable without the scratch base, BAMACO in and out, audio, BACO refused on the way in and out, stop while in BACO) | complete against the model |
 | 18.1 registration: three device ids, the AMD display class with a discovery check | `AmdNavi4xRegistration.cpp` | AmdNavi4xDeviceTest (through `DriverHost`) | complete |
+| H7c-2, 9.2, 10.2, 11.2: the 3D device's queue (GART memory in the shader window: chunked, dedicated and GPU-only blocks in DMA pieces back to back; one kernel IB per run in the 10.2 frame with a fenced wait; lost on a time-out); the graphics ring shared with the CS scheduler (pipeline sync and context switch decided under the ring's lock) | `AmdNavi4xGdQueue.hpp/.cpp`, `AmdNavi4xJob.cpp`, `AmdNavi4xCp.hpp` (`note_kernel_job`, `submit_fenced`) | AmdNavi4xGdQueueTest (threads), AmdNavi4xJobTest, AmdNavi4xCpTest | complete against the model |
+| H7c-3, 11 (Navi1x.md 11.1-11.5 as Navi3x.md / Navi4x.md 11.1 change them): the GFX12 `IGraphicsDevice` (buffers, linear colour images B8G8R8A8 / R8G8B8A8, D32 depth in 64KB_2D, TGSI shader modules through GcnIsa, pipelines as register lists, command buffers turned into one IB per submit: preamble, rings, targets, the clear drawn with the device's shaders, draws and indexed draws, textures with nearest/bilinear and repeat/clamp, push constants, viewport and scissor, the end-of-pass flush; every refusal of the interface's rules) and the NGG and pixel stage encoders | `AmdNavi4xGraphicsDevice.hpp/.cpp`, `AmdNavi4xGdStages.hpp/.cpp` | AmdNavi4xGraphicsDeviceTest (the IB decoded back: registers at each draw, the descriptor table, constants and vertices in the data block, the barrier; the stage encoders against hand-made metadata; allocation failure at every point of initialisation, object creation and submit; a failed run; nothing leaked) | complete against the model |
+| H7c-4: `graphics_device()` on the running engines (made at start, resume, runtime resume and after a full reset; destroyed before stop, suspend, runtime suspend and reset) | `AmdNavi4xDevice.hpp/.cpp` (`open_graphics`, `close_graphics`) | AmdNavi4xDeviceTest (a clear pass through the graphics ring of the CP model after start, after resume and after reset_gpu; null while suspended) | complete against the model |
 | 7.3.3 clear-state buffer (6 extents, 62 registers) | `AmdNavi4xClearStateTables.hpp` (generated from Structures.md section 5), `AmdNavi4xClearState.hpp/.cpp` | AmdNavi4xClearStateTest | complete against the model |
 | 10.3 queue descriptors (v12 gfx, compute, SDMA) | `AmdNavi4xMqdTables.hpp` (generated from Structures.md section 1), `AmdNavi4xMqd.hpp/.cpp` | AmdNavi4xMqdTest (every refusal) | complete |
 | 8.3 direct load (PFP, ME, MEC, MES, SDMA: VRAM placement and register sequences), 8.4 backdoor autoload (TOC, buffer size, copies, TOC dword, boot loader, start with and without DPM) | `AmdNavi4xUcode.hpp/.cpp` | AmdNavi4xUcodeTest (every cache poll timing out, buffers given back on every failure, TOC truncation and bit flips) | complete against the model (callers in F15) |
@@ -129,7 +190,14 @@ cleaner shader, user queues), which none of the passes has started.
 | 17 compute-unit bitmap, active count and backend mask from the 7.6 topology | `fill_cu_info`, `AmdNavi4xDevice::device_state(out, topology)` | AmdNavi4xDeviceTest | complete |
 | AtomBios 9.2, 9.3, 15.1 board facts for the bring-up: boot clocks (firmware_info, smu_info 4.0), memory ECC (umc_info), SRAM ECC and dynamic boot configuration (firmware capability), GDDR6 | `read_vbios_board_facts` in `AmdNavi4xVbios.hpp/.cpp` | AmdNavi4xVbiosTest (every field, tables absent, every truncation, every single-bit flip) | complete |
 | FirmwarePspSmu 8.11, 8.12, AmdgpuCore 6.4: VRAM access by offset (aperture, MM_INDEX), the runtime database (SCPM, boot configuration), the training area (discovery reserved region 8), the training plan, the long / short training in step 1 of the PSP load with the 0x1000-byte cache | `AmdNavi4xTraining.hpp/.cpp`, `AmdNavi4xPsp::train_memory`, `AmdNavi4xEngines` (area reserved), `AmdNavi4xDevice::bring_up` | AmdNavi4xTrainingTest (every access split and refusal, databases missing / bad / truncated and every header bit flip, every area placement, allocation failure), AmdNavi4xPspTest, AmdNavi4xEnginesTest and AmdNavi4xDeviceTest (BIST range written back, cache saved and restored through MM_DATA, failures at every step) | complete against the model |
-| test model | `tests/FakeAmdNavi4xCp.hpp`: the GART read through the unit's own table; a command processor executing NOP, SET_UCONFIG_REG, WRITE_DATA, RELEASE_MEM, INDIRECT_BUFFER, MAP/UNMAP_QUEUES and checking the 256-dword granule; a MES pipe answering 64-dword frames, RESET included (or failing a chosen opcode with the 10.4 error word) | - | - |
+| 15.2 GFXOFF: holds, the bring-up hold, AllowGfxOff / DisallowGfxOff through the SMU mailbox (FEATURE_GFXOFF), refused messages (a refused Disallow refuses the access, a refused Allow leaves the core on), detach before stop / suspend; the RLC SMU handshake when used | `AmdNavi4xGfxOff.hpp/.cpp`, `AmdNavi4xSmu::set_gfxoff`, `AmdNavi4xEngines` (`gfxoff_up`), `AmdNavi4xTlb`, `AmdNavi4xInfo` | AmdNavi4xJobTest (threads), AmdNavi4xEnginesTest | complete |
+| 6.7 / 9.4 TLB flushes through the MES (MISC write-then-wait on the pipe 9.4 names, INV_TLBS by PASID on both hubs from unified MES 0x84, else per VMID holding the PASID), the PASID lookup table | `AmdNavi4xVmHub.hpp/.cpp` (`set_firmware`, `map_pasid`, `flush_pasid`) | AmdNavi4xEnginesTest | complete |
+| 10.2 job frame on graphics and compute rings, 10.8 IB alignment, 9.4 ring flush registers; the scheduler ring (VMID grab and flush, VM fences, cleaner shader for a new process, refused jobs retired with EINVAL) | `AmdNavi4xJob.hpp/.cpp` | AmdNavi4xJobTest (every packet word, refusals, the fake command processor) | complete |
+| 17 command submission device: amd_core `IAmdCsDevice`, graphics VMIDs 1..7, one scheduler per kernel graphics / compute ring, ring lists per HW IP, suspend drain and resume, stop with ENODEV | `AmdNavi4xSubmit.hpp/.cpp`, `AmdNavi4xEngines::cs_device()` | AmdNavi4xJobTest, AmdNavi4xEnginesTest | complete (the per-process glue: R9) |
+| 15.4 job time-outs: the CS schedulers' recovery (queue, then pipe, then the full reset requested), the full reset through the device | `AmdNavi4xRecovery.hpp/.cpp`, `AmdNavi4xEngines` (IAmdNavi4xRingRecoveryHost), `AmdNavi4xCpRing::force_completion`, `AmdNavi4xDevice::reset_gpu` | AmdNavi4xJobTest (threads), AmdNavi4xEnginesTest, AmdNavi4xDeviceTest | complete against the model (the scheduler thread that calls it: R9) |
+| 10.3 / 8.1 user-queue descriptors from amd_core's `UserqMqdProperties` (graphics, compute, SDMA), the shadow info (73728 / 484), the firmware gates | `AmdNavi4xUserq.hpp/.cpp` | AmdNavi4xJobTest | complete (the IUserqPlatform glue: R9) |
+| test model | `tests/FakeAmdNavi4xGdQueue.hpp`: an `IAmdNavi4xGdQueue` of host memory (blocks filled with a pattern, GPU-only blocks without a CPU view, the IB copied out on run, failing allocations and runs on request) | AmdNavi4xGraphicsDeviceTest | test only |
+| test model | `tests/FakeAmdNavi4xCp.hpp`: the GART read through the unit's own table; a command processor executing NOP, SET_UCONFIG_REG, WRITE_DATA, RELEASE_MEM, INDIRECT_BUFFER, MAP/UNMAP_QUEUES, the 10.2 job packets (COND_EXEC on its slot, WAIT_REG_MEM decided in order with the masked reference, PFP_SYNC_ME, CONTEXT_CONTROL, ACQUIRE_MEM, FRAME_CONTROL, RUN_CLEANER_SHADER) and checking the 256-dword granule; the 3D device's packets inside an IB (SET_SH_REG, SET_CONTEXT_REG, SET_UCONFIG_REG_INDEX, NUM_INSTANCES, INDEX_BASE, INDEX_BUFFER_SIZE, EVENT_WRITE counted as state, DRAW_INDEX_AUTO and DRAW_INDEX_2 counted as draws, refused on the ring itself); a MES pipe answering 64-dword frames, RESET, MISC and INV_TLBS included (or failing a chosen opcode with the 10.4 error word) | - | - |
 | test model | `tests/FakeAmdNavi4xPsp.hpp`: the MP0 14 PSP on the register model: bootloader (C2PMSG_35/36, sOS sign of life in 81 and 58), KM ring create/destroy (64, 69-71), command frames run on the C2PMSG_67 write (command buffer and fence through the unit's GART, LOAD_TOC sizes the TMR); `tests/FakeAmdNavi4xFirmware.hpp`: made-up RS64, MES, IMU, SDMA, RLC v2.x, SMC, `_sos` v2.0 and 14.0.5 TOC files and a firmware source by name | - | - |
 | test model | `tests/FakeAmdNavi4xEngines.hpp`: the whole card for the bring-up (the register answers of every poll, the PSP model, both MES pipes or the KIQ as a PM4 ring, a command processor behind every kernel ring doorbell, an SDMA engine executing NOP/WRITE/INDIRECT/FENCE/TRAP, all through the unit's GART found lazily) and the 8.1 files of a Navi 48 | - | - |
 | test model | `tests/FakeAmdNavi4xSmu.hpp`: the MP1 14.0.2 PMFW on the register model: the 14.0.2 message numbers on the resolved mailbox and debug mailbox, FIRMWARE_FLAGS through the SMN pair, table addresses, Smu2Dram of the combined table and metrics into video memory, Dram2Smu of PPTable_t, feature masks, DPM levels, failing and silent messages; a power-play image builder; `FakeNavi4xMachine::attach_smu` | - | model |
@@ -188,7 +256,12 @@ open, `[gap]` recorded below as an open gap.
       `RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN` 2:0x00C0 bit 0 from the NBIO 6.3.2 table of Navi4x.Gc121Registers.md (see open gaps). Called
       from the bring-up (F15).
 - [x] C4 Self-ring aperture (base low/high, EN 1, MODE 1, SIZE 0; disable writes 0).
-- [x] C5 15.3 PCIe ASPM, all 12 steps with skip-if-unchanged; configuration-space steps 5 and 9 left to the caller (`ltr_supported`).
+- [x] C5 15.3 PCIe ASPM, all 12 steps with skip-if-unchanged. The configuration-space steps go through `IAmdNavi4xPcieConfig`
+      (`AmdNavi4xPcieConfig` on the device's PCI function, `EngineInputs::pcie`): step 5 clears DEVCTL2 "LTR mechanism enable" and
+      writes 0x10011001 into the LTR extended capability's latency dword; step 9 runs only when the device and every bridge up to the
+      root port report DEVCAP2 "LTR mechanism supported", and ends by setting the LTR enable again. Test: AmdNavi4xNbifTest
+      (`test_aspm` order of steps 4, 5, 6, 9; `test_pcie_config` on a PCI tree with a switch: a switch without LTR, no root port, a
+      version 1 capability, an extended list that loops, every bit flipped in its first header, a function that is gone).
 - [x] C6 Section 4 S2A doorbell routing: entries 0 and 3 whole-register, 1, 2, 4, 5 read-modify-written with range checks, disable.
 - [x] C7 Video memory size from `RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE`.
 
@@ -324,8 +397,9 @@ open, `[gap]` recorded below as an open gap.
 - [x] H2b 15.1 the other blocks: ATHUB and MMHUB MGCG/LS (`set_athub_clock_gating` / `set_mmhub_clock_gating`), IH clock gating
       (`set_ih_clock_gating`), LSDMA memory power (`AmdNavi4xLsdma::set_memory_power`, LSDMA 7.0 only, skipped when unchanged), all
       switched with the graphics gating in the bring-up and off again on stop/suspend. The NBIF hooks do nothing on NBIF 6.3.1 (15.1).
-- [ ] H2c 15.2 GFXOFF (18 step 12): allow it through the SMU once everything works, and disallow it (or hold RLC safe mode) around
-      every direct graphics register access. Not done: the RLC is started with `SMU_HANDSHAKE_DISABLE` (`EngineConfig::gfxoff` false).
+- [x] H2c 15.2 GFXOFF (18 step 12): AllowGfxOff through the SMU once everything works (`AmdNavi4xGfxOff::release_bring_up`),
+      DisallowGfxOff around every direct graphics register access after the bring-up (`GfxOffHold`: the direct GFXHUB flush, the
+      INFO register reads) and before stop / suspend; the RLC starts with the SMU handshake when GFXOFF is used (PMFW feature on).
 - [x] H3 6.5 HDP memory power sequence (override, clear, shut-down mode, control enables).
 - [x] H4a 15.4 queue and pipe resets: `reset_compute_queue` (DEQUEUE_REQUEST 2, SPI_COMPUTE_QUEUE_RESET, CP_HQD_ACTIVE poll under the
       selection), `reset_gfx_queue` (CP_GFX_INDEX_MUTEX REQUEST 1 / CLIENTID 4 until it reads back, VMID from CP_GFX_HQD_VMID for a user
@@ -399,13 +473,120 @@ open, `[gap]` recorded below as an open gap.
       AmdNavi4xVideoTest `test_engines_client`, AmdNavi4xDeviceTest `test_video_codec`.
 - [ ] H6b-2 INFO answers for the VCN/JPEG rings (`valid`, ring counts in HW_IP_INFO): only once user space can submit to them (the
       command-submission and user-queue ioctls of section 17, part of the user-queue work).
-- [ ] H6c Display (DisplayCore, DCN 4.0.1) and the DMCUB image (PSP extra image, `display()`).
+- [ ] H6c Display (DisplayCore, DCN 4.0.1) and the DMCUB image (PSP extra image, `display()`), in parts:
+  - [x] H6c-1 the display engine (Navi4x.md 12, 18 step 7; DisplayCore.md 7.2, 8.1, 12.8, 12.9.2, 12.15, 14, 15.1, 15.6):
+        `AmdNavi4xDisplayVbios` (enabledisppowergating for the four pipes, dig1transmittercontrol on PHYs A..D with DIG n = PHY n,
+        setpixelclock, setdceclock DISPCLK from GCK_DFS, ATOM_S6_ACC_MODE; the crystal and the DENTIST VCO of 12.16 with the 27 MHz /
+        3.6 GHz defaults; the links of displayobjectinfo: UNIPHY / UNIPHY1 objects only, one path per PHY, the HPD pin through
+        gpio_pin_lut on DC_GPIO_HPD_A, segment 2 + 0x28F5, pins 1..4) and `AmdNavi4xDisplayEngine`: `display_identity` from the
+        discovery DCE entry (IP 4.1.0 = DCN 4.0.1, the table's bases in place of DisplayCore's defaults, resources 4 OTGs / 4 HPDs / 4
+        DIGs), `display_irq_sources` (VUPDATE_NO_LOCK 0x57 + n, HPD / HPD RX 0x09, DMCUB outbox 0x68), the DMCUB file parsed and laid
+        out, the VBIOS in window 3, DisplayCore's reset, the backdoor load of inst_const when the PSP did not load it (refused unless the
+        buffer is in video memory: CW0 / CW1 are frame-buffer offsets), windows, mailboxes, release with SCRATCH15 = PSP version &
+        0x001100FF and the boot-status wait; then 7.2 in order: DENTIST DISPCLK / DPPCLK, the DCCG init, the VGA release unless
+        accelerated, the golden init unless the DMCUB did its optimised init, the DCHUB reference, step 5 on the DCN 4.0.1 DIO registers
+        (DIG_BE_EN_CNTL.DIG_BE_ENABLE, DIG_BE_CLK_CNTL.DIG_BE_MODE, DP_DPHY_CNTL.DPHY_FEC_ACTIVE_STATUS noted per DIG, then the VBIOS
+        INIT of each link), step 6 (each front end of DIG_BE_CNTL.DIG_FE_SOURCE_SELECT feeding a DIG left on in DP mode blanked:
+        DIS_DEFER 2, ENABLE 0, DP_VID_STREAM_STATUS polled 10 us x 10020, only then DP_STEER_FIFO_RESET), power gating, the pipe reset
+        unless seamless, the DIO memories, clock gating and the arbiter, step 14 (WatermarksExternal_t of SMU 14: row 0 WmSetting 0
+        CLOCK_RANGE, row 2 WmSetting 2 DUMMY_PSTATE; SetDalDramAddrHigh / Low and TransferTableDram2Smu(TABLE_WATERMARKS = 2) on the
+        display mailbox, an optional HDP flush before), step 15 (the outbox 1 interrupt); the HPD pins enabled with their connector's
+        debounce and armed (HPD RX on DP links only). Interrupts under one mutex with set_vblank() and the quiescing: HPD acknowledged
+        with the sense, HPD RX and VUPDATE acknowledged, the outbox acknowledged and its notifications drained in batches of 8 (DP HPD
+        notifications counted apart). stop / suspend turn off every interrupt the engine enabled, disable the pins, STOP_FW and hold the
+        DMCUB in reset; resume repeats section 7 (also after a GPU reset left SCRATCH0 at 0). Test: AmdNavi4xDisplayEngineTest (identity
+        and refusals, IH sources, the watermark bytes, link helpers, a whole start with every SMU message and register checked, the
+        backdoor path with CW0 at the frame-buffer offset, a display the firmware lit (FEC noted, the DP stream blanked before the
+        FIFO reset, HDMI left), a stream that never stops, every failure step quiet afterwards, interrupts and the outbox across the
+        ring's end, suspend / resume / reset, three threads across 40 suspend / resume cycles).
+  - [ ] H6c-2 the device wiring: the DMCUB file as the PSP's extra image (ucode ID DMCUB, `PspPlan::extra`), the DMCUB and watermark
+        buffers in GTT, the display VBIOS adapter on the device's interpreter, the links from the VBIOS, IH client 0x04 routed to
+        `handle_interrupt`, the engine started after the graphics engines (18 step 7) and suspended / resumed / reset with them, a
+        failure leaving the display off (as video), `DeviceFacts::display`, the DMCUB version in INFO.
+  - [ ] H6c-3 `display()` (contract 4.x `IGraphicsProcessingUnit`): modes from EDID over AUX / DDC, the 7.3 lighting of one stream
+        (OTG, OPP, MPC, HUBP with a linear or 64KB_2D scanout buffer, the stream encoder and link training), flips and cursor, the
+        8.1 bounding-box copy for the bandwidth model, FAMS2 per mode set.
 - [x] H7a 17 device info: `device_state()` fills `amd_core::AmdInfoDeviceState` from identification (family 0x98, revisions, topology,
       VA bits); `fill_cu_info` / `device_state(out, topology)` add the compute-unit bitmap ([4][4], SE i and array j at
       [i % 4][j + (i / 4) * 2], two bits per WGP), the active count and the enabled render-backend mask from the 7.6 harvesting (F5).
 - [x] H7b The `amd_core::IAmdInfoDevice` adapter (`AmdNavi4xInfo`, `AmdNavi4xDevice::info()`): every IAmdInfoDevice method answered
       from the running device under the device's life-cycle lock (see the parts table); tested through `amd_core::amd_info_ioctl`.
-- [ ] H7c The upper 3D/compute interface (`graphics_device()`, contract section 4.3, an `IGraphicsDevice` backend for GFX12).
+- [x] H7d-1 17 / 10.2 command submission: the GFX12 job frame (COND_EXEC, pipeline sync, RUN_CLEANER_SHADER with the 8.1 gates under
+      isolation, the 9.4 ring TLB flush with PFP_SYNC_ME and the PASID lookup write, CONTEXT_CONTROL, ACQUIRE_MEM, FRAME_CONTROL/TMZ,
+      IBs, user fence, ring fence, 256-dword padding), the scheduler ring and the `IAmdCsDevice` owned by the engines.
+- [x] H7d-2 17 / 10.3 user queues: descriptor sizes behind the 8.1 gates, the shadow info, the descriptors of each type.
+- [x] H7d-3 6.7 / 9.4 firmware-routed TLB flushes once the MES runs, INV_TLBS by PASID.
+- [x] H4d 15.4 job time-outs (`AmdNavi4xRingRecovery`, the CS schedulers' `ISchedulerTimeout`, owned by the engines): the hung ring's
+      scheduler stops and its timed-out job gets ETIME; queue level through `recover_kernel_ring` (MES RESET with the 0x8D gate, else the
+      register form), pipe level when that fails (the other rings of the pipe stopped first, `recover_gfx_pipe` / `recover_compute_pipe`
+      with the MEC start address, register-reset gate), GFXOFF held around both; on success the ring fences and the fence memory are
+      completed (`AmdNavi4xCpRing::force_completion`: the re-emitted jobs' pipeline sync waits on that memory), the jobs behind the hung
+      one emitted again, every stopped scheduler resumed, GPU_RESET_COUNTER moved; on failure the context is blamed, the schedulers of the
+      ring and the pipe killed (ENODEV) and `EngineEvents::reset_requested` / `ring_reset_failed` set. One recovery at a time.
+      `AmdNavi4xDevice::reset_gpu()` performs the full reset (engines torn down, mode 1 with ASIC_Init, bring-up from 7.2; VRAM_LOST and
+      GPU_RESET counters kept across new engines through `EngineInputs::gpu_resets` and `DeviceFacts::gpu_resets`), `reset_requested()`
+      says when it is due. Tests: AmdNavi4xJobTest (queue and pipe levels, every failure, two threads), AmdNavi4xEnginesTest
+      `test_ring_recovery` (register queue form, pipe form after a refused mutex, a pipe that stays busy, the MES RESET form),
+      AmdNavi4xDeviceTest `test_reset_gpu`.
+- [ ] H7d-4 17 per-process glue: GEM (`AmdCoreGemDevice` with the GFX12 DCC alignment of 9.2: computed by `gfx12_dcc_alignment`,
+      amd_core cannot take it yet, R10), VA (`AmdNavi4xVramAddressSpace`
+      per process), the user-queue platform (`IUserqPlatform`, `AmdCoreMesUserq`) and the ioctl dispatch. Waits on R9.
+- [ ] H7c The upper 3D/compute interface (`graphics_device()`, contract section 4.3, an `IGraphicsDevice` backend for GFX12), in parts:
+  - [x] H7c-1 the GFX12 3D state encoders (`AmdNavi4xGdState`, registers from `AmdNavi4xGfxRegisters.hpp`, which
+        generate_registers.py now also writes from Navi4x.Registers.md: 194 graphics registers, the descriptor words and 19 enumerations):
+        register lists emitted as SET_SH/CONTEXT/UCONFIG_REG runs; the 11.2 preamble table and the PIXEL_PIPE_STAT_CONTROL event; the
+        11.2 geometry rings (layout of the attribute, position and primitive rings in one 64 KiB aligned buffer per SE count, the two
+        uconfig sequences, the 4 GiB window check); a linear B8G8R8A8/R8G8B8A8 colour target (11.5) and a D32Float 64KB_2D depth target
+        without stencil or HiZ (11.6); viewport, scissors and guard band with exact single-precision halves (no float arithmetic in the
+        kernel); cull, face, depth test/write/function, alpha blend, colour write; buffer, attribute-ring, image and sampler
+        descriptors (11.4); VGT_PRIMITIVE_TYPE / VGT_INDEX_TYPE through SET_UCONFIG_REG_INDEX, INDEX_BASE, INDEX_BUFFER_SIZE,
+        NUM_INSTANCES, DRAW_INDEX_AUTO, DRAW_INDEX_2, EVENT_WRITE. Test: AmdNavi4xGdStateTest (every encoder decoded back through a PM4
+        reader against values worked out by hand from the tables; bad addresses, pitches, sizes, ranges, a failing allocator, a writer
+        without room).
+  - [x] H7c-2 the queue the device submits through (`AmdNavi4xGdQueue.hpp/.cpp`, `IAmdNavi4xGdQueue` / `AmdNavi4xGdRingQueue`):
+        GART memory in runs that start on 64 KiB (the alignment of 64KB_2D depth and the rings) and lie inside the 4 GiB window of the
+        GART's first page (`shader_window()`, 11.2 `va32_hi`; a run that leaves it is refused, `gd_in_window`); CPU-visible blocks up to
+        1 MiB from 4 MiB chunks (first fit, zeroed on reuse), larger ones in one DMA buffer of their own (a contiguous CPU view),
+        GPU-only memory (`allocate_device`: the 10.5 MiB geometry-ring buffer of four SEs) in 2 MiB DMA buffers mapped back to back in
+        one GART run; one kernel IB per `run()` on the graphics ring in the 10.2 frame (CONTEXT_CONTROL with the context switch when
+        another job ran since the queue's last one, ACQUIRE_MEM with the kernel's GCR word, FRAME_CONTROL around the INDIRECT_BUFFER at
+        VMID 0, RELEASE_MEM with the interrupt) and a fenced wait (2 s, 10.6); the IB must be 32-byte aligned, a multiple of 256 dwords
+        and inside a CPU-visible block; a full ring is retried until the time-out; a fence that does not arrive leaves the queue lost
+        (nothing handed out or freed again, everything back in the destructor), one completed as failed by a ring reset fails that run
+        only. The graphics ring is shared with the CS scheduler ring: `AmdNavi4xJobRing::emit` now reads the previous fence for its
+        pipeline sync and the kernel-job count inside `submit_fenced`'s fill, under the ring's lock (read outside it, a kernel job in
+        between would have left an "equal" wait on an overtaken fence that never ends), switches context after a kernel job, and
+        `submit_fenced` reports the number of a fence published alone in place of refused packets. Test: AmdNavi4xGdQueueTest (every
+        form of memory with its GART mapping, refusals, allocation failure at every point, a full GART, the block records exhausted; the
+        frame word by word, the IB executed by the CP fake, refused IBs, a fence failed by a ring reset, a ring that fills and drains, a
+        ring that stays full, a lost queue; the CS ring's context switch after a kernel job, and two threads running kernel IBs and
+        pipeline-synced CS jobs with every wait satisfied), AmdNavi4xCpTest (the reported number), AmdNavi4xJobTest.
+  - [x] H7c-3 the `IGraphicsDevice` itself: TGSI shaders through GcnIsa's `AmdIsaShaderBackend` for GFX12 (the NGG vertex stage and
+        the pixel stage, `build_program_registers`), pipelines as register lists, command buffers recorded with
+        `graphics::CommandRecorder` and turned into one IB (preamble and rings, per pass the targets and a clear drawn with the device's
+        own shaders, the draws, the end-of-pass flush), `present()` false without a display (H6c). Linking GcnIsa adds
+        `needs: src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa` and seven sources to every test line that links the unit. The
+        stage registers come from the GFX10 model (Navi1x.md 11.1 stage enables, 11.2 program registers, 11.3 NGG registers, 11.4
+        subgroup sizing, 11.5 shader interface) as Navi3x.md 11.1 and Navi4x.md 11.1 change it (NGG only, the attribute ring, the
+        GFX12 `GE_CNTL` fields `PRIMS_PER_SUBGRP` / `VERTS_PER_SUBGRP`, the ES VGPRs from v3 of GcnIsa's NGG ABI); the queue it runs
+        on is H7c-2's `IAmdNavi4xGdQueue`. Done in pass 5: `AmdNavi4xGraphicsDevice.hpp/.cpp` and `AmdNavi4xGdStages.hpp/.cpp`.
+        What it offers: buffers (vertex and index usage, up to 256 MiB), linear 2D colour images in B8G8R8A8 / R8G8B8A8 (colour
+        attachment, sampled, present usage; CPU read and write with the format's byte order), D32_FLOAT depth attachments (GPU-only,
+        64KB_2D), one colour and one depth target per pass, up to 16 attributes of Float1..Float4 from 8 vertex buffers, 16 texture
+        units (nearest or bilinear, repeat or clamp to edge per axis), 4096 bytes of push constants, points, lines and triangles,
+        draws and 16/32-bit indexed draws with a vertex offset, viewport (floats checked and converted in software floating point)
+        and scissor, source-over alpha blending, depth test with LessEqual and depth writes, the clear of colour and depth drawn with the device's own shaders.
+        Everything else is refused when the object is made or the command recorded (the interface's rules: a draw outside a pass, a
+        nested or unfinished pass, a missing pipeline, vertex buffer, index buffer or texture, an index range past the buffer, a
+        vertex offset before it, patch and adjacency topologies, a NaN or out-of-range viewport, an object of another device).
+        `present()` is false (no display, H6c). Test: AmdNavi4xGraphicsDeviceTest.
+  - [x] H7c-4 `AmdNavi4xDevice::graphics_device()` over the engines' graphics ring and memory, with a test on the CP fake: the device
+        and its `AmdNavi4xGdRingQueue` (on `engines()->gfx_ring()` and the GART) are made when the engines come up (start, resume,
+        runtime resume, the bring-up after a reset) with the GC version, the discovery SE count and the 7.6 render-backend mask, and
+        destroyed (every object made on them with them) before stop, suspend, runtime suspend and `reset_gpu()`. A device that cannot
+        be made leaves the GPU running without one (`graphics_status()`). The CP model now accepts the 3D packets inside an IB.
+        Test: AmdNavi4xDeviceTest (a clear pass through graphics ring 0 after start, after resume and after a full reset; null while
+        suspended; the model reports no error).
 - [gap] H8 Section 11 (user-space 3D state) and 16 workarounds are the user-space driver's, not this kernel unit's.
 
 ## Never run on hardware
@@ -420,6 +601,7 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | Gap | Cause |
 |---|---|
 | B4 VBIOS sources: ATRM, VFCT and the platform ROM are not tried (the read returns nothing for them), so a board whose only copy is in ACPI (laptops) has no VBIOS and fails `kNoVbios` | DriverServices gives a driver unit no ACPI namespace or tables (integration request R5) |
+| 15.3 step 9: the path check takes DEVCAP2 "LTR mechanism supported" of the device and of every bridge found by its secondary bus up to the first root port; a GPU without a root port above it on the bus (none found) is taken as not supporting LTR. The LTR enable is set on the GPU only (the document names no upstream writes); the bridges' own LTR enables are left as the firmware set them | the document says "the root complex and every switch above" without naming the register; never seen on silicon |
 | B4 reset method: only mode 1 is done (the 15.4 default for MP1 14.0.2 / 14.0.3); BACO and mode 2 are not used at init | 15.4 names mode 1 as the default for both MP1 versions; BACO is a runtime-PM method |
 | B4 VRAM-copy source: taken as "posted" whenever RCC_CONFIG_MEMSIZE is valid (AtomBios.md 7.4 rule 7), before the image (and its BIOS_SCRATCH_7) is known | the scratch test needs the image's scratch base; every candidate is still checked by 7.2 and the parser |
 | PSP buffers (F1): every PSP buffer (private, ring, fence, command, firmware buffer, TA shared buffers, a TMR if LOAD_TOC on a part without a boot-time TMR asked for one) is in GTT; a request for VRAM only is refused | the unit has no CPU view of video memory (the frame-buffer BAR is a register space); MP0 14 has a boot-time TMR, so SETUP_TMR is skipped and the driver allocates no TMR. Needs a hardware check |
@@ -440,7 +622,11 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | LSDMA (13.2): PIO_CONTROL 0 is taken to mean VMID 0 GPU addresses (neither GPA nor system); overlapping copies, fills of a length or address not a multiple of 4, and ranges past 2^48 are refused; a request is cut into pieces of 0x3FFFFFC bytes, each polled before the next; the engine must read idle and FIFO-empty before a request (else `kBusy`); a part reporting LSDMA 7.1 is treated as absent | 13.2 gives the register sequence only; the rest is choice |
 | RAS coverage (15.8): the device takes the coverage from the video BIOS: memory ECC capable (umc_info) covers UMC and DF (the mapping of mem-ECC to UMC|DF and SRAM-ECC to the other blocks is the reference driver's, a fact, not code); SRAM ECC is read but the unit has no RAS code for the blocks it covers; the PSP's own coverage report is not asked for. The event's mode-1 reset request is recorded (`EngineEvents::reset_requested`); the reset itself is B4. The UMC counts are kept as totals; there is no RAS core to pass them to, no error-address decoding, no bad-page retirement (UMC 8.14 has none either) | the coverage flags wait for B4; the system has no RAS core |
 | UMC base (15.8): channel 0 of instance 0 is the first segment base of the discovery table's UMC instance 0 entry; the other instances are reached by the 0x40000 stride, not by their own entries' bases | 15.8 gives the strides from the channel-0 address |
-| H6c: no `display()` (DCN 4.0.1) | remaining work (checklist H6c), not a hardware limit |
+| H6c: no `display()` (DCN 4.0.1); the display engine exists (H6c-1) but the device does not start it yet | remaining work (checklist H6c-2, H6c-3), not a hardware limit |
+| H6c-1 DCN 4.0.1 DIO: DIG_BE_CLK_CNTL.DIG_BE_MODE (DisplayCore.RegistersDcn4x.md names the field without values) is read with the 12.8 DIG_MODE codes (0 DP SST, 5 DP MST); the DP stream encoder of a front end is DP{n} with n the front end's bit in DIG_FE_SOURCE_SELECT, and the FEC status is read from DP{dig}_DP_DPHY_CNTL | document gap; never seen on silicon |
+| H6c-1 step 14: the SMU 14 watermark table carries WmSetting and Flags only; the rows filled (set A row 0 CLOCK_RANGE, set 1A row 2 DUMMY_PSTATE; B and 1B unused on DCN 4) are the reference driver's (`dcn401_clk_mgr.c`, a fact, not code) | Navi4x.SmuInterface.md gives the layout, not the contents |
+| H6c-1 boot options: DMCUB_SCRATCH14 is written 0 (no Z-state, DPIA, PHY mux or HBR3 options: DCN 4.0.1 is a dGPU without USB4 tunnels); `power_optimization` is left off | DisplayCore.md 8.1 step 6 lists the options without saying which a DCN 4.0.1 board sets |
+| H6c-1 step 9 to 11 and the DCN 3.2+ slot: no audio endpoint, panel or ABM work at start-up and no MALL / SubVP / FAMS2 command (no stream is lit; the mode set of H6c-3 sends them); the outbox notifications are counted, not consumed (no DPIA, no AUX over DMUB on this dGPU) | the document puts that work at mode set |
 | H6b video interface: one VCN instance serves `video_codec()` (the first running; a second instance is brought up and recovered but carries no sessions, as AmdVideoCodecDevice drives one instance); one engine session at a time per direction (AmdVcnWorkMemory's lease, 48 MiB decode / 32 MiB encode: a choice, sized for one 4K session); AV1 encoding stays on the CPU (no document gives the firmware's default CDF table); a session ended by video_down() loses the pictures in flight and continues from the next keyframe, and once reopened on the CPU it stays there; engine-backed pictures are copied once more (into the session object) to stay valid across a down; the self-tests run inside the bring-up (start, resume, a reset) under the engines' life-cycle lock | AmdVideoCodecDevice's own limits and contract; the hardware document is silent on sizes; never run on silicon |
 | H6b test model: the unified ring's front end is FakeAmdVideoRingDevice with a reading of the decode package of VideoCodecs.md 10.7 and a stand-in firmware that writes the CPU decoder's pictures; the encode self-test therefore fails and encoding is only tested on the CPU | no encoder model; the firmware's real output never seen |
 | H6a DPG pause (15.3) is never requested: from VCN 4 the firmware pauses itself for its own work, and the driver's request belongs to encode work on separate encode rings, which the unified ring of VCN 5.0 does not have. The DPG SRAM image is in GTT (the PSP reads it by its GART address), not in video memory | VideoCodecs.md 15.3 names the driver's pause only for VCN 1-3 encode rings; the unit has no CPU view of video memory |
@@ -452,8 +638,19 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | H6a system aperture: the identity window [0, 4 GiB) is opened only when video memory starts at or above 4.5 GiB (else video stays off with `kAperture`); with it the GART sits at [4 GiB, 4.5 GiB). That the MC gives the GART and VRAM ranges priority over the AGP range where they overlap the system aperture (low = min(VRAM, AGP), high = max) follows 9.3 step 2 but was never seen on silicon | needs a hardware check |
 | H6a poison interrupts (160-162) are counted (`poison_interrupts()`), not reported to RAS or followed by an engine reset | no RAS consumer for video blocks in the unit yet |
 | H6a sessions across suspend: every job in flight fails at suspend and the firmware forgets its sessions; resume starts the engines from scratch | VideoCodecs 15.5 (as amdgpu) |
-| H7c: the upper 3D/compute interface (`graphics_device()`, section 4.3) | not implemented yet; no `IGraphicsDevice` for GFX12 exists in the unit |
-| H7b INFO: user-queue slots are 0 and HW_IP_INFO reports no user queues | the unit offers no user-queue ioctls (section 17: 0x16-0x18) yet |
+| H7c: `graphics_device()` (section 4.3) is consumed by nothing yet: `RenderNode` takes no unit device (contract 4.3, "not wired") | integration, not this unit |
+| H7c-4: the device is destroyed before suspend and made again after resume, so `graphics_device()` returns another object after a sleep and every object made on the old one is gone (its memory with it). An upper layer that keeps the pointer across a suspend must fetch it again; the device itself cannot keep its objects, since the engines and the GART table are rebuilt (15.5) | contract 4.3 says only "valid from start() until stop()"; nothing consumes the pointer yet |
+| H7c-3 limits of the device: no stencil, one colour target, no instancing (a draw is made once, as the interface says for a device without kFeatureInstancing; `instance_count` 0 draws nothing), blending only as the base `alpha_blend` (source over), the depth test only as LessEqual, no mip levels, no multisampling, no texture kinds other than 2D, no storage buffers or images, no stream output, no geometry or tessellation shaders, no queries (ignored as the interface says for a device without the feature bit); a pixel shader exports MRT0 only, and in a pass without a colour target the export format is set to none. GTT memory only (H7c-2) | the feature bits are left clear (DeviceInfo); what the base interface has is refused at creation |
+| H7c-3: on AArch64 the device is not built (the kernel there has no floating-point registers, `-mgeneral-regs-only`, and the interface passes floats): `AMD_NAVI4X_GRAPHICS_DEVICE` is not defined and `graphics_device()` stays the base's nullptr. RISC-V and LoongArch use the same software floating point as x86-64, so their kernels never touch an FPU register in this code | architecture |
+| H7c-3 facts the documents leave open, taken from the reference (Mesa radv's GFX12 shader-config emission; facts, not code): `VGT_SHADER_STAGES_EN` is `GS_W32_EN` alone for a GFX12 passthrough NGG vertex shader (the primitive shader sends GS_ALLOC_REQ itself, so `PRIMGEN_PASSTHRU_NO_MSG` stays clear); `SPI_SHADER_GS_OUT_CONFIG_PS` holds `VS_EXPORT_COUNT` = parameters - 1 (`NO_PC_EXPORT` with none) and `NUM_INTERP`; `GE_CNTL` 256 primitives / 256 vertices per subgroup, `PRIM_GRP_SIZE` 256 and `DIS_PG_SIZE_ADJUST`; `PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH` 30; no late allocation; `POS_FLOAT_LOCATION` 0; the RSRC3 wave limit all ones | document gaps |
+| H7c-2: the queue's memory is system memory in the GART (snooped), never video memory. The kernel's 3D device has the CPU write every vertex, constant, descriptor, IB and texture and read images back, which the frame-buffer BAR (mapped as a register space, as the video work memory is) would make uncached and slow; the GPU's colour and depth traffic then goes over PCIe. Render targets in video memory are a performance step left open, not a correctness gap | design choice; no measurement possible without a board |
+| H7c-1 facts the document leaves open, taken from the reference (facts, not code) or from the older AMD documents: `RESOURCE_TYPE` 2D = 1 in CB_COLOR0_ATTRIB3; `MIP0_DEPTH` written as layers - 1 (0 for one layer; the document says "number of layers", the reference writes the last layer); the image `TYPE` 2D = 9, the `SQ_SEL` values (0, 1, X..W = 4..7), the sampler clamp (WRAP 0, CLAMP_LAST_TEXEL 2) and filter (POINT 0, BILINEAR 1) encodings from Vega.md / SouthernSeaIslands.md; CB_RMI_GL2_CACHE_CONTROL policies LRU 0 / STREAM 1 / NOALLOC 2; the attribute-ring descriptor (stride 16 x parameters, INDEX_STRIDE 2, SWIZZLE_ENABLE 3, NUM_RECORDS all ones, 32_32_32_32_FLOAT); PA_SU_VTX_CNTL (pixel centre 0.5, round to even, 1/256 subpixel quantisation); the guard band left at 1.0 (clip at the viewport); SX_BLEND_OPT_CONTROL with every optimisation off; the stencil plane of a depth target without stencil pointed at the depth plane with format invalid; `SPI_SHADER_PGM_RSRC3_GS` / `_HS` (no named fields in the companion) masked by the enabled compute units in their low 16 bits, as `CU_EN` of RSRC3_PS | document gaps |
+| H7c-1: a linear colour target can only use the pitch the hardware derives from `MIP0_WIDTH` (width rounded up to 32 texels, 128 bytes); other pitches are refused | 11.5 lists no pitch register for colour targets |
+| H7b INFO: user-queue slots are 0 and HW_IP_INFO reports no user queues | the descriptors exist (`AmdNavi4xUserq`), but no render-node file can create a queue until R9 |
+| 17 CS: a secure (TMZ) IB on a compute ring is refused with EINVAL; graphics rings put FRAME_CONTROL with TMZ around secure IBs (start before the IBs, end after, an end and a start where SECURE changes) | 10.2 lists no TMZ form; the FRAME_CONTROL placement is amd_core's 10.4 frame and the reference's (a fact, not code); MEC has no frame control |
+| 17 CS: higher hardware priorities use the one kernel graphics / compute ring list (no high-priority kernel rings) | the unit brings up one graphics ring and normal-priority compute rings |
+| 17 CS: the schedulers are run by `AmdNavi4xCsDevice::run()`; nothing in the system calls it yet (no scheduler thread or end-of-pipe wake-up), and nothing calls `AmdNavi4xDevice::reset_gpu()` when `reset_requested()` turns true (the full reset cannot run inside the scheduler's own time-out call, which it would destroy) | R9 (the scheduler thread that owns both calls) |
+| 15.4 recovery (H4d): the unit's own ladder (queue, pipe, full reset) is used rather than amd_core's `AmdCoreRecovery` / `AmdCoreJobTimeout`: soft recovery (the SQ_CMD kill of GC 9) and the GRBM soft reset are not tried (Navi4x.md 15.4 names neither for GC 12); after the full reset the new engines have new schedulers, so jobs held by the old ones end with ENODEV instead of being resubmitted, and contexts made on the old device must be made again; GPU_RESET_COUNTER counts recovered rings and full resets, VRAM_LOST counts resumes and full resets (15.5 and mode 1 lose video memory). A hung SDMA ring is not recovered through this path (the CS device has no SDMA rings on GC 12: SDMA submissions are user queues) | the document's 15.4 list; amd_core's scheduler pointers live in the CS ring list of the engines, which a full reset rebuilds |
 | H7b INFO: VCN/JPEG present but not valid (no user submission: H6b-2), DMCUB firmware version 0, no CRTC index; the VCN firmware version is answered while video runs | H6b-2 (the user-queue work), H6c |
 | H7b INFO: DEV_INFO cache geometry (TCP, SQC, GL1C sizes), MALL size, PCIe generation/width masks stay 0 | Navi4x.md gives neither the gc_info cache fields nor the MALL rule, AmdgpuCore's parser keeps neither, and the unit is not given the slot's link capabilities |
 | H7b INFO facts from the reference, not the document: the deep-sleep threshold 5 % and the pre/post clock choice, GFX_MCLK = CurrClock[UCLK], GPU_TEMP = edge, AVG_POWER = AverageSocketPower, VDDGFX = AvgVoltage[VDD_GFX], no INPUT_POWER/VDDNB (EOPNOTSUPP, EINVAL through the ioctl), stable/peak from DriverReportedClocks Base/GameClockAc and the DPM tops; DEV_INFO counter clock = gfx_info golden TSC reference; memory from umc_info 4.0; GDS zero and no CP graphics shadowing on GC 12; TA versions give both words the descriptor version; the 14.0.5 TOC's feature word is the dword after the common header | document gaps, resolved from the reference (facts, not code) |
@@ -463,7 +660,7 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | H8: section 11 (user-space 3D state), 16.1/16.2 workarounds | the user-space driver's, not a kernel unit's; no `IGraphicsDevice` backend yet (see H7b) |
 | Page tables (9.2): two forms exist. `AmdNavi4xVramAddressSpace` keeps the tables in video memory and writes them with SDMA (CONSTANT_FILL to clear a table or an unmapped run, WRITE for directory entries and scattered leaves, PTEPDE GEN for a run of leaves), as 9.2 says; `AmdNavi4xAddressSpace` (driver::PageTableBuilder in DMA memory, CPU writes) remains for use before SDMA runs. The VRAM form keeps a CPU copy of every table (translate, the decision of what to write, and `rewrite()` after video memory was lost: the owner calls it after `resume`/`runtime_resume`, since the unit's suspend takes video memory as lost); 4 KiB leaves only (no PDE-as-PTE huge pages), FRAG left 0 (9.3 step 4 turns L2 fragment processing off); no COPY-from-GART updates (every system page is given by bus address). Nothing in the system creates per-process address spaces yet (no user-queue or VM ioctls, see H7b) | choice where the document is silent; the caller is the user-queue / VM work |
 | F8: `GRBM_CNTL` (GC 0:0x0DA0, READ_TIMEOUT [11:0]) and `DB_RING_CONTROL` (GC 0:0x13BB, COUNTER_CONTROL [1:0]) are defined locally in `AmdNavi4xGfx.hpp` | not in the KernelRegisters companion; taken from the reference `gc_12_0_0_offset.h` / `_sh_mask.h` (a fact, not code); the indices agree with Navi2x.KernelRegisters.md |
-| 15.2 / 18 step 12 GFXOFF is never allowed: `EngineConfig::gfxoff` stays false, so the RLC starts with `SMU_HANDSHAKE_DISABLE` and the graphics core never powers itself off when idle; the SMU AllowGfxOff / DisallowGfxOff messages and the disallow around direct graphics register access (15.2) are not implemented | remaining work (power saving only; every bring-up step is correct without it), not a hardware limit |
+| 15.2 GFXOFF: the kernel rings' own register writes (CP packets) need no hold; GFXOFF is only allowed after the bring-up and taken back before teardown, so the bring-up and stop paths take no holds; amd_fw's `set_gfxoff` refuses MP1 14, so the unit sends the two messages through its own mailbox | 15.2 says the PMFW powers the core back up for doorbells and CP work; amd_fw keeps GFXOFF to the older SMUs |
 | Engine 17 and IH_VMID LUT offsets: the companion lists invalidation engines 0 and 1 only; engine 17 is derived (stride 1 for SEM/REQ/ACK, 2 for the range pair) and was checked against the reference register headers (GCVM 0x1646/0x1658/0x166A, MMVM 0x0586/0x0598/0x05AA). `IH_VMID_0_LUT` (OSSSYS 0x0000) and `_MM` (0x0010) come from Navi4x.Gc121Registers.md and agree with the reference headers | document gap, resolved from the reference headers (facts, not code) |
 | `RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN` assumed at NBIO 2:0x00C0 bit 0 (from the NBIO 6.3.2 table of Navi4x.Gc121Registers.md; Navi 4x has NBIF 6.3.1 whose neighbouring registers match) | not in the companion nor in the AmdgpuCore NBIF 6.3.1 layout; never checked on silicon |
 | `CP_PQ_STATUS` (7.3.4 step 2.8) at GC segment 0 index 0x1E58, DOORBELL_ENABLE bit 1, defined locally in `AmdNavi4xCp.hpp` | named by the document but in no companion; offset from `gc_12_0_0_offset.h` / `_sh_mask.h` |
@@ -486,7 +683,7 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | Class-wide match: an AMD display-class function with an unknown id is taken at priority -1 when AmdgpuCore does not know the id and the discovery table reports GC 12.0.x ("AMD Unknown") | choice |
 | Fault mode: retry faults off; with `stop_on_faults` contexts 1-15 return the default page and raise the interrupt | AmdgpuCore's rule for GC 12.0 |
 | IH init: `amd_core::AmdCoreIh` pulses the overflow-clear bits in step 10 and names only the ring 0 doorbell for the NBIF range; the unit always programs S2A entry 1 with size 8 | shared IH differs slightly from 14.2 |
-| loongarch64: 2 toolchain notices per source ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), 60 for 30 sources; the other three architectures compile with 0 warnings | the kernel flags of `build-loongarch64` (integration request R2) |
+| loongarch64: 2 toolchain notices per source ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), 78 for 39 sources; the other three architectures compile with 0 warnings | the kernel flags of `build-loongarch64` (integration request R2) |
 | MP0/MP1 of Navi 44, segment bases, DF version | hardware checks of section 19 |
 
 ## Integration requests
@@ -502,7 +699,7 @@ discovery table at run time and were never seen (section 19); the model's bases 
 - Change: make the target triple and `-mabi` agree (both lp64s, or both lp64d) so clang stops printing "triple-implied ABI conflicts
   with provided target-abi 'lp64s'" for every source.
 - Why: `scripts/driver-unit-check.sh` reports these notices as warnings for every unit on loongarch64.
-- Without it: the unit compiles on loongarch64 with 60 toolchain notices and no warning from its own code; the other architectures
+- Without it: the unit compiles on loongarch64 with 70 toolchain notices and no warning from its own code; the other architectures
   report 0.
 
 ### R3: the MSI message address on AArch64, RISC-V and LoongArch
@@ -551,6 +748,44 @@ discovery table at run time and were never seen (section 19); the model's bases 
   (`Core::engine_decoders` / `engine_encoders`), so it does not happen through this unit; a direct user of `AmdVideoCodecDevice` can
   still hit it.
 
+### R9: render-node files for amdgpu units
+- File: the DRM render-node layer (where `/dev/dri/renderD*` files are created and their ioctls dispatched) and src/Hardware/Driver/
+- Change: a per-open-file object that builds amd_core's `AmdCoreGemFile`, `AmdCoreCsFile`, `AmdCoreUserqManager` over a unit's
+  devices (here `AmdNavi4xEngines::cs_device()`, the user-queue descriptors of `AmdNavi4xUserq`, a per-process
+  `AmdNavi4xVramAddressSpace`), routes DRM_AMDGPU_* ioctls to them, and a scheduler thread per device that calls
+  `AmdNavi4xCsDevice::run()` after a push, on the end-of-pipe interrupt and every 500 ms.
+- Why: the processes, files and ioctl dispatch are outside the unit; amd_core gives the file objects but nothing creates them.
+- Without it: command submission and user queues are complete inside the unit but cannot be reached from user space (H7d-4).
+
+### R10: the GFX12 DCC placement alignment in amd_core's GEM
+- File: src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreGem.hpp / AmdCoreGemFile.cpp
+- Change: an `AmdGemDeviceConfig` field for the alignment of buffers created with `AMDGPU_GEM_CREATE_GFX12_DCC`, applied to their
+  video-memory placement (the larger of it and the requested alignment).
+- Why: amd_core sets the DCC page-table bit for such buffers but has no way to be told the 9.2 alignment; the unit computes it
+  (`gfx12_dcc_alignment`, from gc_num_tccs).
+- Without it: DCC buffers are placed with the requested alignment only, which 9.2 says is not enough.
+
+### R11: the user-configuration register range of amd_core's PM4 writer
+- File: src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePacketTables.hpp (`set_uconfig_reg::kEnd`) / AmdCorePm4.cpp
+- Change: let `AmdCorePm4Writer::set_registers` take user-configuration registers up to the end of the space (dword 0x10000, byte
+  0x3FFFF) for GFX11 and GFX12, instead of the kernel's 0xC400 limit.
+- Why: the GFX12 geometry-ring and launch-guarantee registers of Navi4x.md 11.2 (`SPI_GS_THROTTLE_CNTL1` 0x31110 and up,
+  `SPI_GRP_LAUNCH_GUARANTEE_*` 0x31128) are beyond it, so the writer refuses them.
+- Without it: `gd::RegList::emit` forms the SET_*_REG packets itself (the spaces' ranges from Navi4x.Registers.md) and uses only the
+  writer's raw `word()`.
+
+### R12: DCN 4.0.1 in DisplayCore's 7.2 sequence
+- File: src/Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayLinkEncoder.cpp (`read_back`, `fec_active`),
+  AmdDisplayStreamEncoder.cpp (`dp_blank`), AmdDisplayBringUp.cpp (`init_link_encoders`, `blank_dp_streams`) and the register selection
+  of its `generate_registers.py`
+- Change: give DCN 4.0.1 (and the other versions with the DIG_BE_CLK_CNTL layout) the read-back of DIG_BE_EN_CNTL.DIG_BE_ENABLE and
+  DIG_BE_CLK_CNTL.DIG_BE_MODE, DIG_BE_CNTL.DIG_FE_SOURCE_SELECT, the FEC status and the 12.9.2 DP blank, so that
+  `AmdDisplayBringUp::bring_up` runs on DCN 4.0.1.
+- Why: `AmdDisplayLinkEncoder::supported()` is false from DCN 3.5 on, so `bring_up` returns NotSupported at step 5 on Navi 4x.
+- Without it: `AmdNavi4xDisplayEngine` composes 7.2 from DisplayCore's step functions and does steps 5 and 6 on the DCN 4.0.1 DIO
+  registers itself (raw offsets from DisplayCore.RegistersDcn4x.md); once DisplayCore has them, the engine can call `bring_up` with
+  its hooks and drop its own copy.
+
 ### R4: one definition of `amd_fw::kMode1WaitUs`
 - File: src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.hpp and AmdFwSmuPower.hpp
 - Change: define `kMode1WaitUs` once (a shared header, or distinct names per header).
@@ -567,7 +802,7 @@ python3 src/Hardware/GraphicsProcessingUnit/AMD/Navi4x/generate_registers.py   #
 
 One test by name: `TMPDIR=$PWD/build/hosttmp/navi4x tests/run_host_tests.sh AmdNavi4xCpTest`.
 
-Tests: AmdNavi4xRasTest (LSDMA, UMC, ATHUB event; threads), AmdNavi4xIdentifyTest, AmdNavi4xFirmwareTest (truncation and bit flips), AmdNavi4xMmioTest, AmdNavi4xGfxTest,
+Tests: AmdNavi4xDisplayEngineTest (the DCN 4.0.1 display engine on DisplayCore; threads), AmdNavi4xRasTest (LSDMA, UMC, ATHUB event; threads), AmdNavi4xGdQueueTest (the 3D device's GART memory and kernel IBs; threads), AmdNavi4xGraphicsDeviceTest (the GFX12 3D device: IBs decoded back, the stage encoders, every refusal and allocation failure), AmdNavi4xIdentifyTest, AmdNavi4xFirmwareTest (truncation and bit flips), AmdNavi4xMmioTest, AmdNavi4xGfxTest,
 AmdNavi4xNbifTest, AmdNavi4xImuTest, AmdNavi4xMemoryTest, AmdNavi4xDebugTest, AmdNavi4xInterruptsTest, AmdNavi4xDeviceTest,
 AmdNavi4xClearStateTest, AmdNavi4xMqdTest, AmdNavi4xUcodeTest (TOC truncation and bit flips), AmdNavi4xSdmaTest, AmdNavi4xCpTest, AmdNavi4xVideoCodecTest (the upper video interface: H.264 on the engine model, suspend/resume, reset, refusals, threads),
 AmdNavi4xEnginesTest (the whole bring-up, suspend/resume, BACO runtime PM, threads),
@@ -578,7 +813,7 @@ through the LMA window and the PSP's SRAM images, hang recovery; bit flips of th
 section 17 answers through amd_info_ioctl, threads). With several threads: Mmio, Memory, Debug, Interrupts, Sdma, Cp, Reset; these seven were also built with
 `-fsanitize=thread` (instead of address,undefined) on 2026-12-23 and ran with no ThreadSanitizer report; the threaded Engines, Ras, Smu
 and Info tests were built and run the same way on 2026-12-29, also with no report, and so was AmdNavi4xVramTablesTest (pass 3 of wave 2, 2026-12-29), and AmdNavi4xVideoCodecTest (pass 6 of wave 2, five runs, no report
-after the R8 work-around).
+after the R8 work-around), and AmdNavi4xDisplayEngineTest (pass 6 of wave 2, 2026-12-30, no report).
 
 On hardware, look first at the probe's status text: `identified`, or `identified (security OS alive: reset needed before bring-up)`
 (no firmware source), `no video BIOS: ...`, `reset failed: <step>`, or the step that failed (`start()` names it); then the MP0/MP1 and segment-base checks of section 19.

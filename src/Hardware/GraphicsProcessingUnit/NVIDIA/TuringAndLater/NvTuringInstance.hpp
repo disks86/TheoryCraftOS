@@ -38,20 +38,30 @@
 //      copy channels. It is not started on the boot display (VGA class with I/O decoding left on by the firmware), whose console the
 //      firmware still drives, nor when BAR2 cannot be mapped. A failed start is reported in the status and leaves the probe running.
 //
-// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size) and, while GSP-RM runs
-// with its NVDEC0 kernel channel, video_codec(): H.264 decoding on NVDEC (NvTuringVideoCodec, 13.3). Display and the 3D device are not
-// brought up by this instance yet (status file items E, H2, M3), so it offers no display() or graphics_device(). The temperature
-// belongs to GSP-RM (15) and is reported as unknown.
+//  10. with the host running, on a chip whose display the host drives (TU10x, TU11x, GA102 to GA107: section 12) and that is not fused
+//      off (5.6): the VBIOS shadowed (VideoBios.md 6), its display tables opened (NvTuringDisplayBios), and the display of NvTuringDisplay
+//      on the host's VRAM seen through BAR1 (the kernel's mapping of the aperture). A failure is reported in the status and leaves the
+//      host and the probe running.
+//  11. with GSP-RM running instead, on a chip with a display that is not fused off: the display through GSP-RM (NvTuringGspDisplay,
+//      H3), started by NvTuringGsp on its host after the video engine (and stopped before it), on DisplayEvo's RM display.
 //
-// suspend() waits for the host's kernel channels and stops the host (its channels do not survive), suspends GSP-RM (15.2) and lets go of the device (interrupts, message, decoding); resume() runs start() again, refusing a GPU
+// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size), display() while the display
+// of step 10 or step 11 runs, and, while GSP-RM runs with its NVDEC0 kernel channel, video_codec(): H.264 decoding on NVDEC
+// (NvTuringVideoCodec, 13.3), and, while it runs, shader_backend(): the ShaderIsa unit's SM 7.x compiler for the chip's generation (TU10x SM 7.5 to
+// GB20x SM 12.0). The 3D device is not brought up yet (status file item M3), so it offers no graphics_device(). The temperature belongs to GSP-RM (15) and is reported as unknown.
+//
+// suspend() takes the display down, waits for the host's kernel channels and stops the host (its channels do not survive), suspends GSP-RM (15.2) and lets go of the device (interrupts, message, decoding); resume() runs start() again, refusing a GPU
 // that now identifies as another chip, and resumes GSP-RM (15.3) where it was suspended, or boots it cold when the resume fails. stop()
 // unloads GSP-RM (15.1) and undoes everything start() did.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Backend.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringDisplay.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringDisplayBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
@@ -79,7 +89,15 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   IGpuProbe* probe() override { return running_ ? this : nullptr; }
   // NVDEC through GSP-RM: null until GSP-RM and its NVDEC0 channel run. The device stays for the instance's life (a decoder made from
   // it refuses work while the engine is down, and after a restart of the engine its session is broken).
+  // The host-driven display (step 10): null when it is not running.
+  IGraphicsProcessingUnit* display() override {
+    if (!running_) return nullptr;
+    if (display_ && display_->running()) return display_->display()->display();
+    return gsp_display_ ? gsp_display_->display() : nullptr;
+  }
   IVideoCodecDevice* video_codec() override { return running_ && codec_ && video_engine_->running() ? codec_.get() : nullptr; }
+  // The chip's shader compiler (DriverArchitecture.md 4.4): null before start() or when the platform gave no allocator.
+  gpu::IShaderBackend* shader_backend() override { return running_ && backend_.has_value() ? &backend_.value() : nullptr; }
 
   uint64_t vram_bytes() const override { return running_ ? vram_bytes_ : 0; }
   // 15: thermal control and its sensors are GSP-RM's (and the PMU firmware's without GSP); the host has no sensor of its own to read.
@@ -100,6 +118,11 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   bool gsp_running() const { return gsp_ && gsp_->running(); }
   // The host without GSP-RM (step 9): null when it is not running.
   NvTuringHost* host() { return host_ && host_->running() ? host_.get() : nullptr; }
+  // The display of step 10 (null when it does not run) and the VBIOS it was brought up from.
+  NvTuringDisplay* host_display() { return display_ && display_->running() ? display_->display() : nullptr; }
+  // The display through GSP-RM of step 11 (null when it does not run).
+  NvTuringGspDisplay* gsp_display() { return gsp_display_ && gsp_display_->running() ? gsp_display_.get() : nullptr; }
+  const NvTuringDisplayBios* display_bios() const { return display_bios_ ? display_bios_.get() : nullptr; }
   // For wait loops of later parts: the interrupt path's poll (walks the tree when no line is attached, runs the deferred work).
   void poll();
 
@@ -117,6 +140,10 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   // Step 9.
   void start_host();
   void set_host_status(const char* step, const char* text);
+  // Step 10.
+  void start_display();
+  void add_gsp_display_status();
+  void add_display_status(const char* step, const char* text);
   // `keep_suspended_gsp`: suspend() keeps a suspended GSP-RM for resume(); every other caller unloads or discards it.
   void tear_down(bool keep_suspended_gsp = false);
   void compose_name();
@@ -129,6 +156,7 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   driver::MmioRegisterSpace bar0_storage_;
   driver::IRegisterSpace* bar0_ = nullptr;
   NvTuringIdentity identity_;
+  Optional<nv_isa::NvIsaSm70Backend> backend_;   // made at the first start, for the chip identified then
   NvTuringEngines engines_;
   bool engines_listed_ = false;
   uint64_t vram_bytes_ = 0;
@@ -145,14 +173,21 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   // which holds a pointer to the engine, so they are destroyed after it).
   UniquePointer<NvTuringGspVideoEngine> video_engine_;
   UniquePointer<NvTuringVideoCodec> codec_;
+  // The display through GSP-RM, made with the first GSP-RM start on a chip with a display (declared before gsp_ for the same reason).
+  UniquePointer<NvTuringGspDisplay> gsp_display_;
   UniquePointer<NvTuringGsp> gsp_;
   driver::MmioRegisterSpace bar2_storage_;
   // Destroyed only after bus mastering is put back off (tear_down): the GPU's flush register keeps pointing at the host's flush page.
   UniquePointer<NvTuringHost> host_;
+  // Step 10: destroyed before the host goes (tear_down stops it first).
+  NvTuringBar1Aperture bar1_aperture_;
+  UniquePointer<NvTuringDisplayBios> display_bios_;
+  UniquePointer<NvTuringHostDisplay> display_;
   bool running_ = false;
   char name_buffer_[48] = {};
   char status_buffer_[128] = {};
   char host_status_buffer_[192] = {};
+  char display_status_buffer_[256] = {};
   const char* name_ = "NVIDIA Turing or later";
   const char* status_ = "not started";
 };

@@ -50,10 +50,14 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xLsdma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMemory.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xPsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xRas.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xRecovery.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSdma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSmu.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSubmit.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xTraining.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xUcode.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVideo.hpp"
@@ -83,7 +87,7 @@ struct EngineConfig {
   uint32_t gfx_ring_dwords = 4096, compute_ring_dwords = 4096, sdma_ring_dwords = 4096;
   uint64_t reserved_vram = 32ull << 20;              // the pre-OS frame buffer kept at video memory offset 0 (9.1)
   bool clock_gating = true;                          // 15.1 (18 step 12)
-  bool gfxoff = false;                               // 7.3.1 step 6: SMU_HANDSHAKE_DISABLE when GFXOFF is not used
+  bool gfxoff = true;                                // 15.2: GFXOFF allowed once everything works (needs the PMFW feature)
   bool display_hardware = true;                      // the PSP starts the HDCP / DTM TAs only with a display
   bool emulation = false;                            // golden values skipped
   bool msi = true;                                   // IH ring 0 RPTR_REARM
@@ -92,6 +96,10 @@ struct EngineConfig {
   bool scpm = false;                                 // the PSP delivered the power-play table (FirmwarePspSmu 7.3 step 6)
   bool ras = true;                                   // 15.8 UMC counters when ras_supported() and the table lists UMC entries
   bool ras_df = false;                               // 15.8 ATHUB fatal-error event: only when RAS covers DF (PSP / video BIOS flags)
+  bool command_submission = true;                    // 17: the CS device over the kernel graphics and compute rings
+  bool enforce_isolation = false;                    // 10.2: the cleaner shader before the first job of a new process
+  amd_core::JobTimeouts job_timeouts;                // 10.6 lockup_timeout (0: 2 s)
+  uint64_t suspend_drain_us = 2000000;               // 15.5: how long a suspend lets submitted jobs finish
 };
 
 // What identification found (AmdNavi4xDevice::facts()), as the bring-up needs it.
@@ -117,6 +125,11 @@ struct EngineInputs {
   // (DriverServices::registers). Without a mapper no work memory is handed out and the sessions run on the CPU.
   IRegisterMapper* video_mapper = nullptr;
   uint64_t aperture_physical = 0;
+  // Section 17 GPU_RESET_COUNTER: where this bring-up's counter starts (the resets of the engines before it; the counter outlives a full
+  // reset, which makes new engines).
+  uint32_t gpu_resets = 0;
+  // 15.3 steps 5 and 9 on the GPU's PCI function (configuration space); null: those steps are skipped (LTR left as firmware set it).
+  IAmdNavi4xPcieConfig* pcie = nullptr;
 };
 
 enum class EngineStep : uint8_t {
@@ -175,10 +188,15 @@ struct EngineEvents {
   uint64_t end_of_pipe = 0, unmatched_end_of_pipe = 0, queue_errors = 0, sdma_traps = 0, user_fences = 0, vm_faults = 0, ras = 0;
   uint64_t ecc_queries = 0;      // UMC queries run for a DF ECC interrupt
   uint64_t fatal_events = 0;     // ATHUB fatal-error events seen after IH passes
-  bool reset_requested = false;  // the first fatal event asks for a mode-1 reset (15.8; the reset itself is B4)
+  // The full reset of 15.4 is needed: the first fatal event (15.8), or a hung kernel ring that neither the queue nor the pipe reset
+  // recovered. The device's reset_gpu() performs it.
+  bool reset_requested = false;
+  bool ring_reset_failed = false;  // the second cause
+  uint32_t queue_recoveries = 0, pipe_recoveries = 0;   // hung kernel rings recovered at each level (15.4)
 };
 
-class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVideoHost, private IAmdNavi4xVideoWork {
+class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVideoHost, private IAmdNavi4xVideoWork,
+                                private IAmdNavi4xCsHost, private IAmdNavi4xRingRecoveryHost {
  public:
   AmdNavi4xEngines(AmdNavi4xMmio& mmio, amd_core::AmdCoreMmio& core, driver::IRegisterSpace& doorbells, driver::IRegisterSpace& aperture,
                    allocators::IAllocator& allocator, IIhBusMaster& bus);
@@ -241,6 +259,17 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
   AmdNavi4xUmc* umc() const { return umc_ ? umc_.get() : nullptr; }
   AmdNavi4xAthubFatal& athub_fatal() { return athub_; }
   bool unified_mes() const { return unified_mes_; }
+  // 17: the command-submission device (amd_core's CS ioctl) while running with it started, else nullptr.
+  AmdNavi4xCsDevice* cs_device() { return running_ && cs_.started() ? &cs_ : nullptr; }
+  // Section 17 counters: GPU resets (a recovered kernel ring, 15.4, from the base the inputs gave) and resumes that lost video memory
+  // (15.5).
+  void note_gpu_reset() { __atomic_fetch_add(&gpu_resets_, 1, __ATOMIC_RELAXED); }
+  uint32_t gpu_resets() const { return __atomic_load_n(&gpu_resets_, __ATOMIC_RELAXED); }
+  uint32_t vram_losses() const { return __atomic_load_n(&vram_losses_, __ATOMIC_RELAXED); }
+  // 15.2 GFXOFF: every direct graphics-core register access outside the bring-up takes a GfxOffHold on this.
+  AmdNavi4xGfxOff& gfxoff() { return gfxoff_; }
+  // Whether GFXOFF is used (the configuration, and a running PMFW with FEATURE_GFXOFF).
+  bool gfxoff_used() const;
   EngineEvents events() const;
   // The microcode versions the bring-up saw (section 17 firmware query): PFP, ME, MEC, RLC, IMU, SDMA, MES pipe 0 and 1.
   // The microcode (ucode_version) and feature (ucode_feature_version) words of the headers of 8.1; the RLC v2.1 restore lists' own
@@ -251,11 +280,15 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
     uint32_t rlc_srlc = 0, rlc_srlc_feature = 0, rlc_srlg = 0, rlc_srlg_feature = 0, rlc_srls = 0, rlc_srls_feature = 0;
   };
   const FirmwareVersions& firmware_versions() const { return versions_; }
+  // 8.1 "Minimum firmware versions for optional features" from the images the bring-up loaded and the MES scheduler version word.
+  FeatureGates feature_gates() const;
 
   // 18 step 15: the video engines (AmdNavi4xVideo), brought up after the graphics engines when amdgpu/vcn_5_0_0.bin is there. A video
   // failure does not fail the bring-up: video stays off and video_report() says why (kAbsent: no VCN 5.0.0 or no firmware file).
   AmdNavi4xVideo* video() const { return video_ && video_->running() ? video_.get() : nullptr; }
   const VideoReport& video_report() const { return video_report_; }
+  // 15.4: the job time-out handler of the CS schedulers (the queue and pipe resets of the hung kernel ring).
+  const AmdNavi4xRingRecovery& ring_recovery() const { return recovery_; }
   // The video engines object while it exists (during its own bring-up and while stopped too): the hang dump and the tests.
   AmdNavi4xVideo* video_block() const { return video_ ? video_.get() : nullptr; }
   // H6b: the upper interface told when video comes up and before it goes down (set before start(); it must outlive the engines).
@@ -285,6 +318,23 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
   void read_video_firmware(driver::IFirmwareSource& firmware);
   VideoInputs video_inputs();
   void video_up(bool resume);
+  // IAmdNavi4xCsHost
+  bool host_accel_working() override { return running_ && !suspended_; }
+  bool host_ras_fatal() override { return athub_.fatal(); }
+  bool host_sriov_vf() override { return false; }   // a virtual function is refused by the bring-up (H5c-2)
+  uint32_t host_gpu_resets() override { return gpu_resets(); }
+  uint32_t host_vram_lost() override { return vram_losses(); }
+  [[nodiscard]] int host_runtime_resume() override;
+  void host_runtime_put() override {}   // runtime suspend is the device's decision (runtime_suspend()), not a use count
+  void cs_up();
+  // IAmdNavi4xRingRecoveryHost (15.4)
+  [[nodiscard]] QueueResetStatus recovery_reset_queue(AmdNavi4xCpRing& ring) override;
+  uint32_t recovery_pipe_rings(const AmdNavi4xCpRing& ring, ArrayView<AmdNavi4xCpRing*> out) override;
+  [[nodiscard]] QueueResetStatus recovery_reset_pipe(AmdNavi4xCpRing& ring) override;
+  void recovery_succeeded() override { note_gpu_reset(); }
+  void recovery_failed() override { __atomic_store_n(&ring_reset_failed_, true, __ATOMIC_RELEASE); }
+  [[nodiscard]] Optional<KernelRingSlot> slot_of(const AmdNavi4xCpRing& ring) const;
+  ResetMethod reset_method() const;
 
   struct Gc12Files;
   [[nodiscard]] EngineStep fail(EngineStep step, EngineReport& r);
@@ -307,6 +357,7 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
   [[nodiscard]] EngineStep clock_gating_up(EngineReport& r);
   void ras_up();
   void ras_down();
+  void gfxoff_up();
   void gfx_down();
   void sdma_down();
   void unmap_kernel_rings();
@@ -331,6 +382,7 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
   AmdNavi4xAutoload autoload_;
   AmdNavi4xLsdma lsdma_;
   AmdNavi4xAthubFatal athub_;
+  AmdNavi4xGfxOff gfxoff_;
   UniquePointer<AmdNavi4xUmc> umc_;
   ByteBuffer gart_saved_;   // 15.5: the GART table across suspend
   UniquePointer<Gc12Files> files_;
@@ -355,6 +407,12 @@ class AmdNavi4xEngines final : private IAmdNavi4xIrqSink, private IAmdNavi4xVide
   FirmwareVersions versions_;
   driver::IInterruptLines* lines_ = nullptr;
   uint32_t compute_count_ = 0;
+  uint32_t gpu_resets_ = 0, vram_losses_ = 0;
+  // The schedulers' time-out handler: outlives the schedulers of cs_ (declared before it).
+  AmdNavi4xRingRecovery recovery_;
+  bool ring_reset_failed_ = false;
+  // Last: goes before the rings it submits to.
+  AmdNavi4xCsDevice cs_;
   bool unified_mes_ = false;
   // What is up (for the undo in stop()).
   bool common_ = false, memory_up_ = false, ih_up_ = false, gfx_started_ = false, mes_up_ = false, rings_mapped_ = false, sdma_up_ = false,

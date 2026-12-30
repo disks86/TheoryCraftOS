@@ -466,9 +466,36 @@ void test_enable() {
     KvPlatform p = platform();
     p.dfs_bypass_allowed = false;
     KvTables t;
+    {
+      uint32_t sc = 9, mc = 9;
+      CHECK(!dpm.dpm_running());
+      CHECK(!dpm.current_clocks(&sc, &mc));
+      CHECK(sc == 9 && mc == 9);
+    }
     CHECK(dpm.enable(p, t, o) == KvDpmStatus::Ok);
     CHECK_EQ(dpm.graphics_level_count(), 3);
     CHECK_EQ(dpm.graphics_boot_level(), 1);
+    {
+      // IAmdSiDpmSensors: CURR_SCLK_INDEX (SMC 0xC0200014 bits 20:16) into the graphics levels, the boot UMA clock, the APU sensor.
+      IAmdSiDpmSensors& sensors = dpm;
+      CHECK(sensors.dpm_running());
+      const uint32_t expected[4] = {20000, 30000, 40000, 0};   // index 3 is past the levels
+      for (uint32_t i = 0; i < 4; ++i) {
+        smu.gpu.smc_poke(0xC0200014, i << 16 | 0xF00 | 0xF0);   // CURR_MCLK_INDEX and CURRENT_STATE do not matter
+        uint32_t sc = 1, mc = 1;
+        CHECK(sensors.current_clocks(&sc, &mc));
+        CHECK_EQ(sc, expected[i]);
+        CHECK_EQ(mc, 53300);
+      }
+      smu.gpu.smc_poke(0xC0200014, 31u << 16);
+      uint32_t sc = 1, mc = 1;
+      CHECK(sensors.current_clocks(&sc, &mc) && sc == 0);
+      smu.gpu.smc_poke(0xC0300E0C, (49 + 63) * 8);
+      int32_t temp = 0;
+      CHECK(sensors.temperature(&temp));
+      CHECK_EQ(static_cast<uint32_t>(temp), 63000);
+      smu.gpu.smc_poke(0xC0200014, 0);
+    }
     check_level(smu, 0, 20000, mv(216), 0, 0);
     check_level(smu, 1, 30000, mv(208), 0, 1);
     check_level(smu, 2, 40000, mv(196), 0, 0);

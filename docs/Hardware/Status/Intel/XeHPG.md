@@ -90,6 +90,33 @@ VD_PIPELINE_FLUSH / MFX_WAIT / MI_FORCE_WAKEUP bits and the 4.1, 5.1 and 6.1 tab
 added `[[nodiscard]]` to the OA stream's private register helpers, the four `start_worker()` and `XeHpgGu::from_pcode`, and split K2:
 the parts of 13.2 that need no running GSC (K2a, `IntelXeHpgPxp.hpp/.cpp`, IntelXeHpgPxpTest) are done. Items left: E2b, G4b, I5b,
 J1, K1b, K2b, K3b2, K4.
+Wave 2, implementation pass 1 (2026-12-30): K4 split into K4a (everything of 13.4 that needs no GuC: `IntelXeHpgSriov.hpp/.cpp`,
+IntelXeHpgSriovTest, VF detection at start in `IntelXeHpgDevice`) and K4b (the GuC part); K1b split and its AVC part (K1b1,
+`IntelXeHpgVideoAvc.hpp/.cpp`, IntelXeHpgVideoAvcTest: the long-format AVC picture and slice commands with the phantom slice) done.
+Items left: E2b, G4b, I5b, J1, K1b2 to K1b6, K2b, K3b2, K4b.
+Wave 2, implementation pass 2 (2026-12-30): K1b2 (long-format HEVC decode on one VDBOX: `IntelXeHpgVideoHevc.hpp/.cpp`,
+IntelXeHpgVideoHevcTest) done; scalable HEVC decode split out as K1b2s (blocked on the document). Items left: E2b, G4b, I5b, J1, K1b2s,
+K1b3 to K1b6, K2b, K3b2, K4b.
+Wave 2, implementation pass 3 (2026-12-30): K1b3 split from K1b4; K1b3 (VP9 decode on one VDBOX: `IntelXeHpgVideoVp9.hpp/.cpp`,
+IntelXeHpgVideoVp9Test) done. Items left: E2b, G4b, I5b, J1, K1b2s, K1b4 to K1b6, K2b, K3b2, K4b.
+Wave 2, implementation pass 4 (2026-12-30): K1b4 (AV1 decode on one VDBOX: `IntelXeHpgVideoAv1.hpp/.cpp`, IntelXeHpgVideoAv1Test;
+`XeHpgVideoFrame::pipe_mode_select` takes `reinitialize` for the per-tile picture state) done; every VD_CONTROL_STATE now sets
+the VDBOX pipeline clock-gate disable bit on Meteor Lake / Arrow Lake (Wa_16021867713, as Mesa does); the MFX command-table errors that
+block K1b5 recorded under Open gaps. Items left: E2b, G4b, I5b, J1, K1b2s, K1b5, K1b6, K2b, K3b2, K4b.
+Wave 2, implementation pass 5 (2026-12-30): K1b6 split into K1b6a (the VEBOX of section 9 without the SFC), K1b6b (the SFC),
+K1b6c (VDENC encode) and K1b6d (the video interface of contract 4.5); K1b6a done: the VEBOX commands and state structures of
+`XeHPG.CommandsVebox.md` generated with their default images (new `generate_vebox.py` → `IntelXeHpgVeboxTables.hpp`), the state
+block builders and the frame (`IntelXeHpgVebox.hpp/.cpp`, IntelXeHpgVeboxTest). K1b6b is blocked on the document (Open gaps).
+Items left: E2b, G4b, I5b, J1, K1b2s, K1b5, K1b6b to K1b6d, K2b, K3b2, K4b.
+Wave 2, implementation pass 6 (2026-12-30): K1b6d split into K1b6d1 (H.264 decode through contract 4.5 over an engine interface) and
+K1b6d2 (the engine behind it on XeHpgScheduler, and the HEVC / VP9 / AV1 sessions); K1b6d1 done: the stream-to-command translation of
+H.264 (`IntelXeHpgVideoAvcStream.hpp/.cpp`: SPS / PPS / slice header and the system's reference marking into the K1b1 parameters, frame
+stores in slot order with the second-field rule) and the `IVideoDecoder` / `IVideoCodecDevice` session over `IXeHpgVideoEngine`
+(`IntelXeHpgVideoSession.hpp/.cpp`, IntelXeHpgVideoSessionTest with `tests/FakeIntelXeHpgVideoEngine.hpp`). Found and fixed by the new
+test in K1b1: the second field of a frame may reference its own frame's first field (the destination surface; it was refused as
+"predicting from itself"), and a slice may carry the inferred weight 2^7 = 128 of an entry without coded weights (it was refused as
+out of range). K1b6c is blocked on the document (Open gaps). Items left: E2b, G4b, I5b, J1, K1b2s, K1b5, K1b6b, K1b6c, K1b6d2, K2b,
+K3b2, K4b.
 
 ## Checklist
 
@@ -301,10 +328,148 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       (every dword of an AVC frame on DG2, a short-format HEVC frame with S2L and the aux table on Meteor Lake and an AV1 frame by hand;
       every argument and order rule; a writer one dword short at every step; the status slot of every codec with every single-bit flip;
       the sizes by hand from the formulas).
-- [ ] K1b The rest of 13.1: the picture, slice and tile encoders of each decode codec (sections 3 to 7: MFX_*, HCP_*, AVP_* state
-      from the codec's parameters, phantom slices, second-level slice batches), encode with VDENC (section 8, HuC BRC), VEBOX and SFC
-      (section 9, `XeHPG.CommandsVebox.md`), and the `IVideoCodecDevice` / `IVideoDecoder` / `IVideoEncoder` interface of contract 4.5
-      over XeHpgScheduler, with the HuC firmware of G4b for S2L and BRC.
+- [x] K1b1 Long-format AVC decode (section 3, `IntelXeHpgVideoAvc.hpp/.cpp`): `emit_avc_picture` (MFX_PIPE_MODE_SELECT for AVC VLD
+      long format with the pre- or post-deblocking output, through the frame's MFX_WAITs; MFX_SURFACE_STATE NV12 with the chroma row;
+      MFX_PIPE_BUF_ADDR_STATE with the destination, the intra and deblocking row stores and 16 frame stores, an empty slot on the first
+      present one's surface; MFX_IND_OBJ_BASE_ADDR_STATE with the upper bound; MFX_BSP_BUF_BASE_ADDR_STATE; MFD_AVC_PICID_STATE without
+      remapping; MFX_AVC_IMG_STATE from the SPS / PPS / picture; MFX_QM_STATE four times with the scaling lists de-zig-zagged to raster
+      order; MFX_AVC_DIRECTMODE_STATE with the MV buffers and the POC list, the current picture's pair by structure) and
+      `emit_avc_slices` (a phantom slice from macroblock 0 when the first slice starts later; per slice MFX_AVC_REF_IDX_STATE for each
+      list in use, MFX_AVC_WEIGHTOFFSET_STATE for explicit weights, MFX_AVC_SLICE_STATE with the MFX slice type, QP, filter offsets,
+      MBAFF positions, the next slice's position or the picture height for the last, the implicit 5 / 5 denominators, and
+      MFD_AVC_BSD_OBJECT with the first macroblock's byte and bit offset). Every input is checked against H.264 and the command fields
+      before anything is written; a short writer gets NoSpace with nothing written. `avc_slice_dwords` sizes the slice batch.
+      IntelXeHpgVideoAvcTest (every picture dword of a P frame by hand, P with phantom, weighted B and I slices by hand, bottom / top
+      field and MBAFF, pre-deblocking output, every refusal with nothing written, short writers at both steps, 3000 random slice
+      lists whose accepted ones write exactly `avc_slice_dwords`).
+- [x] K1b2 HEVC long-format decode on one VDBOX (section 4, `IntelXeHpgVideoHevc.hpp/.cpp`): `emit_hevc_picture`
+      (HCP_PIPE_MODE_SELECT for HEVC decode through the frame's MFX_WAITs; HCP_SURFACE_STATE for the decoded picture and the references
+      with the surface format of the chroma format and bit depth (NV12, P010, P016, YUY2, Y210, AYUV, Y410, Y416), the Cb row and the
+      default alpha; HCP_PIPE_BUF_ADDR_STATE with the decoded picture, the twelve row / tile / column stores sized by `hevc_buffer_size`,
+      the current MV buffer, eight reference surfaces and collocated MV buffers (an empty slot on the first present one's);
+      HCP_IND_OBJ_BASE_ADDR_STATE with the bitstream's page and upper bound; 20 HCP_QM_STATE with the scaling lists (or flat lists)
+      turned from the up-right diagonal scan to raster order and their DC values; HCP_PIC_STATE from the SPS / PPS and their range
+      extensions with the chroma QP offset lists; HCP_TILE_STATE with explicit or uniform tile positions and their two MSBs) and
+      `emit_hevc_slices` (per slice segment HCP_SLICE_STATE with the slice's and the next slice's CTB positions, the dependent segment's
+      original start, QP and filter offsets, low delay from the reference POCs, the collocated reference (repeated by later I and
+      non-TMVP slices from the first inter TMVP slice); HCP_REF_IDX_STATE per list with the POC distances and the long-term bits;
+      HCP_WEIGHTOFFSET_STATE per list with the derived chroma offsets of H.265 7-56 and the high-precision MSB bytes; HCP_BSD_OBJECT; a
+      segment spanning several tiles cut into one piece per tile at its entry points, with or without wavefronts). Every input is
+      checked against H.265 and the command fields before anything is written; a short writer gets NoSpace with nothing written.
+      `hevc_picture_dwords` / `hevc_slice_dwords` size the batches. IntelXeHpgVideoHevcTest (every picture dword of an 8-bit 4:2:0
+      picture by hand, scaling lists, the range-extension fields of a 4:2:2 10-bit picture, the packed surface formats, tile positions
+      explicit / uniform up to 20 x 22 tiles of 16384 x 16384 with the MSBs, a weighted B slice by hand, chroma-offset clipping, a
+      segment over six tiles with and without wavefronts, slices inside tiles and the tile-scan order, dependent segments and the
+      collocated rule, 65 refusals with nothing written, short writers at both steps, 3000 random slice lists whose accepted ones write
+      exactly `hevc_slice_dwords`). Not done and recorded under Open gaps: SCC, extended precision processing, 4:0:0 and separate colour
+      planes (Unsupported); scalable multi-VDBOX decode is K1b2s.
+- [ ] K1b2s Scalable HEVC decode over several VDBOXes (section 4.6: VD_CONTROL_STATE pipe lock, HCP_PIPE_MODE_SELECT multi-engine mode,
+      the virtual tile column split). Blocked on the document: it does not give the Multi-Engine Mode / Pipe Work Mode values or the
+      per-pipe protocol (see Open gaps); the frame layer's `scalable_pipe` (K1a) is ready for it.
+- [x] K1b3 VP9 decode on one VDBOX (section 5): `XeHpgVp9Decoder` in `IntelXeHpgVideoVp9.hpp/.cpp`. `init` takes the decoder's
+      buffers (four 2 KiB probability contexts and the segment-ID and zero-MV buffers with CPU views, the two MV buffers, the eight row
+      stores, each checked against `vp9_buffer_size` for the largest picture, 64-byte aligned, below 2^48 and not overlapping) and writes
+      the default probabilities into every context; `prepare` handles the frame contexts on the CPU before the frame (reset of every or
+      the named context for keyframes, error resilience and reset_frame_context 2 / 3; the intra-only frame's keyframe tables lent into
+      context 0 and given back by `complete`; the default inter tables put back after a frame that reset them; the segmentation tree and
+      prediction probabilities of a new map, defaults on a context's first use without one; the segment map cleared on intra frames,
+      error resilience and a size change) and plans the frame (MV buffers taking turns, the zero buffer as collocated MVs after an intra
+      frame or a size change, previous MVs only without error resilience or scaling); `emit` writes HCP_PIPE_MODE_SELECT (VP9) between the
+      frame's MFX_WAITs, HCP_SURFACE_STATE for the picture and the three references (NV12 / P010 / P016, AYUV / Y410 / Y416), the
+      HCP_PIPE_BUF_ADDR_STATE, HCP_IND_OBJ_BASE_ADDR_STATE, HCP_VP9_SEGMENT_STATE once or for all eight segments (dequantizer steps from
+      the VP9 tables of all three bit depths and the 4 x 2 loop filter levels with the reference and mode deltas), HCP_VP9_PIC_STATE (the
+      frame flags, scale factors and sizes of the references, header sizes, bit depth and chroma) and HCP_BSD_OBJECT; `complete` takes
+      the frame's state after the engine wrote back its adapted probabilities. Every input is checked against the VP9 specification
+      (profile, bit depth and subsampling, intra-only and error-resilience rules, tile column limits, the reference scaling limits 2x down
+      / 16x up, segment feature ranges, header sizes) and the command fields before anything is written; NoSpace with nothing written for
+      a short writer. IntelXeHpgVideoVp9Test (both probability images byte by byte at every table, every dword of a keyframe and of an
+      inter frame with eight segments by hand, segment values at 8, 10 and 12 bits with clamping, every kind of context reset against a
+      model of the engine's write-back, the segmentation probability copies, size changes and scale factors, 4:4:4 12-bit, 39 picture
+      refusals, 16 buffer refusals, 10 frame refusals and 11 emit refusals with nothing changed, writers one dword short, 3000 random
+      frames whose accepted ones write exactly `vp9_picture_dwords`). Not done and recorded under Open gaps: 4:2:2 and 4:4:0 (Unsupported),
+      scalable VP9 over several VDBOXes (as K1b2s), the uncompressed and compressed header parser (the caller's, contract 4.5 / K1b6).
+- [x] K1b4 AV1 decode on one VDBOX (section 6): `XeHpgAv1Decoder` in `IntelXeHpgVideoAv1.hpp/.cpp`. `init` takes the internal
+      buffers of 6.1 (indices 2 to 34, each checked against `av1_buffer_size` for the largest frame, bit depth and tile layout of the
+      stream) and the four default CDF table sets, and empties the eight reference slots; `emit` checks the sequence and frame header
+      against AV1 (profile, bit depth, order hint bits, frame-type rules for refresh, error resilience and the primary reference, intra BC
+      with screen content tools and no superres, the quantizer, delta-q and delta-lf rules, segment feature ranges and the map rules
+      without a primary reference, no loop filter / CDEF / restoration in coded-lossless or intra-BC frames, 4x4 transforms when lossless,
+      CDEF strengths within cdef_bits, restoration unit sizes, global motion types and the identity's defaults, warp parameters that fit
+      16 bits, skip-mode frames, the tile layout against the frame's superblocks and MAX_TILE_WIDTH), the references against the slots
+      (valid, the same bit depth and tiling, the 2x / 16x size limits) and the target against what the frame still reads or what a
+      surviving slot holds, then writes for every tile the picture state again (VD_CONTROL_STATE initialization through the frame's new
+      `reinitialize` pipe-mode select, AVP_PIPE_MODE_SELECT, AVP_SURFACE_STATE for the destination, the eight slots of an inter frame and
+      the intra-BC picture, AVP_PIPE_BUF_ADDR_STATE, AVP_IND_OBJ_BASE_ADDR_STATE, AVP_PIC_STATE, AVP_INTER_PRED_STATE, AVP_SEGMENT_STATE
+      once or for all eight segments) and the tile's AVP_INLOOP_FILTER_STATE (with the superres x_step_qn / x0_qn of its column),
+      AVP_TILE_CODING (tile groups, first / last flags, the context-update tile) and AVP_BSD_OBJECT. The decoder derives the start CDFs
+      (the default set for base_q_idx or the primary reference's saved tables), the segment map to stream in (the primary reference's,
+      if of this size, else the zero-map flag) or out, the sign bias and reference side, the motion-field projection mask of 7.9, the
+      reference sizes and scale factors and the lossless segments; `complete` performs the reference update of 7.20 for
+      refresh_frame_flags, `cancel` drops an emitted frame, `show_existing_key_frame` refreshes every slot from a key frame's.
+      IntelXeHpgVideoAv1Test (every dword of a two-tile key frame by hand, the picture state of two inter frames with a coded and a kept
+      segment map, sign bias, side, projection mask, a rotate-zoom warp and skip mode by hand, superres steps of two tile columns for luma
+      and chroma by hand, a superres inter frame's scale factors, segment states with negative deltas, quantizer matrices and a lossless
+      segment, tile coding over six tiles in two groups, the slots after each frame, frame-end update off, show_existing_frame, intra BC,
+      10-bit P010, 53 key-frame and 20 inter-frame header refusals, 8 buffer refusals, 17 target and 8 reference refusals with nothing
+      written or changed, writers one dword short and exact, 3000 bit-flipped headers whose accepted ones write exactly
+      `av1_frame_dwords`). Not done and recorded under Open gaps: film grain, profiles 1 and 2 and monochrome (Unsupported), the default
+      CDF tables' content and layout (the caller's), large-scale tile, scalable AV1 (as K1b2s), the header parser (the caller's).
+- [ ] K1b5 JPEG, MPEG-2 and VP8 decode (section 7) on MFX. Not started.
+- [ ] K1b6 VEBOX and SFC, encode and the video interface; split in wave 2 pass 5:
+  - [x] K1b6a The VEBOX of section 9 without the SFC (`IntelXeHpgVebox.hpp/.cpp`, generated tables `IntelXeHpgVeboxTables.hpp` from
+        `XeHPG.CommandsVebox.md` by `generate_vebox.py`): every command and state structure with its fields (address fields InPlace,
+        qword rows as one field), the named values, the four command headers (DWord Length = length - 2) and each state structure's
+        default image (the value the document lists; every field that lists several values, or none where one is needed, settled by
+        the generator's RESOLVED table, which the generator requires to be complete), the 133-dword IECP block layout checked against
+        each block's length, the HDR, vertex and gamma table layouts. `vebox_default_image`, `vebox_apply_fields` (every field checked
+        before any is written), `build_vebox_dndi_state` (defaults with chroma DN, progressive DN, top field first, MCDI),
+        `build_vebox_iecp_state` (every block's defaults at its offset, then STD/STE, ACE, TCC, ProcAmp with brightness s7.4 /
+        contrast u4.7 / sin-cos s7.8, the back-end and front-end CSC with s2.16 coefficients in 19 bits, the alpha from state; all
+        checked first, nothing written on a refusal), `build_vebox_gamma_identity` (the identity curve the document names);
+        `vebox_surface_state` (20 formats to their SurfaceFormat, interleaved chroma for NV12 / P010 / P016, the chroma row of planar
+        formats, width / height / pitch minus one, the alignment of each format with and without DI, linear pitch in 64-byte steps and
+        tiled in 128, no chroma row for packed formats); `emit_vebox_frame` (the VEBOX 0 aux-table pair on Meteor Lake / Arrow Lake,
+        the status start tag, VEBOX_STATE with DN / DI / first frame / DI output / temporal filter / IECP / gamut expansion and
+        compression and its position, the state MOCS and the five state pointers, both VEBOX_SURFACE_STATEs, VEB_DI_IECP over the whole
+        width with the control bits, address and priority of each of the nine surfaces it uses, MI_FLUSH_DW with an optional fence,
+        MI_FLUSH_DW, the end tag, MI_BATCH_BUFFER_END; the surfaces each function needs required, an output of the input's size, every
+        address 4 KiB aligned below 2^48; whole or nothing); `read_vebox_status`. IntelXeHpgVeboxTest (headers, positions and the
+        default images of TCC, STD/STE, DN/DI, ProcAmp, capture pipe and gamut control by hand; the IECP layout; every builder by
+        hand with its refusals and limits; VEBOX_SURFACE_STATE of NV12, YUY2 Tile4 and 14 more formats with 18 refusals; every dword
+        of a DN + DI + IECP frame on DG2 and of a colour-conversion frame with the aux table and a fence on Meteor Lake; 30 job rules
+        and 9 setup rules with nothing written; a writer short at every length; the status slot with every bit flip).
+  - [ ] K1b6b The SFC behind the VEBOX or an even VDBOX (section 9 step 4). Blocked on the document: SFC_STATE's SFC Pipe Mode and
+        Output Surface Format Type have no values, and SFC_AVS_STATE / SFC_AVS_LUMA_COEFF_TABLE give lengths that do not match their
+        bodies (Open gaps). `VeboxJob` refuses scaling (an output of another size) until then.
+  - [ ] K1b6c Encode with VDENC (section 8; CQP needs no HuC, BRC runs in the HuC firmware: G4b). Blocked on the document:
+        `XeHPG.CommandsVideo.md` gives VDENC_CMD1, VDENC_CMD2, VDENC_CMD3 and VDENC_AVC_IMG_STATE largely as opaque "Values" arrays
+        without the meaning of their fields, and section 8 lists the command order only (Open gaps). Not started; the codec device
+        reports no encoder (`create_encoder()` returns null).
+  - [x] K1b6d1 H.264 decode through the `IVideoCodecDevice` / `IVideoDecoder` interface of contract 4.5, over an engine interface
+        (`IXeHpgVideoEngine`: memory with CPU and GPU addresses, one batch run on a VCS to its end):
+        `IntelXeHpgVideoAvcStream.hpp/.cpp` turns the system's H.264 parser and reference marking (`H264StreamParser`, `h264::Dpb`) into
+        the K1b1 parameters: `avc_picture_from_stream` (Unsupported for 4:2:2 / 4:4:4, slice groups and lossless; range checks of every
+        field; the effective scaling lists in bitstream order), `avc_frame_stores` (the reference slots as frame stores in slot order,
+        the current frame's slot only for a second field, long-term and per-field use; NoSpace above 16) and `avc_slice_from_stream`
+        (slice offsets in the bitstream, the first-macroblock bit offset byte-aligned for CABAC, qp delta, deblocking offsets, the
+        lists through the store map with field parity, explicit weights only where the PPS asks for them, inferred weights 2^denom).
+        `IntelXeHpgVideoSession.hpp/.cpp`: `XeHpgAvcDecoder` (Annex B or avcC input; skips to the first IDR / I picture; frame_num gaps
+        with the previous reference's samples, as the system decoder does; one batch per picture with the long-format commands into a
+        linear NV12 surface and its motion buffer per slot; the status slot read after the run: a failed run gives a mid-grey picture
+        and is counted, an error flag is counted and the picture kept, a dead engine fails the session; output in display order
+        through the system DPB, converted to the configured format; Full while output waits; reset and flush) and
+        `XeHpgVideoCodecDevice` (H.264 decode up to 4096 x 4096 on a source of engines, `IXeHpgVideoEngines`; the engine is closed
+        with the session). IntelXeHpgVideoSessionTest: the translation by hand with every refusal; 22 streams of `tests/data` (I, P,
+        B, pyramid, CAVLC and CABAC, custom matrices, PCM, field pictures, PAFF, MBAFF, PAFF + MBAFF, monochrome, POC types 1 and 2,
+        long-term references, MMCO, frame_num gaps of both kinds) on DG2 and the Meteor Lake media GT, every
+        picture byte-equal to the system's CPU decoder, through a model engine that decodes each batch from nothing but its addresses,
+        order counts and reference lists and checks every list entry against the CPU decoder's; avcC input; I420, NV12 and BGRA
+        output; a failed run, an error flag, a missing end tag, a dead engine, every allocation failing in turn, packets before the
+        IDR, reset, truncated and bit-flipped packets of a CAVLC and a CABAC MBAFF stream (no access outside the engine's memory); the
+        codec device. Before contract 4.5 sees it the device needs integration request 29.
+  - [ ] K1b6d2 The `IXeHpgVideoEngines` over XeHpgScheduler (a Video-class context per session in its own PPGTT, `DmaBuffer`s mapped
+        into it, the batch as a job with a fence; as `XeHpgObjects::make_migrate_context` does for the copy engine) and its wiring
+        (integration request 29); HEVC, VP9 and AV1 sessions over K1b2 to K1b4 with their stream parsers. Not started.
 - [x] K2a The parts of 13.2 that need no running GSC (`IntelXeHpgPxp.hpp/.cpp`, added by the independent review after the fifth
       round's pass 6): KCR_INIT's masked "allow display writes" value for init and teardown, the KCR_SIP session bit, the KCR event
       decoding (bits 1 to 3, unknown bits reported), CRYPTO_RSVD_INTR_ENABLE / _MASK with the events in bits 31:16 and the lower half
@@ -348,10 +513,19 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       STATUS / INFO, the syncs signalled after a configuration), one stream per unit (EBUSY), i915 perf open / add config over the same
       layer, and `xe_oa_units` wired into `make_xe_facts` (left out until streams open, so the query does not report OA that cannot
       run). Needs integration request 27 (the OBSERVATION ioctl reaching this unit).
-- [ ] K4 SR-IOV on ATS-M (13.4). Implementable without the GuC and not written yet: the VF detection (`VF_CAP_REG` bit 0), the GGTT
-      entries with the owning VF in bits 11:2, the two-level LMTT (64-entry root directory, page tables of one entry per 2 MiB, the
-      35-bit and 37-bit pointer fields) built in 64 KiB-aligned local memory and enabled through `LMEM_CFG`. Needs the GuC of G4b:
-      the VF provisioning KLVs and the relay, and with them any VF that runs.
+- [x] K4a The parts of 13.4 that need no GuC (`IntelXeHpgSriov.hpp/.cpp`): `detect_virtual_function` (`VF_CAP_REG` 0x1901f8 bit 0,
+      all-ones Dead), called by `IntelXeHpgDevice::start` on parts with SR-IOV (a VF is refused at Identify with Unsupported: it needs
+      the relay of K4b), `sriov_total_vfs` (ATS-M only, at most 63), the GGTT VF field (bits 11:2: `ggtt_vf_entry`, `ggtt_entry_vf`,
+      `assign_ggtt_to_vf` through `IntelMemGgtt::bind_raw`), the LMTT formats (37-bit: root pointer bits 36:16, page pointer bits 36:21,
+      65536 entries; 35-bit: 34:16 and 34:21, 16384 entries) with their encoders and decoders, `lmem_cfg_value`, and `XeHpgLmtt` (the
+      64-entry directory in 64 KiB-aligned CPU-visible local memory, cleared; `enable` / `disable` of LMEM_CFG with read-back; `assign`
+      of 2 MiB chunks to a VF with the page table written and filled with zero entries before the root entry is published, read back,
+      undone on failure; `release`, `translate`, `shutdown`). IntelXeHpgSriovTest (encodings by hand, the GGTT through IntelMemGgtt with
+      its scratch neighbours, an independent walk of the written tables for both widths, a full 65536-entry table, stale local memory,
+      a dead and a stuck window, LMEM_CFG that does not stick, NoSpace, four threads assigning and releasing); IntelXeHpgDeviceTest
+      (an ATS-M VF and a dead VF_CAP_REG at start).
+- [ ] K4b The GuC part of 13.4: the VF provisioning KLVs (GGTT range, local memory, contexts, doorbells per VF) and the PF / VF relay,
+      and with them any VF that runs, the VF BAR (resizable BAR 9) and enabling VFs in the SR-IOV capability. Needs the GuC of G4b.
 
 ### L. Interrupts (14)
 
@@ -571,6 +745,14 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | `XeHPG.CommandsVideo.md` | `generate_commands.py`, `IntelXeHpgVideoCommandTables.hpp` (generated) | IntelXeHpgVideoTest (headers by hand) | generated |
 | `XeHPG.VideoProgramming.md` 1, 4.1, 5.1, 6.1 tables | `generate_video.py`, `IntelXeHpgVideoTables.hpp` (generated) | IntelXeHpgVideoTest (table checks) | generated |
 | 13.1, `XeHPG.VideoProgramming.md` 1 to 7 (K1a) | `IntelXeHpgVideo.hpp/.cpp` | IntelXeHpgVideoTest (exact dwords by hand, every refusal and short writer, bit flips of the status slot) | K1a complete; K1b open |
+| `XeHPG.VideoProgramming.md` 3 (K1b1) | `IntelXeHpgVideoAvc.hpp/.cpp` | IntelXeHpgVideoAvcTest (every dword by hand, every refusal and short writer, random slice lists) | AVC long format complete; other codecs open |
+| `XeHPG.VideoProgramming.md` 3, contract 4.5 (K1b6d1) | `IntelXeHpgVideoAvcStream.hpp/.cpp`, `IntelXeHpgVideoSession.hpp/.cpp` | IntelXeHpgVideoSessionTest (with `tests/FakeIntelXeHpgVideoEngine.hpp`: 22 streams byte-equal to the CPU decoder on two platforms, every list entry checked, every failure path) | H.264 decode session complete over the engine interface; the scheduler engine and the other codecs (K1b6d2) open |
+| `XeHPG.VideoProgramming.md` 5 (K1b3) | `IntelXeHpgVideoVp9.hpp/.cpp` | IntelXeHpgVideoVp9Test (probability images, every picture dword by hand, context resets, every refusal and short writer, random frames) | VP9 on one VDBOX complete; 4:2:2 / 4:4:0 and scalable VP9 open |
+| `XeHPG.VideoProgramming.md` 6 (K1b4) | `IntelXeHpgVideoAv1.hpp/.cpp` | IntelXeHpgVideoAv1Test (every dword of a key frame, inter-frame picture state, superres steps by hand, slots, every refusal and short writer, bit-flipped headers) | AV1 on one VDBOX complete; film grain, 4:4:4 / 4:2:2 / 12-bit / monochrome, large-scale tile and scalable AV1 open |
+| `XeHPG.VideoProgramming.md` 4 (K1b2) | `IntelXeHpgVideoHevc.hpp/.cpp` | IntelXeHpgVideoHevcTest (every picture dword by hand, tiles, a weighted B slice by hand, tile splitting, every refusal and short writer, random slice lists) | HEVC long format on one VDBOX complete; scalable decode (K1b2s) open |
+| `XeHPG.CommandsVebox.md` | `generate_vebox.py`, `IntelXeHpgVeboxTables.hpp` (generated) | IntelXeHpgVeboxTest (headers, positions, default images by hand) | generated |
+| `XeHPG.VideoProgramming.md` 9 (K1b6a) | `IntelXeHpgVebox.hpp/.cpp` | IntelXeHpgVeboxTest (state builders and every frame dword by hand, every refusal and short writer, the status slot) | VEBOX without the SFC complete; SFC (K1b6b) blocked on the document |
+| 13.4 (K4a) | `IntelXeHpgSriov.hpp/.cpp` | IntelXeHpgSriovTest (encodings by hand, independent table walk, dead / stuck windows, four threads) | K4a complete; GuC part (K4b) open |
 | 13.2 (K2a) | `IntelXeHpgPxp.hpp/.cpp` | IntelXeHpgPxpTest (dwords and bytes by hand, truncation and bit flips of a reply) | K2a complete; sessions (K2b) open |
 | 13.3 | `IntelXeHpgOa.hpp/.cpp` | IntelXeHpgOaTest (OA unit model, a batch runner double that runs the LRIs; four reader threads) | complete against the device model; user-space side K3b open |
 | 13.3, 17.2 | `IntelXeHpgOaUapi.hpp/.cpp` | IntelXeHpgOaUapiTest (fake user memory, both platforms, four threads) | K3b1 complete; the stream behind it (K3b2) open |
@@ -597,6 +779,36 @@ manifest is integrated; no machine at hand has one of these GPUs.
 
 | Gap | Cause |
 |---|---|
+| AVC field values the document leaves open (K1b1) | Section 3 lists the commands and their order but not every field's value. Taken from the public Linux media driver and Mesa's anv video code (read as facts, not copied): DecoderShortFormatMode 1 = long; SurfaceFormat 4 (PLANAR_420_8) with InterleaveChroma and TileWalk 1; FrameHeight = FrameHeightInMbs - 1 and FrameSize = width x that, also for a field; EntropyCodingSyncEnable carries the CABAC flag; TrellisQuantizationChromaDisable set in decode; MFX_QM_STATE select 0 to 3 = intra 4x4, inter 4x4, intra 8x8, inter 8x8 with the 4x4 lists Y, Cb, Cr in raster order; the MFX_AVC_REF_IDX_STATE entry (bit 0 bottom, 4:1 frame store, 5 field, 6 long term, 0x80 unused); WEIGHTOFFSET as weight 15:0 / offset 31:16 per Y, Cb, Cr; the slice type map {P, B, I} = {0, 1, 2}; implicit B denominators 5 / 5; RoundIntra 5 (enabled) and RoundInter 2; the BSD inline dwords (error control bits, FixPrevMbSkipped, I-slice concealment); the current picture's POC pair (frame top / bottom, top field top / top, bottom field 0 / bottom); empty frame stores pointed at a present one. All to be confirmed on hardware. |
+| Scaling-list fall-back of AVC (K1b1) | `AvcPictureParams::scaling` takes the effective lists (after the fall-back rules of H.264 7.4.2.1.1); the parser that builds them is the caller's (contract 4.5, K1b6). Mesa's MFX_QM_STATE skips the 8x8 matrices without transform_8x8_mode; this unit always writes all four as section 3 lists four (harmless: the hardware reads them only for 8x8 transforms). |
+| HEVC field values the document leaves open (K1b2) | Section 4 lists the commands and their order but not every value. Taken from the public Linux media driver, intel-vaapi-driver and Mesa's anv video code (read as facts, not copied): HCP_QM_STATE matrices in raster order, the 20 commands ordered size, then intra / inter, then Y / Cb / Cr with 32x32 for Y only, flat lists 16 with DC 16; with PCM off the PCM sizes min 0 / max min(CTB - 3, 2) and depths 7 / 7; LoopFilterEnable carries loop_filter_across_tiles (inferred 1 without tiles); TopField = not bottom; the collocated and current "is I slice" bits left 0; the surface formats per chroma format and bit depth (NV12 4, P010 13, P016 14, YUY2 0, Y210 / Y216 8, AYUV 2, Y410 10, Y416 12); surface IDs 0 (decoded) and 5 (reference); default alpha 0xffff, 0xfff0 at 12 bits; tiled resource mode TILEF 3; the bitstream base aligned down and the upper bound up to 4 KiB; the reference entry's tb = POC difference clamped to -128..127, weighted-prediction bits 0, unused entries 0; the weight-offset MSB byte layout. All to be confirmed on hardware. |
+| HCP_SLICE_STATE bits missing from the document (K1b2) | `XeHPG.CommandsVideo.md` does not list dword 3 bit 25 (LastSliceOfTileColumn) or dword 7 bit 0 (DependentSliceDueToTileSplit), which the media driver sets when a slice segment spans several tiles; they are written as constants in `IntelXeHpgVideoHevc.hpp` (`kHcpSliceLastSliceOfTileColumnBit`, `kHcpSliceDependentDueToTileSplitBit`) instead of in the generated table. The cutting rule (first piece: header + header emulation bytes + entry 0 + 1; later pieces with slice header length 0) and the rule that the first slice starts at CTB 0 come from the same source. To be added to the document and confirmed on hardware. |
+| HEVC screen content coding (K1b2) | The document has no HCP_PALETTE_INITIALIZER_STATE and no SCC fields in HCP_PIC_STATE for this generation; `emit_hevc_picture` returns Unsupported for an SCC picture. |
+| HEVC extended precision, 4:0:0 and separate colour planes (K1b2) | HCP_PIC_STATE has no extended_precision_processing field, and the document gives no surface format or chroma setting for 4:0:0 or separate colour planes; such pictures return Unsupported rather than being decoded wrongly. |
+| Scalable HEVC decode (K1b2s) | Section 4.6 names the VD_CONTROL_STATE pipe lock and multi-VDBOX decode, but the document gives neither the HCP_PIPE_MODE_SELECT Multi-Engine Mode / Pipe Work Mode values nor the per-pipe protocol (which pipe takes which virtual tile columns, how the pipes are synchronised); not implemented until the document gives them. |
+| VP9 probability buffer layout and context rules (K1b3) | Section 5 names the probability buffer but not its layout or how the four frame contexts are kept. Taken from Mesa's anv VP9 decode (read as facts, not copied): the 2048-byte image (tx at 0 in the order 8x8, 16x16, 32x32 with 52 padding bytes; coefficients at 64, 396 bytes per transform size, plane / reference / band with three contexts in band 0; skip at 1664; the inter region 1667 to 2009: inter mode, switchable filter, intra-inter, compound, single and compound reference, luma mode, partition, the MV tables in the order joints, both components' sign / classes / class0 / bits, both components' class0_fp and fp, both components' class0_hp and hp, 47 padding bytes, chroma mode; segmentation tree and prediction probabilities at 2010); an intra frame's image with the keyframe partition and chroma tables and the rest of the inter region zero; the reset rules; the previous frame's type as LastFrameType; the scale factors (reference size << 14) / size; frame sizes rounded up to 8; motion-compensation scaling always enabled; adaptation off with error resilience or frame-parallel mode. All to be confirmed on hardware. |
+| VP9 deviations from the reference (K1b3) | Mesa copies and resets contexts on the GPU in the frame's batch and tracks them lazily; this unit writes the contexts through their CPU views in `prepare` / `complete` instead. It keeps two MV buffers taking turns and a zero buffer (instead of copies), gives the current MV buffer an address also for intra frames, writes every segment's filter levels 0 when the frame level is 0 (libvpx skips the loop filter; Mesa zeroes two), scales the filter deltas by the frame level as libvpx does (the specification's per-segment shift would differ when a segment's level crosses 32), and clears the segmentation-probability copy marks on a context reset. To be confirmed on hardware with conformance streams. |
+| VP9 4:2:2 / 4:4:0 and scalable VP9 (K1b3) | The document gives HCP surface formats only for 4:2:0 and 4:4:4; such frames return Unsupported. Scalable VP9 (HCP_TILE_CODING over several VDBOXes) is blocked like K1b2s. |
+| VP9 previous-MV use is the caller's (K1b3) | `use_prev_frame_mvs` comes from the caller (the specification's condition also needs the last frame's show_frame and intra_only, which the parser has); the decoder only clears it after an error-resilient, scaled or size-changed frame. |
+| AV1 facts the document leaves open (K1b4) | Section 6 lists the AVP commands and their order but not how their fields follow from the AV1 header. Taken from Mesa's anv AV1 decode and the media driver's AV1 packets (read as facts, not copied) and the AV1 specification: the surface IDs (destination 0, the eight slots 6 to 13 with the current frame as slot 0, intra BC 14) and formats (PLANAR_420_8 4, P010 13); the AVP_PIPE_BUF_ADDR_STATE slot 0 as the frame itself and the key frame's empty references; intra BC writing and reading the destination (both references, the loop filters being off with it); the four default CDF sets chosen by base_q_idx (20 / 60 / 120); the CDF table size of 15104 bytes; the slot's saved CDFs being its start tables when frame-end update is off; FrameWidth as the superres-downscaled width with SuperResUpscaledFrameWidthMinus1 and denominator 8 without superres; bit depth idc, 4:2:0 = 1; UseCDEF = not coded lossless, enable_cdef, no intra BC; IntraOnlyFlag for key and intra-only frames; temporal update cleared in intra frames; PreSkipSegId and LastActiveSegId; the sign-bias and reference-side bits; the motion-field projection mask in libaom's order with its stack of 3; the warp parameter transform and 16-bit packing; the reference sizes (upscaled widths) and scale factors ((size << 14) + half) / size, zero in intra frames; the reference order hints and the saved order hints of LAST .. ALTREF (an intra frame saves zero hints: the specification keeps stale ones, which no projection reads); SEGMENT_STATE's skip and global-MV flags written from the feature data as both references do (always 0, the mask carries the bits); the QM level 15 for lossless segments or no matrices; CDEF strengths as (primary << 2) + the coded secondary; the restoration unit size as lr_unit_shift + 1 and the same-chroma-size flag as lr_uv_shift 0 with chroma restoration; x_step_qn / x0_qn per tile column (7.16 with the media driver's per-column advance); TgTileNum counted within the tile group; FirstTileInAFrame left 0 as both references do; one back-end pipe. All to be confirmed on hardware with conformance streams. |
+| AV1 picture state per tile written inline (K1b4) | The document runs the picture state from a second-level batch per tile; this unit writes the same commands inline before every tile (as Mesa does), VD_CONTROL_STATE initialization included. Mesa also puts MI_FORCE_WAKEUP and an MI_FLUSH_DW with video-pipeline cache invalidation before every tile; the document does not, and neither does this unit. |
+| AV1 default CDF tables (K1b4) | The content and hardware layout of the four default CDF sets are not in the document. The caller writes them into the buffers `init` takes; nothing in this unit produces them. |
+| AV1 film grain, profiles 1 and 2, monochrome, large-scale tile (K1b4) | AVP_FILM_GRAIN_STATE is not in the document and Mesa says the AVP before Xe2 has no film grain (it would be a shader pass): apply_grain returns Unsupported. The document's AVP surface formats are 4:2:0 8- and 10-bit only: profiles 1 and 2 (4:4:4, 4:2:2, 12-bit) and monochrome return Unsupported. The large-scale tile mode (an external decoder mode, not in a normal header) is not offered. Scalable AV1 over several VDBOXes is blocked like K1b2s. |
+| Wa_16021867713 in the batch (K1b4) | The workaround table names it for media 13.00 (the kernel's VDBOX clock-gating register) and Mesa also sets VDBOX Pipeline Architecture Clockgate Disable in every VD_CONTROL_STATE / AVP_VD_CONTROL_STATE it writes on Meteor Lake and Arrow Lake; `XeHpgVideoFrame` does the same for every codec. The document does not say whether the batch bit is needed besides the register; to be confirmed on hardware. |
+| AVP_INTER_PRED_STATE element 7 lies past the command (K1b4) | The command table gives eight Saved Order Hints arrays but the command is 15 dwords, so array 7 (dword 15) is outside it; only arrays 0 to 6 (LAST .. ALTREF) are written, as both references do. |
+| MFX JPEG / MPEG-2 / VP8 command tables wrong (blocks K1b5) | XeHPG.CommandsVideo.md gives lengths and layouts for the MFX decode commands that do not match the fields they list: MFX_MPEG2_PIC_STATE is stated as 2 dwords with a fixed DWord Length 0 but its fields run to dword 11 (the media driver's command is 52 bytes, 13 dwords); MFX_VP8_PIC_STATE is stated as 2 dwords (the real one is 38); MFX_VP8_BSP_BUF_BASE_ADDR_STATE as 2 (32); MFX_JPEG_HUFF_TABLE_STATE as 831 (53); MFX_VP8_PIC_STATE from dword 7 on is the encoder's layout (a clamp q-index and quantizer values 1 to 3) rather than the decoder's; the JPEG AC_BITS element is given as 15:0 for an 8-bit element. `IntelXeHpgVideoCommandTables.hpp` carries these lengths as the document states them (kDwords 2, 2, 2 and 831), so commands built from it would be malformed; K1b5 needs the document's tables corrected (or a length-correction table with its reasons in `generate_commands.py`) first. |
+| VEBOX default images (K1b6a) | `XeHPG.CommandsVebox.md` lists the values of the media driver's enumerations; for 38 state fields it lists several (or none where the structure needs one). `generate_vebox.py`'s RESOLVED table settles each with the value the DG2 constructor writes (`mhw_vebox_hwcmd_xe_hpm.cpp`, its raw DWn.Value words decoded field by field; read as facts, not copied): InvSkinTypesMargin 20 (not 1638), B3U 200, Hueb1 8, Hues0Dark 299, Satfactor1-6 220, DenoiseHistoryIncrease 8, Compressionlineshift 3, Xvyccdecencenable 1, DN/DI MaximumValue 2^26 - 1, and 0 for the SAD weights and every enumeration. Three single values of the document differ from that constructor and the document's are used: Satp1 122 (constructor 0), Satb1 1016 (0), TemporalGneEnable 1 (0). The DG2 IECP block's constructor also overrides some block defaults (InvMarginVyl 3300, InvSkinTypesMargin 1638, B3U 140, Hues0Dark 256, Hues1Dark 0, LaceHistogramSize 1, Satfactor 160, the gamut CmS / AG / AB / RS / CmI / RI); the document has none of this, so `build_vebox_iecp_state` writes the per-structure defaults and the caller changes what it wants with `vebox_apply_fields`. All to be confirmed on hardware. |
+| VEBOX field encodings the document leaves open (K1b6a) | Taken from the media driver (Xe_XPM / gen12 `SetVeboxSurfaces`, `AdjustBoundary`, the Xe_HPM VEBOX_STATE / VEB_DI_IECP setters; read as facts, not copied): VEBOX_SURFACE_STATE Width, Height, Surface Pitch and Derived Surface Pitch as value - 1 (the derived pitch is the surface's own); a linear pitch in 64-byte steps (MHW_VEBOX_LINEAR_PITCH); the processed size aligned per format (NV12 width 2, height 2 or 4 with DI; packed 4:2:2 width 2, height 2 with DI; AYUV and Y416 width 2), which this unit refuses instead of rounding up, and also applies to P010 / P016 (the media driver does not) and to P21x width; interleaved chroma for NV12 / P010 / P016 only, the chroma row in YOffsetForU; the format map (YUY2 0, VYUY 1, YVYU 2, UYVY 3, NV12 4, AYUV 5, Y21x 6, RGB10A2 7, RGBA8 8, Y416 9, P21x 10, Y8 11, P01x 12, RGBA16 13, Y16 15, Y410 16, BGRA8 17); StateSurfaceControlBits as the MOCS index << 1 (the media driver's MEMORY_OBJECT_CONTROL_STATE dword); VEB_DI_IECP EndingX as width - 1 from StartingX 0, and the output range (dword 24) left 0 on one VEBOX; tiled pitches in 128-byte steps (the unit's own rule: a Tile4 row is 128 bytes; the document gives none). To be confirmed on hardware. |
+| VEBOX surfaces the document leaves open (K1b6a) | Section 9 lists the surfaces VEB_DI_IECP carries but not which a function needs; the unit requires the current input always, the previous input for DN / DI except on the first frame, both STMM surfaces for DI, the denoised output for DN, the current output unless DN runs alone, the previous output for DI unless only the current frame is output, and the statistics output for DN / DI (the media driver always gives one). The sizes of the statistics, STMM and histogram surfaces are not in the document and are the caller's. A state block whose function is off may be 0 (whether the hardware reads it then is not documented). |
+| VEBOX features not offered (K1b6a) | The camera pipe (Bayer input, demosaic, vignette, hot-pixel filtering, the capture-pipe white balance), LACE (its LUT layout is not in the document), HDR / FP16 / the 3D LUT / forward gamma (VEBOX_HDR_STATE is given but not how its tables are computed or which VEBOX_STATE bits go with it), and splitting a frame over several VEBOXes (section 9 says only "a column range when the work is split"; the media driver's overlap rule is not in the document): `VeboxJob` has no way to ask for them. |
+| IECP state of 133 dwords (K1b6a) | `XeHPG.md` 19 names the 115 / 133-dword question as a hardware test; the unit uses the 133-dword layout the document gives (and the Meteor Lake header agrees with) and refuses a 115-dword block. |
+| VDENC command contents missing (blocks K1b6c) | `XeHPG.CommandsVideo.md` gives VDENC_CMD1, VDENC_CMD2, VDENC_CMD3 and VDENC_AVC_IMG_STATE mostly as arrays of "Values" dwords without the meaning of the fields in them, and `XeHPG.VideoProgramming.md` 8.1 / 8.2 give only the order of the commands. An encoder built from that would program dwords whose meaning is unknown; VDENC encode is not implemented until the document describes them. |
+| First-macroblock offset of MFD_AVC_BSD_OBJECT (K1b6d1) | Section 3 does not say whether the byte offset of the slice data counts the bytes as stored (emulation-prevention bytes included) or the unescaped payload, nor that CABAC slice data starts at the next byte boundary (cabac_alignment_one_bit). The session gives the offset in stored bytes with the bit offset in 2:0, and for CABAC the next byte boundary, as the public Linux media driver and Mesa do (facts, not copied). The model engine of IntelXeHpgVideoSessionTest decodes from the slice bytes the BSD objects name, so it checks the bytes but not this offset; to be confirmed on hardware. |
+| What the model engine of IntelXeHpgVideoSessionTest takes from outside the batch (K1b6d1) | The batch names frame stores by address and order count only. The model keeps its own reference marking from the slice headers of the slices the batch names, to give the CPU decoder each store's FrameNum / LongTermFrameIdx and the fields used, and recognises a frame of a frame_num gap by its content (the samples of an earlier reference). It cannot say whether the hardware would decode a damaged picture as the CPU decoder does, and after a picture the session could not run (an allocation failure) its marking differs from the session's: those runs check only that nothing outside the engine's memory is read or written. |
+| SFC values missing (blocks K1b6b) | `XeHPG.CommandsVideo.md` gives SFC_STATE's SFC Pipe Mode, VD/VE Input Ordering Mode and Output Surface Format Type without values, SFC_AVS_STATE as 4 dwords with a 48-dword body (the structures companion gives the body 3 dwords) and SFC_AVS_LUMA_COEFF_TABLE as 129 dwords with a body of dwords 1-132; and the SFC lock / pipe select protocol beside the VEBOX is not described. The SFC is not implemented until the document gives them. |
+| LMTT after a change (K4a) | 13.4 does not say how the hardware is told that an LMTT entry changed (no invalidation register is given). `XeHpgLmtt` writes the page table before the root entry and assigns only VFs that are not running; a reassignment of a running VF waits for K4b (the GuC flushes on VF provisioning). |
+| VF memory contents (K4a) | `XeHpgLmtt::assign` maps the caller's 2 MiB chunks; it does not clear them. Clearing a VF's memory before it is handed over (so a VF never sees another's data) is the provisioning step of K4b. |
+| GGTT VF field through bind_raw (K4a) | wave 1's `ggtt_encode` refuses `GgttPage::vf` on `GgttFormat::Discrete`, so `assign_ggtt_to_vf` writes whole entries through `IntelMemGgtt::bind_raw` (integration request 28). |
 | xe backend (N2b4): local memory is made room in only by purging and by evicting objects that no VM maps; a mapped object is not evicted under pressure, and an evicted object goes back to local memory only by a prefetch bind | eviction of a mapped object must wait for the jobs that use it; their fences are the DRM layer's (`IntelMemXeObject::fences`), which the backend interface does not hand over |
 | xe backend (N2b4): the top 4 KiB of every VM is the kernel's on 12.55 to 12.71 (EINVAL for binds there) although the xe query reports 48 VA bits | 10.5 needs a reserved page in the context's address space for the copy engine's restore blit; the xe interface has no way to report a smaller VM |
 | xe backend (N2b4): a sync-only user fence whose process memory cannot be reached is dropped (counted) | `IIntelMemXeBackend::user_fence_after` returns nothing (and integration request 22) |
@@ -727,101 +939,212 @@ manifest is integrated; no machine at hand has one of these GPUs.
 
 ## Integration requests
 
-Requests to the wave 1 unit `Intel/MemoryAndSubmission` (this unit builds and passes without them):
+The unit builds and passes its check without any of these. Requests 1 to 16, 20, 21, 23 and 28 are to the wave 1 unit
+`Intel/MemoryAndSubmission`; 18 and 26 to `Intel/GuCHuC`; the rest to the integration (DRM layer, codec registry, test runner).
+Elsewhere in this file "integration request N" means RN.
 
-1. DG2 local-memory size: `IntelMemStolen` takes it from `XEHP_TILE0_ADDR_RANGE` (`0x4900` bits 15:8); XeHPG.md 9.1 reads
-   `SG_TILE_ADDR_RANGE(0)` (`0x1083a0`, size bits 17:8 and offset bits 7:1, GiB). This unit uses its own probe (`probe_local_memory`).
-2. MCR semaphore wait: `IntelMemMcr::kSemaphoreTimeoutUs` is 100 ms; XeHPG.md 6.3 says up to 10 ms.
-3. DG2 implicit steering defaults: XeHPG.md 6.3 writes `0x02000000` (slice 0, subslice 2) to `0xfd0` and `0xfd8`; `IntelMemMcr::start`
-   does a read-modify-write of those selectors and chooses the `0xfdc` default by a score. Both should be checked against D3.
-4. Forcewake start: `IntelMemForcewake` clears the requests with `0xefff0000`; XeHPG.md 6.2 says `0xffff0000`. Either the document or
-   the wave 1 value should be corrected (the request registers and acknowledges otherwise match 6.2 for DG2 and both Meteor Lake GTs,
-   checked by IntelXeHpgEnginesTest).
-5. GuC save/restore list: this unit builds the list (`guc_save_restore_list`, offset, masked flag and steering target per register);
-   `Intel/GuCHuC` should take it into its ADS `UcMmioReg` list when item G4 wires the unit to GuCHuC.
+### R1: DG2 local-memory size from SG_TILE_ADDR_RANGE(0)
+- File: `src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStolen.cpp` (the DG2 local-memory size)
+- Change: read the size from `SG_TILE_ADDR_RANGE(0)` (`0x1083a0`, size bits 17:8 and offset bits 7:1, GiB) as XeHPG.md 9.1 does,
+  instead of `XEHP_TILE0_ADDR_RANGE` (`0x4900` bits 15:8).
+- Why: the wave 1 value disagrees with XeHPG.md 9.1.
+- Without it: the unit uses its own probe (`probe_local_memory`, IntelXeHpgMemoryTest); IntelMemStolen's size is not used.
 
-6. GGTT invalidation: `IntelMemTlb::invalidate_ggtt(wc_mapping=false, guc_running=false)` writes nothing on 12.55 and later, while
-   XeHPG.md 9.3 writes `GUC_TLB_INV_CR` (`0xcee8` bit 0) on each GT before the GuC is up and asks the GuC once it runs. This unit uses
-   its own `invalidate_ggtt()` after IntelMemGgtt updates; IntelMemGgtt's internal flush should take a hook for it (file
-   `IntelMemGgtt.hpp`/`IntelMemTlb.cpp`, change: write `0xcee8` = 1 on 12.00+ when the GuC is not running).
-7. PAT multicast on Meteor Lake: `IntelMemPat::program` (`IntelMemPat.cpp`) multicasts on the primary GT from 12.50 and writes the media
-   GT plainly; for 12.70-12.74 it must write the primary GT plainly and multicast on the media GT (XeHPG.md 9.5). This unit writes the PAT
-   itself (`program_pat`), so it works without the change.
-8. DG2 scanout PAT index: `IntelMemPat::index_for(DG2, DisplayWriteThrough)` returns 2 (write-through); XeHPG.md 9.5 uses index 1
-   (write-combining) for scanout and write-combined mappings.
-9. `MI_SEMAPHORE_WAIT` register-poll mode: `IntelMemCommands::semaphore_wait` has no register-poll form (bit 16) and uses the 5-dword
-   token form on 12.00+, while XeHPG.Commands.md gives 4 dwords. This unit encodes the register-poll wait of 9.9 / 10.4 itself
-   (`kMiSemaphoreWaitRegisterPollHeader`); a `semaphore_wait_register(offset, value, compare)` encoder in IntelMemCommands would let it
-   use the shared one.
+### R2: MCR semaphore timeout of 10 ms
+- File: `IntelMemMcr.hpp` (`IntelMemMcr::kSemaphoreTimeoutUs`)
+- Change: 100 ms to 10 ms (XeHPG.md 6.3: the steering semaphore is held at most 10 ms).
+- Why: a stuck semaphore is detected ten times later than the document allows.
+- Without it: steered accesses work; only the timeout differs (IntelXeHpgTopologyTest).
 
-10. Tile-master interrupts: `IntelMemInterrupts` (`IntelMemInterrupts.cpp`, `enable()` / `enable_master()` / `fast_check()`) should
-    take an `InterruptConfig::tile_master` flag for graphics 12.10 and later that makes it leave GFX_MSTR_IRQ bit 31 alone (the family
-    unit enables 0x190008). Without it the engine part works (IntelXeHpgInterruptsTest) and one extra write of bit 31 reaches
-    GFX_MSTR_IRQ at enable.
-11. `IntelMemRc6` (`IntelMemRc6.cpp`, `pg_enable_value()` and the `Guc` column): on a two-GT device the render bit belongs to the GT
-    with the render / compute engines and the media bits to the GT with the video engines (XeHPG.md 15.3); in the GuC column the RC
-    registers should not be written (15.1). This unit does both itself (`enable_power_gating`, `rc6_hand_to_guc`).
-12. `IntelMemReset::reset_gen6_full` (`IntelMemReset.cpp`): apply Wa_22011100796 for `Platform::AtsM` as well as `Platform::Dg2`.
-    `XeHpgGtReset::reset_gt` does it for ATS-M meanwhile (IntelXeHpgResetTest).
-13. The xe flavour ring job (`IntelMemExeclistEngine` / the wave 1 job framing) has none of the 12.55 / 12.70 steps of XeHPG.md 10.4
-    (the aux invalidation on Meteor Lake, the HDC and tile-cache flushes, Wa_14016712196's depth-cache PIPE_CONTROL, the DG2 compute
-    GuC tail). This unit builds the whole job itself (`emit_job`) and uses the wave 1 port only for the ELSP writes.
-14. `encode_descriptor` (`IntelMemContext.cpp`): XeHPG.md 10.1 gives the priority in bits 10:9; the wave 1 encoder always writes the
-    default (1, normal), which `context_descriptor` uses. A priority argument would let GuC-less submission use the other levels.
-15. `IntelMemMcr`'s DG2 table (`IntelMemSteeringTables.hpp` / `IntelMemMcr::read_target`): XeHPG.md 6.3 makes 0xf000-0xffff implicit
-    (steered by 0xfd0 / 0xfd8 / 0xfe0, never terminated) where it overlaps MSLICE 0xe900-0xffff; IntelMemMcr steers it to the MSLICE
-    instance. Change: put the implicit row 0xf000-0xffff before the MSLICE row (or end MSLICE at 0xefff). Without it: reads through
-    IntelMemMcr still reach a live instance; `check_steering` reports the five probes (IntelXeHpgTopologyTest) and `read_mcr` reads
-    them plainly.
+### R3: DG2 implicit steering defaults
+- File: `IntelMemMcr.cpp` (`IntelMemMcr::start`)
+- Change: write `0x02000000` (slice 0, subslice 2) to `0xfd0` and `0xfd8` as XeHPG.md 6.3 does, instead of a read-modify-write of the
+  selectors and a `0xfdc` default chosen by a score; both to be checked against item D3.
+- Why: the implicit steering target differs from the document's.
+- Without it: the unit checks its steering itself (`check_steering`, IntelXeHpgTopologyTest).
 
-16. TSan set (`tests/run_host_tests.sh`): build IntelXeHpgSubmissionTest, IntelXeHpgDeviceTest, IntelXeHpgInterruptsTest,
-    IntelXeHpgLocalMemoryTest, IntelXeHpgPowerTest, IntelXeHpgOaTest, IntelXeHpgSchedulerTest, IntelXeHpgObjectsTest and IntelXeHpgVmTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
-    --unit src/Hardware/GraphicsProcessingUnit/Intel/XeHPG <Test>` prints them, plus `src/Hardware/Bus/Pci/PciMsi.cpp`).
-17. Display (item J1): `IntelXeHpgDevice` exposes the identity (display version 13 on DG2, 14 on Meteor Lake / Arrow Lake), BAR 0,
-    the GGTT (`ggtt()`), the display bit of the interrupt tree (14.2) and the opregion flag; the display unit (`DisplaySkylakeAndLater`
-    / `IntelDg2Display`) needs an entry that takes those instead of probing the function itself, so that `IntelXeHpgInstance::display()`
-    can return it.
+### R4: Forcewake reset value
+- File: `IntelMemForcewake.cpp` (the start clear, `kResetGen12`)
+- Change: either write `0xffff0000` (XeHPG.md 6.2) or have the document corrected to `0xefff0000` (bit 12, the fallback-ack bit, kept).
+- Why: the two disagree; one of them is wrong.
+- Without it: the unit uses the wave 1 sequence; request registers and acknowledges otherwise match 6.2 for DG2 and both Meteor Lake GTs
+  (IntelXeHpgEnginesTest).
 
-18. `Intel/GuCHuC` (`Driver.unit`, `arch: x86_64 aarch64`): build it for every architecture (`arch: all`), so that this unit, which now
-    needs it for 8.2 to 8.4, can go back to `arch: all` (riscv64 and loongarch64 boards with a PCIe slot can carry an Arc card). Until
-    then this unit is built for x86_64 and aarch64.
+### R5: GuC save/restore list into the ADS
+- File: `src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC` (the ADS `UcMmioReg` list)
+- Change: take the list this unit builds (`guc_save_restore_list`: offset, masked flag and steering target per register) when item G4
+  wires the unit to GuCHuC.
+- Why: the GuC restores these registers after an engine reset.
+- Without it: no GuC runs on this unit yet (G4b); IntelXeHpgWorkaroundsTest checks the list.
 
-19. User pages for userptr binds (17.2, item N2b3): the DRM layer's process memory gives `IXeHpgUserPages` (`IntelXeHpgVm.hpp`):
-    pin the 4 KiB pages of a user range for device access and report their bus addresses (get_user_pages), unpin them, and tell
-    whether the process's mapping of a pinned range changed since (an MMU notifier sequence). Pass it to `XeHpgVms`; until then
-    userptr binds are Unsupported.
-20. `IntelMemPpgtt::map` (`IntelMemPpgtt.cpp`): accept `read_only` on 12.55 to 12.74 (XeHPG.md 9.4 has the writable bit 1, which
-    the xe driver clears for DRM_XE_VM_BIND_FLAG_READONLY); this unit then passes the flag through instead of refusing it.
-21. `driver::PageTableBuilder`: a way to replace a block entry by a table that maps the same pages (fill the table, then one store of
-    the directory entry), so that part of a 2 MiB leaf can be unmapped without the rest going to the scratch page; then user VMs
-    can use 2 MiB leaves (XeHPG.md 18 step 14).
+### R6: GGTT invalidation through GUC_TLB_INV_CR
+- File: `IntelMemGgtt.hpp` / `IntelMemTlb.cpp` (`IntelMemTlb::invalidate_ggtt`, IntelMemGgtt's internal flush)
+- Change: on graphics 12.00 and later with the GuC not running, write `GUC_TLB_INV_CR` (`0xcee8`) = 1 on each GT (XeHPG.md 9.3); give
+  IntelMemGgtt's flush a hook for it.
+- Why: `invalidate_ggtt(wc_mapping=false, guc_running=false)` writes nothing on 12.55 and later.
+- Without it: the unit calls its own `invalidate_ggtt()` after every IntelMemGgtt update (IntelXeHpgGttTest).
 
-22. Process memory for user fences and the hang-replay state (17.2, item N2b4): the DRM layer gives `IXeHpgProcessMemory`
-    (`IntelXeHpgXeBackend.hpp`): a reference to the calling process's address space taken on the ioctl's thread (mmgrab), reads and
-    writes of it from a kernel thread (kthread_use_mm + copy_to_user / copy_from_user), and its release. Pass it to
-    `XeHpgXeBackend`; until then bind user fences and hang-replay states are EOPNOTSUPP and the user fences of sync-only EXECs are
-    counted lost (`counters().user_fences_lost`): `user_fence_after` has no way to report the failure.
-23. MADVISE's PAT attribute (`IIntelMemXeBackend::invalidate_range`, `IntelMemXeSubmit.cpp`): the backend is told only the range, so
-    the mappings it maps again at the next EXEC keep the PAT index they were bound with. Change: pass the new PAT index (or the
-    attribute) with the range, so that `XeHpgVms` can remap with it (the reference rebinds with the VMA's new `pat_index`).
-24. Wiring (integration): the DRM layer makes `XeHpgScheduler`, `XeHpgObjects`, `XeHpgVms` and `XeHpgXeBackend` once the device runs
-    (after `record_default_contexts`), starts their workers, makes `IntelMemXeDevice` with `xe_device_config()` and the facts of
-    `make_xe_facts`, and calls `attach_user_fence_events(&device.user_fence_events())`; `object_backing` serves mmap().
+### R7: PAT multicast on Meteor Lake
+- File: `IntelMemPat.cpp` (`IntelMemPat::program`)
+- Change: for 12.70 to 12.74, write the primary GT plainly and multicast on the media GT (XeHPG.md 9.5); today it does the opposite.
+- Why: the PAT of one GT is programmed through the wrong path.
+- Without it: the unit writes the PAT itself (`program_pat`, IntelXeHpgGttTest).
 
-25. Wiring of the i915 side (integration, item N2b5): the DRM layer makes `XeHpgI915Device::create` with an `XeHpgI915Config`
-    (system memory totals, `IXeHpgUserPages` of integration request 19 for GEM_USERPTR, the sync-file table `IIntelMemSyncFiles`
-    and a fence waiter for syncobj waits), starts its worker, opens one `XeHpgI915File` per file and serves mmap() of system objects
-    from `object_backing`. PRIME: imported objects need a pages path in `IntelMemI915Gem` (the exporter's DMA addresses handed to
-    `IIntelMemI915GemBackend::get_pages` or a new `import_object` call) before this unit can bind them.
+### R8: DG2 scanout PAT index
+- File: `IntelMemPat.cpp` (`IntelMemPat::index_for(DG2, DisplayWriteThrough)`)
+- Change: return 1 (write-combining) for scanout and write-combined mappings (XeHPG.md 9.5) instead of 2 (write-through).
+- Why: the wave 1 index disagrees with the document.
+- Without it: the unit's `pat_index(PatUse::Scanout)` gives 1 (IntelXeHpgGttTest).
 
-26. GuCHuC (`UcGucOptions`, `IntelUcGuc.cpp`): an option that sets `UcBootOptions::disable_scheduler` (GUC_CTL_FEATURE bit 14) so
-    that this unit can load the GuC for SLPC, HuC authentication and the hwconfig table while it keeps submitting through execlists
-    (G4b, then E2b, K2, K4). Without it the loaded GuC takes over scheduling and the execlist submission of H stops working. Also:
-    `UcGucInterrupts` writes 0x190038 / 0x1900E8 through the GT's register space, so the media GT's space must add the 0x380000 offset
-    only below 0x40000 (XeHPG.md 7.1); this unit's media `IRegisterSpace` will do so when G4b is built.
-27. The OBSERVATION ioctl (xe, MemoryAndSubmission.UapiXe.md) reaching the device unit: the wave 1 xe ioctl table has no entry for
-    it. The DRM layer should hand `observation_type`, `observation_op` and `param` with the caller to the device (OA type 0 only;
-    EU stall type 1 returns EOPNOTSUPP until a unit implements it), and expose stream fds the unit returns. Needed by K3b2.
+### R9: MI_SEMAPHORE_WAIT register-poll encoder
+- File: `IntelMemCommands.hpp/.cpp` (`IntelMemCommands::semaphore_wait`)
+- Change: add `semaphore_wait_register(offset, value, compare)` for the register-poll form (bit 16), 4 dwords as XeHPG.Commands.md
+  gives, next to the 5-dword token form.
+- Why: the aux-table and job waits of XeHPG.md 9.9 / 10.4 poll a register.
+- Without it: the unit encodes it itself (`kMiSemaphoreWaitRegisterPollHeader`, IntelXeHpgSubmissionTest).
+
+### R10: Tile-master interrupts leave GFX_MSTR_IRQ bit 31 alone
+- File: `IntelMemInterrupts.cpp` (`enable()`, `enable_master()`, `fast_check()`)
+- Change: an `InterruptConfig::tile_master` flag for graphics 12.10 and later that leaves GFX_MSTR_IRQ bit 31 alone (the family unit
+  enables `0x190008`).
+- Why: on the tile path the write lands on a write-one-to-clear status register.
+- Without it: the engine part works (IntelXeHpgInterruptsTest); one extra write of bit 31 reaches GFX_MSTR_IRQ at enable.
+
+### R11: RC6 and power-gating bits per GT
+- File: `IntelMemRc6.cpp` (`pg_enable_value()` and the `Guc` column)
+- Change: on a two-GT device the render bit goes to the GT with the render / compute engines and the media bits to the GT with the video
+  engines (XeHPG.md 15.3); in the GuC column the RC registers are not written (15.1).
+- Why: both GTs get every bit today, and the GuC column writes RC_CONTROL bit 18.
+- Without it: the unit does both itself (`enable_power_gating`, `rc6_hand_to_guc`, IntelXeHpgPowerTest).
+
+### R12: Wa_22011100796 on ATS-M
+- File: `IntelMemReset.cpp` (`IntelMemReset::reset_gen6_full`)
+- Change: apply the workaround for `Platform::AtsM` as well as `Platform::Dg2`.
+- Why: ATS-M is DG2 silicon (PLATFORM(DG2) includes it).
+- Without it: `XeHpgGtReset::reset_gt` applies it for ATS-M (IntelXeHpgResetTest).
+
+### R13: The 12.55 / 12.70 steps in the xe ring job
+- File: `IntelMemExeclistEngine` / the wave 1 job framing
+- Change: add the steps of XeHPG.md 10.4: the aux invalidation on Meteor Lake, the HDC and tile-cache flushes, Wa_14016712196's
+  depth-cache PIPE_CONTROL, the DG2 compute GuC tail.
+- Why: jobs built by the wave 1 framing miss them.
+- Without it: the unit builds the whole job itself (`emit_job`, IntelXeHpgSubmissionTest) and uses the wave 1 port only for ELSP writes.
+
+### R14: Context priority in the descriptor
+- File: `IntelMemContext.cpp` (`encode_descriptor`)
+- Change: a priority argument for bits 10:9 (XeHPG.md 10.1).
+- Why: the encoder always writes the default (1, normal).
+- Without it: `context_descriptor` uses normal priority; GuC-less submission cannot use the other levels.
+
+### R15: DG2 steering of 0xf000-0xffff
+- File: `IntelMemSteeringTables.hpp` / `IntelMemMcr::read_target`
+- Change: put the implicit row 0xf000-0xffff before the MSLICE row (or end MSLICE at 0xefff): XeHPG.md 6.3 makes it implicit (steered
+  by 0xfd0 / 0xfd8 / 0xfe0, never terminated).
+- Why: IntelMemMcr steers it to the MSLICE instance.
+- Without it: reads still reach a live instance; `check_steering` reports the five probes (IntelXeHpgTopologyTest) and `read_mcr` reads
+  them plainly.
+
+### R16: TSan builds of the threaded tests
+- File: `tests/run_host_tests.sh` (the TSan list)
+- Change: also build IntelXeHpgSubmissionTest, IntelXeHpgDeviceTest, IntelXeHpgInterruptsTest, IntelXeHpgLocalMemoryTest,
+  IntelXeHpgPowerTest, IntelXeHpgOaTest, IntelXeHpgSchedulerTest, IntelXeHpgObjectsTest and IntelXeHpgVmTest with `-fsanitize=thread`
+  (sources as `scripts/driver_units.py test-command --unit src/Hardware/GraphicsProcessingUnit/Intel/XeHPG <Test>` prints them, plus
+  `src/Hardware/Bus/Pci/PciMsi.cpp`).
+- Why: the threaded tests should run under TSan in every check, not only by hand.
+- Without it: they were run under TSan by hand (see How to check).
+
+### R17: Display entry for the device unit (item J1)
+- File: `DisplaySkylakeAndLater` / `IntelDg2Display`
+- Change: an entry that takes what `IntelXeHpgDevice` exposes (the identity with display version 13 on DG2 and 14 on Meteor Lake /
+  Arrow Lake, BAR 0, the GGTT `ggtt()`, the display bit of the interrupt tree of 14.2, the opregion flag) instead of probing the
+  function itself.
+- Why: `IntelXeHpgInstance::display()` can return the display only through it.
+- Without it: no display on this unit (J1).
+
+### R18: Build GuCHuC for every architecture
+- File: `src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/Driver.unit` (`arch: x86_64 aarch64`)
+- Change: `arch: all`, so that this unit, which needs it for 8.2 to 8.4, can go back to `arch: all`.
+- Why: riscv64 and loongarch64 boards with a PCIe slot can carry an Arc card.
+- Without it: this unit is built for x86_64 and aarch64 only.
+
+### R19: User pages for userptr binds (17.2, item N2b3)
+- File: the DRM layer's process memory; the interface is `IXeHpgUserPages` (`IntelXeHpgVm.hpp`)
+- Change: implement it (pin the 4 KiB pages of a user range for device access and report their bus addresses, unpin them, tell whether
+  the process's mapping of a pinned range changed since: an MMU notifier sequence) and pass it to `XeHpgVms`.
+- Why: userptr binds need the user's pages.
+- Without it: userptr binds are Unsupported; IntelXeHpgVmTest covers the unit's side with a model.
+
+### R20: Read-only PPGTT maps on 12.55 to 12.74
+- File: `IntelMemPpgtt.cpp` (`IntelMemPpgtt::map`)
+- Change: accept `read_only` on 12.55 to 12.74 (XeHPG.md 9.4 has the writable bit 1, which xe clears for
+  DRM_XE_VM_BIND_FLAG_READONLY).
+- Why: it refuses `read_only` from graphics version 11.
+- Without it: the unit refuses read-only binds (Unsupported) instead of passing the flag through.
+
+### R21: Splitting a block entry in PageTableBuilder
+- File: `src/Hardware/Driver/` (`driver::PageTableBuilder`)
+- Change: a way to replace a block entry by a table mapping the same pages (fill the table, then one store of the directory entry).
+- Why: part of a 2 MiB leaf could then be unmapped without the rest going to the scratch page, so user VMs can use 2 MiB leaves
+  (XeHPG.md 18 step 14).
+- Without it: user mappings use 64 KiB and 4 KiB pages (correct, more TLB misses).
+
+### R22: Process memory for user fences and hang replay (17.2, item N2b4)
+- File: the DRM layer; the interface is `IXeHpgProcessMemory` (`IntelXeHpgXeBackend.hpp`)
+- Change: implement it (a reference to the calling process's address space taken on the ioctl's thread, reads and writes of it from a
+  kernel thread, its release) and pass it to `XeHpgXeBackend`.
+- Why: user fences and hang-replay states live in process memory.
+- Without it: bind user fences and hang-replay states are EOPNOTSUPP, and the user fences of sync-only EXECs are counted lost
+  (`counters().user_fences_lost`: `user_fence_after` cannot report the failure). IntelXeHpgXeBackendTest covers the unit's side.
+
+### R23: MADVISE's PAT attribute
+- File: `IntelMemXeSubmit.cpp` (`IIntelMemXeBackend::invalidate_range`)
+- Change: pass the new PAT index (or the attribute) with the range.
+- Why: `XeHpgVms` remaps at the next EXEC with the PAT index the mapping was bound with.
+- Without it: mappings the unit maps again at the next EXEC keep the PAT index they were bound with.
+
+### R24: Wiring of the xe side (integration)
+- File: the DRM layer
+- Change: once the device runs (after `record_default_contexts`), make `XeHpgScheduler`, `XeHpgObjects`, `XeHpgVms` and
+  `XeHpgXeBackend`, start their workers, make `IntelMemXeDevice` with `xe_device_config()` and `make_xe_facts`, call
+  `attach_user_fence_events(&device.user_fence_events())`; `object_backing` serves mmap().
+- Why: the xe uAPI reaches the device only through it.
+- Without it: the xe backend runs only in its tests.
+
+### R25: Wiring of the i915 side (integration, item N2b5)
+- File: the DRM layer; `IntelMemI915Gem` for PRIME
+- Change: make `XeHpgI915Device::create` with an `XeHpgI915Config` (system memory totals, the `IXeHpgUserPages` of R19 for
+  GEM_USERPTR, the sync-file table `IIntelMemSyncFiles`, a fence waiter for syncobj waits), start its worker, open one `XeHpgI915File`
+  per file and serve mmap() of system objects from `object_backing`. PRIME: a pages path in `IntelMemI915Gem` (the exporter's DMA
+  addresses handed to `IIntelMemI915GemBackend::get_pages`, or a new `import_object` call).
+- Why: the i915 uAPI reaches the device only through it; imported objects have no backing today.
+- Without it: the i915 backend runs only in IntelXeHpgI915BackendTest; imported objects are refused (EINVAL).
+
+### R26: GuC option disable_scheduler
+- File: `IntelUcGuc.cpp` (`UcGucOptions`, `UcGucInterrupts`)
+- Change: an option that sets `UcBootOptions::disable_scheduler` (GUC_CTL_FEATURE bit 14). Also: `UcGucInterrupts` writes 0x190038 /
+  0x1900E8 through the GT's register space, so the media GT's space must add the 0x380000 offset only below 0x40000 (XeHPG.md 7.1).
+- Why: this unit loads the GuC for SLPC, HuC authentication and the hwconfig table while it keeps submitting through execlists.
+- Without it: G4b, E2b, K2b and K4b are not built (a loaded GuC would take over scheduling and stop the execlist submission of H).
+
+### R27: The OBSERVATION ioctl
+- File: the wave 1 xe ioctl table (MemoryAndSubmission.UapiXe.md) and the DRM layer
+- Change: hand `observation_type`, `observation_op` and `param` with the caller to the device (OA type 0; EU stall type 1 returns
+  EOPNOTSUPP until a unit implements it), and expose the stream fds the unit returns.
+- Why: the OA stream of K3b2 is opened through it.
+- Without it: K3b2 is not built; the OA interface runs only in IntelXeHpgOaUapiTest.
+
+### R28: GGTT VF field on discrete parts
+- File: `IntelMemGgtt.cpp` (`ggtt_encode`)
+- Change: accept `GgttPage::vf` on `GgttFormat::Discrete` for ATS-M (13.4: the owning VF in bits 11:2 of a GGTT entry).
+- Why: VF ranges could then be bound through `IntelMemGgtt::bind`.
+- Without it: `assign_ggtt_to_vf` writes entries it encodes itself through `bind_raw` (IntelXeHpgSriovTest).
+
+### R29: Registering the video codec device
+- File: the video codec registry of contract 4.5 (`SystemVideoCodecs`), or a hook in `driver::DriverHost`
+- Change: an add and remove call a device unit can make at bind and unbind, and the `XeHpgVideoCodecDevice` of each bound device added.
+  `IntelXeHpgDevice` creates it over its scheduler once K1b6d2 gives it an `IXeHpgVideoEngines`.
+- Why: the H.264 session is reached by the system only through the registry.
+- Without it: the session runs only in IntelXeHpgVideoSessionTest.
 
 ## How to check
 
@@ -835,15 +1158,18 @@ Regenerate the generated headers after a change of the documents:
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_registers.py`,
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_workarounds.py`,
 `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py` (also the video commands),
-`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py` and
-`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_video.py`.
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py`,
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_video.py` and
+`python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_vebox.py`.
 
 Tests: IntelXeHpgDeviceTest, IntelXeHpgRegistrationTest, IntelXeHpgPlatformTest, IntelXeHpgTopologyTest, IntelXeHpgGuTest, IntelXeHpgMemoryTest, IntelXeHpgMocsTest,
 IntelXeHpgWorkaroundsTest, IntelXeHpgEnginesTest, IntelXeHpgBlitTest, IntelXeHpgAuxTableTest, IntelXeHpgGttTest, IntelXeHpgPciTest,
 IntelXeHpgLocalMemoryTest, IntelXeHpgInterruptsTest, IntelXeHpgPowerTest, IntelXeHpgResetTest, IntelXeHpgSubmissionTest,
 IntelXeHpgDefaultContextTest, IntelXeHpgRenderStateTest, IntelXeHpgPipeline3dTest, IntelXeHpgRayTracingTest, IntelXeHpgSurfaceTest, IntelXeHpgUapiTest,
 IntelXeHpgOaTest, IntelXeHpgOaUapiTest, IntelXeHpgFirmwareTest, IntelXeHpgSchedulerTest, IntelXeHpgObjectsTest, IntelXeHpgVmTest,
-IntelXeHpgXeBackendTest, IntelXeHpgI915BackendTest, IntelXeHpgVideoTest, IntelXeHpgPxpTest. All link `tests/HostThreads.cpp`;
+IntelXeHpgXeBackendTest, IntelXeHpgI915BackendTest, IntelXeHpgVideoTest, IntelXeHpgPxpTest, IntelXeHpgSriovTest,
+IntelXeHpgVideoAvcTest, IntelXeHpgVideoSessionTest, IntelXeHpgVideoHevcTest, IntelXeHpgVideoVp9Test, IntelXeHpgVideoAv1Test, IntelXeHpgVeboxTest.
+All link `tests/HostThreads.cpp` and the system H.264 decoder sources (the session's sources are in every test of the unit);
 IntelXeHpgLocalMemoryTest (four threads, pass 3), IntelXeHpgInterruptsTest (a handler thread and three waiter threads) and
 IntelXeHpgPowerTest (four energy readers) were also built with `-fsanitize=thread` instead of `address,undefined` (clean, pass 4; the
 only TSan notes are `-Wtsan` warnings about `atomic_thread_fence` in the wave 1 file IntelMemI915Gem.cpp).
@@ -854,13 +1180,18 @@ pass 1): clean. IntelXeHpgOaTest (four reader threads) was built and run under T
 The TSan list of `tests/run_host_tests.sh` is not this unit's to edit:
 integration request 16.
 
-Last check (independent review after the fifth round's pass 6, 2026-12-29): the full clean check, all 34 tests passed:
+Independent review after pass 6 (2026-12-30): `--clean` check passed again (43 sources, 0 warnings on x86_64 and aarch64, all 41
+tests passed); all six generators rerun with no difference to the committed headers; the integration requests rewritten in the
+contract's section 9 format (R1 to R29, numbering kept).
+
+Last check (wave 2, implementation pass 6, 2026-12-30): the full check of the 40 earlier tests passed at the start of the pass
+(41 sources); after the H.264 session was added, the full check of all 41 tests with the two new sources:
 
 ```
-compile x86_64: ok (35 sources, 0 warnings)
-compile aarch64: ok (35 sources, 0 warnings)
-test IntelXeHpgVideoTest: passed
-test IntelXeHpgPxpTest: passed
+compile x86_64: ok (43 sources, 0 warnings)
+compile aarch64: ok (43 sources, 0 warnings)
+test IntelXeHpgVideoSessionTest: passed
+(and the 40 other tests: passed)
 driver-unit-check: IntelXeHpg passed
 ```
 (riscv64 and loongarch64 are no longer built: see integration request 18.) IntelXeHpgSchedulerTest and IntelXeHpgObjectsTest (four threads

@@ -142,6 +142,8 @@ AmdR600DisplayStatus AmdR600DisplayStack::open(const AmdR600DisplayInputs& in) {
   if (interpreter_->initialize(config) != amd_atom::AtomError::None) [[unlikely]] return fail(AmdR600DisplayStatus::InterpreterFailed);
   runner_ = UniquePointer<AmdR600AtomRunner>::make(allocator, *interpreter_, image_);
   if (!runner_) [[unlikely]] return fail(AmdR600DisplayStatus::NoMemory);
+  aux_ = UniquePointer<AmdR600AtomAuxTransport>::make(allocator, *interpreter_, image_);
+  if (!aux_) [[unlikely]] return fail(AmdR600DisplayStatus::NoMemory);
   // RadeonKmsCore 7.3, AtomBios.md 7.6: a card the firmware did not post (a second card, a card after a reset) is posted here.
   if (!amd_radeon::AmdRadeonBios::posted(mmio.radeon(), false, false)) {
     if (amd_atom::asic_init_legacy(*interpreter_, image_, false) != amd_atom::AtomError::None) [[unlikely]] {
@@ -171,7 +173,10 @@ AmdR600DisplayStatus AmdR600DisplayStack::light(const AmdR600DisplayInputs& in) 
   }
   AmdR600KmsConfig kms_config;
   if (!read_kms_config(image_, &kms_config)) [[unlikely]] return light_failed(AmdR600DisplayStatus::NoClocks);
-  kms_ = UniquePointer<AmdR600Kms>::make(allocator, mmio, *runner_, allocator, *outputs, kms_config);
+  AmdR600KmsServices services;
+  services.aux = aux_->available() ? aux_.get() : nullptr;   // a BIOS without the AUX table drives no DisplayPort output
+  services.audio = in.audio;
+  kms_ = UniquePointer<AmdR600Kms>::make(allocator, mmio, *runner_, allocator, *outputs, kms_config, services);
   if (!kms_) [[unlikely]] return light_failed(AmdR600DisplayStatus::NoMemory);
   screen_ = UniquePointer<AmdR600Screen>::make(allocator, *kms_, in.memory, in.name);
   if (!screen_) [[unlikely]] return light_failed(AmdR600DisplayStatus::NoMemory);
@@ -187,6 +192,7 @@ void AmdR600DisplayStack::stop_screen() {
 
 void AmdR600DisplayStack::stop() {
   stop_screen();
+  aux_ = UniquePointer<AmdR600AtomAuxTransport>();
   runner_ = UniquePointer<AmdR600AtomRunner>();
   interpreter_ = UniquePointer<amd_atom::AmdAtomInterpreter>();
   host_ = UniquePointer<AmdR600AtomHost>();

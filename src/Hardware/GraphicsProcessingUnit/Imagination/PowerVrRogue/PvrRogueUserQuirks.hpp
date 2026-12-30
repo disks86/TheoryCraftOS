@@ -32,24 +32,25 @@ struct CoreRow {
   uint64_t enhancements;   // bit i: kEnhancementNumbers[i]
   uint16_t vdm_cam_size;   // the Features table's vdm_cam_size
   bool vdm_degenerate_culling;
+  uint8_t max_multisample;   // the Features table's max_multisample
 };
 inline constexpr CoreRow kCores[] = {
-    {33, 15, 11, 3, 0x24000ull, 0x35ull, 32, true},   // AXE-1-16M
-    {30, 3, 408, 101, 0x24000ull, 0x0ull, 128, false},   // AXM-8-256
-    {36, 29, 52, 182, 0x3C000ull, 0x35ull, 64, false},   // BXE-2-32
-    {36, 50, 54, 182, 0x3C000ull, 0x35ull, 64, false},   // BXE-4-32
-    {36, 52, 104, 182, 0x3C001ull, 0x35ull, 64, false},   // BXM-4-64
-    {36, 56, 104, 183, 0x3C001ull, 0x35ull, 64, false},   // BXM-4-64
-    {35, 3, 408, 101, 0x24000ull, 0x0ull, 128, false},   // BXM-8-256
-    {36, 53, 104, 796, 0x3C001ull, 0x35ull, 64, true},   // BXS-4-64
-    {5, 9, 1, 46, 0x27CFFull, 0x1ull, 64, false},   // GX6110
-    {15, 5, 1, 64, 0x27C35ull, 0x1ull, 128, false},   // GE7800
-    {22, 67, 54, 30, 0x26020ull, 0x15ull, 64, false},   // GE8300
-    {22, 68, 54, 30, 0x26020ull, 0x15ull, 64, false},   // GE8300
-    {22, 102, 54, 38, 0x26020ull, 0x15ull, 64, false},   // GE8300
-    {4, 40, 2, 51, 0x27FFFull, 0x1Full, 256, false},   // GX6250
-    {4, 45, 2, 58, 0x27FE1ull, 0x3Full, 256, false},   // GX6250
-    {4, 46, 6, 62, 0x27FE1ull, 0x3Full, 256, false},   // GX6650
+    {33, 15, 11, 3, 0x24000ull, 0x35ull, 32, true, 4},   // AXE-1-16M
+    {30, 3, 408, 101, 0x24000ull, 0x0ull, 128, false, 8},   // AXM-8-256
+    {36, 29, 52, 182, 0x3C000ull, 0x35ull, 64, false, 4},   // BXE-2-32
+    {36, 50, 54, 182, 0x3C000ull, 0x35ull, 64, false, 4},   // BXE-4-32
+    {36, 52, 104, 182, 0x3C001ull, 0x35ull, 64, false, 4},   // BXM-4-64
+    {36, 56, 104, 183, 0x3C001ull, 0x35ull, 64, false, 4},   // BXM-4-64
+    {35, 3, 408, 101, 0x24000ull, 0x0ull, 128, false, 8},   // BXM-8-256
+    {36, 53, 104, 796, 0x3C001ull, 0x35ull, 64, true, 4},   // BXS-4-64
+    {5, 9, 1, 46, 0x27CFFull, 0x1ull, 64, false, 4},   // GX6110
+    {15, 5, 1, 64, 0x27C35ull, 0x1ull, 128, false, 4},   // GE7800
+    {22, 67, 54, 30, 0x26020ull, 0x15ull, 64, false, 4},   // GE8300
+    {22, 68, 54, 30, 0x26020ull, 0x15ull, 64, false, 4},   // GE8300
+    {22, 102, 54, 38, 0x26020ull, 0x15ull, 64, false, 4},   // GE8300
+    {4, 40, 2, 51, 0x27FFFull, 0x1Full, 256, false, 8},   // GX6250
+    {4, 45, 2, 58, 0x27FE1ull, 0x3Full, 256, false, 8},   // GX6250
+    {4, 46, 6, 62, 0x27FE1ull, 0x3Full, 256, false, 8},   // GX6650
 };
 
 }  // namespace hardware::pvr_rogue::user_quirks

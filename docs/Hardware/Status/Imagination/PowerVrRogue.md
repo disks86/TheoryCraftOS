@@ -5,13 +5,14 @@ RISC-V, the two architectures of the SoCs with a Rogue core) is written from
 [docs/Hardware/Imagination/PowerVrRogue.md](../../Imagination/PowerVrRogue.md) and its companions. **It has never run on hardware.** It is
 registered as `pvr-rogue` (`register: hardware::pvr_rogue::register_pvr_rogue`, kind `Gpu`) for the devicetree compatibles
 `thead,th1520-gpu`, `img,img-rogue` and `img,img-axe`. Upward it offers `probe()` (identification) and, on Rogue cores, `shader_backend()`
-(the USC compiler) and, on RISC-V and the host, `graphics_device()` (`PvrRogueGraphicsDevice`, a first part of contract 4.3: clearing render passes
-with untextured, unblended draws without varyings into RGBA8 targets and a depth target; see the checklist for what it refuses and why). The
+(the USC compiler) and, on RISC-V and the host, `graphics_device()` (`PvrRogueGraphicsDevice`, contract 4.3: render passes that clear or keep
+their colour contents, with unblended draws with up to 16 perspective-correct or flat varyings and up to 16 sampled 2D RGBA8 textures into RGBA8 targets and a depth target, multisampled or not, with resolves and image copies; see
+the checklist for what it refuses and why). The
 user-mode half of section 11 below it is written and tested: the control streams,
 the PPP state block, the render-target sizing, the PDS instruction encoder with its programs, the USC instruction-group encoder, the USC shader
 backend for ALU programs (TGSI to USC, `PvrRogueShaderBackend`), the end-of-tile USC program, the kernel-stream writer and the register state of a render pass (geometry and
 fragment command streams, PBE words; `PvrRogueRenderState`); conditional execution (IF / UIF / ELSE / ENDIF) and texture sampling (TEX / TXB / TXL
-through SMP) are translated too; KILL in the backend is not yet. The device instance brings the core up, keeps
+through SMP) and the fragment position are translated too; KILL and the face input are open gaps (facts missing from the document). The device instance brings the core up, keeps
 its firmware running, powers it down when idle and recovers it. User VM contexts, client CCBs, contexts with their timelines, the kernel
 streams, free lists (answered on the FWCCB by the device), HWRT data sets, job submission (fences, job commands, updates, KICK and the
 combined kick), the device's object list (hard-reset steps 4 and 8, CLEANUP retried from the housekeeping, jobs holding the core powered)
@@ -168,7 +169,7 @@ In bring-up order, from section 18 of the document and the sections it points to
       (PvrRogueDeviceTest and PvrRogueVolcanicDeviceTest, registry path).
 - [x] The graphics-device interface, first part (`graphics_device()`, `PvrRogueGraphicsDevice`, contract 4.3; RISC-V and host only, since
       `IGraphicsDevice.hpp` has float members the AArch64 kernel cannot compile, as for the Mali CSF unit; the registration makes it on first use and
-      drops it before the device stops) (PvrRogueGraphicsDeviceTest, 4 test groups):
+      drops it before the device stops) (PvrRogueGraphicsDeviceTest, 4 test groups at the time; 6 now):
       - set-up: a user VM context, the render context (STATIC_RENDER_CONTEXT stream with every value 0, see the open gaps), a free list
         (256 pages growing by 256 to 4096, PM-protected), the end-of-tile pixel_event PDS code (8 emit words) written once into the EOT static data
         area (PDS heap offset 128, checked to fit its 128 bytes), the EMITPIX programs for 1..4 targets in the USC heap, a 1 MiB general and a
@@ -186,7 +187,7 @@ In bring-up order, from section 18 of the document and the sections it points to
         Mesa's table; depth test LessEqual and write; depth clip; a discarding program as PASSTYPE punch-through);
       - recording and submit: per draw a PPP state block (ISPCTL with the scissor enable, front ISPA with object type, pass type, depth compare
         and write, DBSC with the scissor index into the pass's scissor table, the pixel program's linked kick at STATE_PDS_SHADERBASE, its
-        uniform upload at TEXUNICODEBASE / UNIFORMDATABASE with the sizes, one viewport, WCLAMP, OUTPUT_SEL vtxsize, the three VARYING words 0,
+        uniform upload at TEXUNICODEBASE / UNIFORMDATABASE with the sizes, one viewport, WCLAMP, OUTPUT_SEL vtxsize, the three VARYING words (0 without varyings: the varyings item below),
         PPP_CTRL), a PDS state update for the vertex program's shared registers (a DOUTD of the uniform words), the VDM state (vertex PDS
         program, output size, unified-store size, CAM size and instances per task from Mesa's table and the core's VDM_CAM_SIZE), the index
         list (16- and 32-bit indices, instances; the first vertex, base vertex and first instance folded into the attribute addresses); per pass
@@ -196,16 +197,178 @@ In bring-up order, from section 18 of the document and the sections it points to
         another size once the earlier jobs are done); submit_finish waits for the fragment fence while polling the device. The test decodes the
         VDM blocks, runs the vertex PDS program, the uniform uploads, the background upload and kick and the end-of-tile program in the PDS model
         and compares the PBE words, for one target and two.
-- [ ] The graphics-device interface, remaining part. **Remaining** (each refused with `GdFailure::Unsupported` and its feature bit clear, so a
-      program sees it is missing): varyings (the DOUTI coefficient program and the OUTPUT_SEL / VARYING words for them: open gap), textures
-      (the shader backend samples, but the device has no sampled images, no TEXSTATE words and no STRIDE layout: open gap "Texture memory
-      layouts"), passes that keep the targets' contents (a background program that samples them, so textures first), blending (open gap),
-      vertex formats other than Float4 (the vertex PDS program has no fill for the missing components: implementable, not a document gap),
-      a fragment program writing depth (the shader backend emits DEPTHF and publishes `kDepthFeedback`, but the device does not yet draw it
-      with PASSTYPE DEPTH_FEEDBACK and the ISP vistest bit: refused as "a depth output"), lines and points (kFeatureLines),
-      stencil, depth bias, multisampling, queries, compute, copies, resolves and the other optional features; partial renders (the resume
-      background program loads the tiles: textures again); present() (the SoC's display controller scans out). The EMITPIX program is checked
-      for its shape only: the USC model does not run EMITPIX.
+- [x] The graphics-device interface, second part (wave 2 pass 1; PvrRogueGraphicsDeviceTest test_state / test_queries, PvrRogueShaderBackendTest
+      test_vertex_formats):
+      - every vertex format (kFeatureVertexFormats): `PvrRogueShaderBackend::compile_vertex` takes each input's `UscVertexFormat` and converts
+        what the vertex PDS program fetched in a prologue (fields cut with AND / shifts, sign-extended with LSL + ASR; normalised values as the
+        correctly rounded quotient c / (2^n - 1), computed as q = c * r then q + (c - q * d) * r, which a host search found exact for every 8-, 10-,
+        16-bit and 2-bit value, snorm clamped at -1; half, 11- and 10-bit floats rebuilt bit for bit, denormals by a U2F times 2^(-14 - m), so no
+        denormal operand is ever needed; integer formats as their integer bits); the missing components are literals (0, 0, 1 or the integer 1); the
+        device fetches the format's whole dwords (`usc_vertex_format_dwords`) and checks the buffer bounds with the format's bytes; the host test
+        compares all 53 formats over edge and random patterns, every 8-bit and a sweep of 16-bit values bit for bit with a host decoder, plus the
+        refusals and bit flips of a converting program;
+      - lines and points (kFeatureLines: VDM LINE_LIST / POINT_LIST, ISPA objtype LINE and SPRITE_01UV, pointlinewidth one pixel), fill modes
+        (kFeature2RasterizerState Wireframe as LINE_FILLED_TRIANGLE, kFeature3PolygonModes Point as POINT_FILLED_TRIANGLE); every vertex program
+        carries a point size of 1.0 in the UVS in place of its own PSIZE (points are one pixel without kFeature3PointSize), named by OUTPUT_SEL
+        psprite_size_pres, as Mesa gives every vertex program one;
+      - a fragment program writing its depth drawn with PASSTYPE DEPTH_FEEDBACK;
+      - the stencil test (DeviceLimits::stencil): D32Float images with a stencil plane (one byte a pixel of the tile-aligned extent after the
+        depth plane, ISP_STENCIL_LOAD_STORE_BASE, sls_stride, cleared to RenderPassBegin::clear_stencil_value or loaded, FRAG flag
+        STENCIL_BUFFER), ISPA sref and ISPB (compare, the three operations, compare and write masks) for the front and the separate back state;
+        one face's state when they agree, when one side is culled (back culled: the front state; front culled: the back state), and for lines
+        and points (front faces); otherwise two-sided (ISPCTL two_sided, both ISPA and ISPB words, bpres), the hardware's front state being that
+        of clockwise triangles (Mesa swaps them for a counter-clockwise front face);
+      - depth bias (kFeature2RasterizerState DepthBias with the float unit): a per-pass table of {constant, slope, clamp} binary32 entries at
+        ISP_DBIAS_BASE (entry 0 zero, a new entry when a draw's differs from the last), STATE_ISPDBSC dbindex, ISPCTL dbenable for filled and
+        wireframe triangles only (lines and points are not biased); a normalised unit (`unorm_bits`) is refused (glPolygonOffset's state,
+        DeviceLimits::depth_bias, is done in wave 2 pass 2, below): the device's images are float, and the hardware's integer unit (ISP_CTL dbias_is_int) goes with
+        integer ZLS formats;
+      - occlusion queries (kFeatureOcclusionQueries): any number open, nested or overlapping, begun inside or outside passes; each run of draws
+        of a pass with the same set of open queries gets a visibility register (ISPCTL vistest, visreg), the pass's counters (u32 each, zeroed,
+        16-byte aligned) in the VIS_TEST heap at ISP_OCLQRY_BASE, FRAG flag GET_VIS_RESULTS; when the fragment job is done the counters are read
+        and each query's result is the sum of the registers it was open for (a query that saw no draw: 0); other query kinds, a slot begun twice
+        and a query never ended are refused. The test plays the ISP's counts into the VIS_TEST memory between submit_start and submit_finish.
+- [x] The graphics-device interface, vertex attributes at any byte address (wave 2 pass 2; PvrRogueGraphicsDeviceTest
+      `test_unaligned_attributes` and `test_refusals`, PvrRoguePdsTest): attribute offsets, strides (below 65536) and vertex-buffer bind offsets
+      need not be multiples of 4. The vertex PDS program's DDMAD takes the element's byte address (`pds_build_vertex` no longer refuses an
+      unaligned base) and fetches the format's whole dwords from it; the vertex program's conversion already cuts off the bytes past the
+      format (the backend's format test feeds random bits there). Every buffer's mapping has `kGdFetchSlack` = 3 bytes past its end (zero), so
+      the fetch of the last element of a page-sized buffer at an unaligned address reads mapped memory; the bounds check of plain draws still
+      uses the buffer's own size. The PDS model reads dwords at any byte address (two dwords combined little-endian; a missing one is a memory
+      fault). Tests: a Float3 at byte 1 and a Unorm8x2 at byte 13 of 15-byte elements bound at offset 1, the last element ending at the 4096-byte
+      buffer's last byte, each of three vertices run in the model and compared byte for byte, one element further refused (BadDraw); PDS
+      programs with addresses whose low bits are 1, 2 and 3 and strides 6, 3 and 10, per vertex and per instance with a divisor, against a
+      byte-tagged memory; a fetch straddling into unmapped model memory faults. See the open gap "Graphics device: vertex fetch at byte addresses".
+- [x] The graphics-device interface, glPolygonOffset's depth bias (DeviceLimits::depth_bias, wave 2 pass 2; PvrRogueGraphicsDeviceTest
+      `test_state`, `test_refusals`): `GraphicsPipelineDesc::depth_bias_units` / `depth_bias_slope` / `depth_bias_modes` (bit 0 filled, 1 as
+      lines, 2 as points). When the pipeline's fill mode is one the modes name and units or slope is not 0, its triangles get the table entry
+      {units, slope, 0} (the smallest step of a D32Float image is the hardware's float unit 2^(e - 23), the unit the DepthBias path already
+      uses; clamp 0 = no limit, as glPolygonOffset has none), dbenable, the entry's STATE_ISPDBSC dbindex; filled, line-filled and (for the
+      point mode only) point-filled triangles; line and point primitives never. A DepthBias that is enabled takes precedence (as the Venus device
+      does). Refused (StateRefused): mode bits past 2, a units or slope that is infinite or NaN. Tests: each mode against each fill mode and
+      primitive kind, the table words, units and slope 0, the precedence, the refusals.
+- [x] The graphics-device interface, multisampling, resolves and image copies (wave 2 pass 3; PvrRogueGraphicsDeviceTest `test_multisample`,
+      `test_refusals`, `test_tables`; PvrRogueRenderStateTest `test_pbe_words`): kFeatureMultisample with DeviceInfo::sample_counts = 1, 2, 4 and,
+      where the core's `max_multisample` (a new column of `PvrRogueUserQuirks.hpp`, generated from `PowerVrRogue.DeviceInfo.md`'s Features
+      table) is 8, 8 samples. A multisampled pass makes its HWRT data set for its count (TE_AA, ISP_SAMPLES_PER_PIXEL doubling, PPP_MULTISAMPLECTL
+      of the count's position set; made again when the count changes), writes ISP_AA (2X / 4X / 8X), runs its pixel programs per sample (DOUTU
+      sample_rate FULL for the draws' kicks and the background clear; the end-of-tile program per pixel), sets PPP_CTRL prim_msaa (a primitive
+      covering each pixel by its centre) for lines, points and the triangles of a pipeline without `multisample`, and sets PBE REG_WORD0
+      `downscale` on every colour target: the PBE writes the average of each pixel's samples at the end of the tile into the image, whose memory is
+      one pixel per pixel. `resolve_image` (ResolveMode::Average, colour) copies that memory into a single-sample image of the same format and
+      size; `copy_image` copies a region between two colour images of one sample in the same format (`IImage::copies_from`), both by the CPU in
+      their place among the commands, after waiting for the jobs before them (the transfer queue's TQ_3D job layout is not in the document). A
+      multisampled depth (and stencil) image is cleared by its pass and never stored or loaded (store and load enables 0; its ZLS layout of several
+      samples a pixel is not in the document). Refused: sample counts the core does not take or that are not powers of two (Unsupported), the
+      centre sample pattern, sampled multisampled images, `read_pixels` / `write_pixels` of a multisampled image, passes mixing sample counts
+      (BadPass), a pass that loads a multisampled depth or stencil plane (Unsupported), alpha to coverage (Unsupported: the program would write a
+      coverage mask through ATST, whose state word is not in the document, as for KILL), depth resolves (kFeatureDepthResolve), the Min / Max /
+      Sample0 modes (kFeatureResolveModes), layers (kFeature3MultisampleArrays), resolves and copies inside a pass (BadPass), and (BadCopy) images of
+      another device, a single-sample source or a multisampled destination of a resolve, another size or format, the same image, levels or layers
+      other than 0, regions outside either image. Tests: the info bits, the HWRT layout against `hwrt_layout` for 4 samples, ISP_AA, the PBE word's
+      bit 56, the ZLS enables, prim_msaa for triangles with and without `multisample`, lines and points, the DOUTU sample rate of the kick and the
+      background program run in the PDS model, the same pass at one sample (none of it), the resolve copying the averages the test plays into the
+      multisampled image's memory, copies of regions (and an empty one) checked pixel by pixel, a resolve and a copy between two passes of one
+      submit, and every refusal above; another core's counts against its table row. See the open gaps "Graphics device: multisampling" and
+      "Graphics device: copies on the CPU".
+- [x] The graphics-device interface, varyings (wave 2 pass 4; PvrRogueGraphicsDeviceTest `test_varyings`, PvrRoguePdsTest
+      `test_coefficient_loading`, PvrRogueShaderBackendTest's flat-output block): DeviceLimits::varyings 16 (kGdVaryings, vec4 each) and
+      kFeature3ProvokingVertexLast. A pipeline compiles its fragment program first and gives the inputs it reads flat (CONSTANT) to
+      `compile_vertex`, which lays those outputs out after the interpolated ones (target word kFlatSlots); each fragment input is linked by TGSI
+      semantic and index to the vertex output that writes it (none: StateRefused). Per draw the device builds a coefficient-loading PDS program
+      (`pds_build_coefficient_loading`: one DOUTI per iteration, the 64-bit DOUT_FIELDS_DOUTI_SRC words in constants, ISSUE on the last, HALT)
+      placed in the PDS heap, data first and code after its whole 16-byte units, and names it in STATE_PDS_VARYINGBASE with SIZEINFO1
+      pds_varyingsize / usc_varyingsize; OUTPUT_SEL rhw_pres when any input is perspective-correct (then a W iteration into coefficient set 0,
+      1D, Gouraud); STATE_VARYING0 f32_linear / f32_flat counts. An input is a 4D iteration from TSP offset 2 * (rhw + 4 * slot) into set
+      1 + 4 * input (the backend's coefficient contract): Gouraud with perspective, or flat from the first vertex (FLAT_VERTEX0) and, with
+      `provoking_last` or a `tgsi_gl` module, the last (FLAT_VERTEX2 for triangles, FLAT_VERTEX1 for lines, FLAT_VERTEX0 for points). Refused
+      (Unsupported): any ShaderModuleDesc::interpolation word other than 0 (no perspective, centroid, sample: kFeature3InterpolationModes is not
+      offered: the dialect's LINEAR is read as perspective-correct, as the declaration's default), more than 16 varyings. Tests: the DOUTI words by
+      hand and through both DOUT forms in the PDS model, 32 iterations, the refusals of each field; in the device test the whole path in the
+      models (a new TSP model, tests/FakePvrRogueTsp.hpp, turns the iterations and three vertices into plane coefficients): the vertex program
+      run per vertex in the USC model, the draw's coefficient program in the PDS model, the fragment program at three points inside a triangle
+      whose vertices have different w, compared with the host's perspective-correct value plus the flat value of the provoking vertex (first,
+      then last), a perspective bit cleared giving another colour, lines and points with provoking_last, flat-only inputs without W, a pipeline
+      without varyings (no VARYINGBASE, sizes 0), and the refusals. See the open gap "Graphics device: varyings".
+- [x] The graphics-device interface, textures (wave 2 pass 5; PvrRogueGraphicsDeviceTest `test_texture_state`, `test_textures`,
+      `test_refusals`; PvrRogueShaderBackendTest `test_texture_stride`, `test_texture_layout`): DeviceLimits::texture_units 16
+      (`kGdTextureUnits`). Images with kImageSampled (alone or with kImageColorAttachment), R8G8B8A8Unorm or B8G8R8A8Unorm, one level, one
+      layer, one sample. Every colour image now keeps its rows `kGdRowAlignPixels` = 2 pixels apart (`stride_pixels`): the PBE's line stride
+      counts 2-pixel units, so a target of odd width had its rows written at another stride than read_pixels, copies and resolves read
+      them (fixed with it: those, write_pixels and the PBE words use the stride; GdPassRecord::stride_pixels). `gd_texture_state` makes the
+      eight words the backend's state block takes (usc_uniform order): IMAGE_WORD0 with TEXTYPE STRIDE, U8U8U8U8, the format's swizzle (B8G8R8A8:
+      2, 1, 0, 3), width and height minus one; STRIDE_IMAGE_WORD1 with the stride minus one, num_mip_levels 1, texaddr; SAMPLER_WORD0 with
+      POINT / LINEAR for both filters, mipfilter for a linear mip filter, REPEAT / CLAMP_TO_EDGE in u and v (CLAMP_TO_EDGE in w), min_lod /
+      max_lod in 4.6 clamped to 0 .. 959, lod_bias as DADJUST 4095 + 256 * bias clamped to 0 .. 8191 (NaN: 0 and no bias); SAMPLER_WORD1 0.
+      bind_texture (and bind_texture_view of the whole image as 2D) makes the words once; each draw checks that units 0 .. texture_count - 1
+      are bound and none is a target of its pass (BadDraw), and its uniform block (the fragment program's shared registers, uploaded by the
+      existing DOUTD program) carries them in the `ShaderUniform::Kind::Target` entries. Pipelines: the fragment program's SAMPs must lie below
+      texture_count (StateRefused) and be declared 2D (the backend's new target word `kTextureTargets2D`; other kinds Unsupported); a vertex
+      program that samples is Unsupported (the interface's units are the fragment stage's). Refused: mip levels (Unsupported: a linear image of
+      several levels has no layout in the document, and Mesa keeps those twiddled), multisampled, depth and storage images as textures,
+      MirrorRepeat / MirrorOnce / ClampToBorder (kFeatureAddressModes: the border-colour table's layout is not in the document), anisotropy
+      (kFeature2SamplerState), separate filters, min / max reductions, unnormalised coordinates, views of other levels or layers. The TPU model
+      (`tests/FakePvrRogueUsc.hpp`) reads TEXTYPE STRIDE (rows `stride` + 1 texels apart, one level; mip levels and short rows refused) and
+      a second memory region. Tests: the words of `gd_texture_state` field by field, with every clamp and refusal; a 5x3 RGBA image with
+      rows of six pixels in GPU memory, read and written back; the whole draw path in the models (vertex program, coefficient program, TSP,
+      fragment program with the shared registers read from the draw's uniform block in GPU memory and the TPU reading the image memory the
+      device wrote) at four points for nearest / linear and repeat / clamp, compared with the host's lookup (nearest bit for bit, linear within
+      one unit); two units (RGBA nearest clamped, BGRA linear repeating) averaged; an odd-width image drawn by one pass and sampled by the next
+      (PBE stride 6, its words in the second draw), sampling a target of the pass refused; unbound units, null images, unsampled images, a
+      border sampler and a view of level 1 refused. See the open gaps "Texture memory layouts" and "Graphics device: textures".
+- [x] The graphics-device interface, the fragment position and passes that keep their colour contents (wave 2 pass 6; PvrRogueShaderBackendTest
+      `test_fragment_position` and the refusals, PvrRogueGraphicsDeviceTest `test_varyings` (position block), `test_load_contents`, `test_refusals`):
+      - the backend translates a fragment program's IN[POSITION] (at most one; a second is a parse error): x and y moved from the special
+        registers x_p (97) / y_p (100) in the prologue, z FITR'd (1D, without perspective) from a coefficient set after the varyings' (the new target
+        word `kCoefficientZ` = 1 + 4 * slots), w FITR'd from the W set 0 (`kCoefficientW` = 0 then, even without a perspective varying); z and w only
+        when a source swizzle names them; `kCoefficients` covers the sets read. The USC model reads x_p / y_p as the position it iterates at;
+      - the device links them: OUTPUT_SEL rhw_pres when W is read, tsp_unclamped_z_pres when z is, the TSP vertex W first, then z, then the UVS
+        from dword 4 (each varying's offset moved by the dwords before it), a W iteration {set 0, offset 0} and a z iteration {kCoefficientZ,
+        offset 2 with W / 0 without}, both 1D Gouraud; the TSP model gained the unclamped z. Tests: the DOUTI words, OUTPUT_SEL, usc_varyingsize,
+        and the fragment program at three points of a triangle with different w against the host's x, y, screen-linear z and 1 / w plus a
+        perspective varying; x / y alone (no iteration, no WDF), w alone, z alone, bit flips and a cut program;
+      - RenderPassBegin::clear_color false: the background object is a load program (one per target count, compiled on first use) that samples
+        each colour target's own memory as a STRIDE texture (the words of `gd_texture_state`, nearest, clamped to the edge, LOD 0) at
+        ((floor(x) + 0.5) / width, (floor(y) + 0.5) / height): the floor gives the pixel's texel whether x_p holds the pixel's centre (Mesa's
+        reading) or its corner. Its shared registers (1 / width and 1 / height by the integer float division, the texture words, the literals) are a
+        uniform block in the general arena DMAed by a DOUTD upload program named in PDS_BGRND0 / 1 / 3, the kick per pixel (per sample on a
+        multisampled pass). The same program is every pass's partial-render resume (PDS_PR_BGRND words, empty before: a partial render would have
+        kicked address 0). Refused (Unsupported): a multisampled pass that keeps its contents (its memory holds each pixel's average, not the
+        samples). Tests: the record (background = resume program), the program's code in the USC heap, the upload run in the PDS model and every word
+        of the block checked, the kick's DOUTU (USC offset, sample rate), the load program run in the USC model per pixel of a 13 x 5 R8G8B8A8 target
+        (row stride 14) and a B8G8R8A8 one against what write_pixels put there, at the centre and the corner of each pixel (all 130 pixels each); a
+        clearing pass's resume still loading; one target; a multisampled pass refused, its resume kicked per sample.
+- [gap] Blending (kFeatureBlendState): how a fragment program reads the destination colour in the tile buffer is not in the
+      document (UscSemantics names the `tiled_ld_comp*` / `tiled_st_comp*` special registers and the pixel output banks without saying what a read of
+      them returns or when it is valid; there is no fixed-function blender in section 11). Refused (Unsupported, feature bit clear).
+- [gap] Sized points (kFeature3PointSize, gl_PointCoord): the DOUTI `pointsprite` iteration's UV source and register layout are not in the
+      document, and the shared TGSI dialect has no point-coordinate input (no `PCOORD` semantic in `gcn::TgsiSemantic`). Points are one pixel.
+- [gap] Interpolation modes (kFeature3InterpolationModes: ShaderModuleDesc::interpolation words for no perspective and centroid): the FITR
+      `iter_mode` field (pixel / sample / centroid) and the DOUTI perspective bit are in the document, but the interface does not say which input of a
+      TGSI module entry i of `interpolation` names (no other TGSI device implements the words: Virgl, Venus and VirtioGpu refuse them too); the
+      TGSI declarations' CONSTANT (flat) and PERSPECTIVE / LINEAR (perspective-correct) are honoured. Integration request R5.
+- [gap] KILL / KILL_IF and alpha to coverage: both go through ATST, whose S2 state word is not laid out in the document (open gaps table).
+- [gap] The face input (TGSI FACE): the document names face_orient / back_face (special register 44) without the value it holds.
+- [gap] present(): scan-out is the SoC's display controller (TI DSS, T-Head DPU), not the GPU; section 11 has no display path. present()
+      fails with `GdFailure::Unsupported`; the display units take the image through the display interface.
+- [gap] The other optional features, each refused with its feature bit clear and recorded with its cause in the open gaps table: MirrorRepeat /
+      MirrorOnce / ClampToBorder ("Texture memory layouts" row: the border-colour table layout), mipmapped and depth textures (twiddle order),
+      more than four colour targets ("Render state: 8 output registers"), geometry and tessellation ("VDM tessellation and geometry state"),
+      timestamp and statistics queries (below), compute (below), transform feedback (the xfb PDS programs, below).
+- [gap] Compute (kFeatureCompute: create_compute_pipeline, kBufferStorage buffers, dispatch). The shared TGSI dialect every backend is handed
+      (`AMD/Gcn/TgsiParse.hpp`, contract 4.4) has VERT and FRAG programs only: no COMP header, no BUFFER / MEMORY declarations, no LOAD / STORE /
+      ATOM and no THREAD_ID / BLOCK_ID system values, so no compute program can reach the shader backend (integration request R4). The layers
+      below are in place: compute contexts with their STATIC_COMPUTE_CONTEXT stream, the COMPUTE kernel stream, CDM KERNEL0..11 blocks, the
+      compute PDS program, compute jobs through `PvrRogueDevice::submit`. Facts the document also lacks for the USC side: the packing of the
+      LID_XYZ word the CDM preloads, and which LD / ST source holds the 64-bit address (Mesa would have to be consulted, as for the other
+      readings).
+- [gap] Timestamp queries (kFeatureTimestampQueries): the firmware's PRE_TIMESTAMP / POST_TIMESTAMP client-CCB commands (209, 217) are named
+      in section 10 without their payload, and the uAPI of section 17 gives user space no way to ask for them (Linux builds those commands itself
+      and never for user space; Mesa's Rogue driver reports `timestampValidBits` 0). A host-clock reading when the fence is seen would not be the
+      time the GPU passed the query, so none is made.
+- [gap] Statistics queries (kFeatureStatisticsQueries: vertices, primitives, shader invocations, predicates other than occlusion): the
+      counters would come from HWPerf, whose per-event payloads and counter-block IDs the document does not describe (FirmwareServices section 7);
+      `OcclusionPredicate` could be derived from the occlusion counters but belongs to the same feature bit, which then claims the others too.
 - [x] User-mode side, kernel command streams (`PvrRogueStreamWriter`, the inverse of `process_stream`): values set by their firmware-structure
       member, the entries present on the core in table order at their natural alignment, `main_stream_len` at the end of the main entries, the
       extension headers of the uAPI quirk bits the core sends (BRN49927's TPU), a member with a main and an extension entry (FRAG
@@ -480,7 +643,7 @@ In bring-up order, from section 18 of the document and the sections it points to
 | 10 destruction rules, 15 hard-reset steps 4 and 8, jobs in flight | `PvrRogueObjects.hpp/.cpp`, `PvrRogueDevice` (create / destroy / submit) | PvrRogueDeviceTest, PvrRogueDeviceThreadTest | complete against the board model |
 | 9 heaps and static data areas, 17 DEV_QUERY, contract 4.1 probe | `PvrRogueQuery.hpp/.cpp` | PvrRogueQueryTest, PvrRogueDeviceTest | complete |
 | upper interface (section 4 of the contract) | `PvrRogueQuery.hpp` (probe), `PvrRogueRegistration.cpp` (shader backend, graphics device) | PvrRogueDeviceTest, PvrRogueVolcanicDeviceTest | `probe()` and `shader_backend()` done; `graphics_device()` in part (RISC-V and host) |
-| 11 render passes through contract 4.3 | `PvrRogueGraphicsDevice.hpp/.cpp`, `usc_build_end_of_tile` in `PvrRogueShaderBackend` | PvrRogueGraphicsDeviceTest | first part: clearing passes, untextured unblended draws without varyings (checklist) |
+| 11 render passes through contract 4.3 | `PvrRogueGraphicsDevice.hpp/.cpp`, `usc_build_end_of_tile` in `PvrRogueShaderBackend` | PvrRogueGraphicsDeviceTest | first part: clearing passes (multisampled or not), unblended draws with varyings and 2D textures, resolves and image copies (checklist) |
 | ControlStream companion (every section) | `PvrRogueCsb.hpp` (generated by `generate_csb.py`), `PvrRogueCsbPack.hpp` | PvrRogueControlStreamTest | complete |
 | KernelStreams written by the user-mode side | `PvrRogueStreamWriter.hpp/.cpp` | PvrRogueStreamWriterTest | complete |
 | 11 geometry and fragment job registers, PBE words; DeviceInfo companion (user-mode quirks) | `PvrRogueRenderState.hpp/.cpp`, `PvrRogueUserQuirks.hpp` (generated by `generate_user_quirks.py`) | PvrRogueRenderStateTest | complete for linear single-sample targets (open readings in the gaps) |
@@ -593,13 +756,25 @@ Each row: what is not done, assumed or decided, and why (cause and what the unit
 | PDS programs not written | draw_indirect, pass-through (pt), fence and xfb_*: see the checklist (facts missing from the document). |
 | USC smp_extb | `UscIsa.md` gives the backend variant `smp_extb` 3 bytes but fields in byte 3; the generator marks it unusable (`usc_pack` returns Unusable); smp_brief, smp_exta, smp_extab and smp_extabc cover the sampler forms. |
 | USC alignment of a full penultimate group | when the penultimate group is already 32 bytes and the last group would not start aligned, there is no room for the padding: `usc_assemble` refuses (Invalid); the caller splits the group. The document does not say what to do. |
-| USC code generation (section 11, `UscSemantics`) | Partly done: `PvrRogueShaderBackend` (an `IShaderBackend`, contract 4.4) compiles ALU, bitwise, conditional and I/O programs (checklist); texture sampling is translated (TEX / TXB / TXL); KILL / KILL_IF and the fragment position and face inputs return `ShaderError::Unsupported`; packed U8888 colour targets are done through `compile_for_targets`. KILL needs the ATST S2 word layout and the inputs the special-register values, which the document does not give. |
+| USC code generation (section 11, `UscSemantics`) | `PvrRogueShaderBackend` (an `IShaderBackend`, contract 4.4) compiles ALU, bitwise, conditional and I/O programs (checklist), texture sampling (TEX / TXB / TXL) and the fragment position; KILL / KILL_IF and the face input return `ShaderError::Unsupported`; packed U8888 colour targets are done through `compile_for_targets`. KILL needs the ATST S2 word layout and FACE the value of face_orient, which the document does not give. |
+| Fragment position: x_p / y_p and the TSP's z | The document lists the special registers x_p (97), y_p (100), x_s, y_s without their values. Taken from Mesa (consulted, not copied): gl_FragCoord.xy are read from x_p / y_p as binary32 window coordinates (Mesa selects x_s / y_s only for sample-rate shading, which this device does not offer as a feature: its multisampled programs run per sample but read the pixel's centre); z is the TSP's unclamped depth (OUTPUT_SEL tsp_unclamped_z_pres) placed after W in the TSP vertex and iterated 1D without perspective; w is the iterated 1 / w (rhw). Whether x_p holds the centre (x + 0.5) or the corner is not settled: Mesa's input-attachment lowering truncates it, which both give; the device's load program floors it so that both readings load the right texel, while a program reading IN[POSITION].xy sees whichever the hardware holds. The USC and TSP models are written to the same reading: to be confirmed on hardware. |
+| Load program and partial renders | The background program that keeps the colour contents samples each target's memory through the TPU while the PBE of the same fragment job writes that memory at the end of each tile: each tile reads only its own pixels before its end-of-tile writes them, as Mesa's load op does; the document says nothing about the order. The same program resumes a partial render; the depth and stencil of a pass that neither loads nor stores them are not kept across a partial render (ISP_ZLSCTL forcezload / forcezstore follow the pass's own enables: the document does not say what a partial render does with them, and Mesa's handling was not read). |
 | SMP facts the document leaves open | `UscSemantics.md` gives SMP's operand slots and modifiers but not: whether the layer of an array lookup follows the coordinates as a float (taken so: `.INTEGER` is a separate modifier), whether a cube lookup is SMP3D (taken so: three coordinates), whether PPLOD is needed for a LOD that differs per instance (set whenever a LOD is supplied), the channel order of the result registers (taken as R, G, B, A after the image's swizzle) and `smp_w` (left 0). The TEXSTATE size fields are taken as stored minus one (`MAX_SIZE` 16383 for a 14-bit field); the TPU model reads the same. To be confirmed on hardware. |
-| Texture memory layouts | The document names the twiddled layouts (MEMLAYOUT) but does not define the twiddle order; the TPU model stores texels linearly. A graphics device would use the STRIDE texture type (linear with a row stride) for 2D images, which the model does not decode (the stride's unit is not stated). |
+| Texture memory layouts | The document names the twiddled layouts (MEMLAYOUT) but does not define the twiddle order; the TPU model stores TEXTYPE 1D / 2D / 3D / CUBE texels linearly (the shader-backend tests' own layout). The graphics device uses the STRIDE texture type (linear rows) for its sampled images, with Mesa's reading (consulted, not copied) of what the document leaves open: STRIDE_IMAGE_WORD1 `stride` counts texels minus one (Mesa: the row's width in pixels minus one), num_mip_levels 1 for an image of one level, width and height minus one as for the other types. Mesa gives linear images one level (mipmapped ones are twiddled), so a linear image of several levels has no known layout: mipmapped textures are refused. To be confirmed on hardware. |
+| Graphics device: textures | Readings this unit takes where the document is silent: rows of every colour image are 2 pixels apart (the PBE linestride's UNIT_SIZE; Mesa aligns linear images to its pbe_stride_align, 2 pixels unless the core has pbe_stride_align_1pixel), so the TPU's stride and the PBE's agree and an image drawn into can be sampled; the TPU needs no cache invalidation between a fragment job that wrote an image and a later one that samples it (the document names no TPU cache operation, and the device's passes are already ordered after each other's fragment jobs); SAMPLER_WORD0's maxlod and minlod in the 4.6 format the CLAMP enumeration gives (INTEGER_BITS 4, FRACTIONAL_BITS 6) and DADJUST's 5.8 around ZERO_UINT (both rounded to nearest); the SamplerDesc comparison is not encoded (cmp_mode 0), since the backend compiles no comparison lookup and the device's images are colour images. The TPU model is written from the same readings, so the tests cannot catch a wrong one: to be confirmed on hardware. |
 | Graphics device: VDM context store / resume | The STATIC_RENDER_CONTEXT stream carries the VDM context store and resume task words (23 words); the document does not give the PDS programs they name. The device writes the stream with every value 0, so a geometry job that the firmware context-switches out cannot be resumed (the firmware's behaviour then is not stated). |
-| Graphics device: varyings | The DOUTI coefficient layout a fragment PDS program must produce for FITR / FITRP, and the OUTPUT_SEL / VARYING word values for a program's varyings, are not in the document; Mesa's (z, w, then the varyings, by coefficient set, consulted) has not been verified against the shader backend's coefficient contract. Pipelines with varyings are refused. |
-| Graphics device: blending | How a fragment program reads the destination colour (the tile buffer) is not in the document: blending is refused. |
-| Graphics device: facts taken from Mesa | Consulted, not copied, where the document is silent: STATE_PDS_SHADERBASE and PDS_BGRND0 shader_addr name a linked pixel program (data segment at the address, code CODE_OFFSET = 32 bytes after it); the fragment uniform upload goes at TEXUNICODEBASE with its data at UNIFORMDATABASE and pds_uniformsize / pds_tempsize, pds_tri_merge_disable set; the end-of-tile code lives in the EOT static area and the FRAG job carries only its data; EMITPIX reads PBE STATE_WORD0 in S0 and STATE_WORD1 in S2 (no ISS), the last one with FREEP and END; the CAM size table and instances per task (`vertex_cam_size`; UVS_VTX_ENTRIES is not in the device information, so Mesa's default of 144 is assumed); OUTPUT_SEL vtxsize = the vertex outputs; PPP_CTRL wclampen, drawclippededges, clip mode front/rear with depth clip; the cull mode table; a discarding program as punch-through; the scissor words as x, x + width. The VDM block order per draw (PPP, PDS state, VDM state, index list) and TE_PSG region_stride rounded up to 4 KiB for one layer are this unit's readings. All to be confirmed on hardware. |
+| Graphics device: varyings | Implemented with Mesa's reading (`src/imagination`, consulted for these facts only, not copied) where the document gives the DOUTI fields without their meaning: DOUTI `dest` counts coefficient sets of four registers (A, B, C and one unused); `f32_offset` counts 16-bit units of the TSP vertex; the TSP vertex is W (1 / w, OUTPUT_SEL rhw_pres) first, then the unclamped z (tsp_unclamped_z_pres, when the fragment program reads POSITION.z), and then the vertex program's UVS from dword 4 on, so varying slot k starts at TSP dword rhw + z + 4k; W is iterated {dest 0, offset 0, 1D, Gouraud} and FITRP divides by it; a perspective iteration stores the value times 1 / w; the provoking vertex of a flat iteration is FLAT_VERTEX0 (first) or FLAT_VERTEX2 (last of a triangle; Mesa uses VERTEX1 for fans, the device reads VERTEX1 as the last of a line); the coefficient program's data is at STATE_PDS_VARYINGBASE with its code after the 16-byte-aligned data, pds_varyingsize the data size and usc_varyingsize the coefficient registers in units of 16; STATE_VARYING0 counts the f32 values smooth (f32_linear, perspective-correct ones included), flat and npc, and the vertex outputs are laid out smooth then flat (npc unused: no interpolation modes). The ISSUE bit on the last DOUTI and the HALT end are as for the other DOUT programs. The TSP model in the host tests is built on the same reading, so these tests cannot catch a wrong reading; to be confirmed on hardware (hardware-test list). |
+| Size units of the TA state and CR registers | The document says every `*_UNIT_SIZE` counts bytes. Mesa (consulted while reading the varyings) programs STATE_PDS_SIZEINFO1/2 (pds_uniformsize, pds_texturestatesize, pds_varyingsize, usc_varyingsize, pds_tempsize, usc_sharedsize) and the CR words PDS_BGRND3_SIZEINFO and EVENT_PIXEL_PDS_INFO in dwords (its sizes are register counts), while it uses bytes for the VDMCTRL and CDMCTRL sizes. The unit follows Mesa: those fields are written with `csb::set_register_bytes` (unit_size * 4 bytes), the control-stream sizes with `set_bytes`. The earlier code had them four times too large. To be confirmed on hardware. |
+| Graphics device: depth bias table | The document gives ISP_DBIAS_BASE and STATE_ISPDBSC dbindex, not the entry layout. Taken from Mesa (consulted): 12-byte entries {constant factor, slope factor, clamp} as binary32, the constant used unchanged for a float depth buffer (the hardware scales it by 2^(e - 23)), ISPCTL dbenable for triangles only. Whether dbenable also biases LINE_FILLED_TRIANGLE (wireframe) is this unit's reading (the interface asks for it; Mesa has no polygon mode). To be confirmed on hardware. |
+| Graphics device: stencil | Taken from Mesa (consulted): the ISPB word with stencil off (KEEP, KEEP, KEEP, ALWAYS) is the hardware default, so ISPB is sent only when it differs; with two-sided state the hardware's front words are those of clockwise triangles; sref in ISPA, the reference compared as (reference & mask) op (stored & mask). The memory layout the ZLS stores the stencil plane in (one byte a pixel, tile order or linear) is not in the document: the device allocates one byte a pixel of the tile-aligned extent after the depth plane and never reads it on the CPU (no depth copies are offered). |
+| Graphics device: occlusion queries | Taken from Mesa (consulted): ISPCTL vistest / visreg per draw, ISP_OCLQRY_BASE in the VIS_TEST heap, the counters u32 per visibility register, FRAG get_vis_results. Whether the ISP adds into the counters or overwrites them is not stated: the device zeroes each pass's counters and gives each pass its own, so both readings give the same sums, except for a render the firmware splits into partial renders (the second fragment job of an overwriting ISP would lose the first's counts). On a multi-core core each core has its own copy at ISP_OCLQRY_STRIDE (Mesa sums them; Mesa leaves the stride unwritten for one core); the device writes no stride and reads core 0's only. |
+| Graphics device: points and lines | Taken from Mesa (consulted): a point list drawn as OBJTYPE SPRITE_01UV, ISPA pointlinewidth as the width in 4.4 fixed point minus one (15 for one pixel), every vertex program given a PSIZE (Mesa adds 1.0 when the program writes none) with OUTPUT_SEL psprite_size_pres. Whether the hardware reads the UVS point size or pointlinewidth for SPRITE_01UV is not stated; the device sets both to one pixel. |
+| Graphics device: vertex fetch at byte addresses | (Replaces the earlier "vertex fetch alignment" refusal.) `PowerVrRogue.ControlStream.md` gives DOUTD_SRC0 `sbase` as "address >> 0" (where DOUTU's `exe_off` is "address >> 2") and `PowerVrRogue.PdsIsa.md` gives DDMAD_FIELDS_ADDRESS / SRCADD_ADDRESS 39:0 with no ALIGNSHIFT, so the DMA address is a byte address. Mesa's Vulkan driver (consulted for this fact only) adds the attribute's byte offset to the buffer address unaligned. Read so: a DDMAD of `bsize` dwords delivers the 4 * `bsize` bytes from its address, little-endian, into consecutive registers. Not stated: that reading of an unaligned DMA, and whether such a fetch costs more; to be confirmed on hardware (hardware-test list). The fetch reads up to 3 bytes past an attribute, so every buffer is mapped 3 bytes longer than its size. |
+| Graphics device: depth bias of point-filled triangles | glPolygonOffset's GL_POLYGON_OFFSET_POINT moves triangles drawn as points, so the device sets ISPCTL dbenable for OBJTYPE POINT_FILLED_TRIANGLE with that mode (and LINE_FILLED_TRIANGLE with the line mode). The document does not say that the ISP biases those object types (Mesa, consulted, enables the bias for OBJTYPE TRIANGLE only, having no polygon modes to serve). To be confirmed on hardware. |
+| Graphics device: multisampling | Taken from Mesa (consulted, not copied) where the document gives the fields only: PBE REG_WORD0 `downscale` makes the PBE write the average of each pixel's samples (Mesa's PBE resolve, `pvr_setup_pbe_state` with down_scale for more than one sample), at the image's own linear address and stride; the pixel programs of a multisampled render run with DOUTU sample_rate FULL (Mesa: the draws' and the load-op kicks), the end-of-tile program per instance; PPP_CTRL `prim_msaa` is set for a primitive that covers pixels by their centres (Mesa sets it only for Bresenham lines, Vulkan's non-multisampled lines), so the device sets it for lines, points and a pipeline without `multisample`. Whether `prim_msaa` means exactly that, and whether a per-sample run of a program without varyings writes each sample the same colour (it reads only uniforms), are to be confirmed on hardware. A multisampled depth image is never stored: the ZLS layout of several samples a pixel (and whether ZLS_SUBTILE matters) is not in the document; a render the firmware splits into partial renders would need it (partial renders are not offered anyway). |
+| Graphics device: copies on the CPU | `resolve_image` and `copy_image` are carried out by the CPU in their place among the commands: the encoder waits for the fragment job of the last pass submitted (the queue runs in order) and copies the linear pixels between the buffer objects (invalidated before the read, cleaned after the write), then goes on with the next commands. A transfer job (TQ_3D, section 11: "user space builds region headers and tile lists itself") would keep the copy on the GPU, but its region-header and tile-list layouts are not in the document. Correct order is kept (what was drawn before is copied, what is drawn after goes over the copy), at the cost of a wait inside `submit_start()` for each resolve or copy that follows a pass. |
+| Graphics device: blending | How a fragment program reads the destination colour (the tile buffer) is not in the document: blending is refused (checklist). |
+| Graphics device: facts taken from Mesa | Consulted, not copied, where the document is silent: STATE_PDS_SHADERBASE and PDS_BGRND0 shader_addr name a linked pixel program (data segment at the address, code CODE_OFFSET = 32 bytes after it); the fragment uniform upload goes at TEXUNICODEBASE with its data at UNIFORMDATABASE and pds_uniformsize / pds_tempsize, pds_tri_merge_disable set; the end-of-tile code lives in the EOT static area and the FRAG job carries only its data; EMITPIX reads PBE STATE_WORD0 in S0 and STATE_WORD1 in S2 (no ISS), the last one with FREEP and END; the CAM size table and instances per task (`vertex_cam_size`; UVS_VTX_ENTRIES is not in the device information, so Mesa's default of 144 is assumed); OUTPUT_SEL vtxsize = the vertex outputs (with the point size); PPP_CTRL wclampen, drawclippededges, clip mode front/rear with depth clip; the cull mode table; a discarding program as punch-through; the scissor words as x, x + width. The VDM block order per draw (PPP, PDS state, VDM state, index list) and TE_PSG region_stride rounded up to 4 KiB for one layer are this unit's readings. All to be confirmed on hardware. |
 | Volcanic firmware and device | Everything of the Volcanic document up to the device path is done against models (checklist). No Volcanic firmware image is published (the document's section 19), so nothing has booted a real one; the board model validates the driver against the document only. |
 | Volcanic job submission | Not offered (no `graphics_device()` for a Volcanic core): the document says the per-job command payloads (geometry, fragment, compute, transfer command structures and their client CCB layout) are not public, so a Volcanic instance identifies, boots and keeps its firmware alive but runs no work. |
 | Volcanic detection power cycle | The Rogue device powers the core up to read CORE_ID and powers it down again before the Volcanic device starts it a second time (one extra power cycle at start, costing a few milliseconds); the shared reading would need the two device classes merged. |
@@ -624,7 +799,7 @@ Each row: what is not done, assumed or decided, and why (cause and what the unit
 | LOGTYPE_UPDATE | `make_log_type_command()` builds it, but nothing sends it: the trace log type is fixed at init (no debug interface in this OS to change it at run time). |
 | USC group compositions | UscSemantics.md gives what each phase computes but not which source slots, ISS selectors and feed-throughs an operation's group uses, nor the special-constant values. They were read from Mesa's `pco_map.py` / `pco_internal.h` (consulted, not copied): FADD / FMUL / FMAD / MBYP / UNPCK / MADD32 read S0..S2 into FT0 with W0 = IS4 = FT0; RCP / RSQ / LOG / EXP write W0 themselves; MIN / MAX bypass S0 / S3 into FT0 / FT1, test IS1 = FT0 against IS2 = FT1 (phase-2 end set) and MOVC takes FT0 or IS4 = FT1; a select tests IS1 = FTE = IS0 = S1; a comparison sets FT2 with PCK `zero` and MOVC takes FTE or FT2; CEIL compares x with floor(x) + -0; PCK reads IS3 = FTE = IS0 = S2; UVSW writes W0 = IS4 = FTE = IS0 = S0; FITR reads the coefficients at S0, W at S2, the destination register at S3; every main group carries an ISS byte; SC0 = 0, SC1 = 1, SC64 = 1.0f, SC141 = -0.0f, SC143 = 0xFFFFFFFF. A Rogue core would confirm them; the instance model is written to the same reading. |
 | USC precision | Rounding of FADD / FMAD (fused or not), the precision of RCP / RSQ / LOG / EXP, and NaN in tests are NDA material (UscSemantics header). The model computes them in host single precision; SIN / COS are a degree-15 polynomial after reduction to one turn (error below 2e-6 for small angles). |
-| USC register contract | The coefficient layout (W at set 0, varying slot j component c at set 1 + 4j + c), the UVS layout (position, slots, point size) and the vertex-input layout (IN[i] at VI 4i) are the backend's choice, published in the target words; the graphics device programs the vertex PDS program to match (IN[i] at VI 4i); the PPP varying words wait for the varyings (open gap). |
+| USC register contract | The coefficient layout (W at set 0, varying slot j component c at set 1 + 4j + c), the UVS layout (position, slots, point size) and the vertex-input layout (IN[i] at VI 4i) are the backend's choice, published in the target words; the graphics device programs the vertex PDS program to match (IN[i] at VI 4i); the PPP varying words and the coefficient program follow it (open gap "Graphics device: varyings"). |
 | Volcanic RISC-V firmware addresses | Volcanic section 8 says the RISC-V heap differs from Rogue's but gives no region numbers; the DDK's `rgxfwutils.c` (consulted, not copied) puts uncached objects at `offset + (4 << 28)` and cached ones at `offset + (12 << 28)`, which the unit uses. Every interface object is uncached. |
 | Volcanic SYSINIT remap descriptors | `sPrivDataRemap`, the code and data remap arrays are left 0: the DDK's kernel driver never writes them (only prints them), the firmware fills them. |
 | Volcanic page-table parity | MH_PARITY (72.2.408.4039 only): the document names PT_PARITY but not its rule; the DDK's `_SetupPTE` sets bit 63 to the parity of (virtual ^ physical) of the page, which the unit writes for every firmware page. Firmware pages use AXCACHE 0 (the document gives no value). |
@@ -659,6 +834,24 @@ Each row: what is not done, assumed or decided, and why (cause and what the unit
   (TH1520, SpacemiT) and the RISC-V kernel does not compile the parser, so the link would miss `gcn::parse_tgsi`.
 - Without it: the unit's sources compile for RISC-V (the check compiles objects only); a RISC-V kernel that links the unit needs it.
 
+### R4: compute programs in the shared TGSI dialect
+- File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.hpp / .cpp (`gcn::TgsiShader`, `gcn::parse_tgsi`)
+- Change: accept a `COMP` header (with `PROPERTY CS_FIXED_BLOCK_WIDTH / HEIGHT / DEPTH`), `DCL BUFFER[n]` (and `DCL MEMORY[n], SHARED` for a later
+  group-shared stage), the system values `DCL SV[n], THREAD_ID` / `BLOCK_ID` / `GRID_SIZE` / `BLOCK_SIZE`, and the instructions `LOAD dst, BUFFER[n],
+  offset`, `STORE BUFFER[n], offset, value` and the `ATOM*` family, recording a `compute` flag, the block size, the buffers declared and a new
+  `TgsiFile::Buffer` / `TgsiFile::SystemValue` in `TgsiSrc` / `TgsiDst`; `ShaderBackendStage::Compute` sources then reach every backend.
+- Why: `ShaderModuleDesc::tgsi` is the only program text a GPU device gets (contract 4.4); the parser knows VERT and FRAG only, so no backend
+  can compile a compute program (the Rogue unit has the CDM stream, compute contexts and the compute PDS program waiting for it).
+- Without it: the unit offers no kFeatureCompute (checklist gap "Compute"); nothing else is missing.
+
+### R5: which input an interpolation word of a TGSI module names
+- File: src/Graphics/Graphics3D/IGraphicsDevice.hpp (`ShaderModuleDesc::interpolation`, `kFeature3InterpolationModes`)
+- Change: say for TGSI modules which fragment input entry i describes (for example: the input declared `GENERIC[i]`, or the i-th `IN` register
+  that is neither POSITION nor FACE), as the software device's FragmentContext defines it for its own varyings.
+- Why: the Rogue backend can iterate an input without perspective (DOUTI perspective 0, FITR without W) or at the centroid (FITR `iter_mode`
+  centroid), but cannot tell which TGSI input a word belongs to.
+- Without it: kFeature3InterpolationModes stays clear and non-zero words are refused (Unsupported); nothing else is missing.
+
 ## How to check
 
 ```
@@ -687,7 +880,29 @@ threads: `KernelStubs.cpp` and `Sync.cpp`), PvrRoguePowerTest, and PvrRogueFwRun
 also run under `-fsanitize=thread`, see the open gaps) with ASan and UBSan.
 One test: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue --test PvrRogueDeviceTest`.
 
-Last run (2026-12-29, reviewer pass after pass 6): `--clean`: `compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42 sources,
+Reviewer run (2026-12-30, after wave 2 pass 6): `--clean`: `compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42 sources, 0
+warnings)`, all thirty tests passed; the generators reproduce every generated header byte for byte, and the 376 register rows of
+`PowerVrRogue.Registers.md` match `PvrRogueRegisters.hpp` in offset and width (script). `[[nodiscard]]` added to
+`PvrRogueFreeListRegistry::on_grow` / `on_reconstruct` and `PvrRogueObjects::move_to_dead` (every caller already checked them); the check passed again.
+
+Earlier run (2026-12-30, wave 2 pass 6: the fragment position, passes that keep their colour contents, the partial-render resume): `compile
+aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42 sources, 0 warnings)`, all thirty tests passed (PvrRogueShaderBackendTest 1145
+checks with `test_fragment_position`, PvrRogueGraphicsDeviceTest all passed with its new `test_load_contents` group and the position block of
+`test_varyings`). No generated header changed.
+
+Earlier run (2026-12-30, wave 2 pass 4: varyings, register size units): `compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42
+sources, 0 warnings)`, all thirty tests passed (PvrRoguePdsTest with `test_coefficient_loading`, PvrRogueShaderBackendTest 1105 checks,
+PvrRogueRenderStateTest 133 checks with the register size units, PvrRogueGraphicsDeviceTest all passed with its new `test_varyings` group).
+
+Earlier run (2026-12-30, wave 2 pass 3: multisampling, resolves, image copies): `compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok
+(42 sources, 0 warnings)`, all thirty tests passed (PvrRogueRenderStateTest 130 checks, PvrRogueGraphicsDeviceTest all passed with its new
+`test_multisample` group). `generate_user_quirks.py` was run again for the new `max_multisample` column; the other generated headers are unchanged.
+
+Earlier run (2026-12-30, wave 2 pass 1: vertex formats, lines and points, fill modes, depth feedback, stencil, depth bias, occlusion queries):
+`compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42 sources, 0 warnings)`, all thirty tests passed
+(PvrRogueShaderBackendTest 1077 checks, PvrRogueGraphicsDeviceTest all passed with its two new groups).
+
+Previous run (2026-12-29, reviewer pass after pass 6): `--clean`: `compile aarch64: ok (42 sources, 0 warnings)`, `compile riscv64: ok (42 sources,
 0 warnings)`, all thirty tests passed; after the address-range fix PvrRogueGraphicsDeviceTest passed again on its own. The generators were run
 again and reproduce every generated header byte for byte; the 376 register offsets of `PowerVrRogue.Registers.md` whose names map directly were
 compared with `PvrRogueRegisters.hpp` by script (no difference). PvrRogueDeviceThreadTest under `-fsanitize=thread` (two threads submitting jobs that wait on each other), last

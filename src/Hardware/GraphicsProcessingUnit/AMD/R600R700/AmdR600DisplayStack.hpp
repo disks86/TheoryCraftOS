@@ -18,7 +18,8 @@
 
 // The display stack of an R600/R700 (docs/Hardware/AMD/R600R700.md 7.1 steps 1 and 2, 12, 18 step 5; DriverArchitecture.md 3.14):
 // the video BIOS (RadeonKmsCore 7.2), the ATOM image and interpreter (AtomBios.md), the post when the card is not posted (7.3,
-// AtomBios.md 7.6), the outputs, the mode setter and the screen.
+// AtomBios.md 7.6), the AUX transport of the DisplayPort outputs (ProcessAuxChannelTransaction on the same interpreter), the outputs,
+// the mode setter and the screen.
 //
 // BIOS sources (IAmdRadeonBiosSources): the PCI expansion ROM (PCI 3.0 6.2.5.2: sized through the ROM BAR, enabled for the read and
 // put back), the IGP aperture (the BIOS copy at the start of VRAM, read through the CPU view), and the legacy shadow at 0xC0000 on x86
@@ -31,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomInterpreter.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Atom.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Dp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Kms.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Screen.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.hpp"
@@ -90,6 +92,7 @@ struct AmdR600DisplayInputs {
   amd_radeon::IAmdRadeonBiosSources* sources = nullptr;
   AmdR600ScreenMemory memory;
   const char* name = "AMD Radeon";
+  AmdR600Audio* audio = nullptr;   // the HDMI blocks (null: HDMI sinks run in DVI mode)
 };
 
 enum class AmdR600DisplayStatus : uint8_t {
@@ -120,6 +123,7 @@ class AmdR600DisplayStack {
   AmdR600Screen* screen() { return screen_.get(); }
   AmdR600Kms* kms() { return kms_.get(); }
   amd_atom::AmdAtomInterpreter* interpreter() { return interpreter_.get(); }
+  AmdR600AtomAuxTransport* aux() { return aux_.get(); }
   const amd_atom::AmdAtomImage& image() const { return image_; }
   amd_radeon::BiosSource bios_source() const { return source_; }
   bool posted_here() const { return posted_here_; }
@@ -133,6 +137,7 @@ class AmdR600DisplayStack {
   UniquePointer<AmdR600AtomHost> host_;
   UniquePointer<amd_atom::AmdAtomInterpreter> interpreter_;
   UniquePointer<AmdR600AtomRunner> runner_;
+  UniquePointer<AmdR600AtomAuxTransport> aux_;
   UniquePointer<AmdR600Kms> kms_;
   UniquePointer<AmdR600Screen> screen_;
   amd_radeon::BiosSource source_ = amd_radeon::BiosSource::None;

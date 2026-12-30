@@ -22,11 +22,16 @@
 // - the detailed timing descriptors of a monitor's EDID: the four 18-byte slots of the base block (VESA E-EDID 1.4 section 3.10.2) and
 //   those of every CTA-861 extension (tag 0x02; byte 2 gives where its descriptors start, CTA-861 7.5), each block's checksum checked;
 // - the established timings of the base block (bytes 35 and 36, E-EDID 3.8) for the progressive VESA DMT modes they name;
+// - the standard timings (bytes 38-53 and the 0xFA display descriptors, E-EDID 3.9 and 3.10.3.6): the DMT mode of that size and rate
+//   when there is one, else the CVT standard-blanking mode on EDID 1.4, else on an EDID 1.3 or earlier that sets "default GTF
+//   supported" (byte 24 bit 0) the GTF mode, on the secondary curve of a range-limits descriptor (0xFD, byte 10 = 0x02) from its start
+//   frequency; an earlier EDID without GTF gets DMT modes only;
+// - the CVT 3-byte codes of the 0xF8 display descriptor (E-EDID 3.10.3.8, CVT 1.2 section 4): one mode per supported rate (50, 60, 75
+//   and 85 Hz with standard blanking, 60 Hz with reduced blanking);
 // - for a monitor without an EDID, the DMT modes 640x480, 800x600 and 1024x768 at 60 Hz;
 // - a panel's native mode from the BIOS (AtomBios's LCD_Info).
 //
-// Interlaced, stereo and analog-composite descriptors are not offered: the desktop drives progressive modes. Standard timings (bytes
-// 38-53) need the GTF/CVT formulas, which the monitors that list them also describe with DTDs; they are not read (status file).
+// Interlaced, stereo and analog-composite descriptors are not offered: the desktop drives progressive modes.
 //
 // The EDID bytes are untrusted: every block is length- and checksum-checked and every value bounded before it becomes a timing.
 #pragma once
@@ -44,6 +49,11 @@ inline constexpr uint32_t kBaseDtdOffset = 54, kBaseDtdCount = 4;
 inline constexpr uint32_t kExtensionCountOffset = 126;
 inline constexpr uint8_t kCtaTag = 0x02;
 inline constexpr uint32_t kEstablishedOffset = 35;
+inline constexpr uint32_t kFeatureOffset = 24;          // bit 0: default GTF supported (1.3), continuous frequency (1.4)
+inline constexpr uint32_t kStandardOffset = 38, kStandardCount = 8;
+inline constexpr uint8_t kTagStandardTimings = 0xFA, kTagCvtCodes = 0xF8, kTagRangeLimits = 0xFD;
+inline constexpr uint32_t kDescriptorStandardCount = 6;   // bytes 5..16 of an 0xFA descriptor
+inline constexpr uint32_t kDescriptorCvtCount = 4;        // bytes 6..17 of an 0xF8 descriptor
 inline constexpr uint32_t kMaxBlocks = 4;   // the base block and three extensions (the 512 bytes the display layer keeps)
 }  // namespace edid
 
@@ -71,7 +81,8 @@ bool edid_block_valid(ConstByteView block, bool base);
 // whose values are not sane.
 [[nodiscard]] bool edid_dtd_timing(ConstByteView dtd, DisplayTiming* out);
 // Every timing of an EDID in this order, duplicates left out: the base block's DTDs (the first marked preferred), the DTDs of the CTA
-// extensions with a correct checksum, then the established DMT modes. Returns how many were stored (at most out.size()); none for a
+// extensions with a correct checksum, the established DMT modes, the standard timings of bytes 38-53, those of the 0xFA descriptors,
+// then the modes of the CVT 3-byte codes. Returns how many were stored (at most out.size()); none for a
 // base block that is not an EDID.
 uint32_t edid_timings(ConstByteView edid, ArrayView<DisplayTiming> out);
 // What the display code needs to know of a sink (E-EDID 1.4 3.6.1 byte 20; CTA-861 7.5: the extension's byte 3 and its data blocks, the
@@ -91,6 +102,40 @@ ArrayView<const DisplayTiming> fallback_timings();
 // The DMT mode the established-timing bit names (byte 35 bits 7..0 are 0..7, byte 36 bits 7..0 are 8..15); false for a bit whose mode
 // is interlaced or not a DMT mode (720x400, 640x480 at 67 Hz, 832x624, 1024x768 at 87 Hz interlaced).
 [[nodiscard]] bool established_timing(uint32_t bit, DisplayTiming* out);
+// The VESA DMT 1.0 (revision 13) progressive mode of this size and nominal rate: the explicit DMT timings, or for the DMT modes
+// defined by CVT (1280x768, 1280x800, 1400x1050, 1440x900, 1680x1050, 1920x1200 and 2560x1600 at 60, 75 and 85 Hz) the CVT
+// standard-blanking mode. False for a size and rate DMT does not list.
+[[nodiscard]] bool dmt_timing(uint32_t width, uint32_t height, uint32_t refresh_hz, DisplayTiming* out);
+
+// The GTF curve parameters as the EDID's range-limits descriptor stores them (E-EDID 1.4 table 3.27): C and J at twice their value,
+// M and K as they are. The defaults are the GTF default curve (C 40 %, M 600 %/kHz, K 128, J 20 %).
+struct GtfParameters {
+  uint8_t c_x2 = 80;
+  uint16_t m = 600;
+  uint8_t k = 128;
+  uint8_t j_x2 = 40;
+};
+
+// How a base block says its standard timings are to be made (see the list above).
+struct EdidFormulaRules {
+  uint8_t revision = 0;                 // byte 19 (version byte 18 must be 1)
+  bool gtf = false;                     // before 1.4: byte 24 bit 0
+  bool secondary_gtf = false;           // a range-limits descriptor with the secondary GTF curve
+  uint32_t secondary_start_hz = 0;      // its start break frequency (byte 12 x 2 kHz)
+  GtfParameters secondary;
+};
+// The rules of a base block whose header and checksum are good (only the base block's bytes are read; a short view gives the defaults).
+EdidFormulaRules edid_formula_rules(ConstByteView base);
+// One standard timing code (E-EDID 3.9: byte 0 = width / 8 - 31; byte 1 bits 7:6 the aspect ratio, 00 16:10 from EDID 1.3 on and
+// 1:1 before, 01 4:3, 10 5:4, 11 16:9; bits 5:0 the rate - 60 Hz). False for an unused code (01 01, 00 00 or the space filler 20 20)
+// and for a size and rate the rules give no mode for.
+[[nodiscard]] bool edid_standard_timing(uint8_t byte0, uint8_t byte1, const EdidFormulaRules& rules, DisplayTiming* out);
+// One CVT 3-byte code (CVT 1.2 4.2: byte 0 and byte 1 bits 7:4 the lines / 2 - 1; byte 1 bits 3:2 the aspect ratio, 00 4:3, 01 16:9,
+// 10 16:10, 11 15:9, the width the lines times the ratio rounded down to 8; byte 2 bits 4:0 the supported rates, 50, 60, 75, 85 Hz
+// standard and 60 Hz reduced blanking). Stores the modes in that order and returns how many (at most out.size()); 0 for an unused
+// (all-zero) code or one with a reserved bit set.
+uint32_t edid_cvt_code_timings(ConstByteView code, ArrayView<DisplayTiming> out);
+
 // A panel's mode from the BIOS (marked preferred). Not sane for an interlaced or double-scanned BIOS mode.
 DisplayTiming timing_of(const amd_atom::AtomMode& mode);
 

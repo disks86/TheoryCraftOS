@@ -24,12 +24,21 @@
 // The GGTT is shared by both GTs of the tile. Kernel-owned objects take address ranges from it with allocate(); a released range is
 // pointed at the scratch page again before it can be handed out.
 //
+// Copies for D3cold (15.3 resume step 3): with Xe2GgttConfig::shadow_allocator every allocated or reserved range keeps a copy of
+// the entries written into it (taken when the range is handed out, so map and unmap never allocate), and restore() writes the whole
+// GGTT again from them (scratch everywhere else) after a power loss emptied it. Without an allocator there is no copy and restore()
+// answers NoCopy.
+//
 // Threading: one mutex serialises the allocator, the entry writes and the workaround counter. map(), unmap() and invalidate() may be
 // called from any thread (not interrupt context).
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.hpp"
+#include "Allocators/IAllocator.hpp"
 #include "Kernel/Sync.hpp"
+#include "ObjectContainer/Dictionary.hpp"
+#include "ObjectContainer/List.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/RangeAllocator.hpp"
@@ -77,6 +86,7 @@ enum class GgttStatus : uint8_t {
   Ok,
   BadArgument,     // unaligned, empty, outside the usable range or not inside one allocation, a bad page address or PAT index
   NotInitialised,  // init() has not run (or failed)
+  NoCopy,          // restore() without the copies (no shadow allocator)
 };
 const char* ggtt_status_name(GgttStatus status);
 
@@ -88,6 +98,7 @@ struct Xe2GgttConfig {
   uint32_t write_back_pat = 2;           // the scratch entries' PAT index (the write-back index of 9.5)
   bool has_media_gt = true;              // invalidate on the media GT too
   Xe2GgttFlushWa flush_wa;
+  allocators::IAllocator* shadow_allocator = nullptr;   // the copies restore() writes back (null: none)
 };
 
 class IntelXe2Ggtt {
@@ -95,7 +106,7 @@ class IntelXe2Ggtt {
   static constexpr uint32_t kAllocations = 1024;
   static constexpr uint32_t kReservations = 16;
 
-  IntelXe2Ggtt(IntelXe2Mmio& mmio, const Xe2GgttConfig& config) : mmio_(mmio), config_(config) {}
+  IntelXe2Ggtt(IntelXe2Mmio& mmio, const Xe2GgttConfig& config);
   IntelXe2Ggtt(const IntelXe2Ggtt&) = delete;
   IntelXe2Ggtt& operator=(const IntelXe2Ggtt&) = delete;
 
@@ -106,7 +117,8 @@ class IntelXe2Ggtt {
   uint64_t usable_start() const { return config_.wopcm_bytes; }
   uint64_t usable_end() const { return usable_end_; }
 
-  // A range of `bytes` (rounded up to 4 KiB) aligned to `alignment` (a power of two, at least 4 KiB). Empty when full.
+  // A range of `bytes` (rounded up to 4 KiB) aligned to `alignment` (a power of two, at least 4 KiB). Empty when full (or, with
+  // copies, when there is no memory for the range's copy).
   [[nodiscard]] Optional<uint64_t> allocate(uint64_t bytes, uint64_t alignment = kGgttPageBytes);
   // Takes a fixed range for good (a framebuffer the firmware placed, for example): it can be mapped but is never released. False
   // unless all of it is free, or when kReservations ranges are already reserved.
@@ -125,6 +137,13 @@ class IntelXe2Ggtt {
   // transport runs, else by MMIO (PVC_GUC_TLB_INV_DESC1 bit 6, then DESC0 bit 0), and on a wedged device not at all.
   void invalidate(IXe2GucTlb* guc, bool wedged);
 
+  // 15.3 resume step 3: every entry written again, the scratch entry where nothing is mapped and the copy of each range elsewhere
+  // (through the workaround 22019338487 counter like any entry write). The caller invalidates afterwards. NoCopy without copies.
+  [[nodiscard]] GgttStatus restore();
+  bool restorable() const { return shadows_.has_value(); }
+  // The entry the copy holds for `address` (the scratch entry outside every range); 0 without copies.
+  uint64_t copied_entry(uint64_t address);
+
   // The entry at `address` as last written by this class (reads the BAR).
   uint64_t read_entry(uint64_t address);
   uint64_t entry_writes() const { return __atomic_load_n(&entry_writes_, __ATOMIC_RELAXED); }
@@ -133,6 +152,14 @@ class IntelXe2Ggtt {
   void write_entry_locked(uint64_t address, uint64_t entry);
   bool inside_allocation_locked(uint64_t address, uint64_t bytes) const;
   void scratch_fill_locked(uint64_t address, uint64_t count);
+  // The copy of the range holding `address` and the index of its entry (null without copies, or outside every range).
+  List<uint64_t>* shadow_locked(uint64_t address, uint64_t* index);
+  [[nodiscard]] bool add_shadow_locked(uint64_t start, uint64_t bytes);
+
+  struct Shadow {
+    explicit Shadow(allocators::IAllocator& a) : entries(a) {}
+    List<uint64_t> entries;
+  };
 
   IntelXe2Mmio& mmio_;
   Xe2GgttConfig config_;
@@ -147,6 +174,7 @@ class IntelXe2Ggtt {
   uint64_t usable_end_ = 0;
   uint64_t entry_writes_ = 0;
   uint32_t since_flush_ = 0;
+  Optional<Dictionary<uint64_t, SharedPointer<Shadow>>> shadows_;   // by range start
 };
 
 }  // namespace hardware::intel_xe2

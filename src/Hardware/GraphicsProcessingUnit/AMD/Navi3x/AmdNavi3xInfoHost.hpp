@@ -66,6 +66,7 @@ struct InfoHostConfig {
   uint32_t smuio_segment1 = 0;                 // the golden TSC's SMUIO segment base (IP discovery); 0: no timestamp
   uint64_t real_vram = 0, visible_vram = 0;    // RCC_CONFIG_MEMSIZE and the CPU window
   const uint32_t* vram_lost = nullptr;         // the instance's VRAM-lost counter (15.4)
+  QueueMode queue_mode = QueueMode::kKernelOnly;   // 16.5: ready_rings() offers no kernel ring in the user-queues-only mode
 };
 
 class AmdNavi3xInfoHost final : public IInfoDeviceHost {

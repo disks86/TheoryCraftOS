@@ -468,9 +468,33 @@ void AmdSiEngines::on_event(void* context, const IhEvent& event) {
     case IhSource::HotplugRx:
       if (self->context_.display_engine) (void)self->context_.display_engine->handle_interrupt(event);
       break;
+    case IhSource::Uvd:
+    case IhSource::Vce:
+      if (IAmdSiVideoInterrupts* sink = __atomic_load_n(&self->video_sink_, __ATOMIC_ACQUIRE)) sink->video_interrupt(event.source, event.queue);
+      break;
+    case IhSource::PrivilegedRegister:
+    case IhSource::PrivilegedInstruction:
+    case IhSource::SdmaIllegal:
+    case IhSource::ThermalLowToHigh:
+    case IhSource::ThermalHighToLow: {
+      {
+        kernel::ScopedMutex guard(self->fault_mutex_);
+        self->last_error_event_ = event;
+      }
+      uint64_t* counter = event.source == IhSource::SdmaIllegal                                                    ? &self->sdma_illegal_faults_
+                          : event.source == IhSource::ThermalLowToHigh || event.source == IhSource::ThermalHighToLow ? &self->thermal_events_
+                                                                                                                     : &self->privileged_faults_;
+      __atomic_fetch_add(counter, 1, __ATOMIC_ACQ_REL);
+      break;
+    }
     default:
-      break;   // fence sources are collected above; the UVD / VCE and thermal sources belong to I2b and J5
+      break;   // fence sources are collected above; GUI idle (233) has no waiter (the context busy / empty bits feed the RLC)
   }
+}
+
+IhEvent AmdSiEngines::last_error_event() const {
+  kernel::ScopedMutex guard(fault_mutex_);
+  return last_error_event_;
 }
 
 uint32_t AmdSiEngines::process_interrupts() {

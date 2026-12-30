@@ -150,7 +150,92 @@ void set_hdp_memory_power(AmdNavi4xMmio& mmio, bool gate) {
   (void)mmio.update(reg::kHdpClkCntl, override_bit, 0);
 }
 
-bool program_aspm(AmdNavi4xMmio& mmio, bool ltr_supported) {
+// --- 15.3 steps 5 and 9: configuration space -----------------------------------------------------------------------------------------
+
+namespace {
+constexpr uint16_t kHeaderTypeDword = 0x0C;   // header type in bits 22:16 (bit 23 multi-function)
+constexpr uint16_t kBridgeBusesDword = 0x18;  // type 1: primary 7:0, secondary 15:8
+constexpr uint16_t kExtCapStart = 0x100, kConfigEnd = 0x1000;
+constexpr uint32_t kAllOnes32 = 0xFFFFFFFFu;
+}  // namespace
+
+uint16_t AmdNavi4xPcieConfig::pcie_v2(PciAddress at, uint8_t* type) const {
+  *type = 0;
+  const uint16_t cap = bus_->find_capability(at, kPciCapPcie);
+  if (cap == 0 || cap > kExtCapStart - (kPcieDevCtl2Offset + 4)) [[unlikely]] return 0;
+  const uint32_t flags = bus_->read32(at, cap);
+  if (flags == kAllOnes32 || ((flags >> 16) & 0xFu) < 2) [[unlikely]] return 0;   // version 1 has no DEVCAP2 / DEVCTL2
+  *type = uint8_t((flags >> 20) & 0xFu);
+  return cap;
+}
+
+uint16_t AmdNavi4xPcieConfig::ltr_capability() const {
+  // Extended capabilities: ID 15:0, version 19:16, next 31:20. Each step must move forward, so a bad list cannot loop.
+  uint16_t at = kExtCapStart;
+  while (at >= kExtCapStart && at <= kConfigEnd - 8) {
+    const uint32_t header = bus_->read32(address_, at);
+    if (header == 0 || header == kAllOnes32) return 0;
+    if ((header & 0xFFFFu) == kPciExtCapLtr) return at;
+    const uint16_t next = uint16_t((header >> 20) & 0xFFCu);
+    if (next <= at) return 0;
+    at = next;
+  }
+  return 0;
+}
+
+void AmdNavi4xPcieConfig::set_ltr_enable(bool enable) {
+  uint8_t type = 0;
+  const uint16_t cap = bus_ != nullptr ? pcie_v2(address_, &type) : 0;
+  if (cap == 0) [[unlikely]] return;
+  // DEVCTL2 is the low half; the high half (Device Status 2) is reserved and written as zero.
+  const uint32_t old = bus_->read32(address_, uint16_t(cap + kPcieDevCtl2Offset)) & 0xFFFFu;
+  const uint32_t value = enable ? (old | kDevCtl2LtrEnable) : (old & ~kDevCtl2LtrEnable);
+  if (value != old) bus_->write32(address_, uint16_t(cap + kPcieDevCtl2Offset), value);
+}
+
+void AmdNavi4xPcieConfig::disable_ltr() {
+  if (bus_ == nullptr) [[unlikely]] return;
+  set_ltr_enable(false);
+  const uint16_t ltr = ltr_capability();
+  if (ltr != 0) bus_->write32(address_, uint16_t(ltr + 4), kLtrMaxLatency);
+}
+
+void AmdNavi4xPcieConfig::enable_ltr() {
+  if (bus_ == nullptr) [[unlikely]] return;
+  set_ltr_enable(true);
+}
+
+bool AmdNavi4xPcieConfig::ltr_path_supported() const {
+  if (bus_ == nullptr) [[unlikely]] return false;
+  uint8_t type = 0;
+  uint16_t cap = pcie_v2(address_, &type);
+  if (cap == 0 || (bus_->read32(address_, uint16_t(cap + kPcieDevCap2Offset)) & kDevCap2LtrSupported) == 0) return false;
+  // Each bridge found has a smaller bus number than its child, so the walk ends within 256 steps.
+  PciAddress child = address_;
+  for (uint32_t depth = 0; depth < 256; ++depth) {
+    bool found = false;
+    PciAddress parent{};
+    const uint32_t count = bus_->device_count();
+    for (uint32_t i = 0; i < count && !found; ++i) {
+      PciDeviceInfo info{};
+      if (!bus_->pci_device(i, &info)) break;
+      const PciAddress at = info.address;
+      const uint32_t header = bus_->read32(at, kHeaderTypeDword);
+      if (header == kAllOnes32 || ((header >> 16) & 0x7Fu) != 1) continue;
+      const uint8_t secondary = uint8_t(bus_->read32(at, kBridgeBusesDword) >> 8);
+      found = secondary == child.bus && secondary > at.bus;
+      parent = at;
+    }
+    if (!found) return false;   // no root port above: the path cannot be confirmed
+    cap = pcie_v2(parent, &type);
+    if (cap == 0 || (bus_->read32(parent, uint16_t(cap + kPcieDevCap2Offset)) & kDevCap2LtrSupported) == 0) return false;
+    if (type == kPciePortRoot) return true;
+    child = parent;
+  }
+  return false;
+}
+
+bool program_aspm(AmdNavi4xMmio& mmio, IAmdNavi4xPcieConfig* config) {
   if (!mmio.has(reg::kPcieLcCntl)) [[unlikely]] return false;
   using namespace reg;
   const uint32_t inactivity = kPcieLcCntl_LcL0sInactivity.mask() | kPcieLcCntl_LcL1Inactivity.mask();
@@ -161,14 +246,16 @@ bool program_aspm(AmdNavi4xMmio& mmio, bool ltr_supported) {
   const uint32_t strap3 = kRccStrap0RccBifStrap3_StrapVlinkAspmIdleTimer.mask() | kRccStrap0RccBifStrap3_StrapVlinkPmL1EntryTimer.mask();
   mmio.update_if_changed(kRccStrap0RccBifStrap3, strap3, 0);                                                                // 4
   mmio.update_if_changed(kRccStrap0RccBifStrap5, kRccStrap0RccBifStrap5_StrapVlinkLdnEntryTimer.mask(), 0);
+  if (config != nullptr) config->disable_ltr();                                                                              // 5
   const uint32_t pdwn = kPcieLcCntl2_LcAllowPdwnInL1.mask() | kPcieLcCntl2_LcAllowPdwnInL23.mask();
   mmio.update_if_changed(kPcieLcCntl2, pdwn | kPcieLcCntl2_LcRcvL0ToRcvL0sDis.mask(), pdwn);                                  // 6
   mmio.update_if_changed(kPcieLcCntl4, kPcieLcCntl4_LcL1Powerdown.mask(), kPcieLcCntl4_LcL1Powerdown.mask());                // 7
   mmio.update_if_changed(kPcieLcRxrecoverRxstandbyCntl, kPcieLcRxrecoverRxstandbyCntl_LcRxL0sStandbyEn.mask(),
                          kPcieLcRxrecoverRxstandbyCntl_LcRxL0sStandbyEn.mask());                                             // 8
-  if (ltr_supported) {                                                                                                       // 9
+  if (config != nullptr && config->ltr_path_supported()) {                                                                   // 9
     mmio.update_if_changed(kRccEpDev00EpPcieTxLtrCntl, 0xFFFFFFFFu, kLtrControlValue);
     mmio.update_if_changed(kRccStrap0RccBifStrap2, kRccStrap0RccBifStrap2_StrapLtrInAspml1Dis.mask(), 0);
+    config->enable_ltr();
   }
   // 10: OR the timer values into the (cleared) fields.
   const uint32_t s3 = mmio.read(kRccStrap0RccBifStrap3);

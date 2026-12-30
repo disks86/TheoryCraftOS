@@ -2,16 +2,97 @@
 
 The unit `src/Hardware/GraphicsProcessingUnit/AMD/Navi3x` (manifest `Driver.unit`, name `AmdNavi3x`, namespace
 `hardware::amd_navi3x`, built for every architecture, registered as `amd-navi3x` through `register_amd_navi3x`; not yet in
-`Units.list` (R1); it offers `probe()`, and with `InstanceOptions::bring_up` (off by default) the bring-up of 7.1 without display and
-video: COMMON, GMC, IH, the PSP with every firmware image, the SMU with the swsmu start, GC with its kernel rings, SDMA, and the MES
+`Units.list` (R1); it offers `probe()`, and with `InstanceOptions::bring_up` (`BringUpMode::kWhenPossible` by default: wherever it is
+safe, see N1b-2) the bring-up of 7.1 without display and video: COMMON, GMC, IH, the PSP with every firmware image, the SMU with the swsmu start, GC with its kernel rings, SDMA, and the MES
 scheduler) is written from
 [docs/Hardware/AMD/Navi3x.md](../../AMD/Navi3x.md) and its companions (`Navi3x.Registers.md`, `.KernelRegisters.md`, `.Commands.md`,
 `.MesApi.md`, `.GoldenRegisters.md`, `.Swizzle.md`, `.PciIds.md`). It builds on the wave-1 units AmdgpuCore (`hardware::amd_core`:
 identification, discovery, generic rings, PM4/SDMA encoders, MES frames, IH, NBIO, bring-up sequencer, reset ladder) and FirmwarePspSmu
 (`hardware::amd_fw`: common/gfx/mes/rlc headers, the GC 11 auto-load TOC); this unit adds what is specific to GC 11. **It has never
-run on hardware or in QEMU: every part is complete only against the host register models of its tests. The unit is incomplete: the
-rest of the device bring-up in `start()` (N1b-2: the recovery ladder and `bring_up` on by default), the `IGraphicsDevice` (G8), user and kernel queues for user space (M2, M3), display (H1) and
-video (H2) are not built yet (see the checklist).**
+run on hardware or in QEMU: every part is complete only against the host register models of its tests. The unit is incomplete:
+display (H1) and video (H2) are not built yet, and the end-to-end bring-up model (N2) waits on R10; command submission through the kernel queues (M3) is built on the device side (`AmdNavi3xCs`, the
+`IAmdCsDevice` AmdCore's CS ioctls run on), and the render-node file that serves it to processes is part of R14; the `IGraphicsDevice` (G8) is built and tested over the kernel gfx
+ring, and handing it to the 3D stack is an integration request (R16); user queues (M2) are built on the device side, and the render-node file that gives each process its queue manager is an
+integration request (R14) (see the checklist).**
+
+Wave 2 implementation pass 6 added the firmware scan-out reservation of 9.2 step 4 and turned the bring-up on by default (N1b-2), and
+the `amdgpu_user_queue` = 2 mode of 16.5. `AmdNavi3xScanout` identifies the display engine from the discovery table's DCE entry through
+the DisplayCore unit (now in `needs`), places DisplayCore's register table with the entry's segment bases, reads D1VGA_CONTROL (the
+9 MiB VGA allocation of AmdgpuCore.md 9.2 step 4 when VGA mode is on; a DCN without the register, 3.5 and later, has no VGA block) or
+the HUBP0 viewport height x the HUBPREQ0 pitch x 4, and takes AmdCore's `stolen_vram` reservation (two parts, none on a VF or with less
+than 8 MiB left). The instance measures it in every start (`facts().scanout`) and keeps the larger of it and `reserved_vram_bytes` from
+VRAM offset 0 (`facts().reserved_vram`, `BringUpConfig::reserved_bytes`). `InstanceOptions::bring_up` is now a `BringUpMode`: `kOff`,
+`kWhenPossible` (the default: the bring-up runs where it is safe, i.e. with a measured scan-out or the option, a CPU byte view of VRAM and
+a firmware source, and the GPU is left probe-only with the reason in `status()` otherwise; a bring-up that starts and fails still fails
+`start()`), `kRequired` (every reason is a start failure). `InstanceOptions::queue_mode` (a `QueueMode`, replacing `user_queues`) gives
+mode 2: `BringUpConfig::kernel_queues_disabled` reaches the GC block (one gfx ring, no compute ring) and the MES block (SET_HW_RESOURCES
+gives the MES every VMID but 0 on both hubs, 9.1), the instance builds the user queues and not the kernel-queue command submission of
+step 14, and INFO's HW_IP_INFO offers no kernel ring (`submission_rings`). Host tests: AmdNavi3xScanoutTest (new: every DCN of the
+family, VGA, HUBP, refusals, random and bit-flipped registers, a dead device), new cases in AmdNavi3xInstanceTest
+(`test_scanout_reservation`, the modes), AmdNavi3xMesBlockTest (`test_kernel_queues_disabled`), AmdNavi3xBringUpTest
+(`test_kernel_queues_disabled`), AmdNavi3xInfoTest (`submission_rings`). AmdNavi3xCsTest, the threaded test of pass 5, passes under
+ThreadSanitizer (below).
+
+The review after pass 6 found that the bring-up, now on by default, copied bytes through the VRAM window's uncached device mapping on
+every architecture, which R9 says is correct on x86-64 only (Arm Device memory faults on unaligned accesses). The default mode now
+also needs `InstanceOptions::vram_view_byte_access` (`kVramViewByteAccessSafe`, true on x86-64 only): elsewhere the GPU stays
+probe-only with "VRAM window mapped uncached" until R9 gives a write-combined mapping (new case in AmdNavi3xInstanceTest).
+
+Wave 2 implementation pass 5 added command submission through the kernel queues of 17.3 (M3): `AmdNavi3xJobRing`, AmdCore's
+`ISchedulerRing` over one kernel ring, which turns a CS job of AmdCore's job store into the GC 11 frame of 10.5 (gfx / compute) or 10.7
+(SDMA) on the ring's own fence timeline (`AmdNavi3xKernelRings::submit_frame`, shared with the kernel's own jobs, so the ring's hang
+detection covers CS jobs too), with the VM switch of 9.5 through `AmdCoreVmidManager` on GFXHUB's VMIDs 1 to 7 (one invalidation
+engine per ring), the GDS switch of 11.4, CONTEXT_CONTROL on a context switch, FRAME_CONTROL following each IB's TMZ state, PRE_ENB and
+the compute VALID bit, ACQUIRE_MEM for EMIT_MEM_SYNC, the 64-bit user fence and a fence-only frame with EINVAL for what cannot be
+carried; and `AmdNavi3xCs`, the `amd_core::IAmdCsDevice`: one `AmdCoreScheduler` per kernel ring, the ring table by IP type and
+priority (the high-priority gfx pipe 1 and compute ring 0 of 10.3), the job store and VMID manager, and the recovery's view of the
+schedulers (`IRecoverySchedulers`: a hung CS job's VMID has its waves killed by soft recovery, the job is marked guilty with ETIME or
+ENODATA and its context blamed, the innocent jobs are emitted again after a queue or full reset, cancelled after lost VRAM and killed
+with ENODEV when the device is lost; `AmdNavi3xKernelRings::resubmit` leaves CS jobs to their scheduler and closes the timeline with
+one fence). The instance builds it as step 14 and runs its schedulers from `service_interrupts()`. `GfxJob` gained the CS-only
+fields (`job_words()` bounds the frame). Host test AmdNavi3xCsTest (five kernel rings on CP and SDMA engine models: every frame
+packet, VMID reuse and switch, every refusal, a stopped and a stalled ring, the shared timeline and `resubmit`, the recovery at the
+queue reset, the full reset with lost VRAM and the lost device, four pushing threads), new case `test_cs_fields` in AmdNavi3xSubmitTest.
+
+Wave 2 implementation pass 4 added the 3D device of G8 (`AmdNavi3xGraphicsDevice`, a `graphics::IGraphicsDevice`): GPU memory in
+GTT chunks of 4 MiB with first-fit blocks and dedicated buffers above 2 MiB (`AmdNavi3xGdRingQueue` over `AmdNavi3xGdKernelGtt` and
+`AmdNavi3xGdKernelRing`, one IB a submit as a kernel job on the gfx ring of G8a); the GFX11 draw state of 11.1 to 11.5, 11.9 and 11.14
+(`AmdNavi3xGdState`: the NGG passthrough primitive shader in the GS slot for both shader ABIs of the GcnIsa unit, the 11.4 subgroup
+sizing, the 11.2 late allocation, the pixel stage and its links, rasteriser, depth-stencil, blend with the RB+ (SX) registers,
+viewport with quantisation, screen offset and guard band in soft-float, the draw packets); and the device itself: colour images
+B8G8R8A8 / R8G8B8A8 in LINEAR with a 256-byte pitch, D32Float depth in 64KB_Z_X with an optional stencil plane, shaders through
+`AmdIsaShaderBackend` (the RDNA 3 compiler on x86-64 for GFX11 / GFX11.5, the unit's compiler elsewhere and for GFX11.7), pipelines
+as register lists, the attribute ring, clears drawn by the device's own shaders, the V# / T# / S# table, the end-of-pass barrier
+(RELEASE_MEM with the GL2 write-back, WAIT_REG_MEM) and `present()` through the screen. `AmdNavi3xState::emit_register_writes` now
+writes user-config registers past 0x31000 itself (I-UCONFIG under Open gaps). The generator `generate_render_registers.py` gained the
+pipeline registers and enums the device writes.
+
+Wave 2 third round pass 3 added the GC 11 user queues of 17.2 (M2): the user-queue MQDs of 10.3 / 10.7 from AmdCore's
+`UserqMqdProperties` (`AmdNavi3xUserq`: gfx with RB_NON_PRIV, the register shadow, the CSA and the fence slot; compute without
+PRIV_STATE / KMD_QUEUE, inactive, with its EOP buffer; SDMA with its CSA, the fence in f32_dbg0/1 and the IB_CNTL of instance 0; the
+priorities and TMZ), and the device side every process's `amd_core::AmdCoreUserqManager` shares (`AmdNavi3xUserqDevice`: a GTT page
+pool for MQDs and context pages, the 2 MiB seq64 area at the reserved VA, `AmdCoreUserqDevice`, the `IUserqMes` that goes to the MES
+block's current MES and waits through a recovery, the device half of `IUserqPlatform`). User-queue end-of-pipe and SDMA fence
+interrupts reach it from `AmdNavi3xInterrupts`; its watchdog and a failed removal take the full reset of 15.4
+(`RecoveryTrigger::kUserQueueHang`). The instance builds it with `InstanceOptions::user_queues` (the `amdgpu_user_queue` = 1 setting).
+
+Wave 2 review round pass 1 (after the wave 2 sixth round) added the kernel ring schedulers (`AmdNavi3xKernelRings`: one fence timeline
+per kernel gfx / compute / SDMA ring, kernel jobs of up to four IBs written under the ring's lock, the slot wait, and the recovery side:
+stop, hung / guilty by the job time-out of AmdgpuCore.md 10.6, fault marks, force completion, restart) and the interrupt side
+(`AmdNavi3xInterrupts`: the 14.4 router with every kernel timeline bound, the sink that marks a faulting kernel ring, reads and re-arms
+the hub on a VM fault and raises a fatal flag on RAS; the IH polled or, on x86-64, an MSI to the boot core with a work thread). The
+instance builds both after the bring-up and after resume, and takes them down before stop and suspend.
+
+Wave 2 review round pass 2 added the recovery of 15.4 (K7 / N1b-2i): `AmdNavi3xRecovery`, the `amd_core::IRecoveryPlatform` that walks
+AmdCore's ladder (soft recovery by SQ_CMD wave kill, per-queue reset, IP soft reset, full reset by the chip's method) over the kernel
+rings, and `AmdNavi3xRecoveryEngines`, its hardware side over a running bring-up: the GC block's per-queue reset (MMIO path, pipe
+fallback, the other queues of a reset pipe preempted and mapped again through the KIQ, `AmdNavi3xGcBlock::reset_ring`), the GFX soft
+reset with the CP restarted from 7.3 step 14 and the MES RESUME (`soft_reset`, `AmdNavi3xGcInit::restart_from`), the SDMA queue reset and
+engine soft reset with the queue started again (`AmdNavi3xSdmaBlock::reset_queue` / `soft_reset`), the SMU's PrepareMp1ForReset and
+reset, the POST, the GART table for the reset magic and an IB-test page. The kernel rings keep every unfinished job's IBs, so the
+innocent jobs of a reset ring are written again (`resubmit`) and the guilty one is failed (`mark_failed`); the IB test of AmdgpuCore.md
+10.10 runs on every ring after a full reset (`test_ib`). The instance builds the recovery with the kernel rings (step 12 of its header)
+and runs it from `service_interrupts()`: a fatal error asks for the full reset, a hung or faulted ring for the ladder.
 
 Pass 1 laid down the base: the generated GC / hub / OSSSYS / NBIO / HDP / LSDMA register headers, the golden and IMU RLC RAM tables and
 the context-register extents (all from `generate_registers.py`), the chip table with every per-chip fact of sections 1, 3, 4.1 and 15,
@@ -145,6 +226,9 @@ layer. Measured against Navi3x.md, the existing code:
 | 3 kernel queue topology, 10.2 MES SET_HW_RESOURCES / _1 and scheduler start, 10.4 kernel queue map / unmap through MES or KIQ | `AmdNavi3xQueues.hpp/.cpp` | AmdNavi3xQueuesTest (fakes: `FakeAmdNavi3xCp.hpp`, AmdCore's `FakeAmdCoreMes.hpp`) | complete against the host models |
 | 14.3 IH rings per OSSSYS version, NBIO interrupt control, 14.6 disable, IH CG / SRAM gating | `AmdNavi3xIh.hpp/.cpp` | AmdNavi3xIhTest | complete against the host models; OSSSYS 6.4 and NBIO 7.11.4 / 7.11.5 refused `[gap]` |
 | 14.4 client / source table and router, 14.5 CP / SDMA interrupt enables, EOP to the fence timelines | `AmdNavi3xIrq.hpp/.cpp` | AmdNavi3xIhTest | complete against the host models |
+| 10.5 / 10.7 kernel jobs on the kernel rings with their fence timelines (AmdgpuCore.md 10.6), the job time-out, hang / fault marks, force completion and restart for 15.4, the unfinished jobs written again after a reset with the guilty one failed, the IB test of AmdgpuCore.md 10.10 | `AmdNavi3xKernelRings.hpp/.cpp` | AmdNavi3xKernelRingsTest (CP models of `FakeAmdNavi3xCp.hpp`, a local SDMA 6 model with INDIRECT / FENCE / TRAP, four threads submitting on one ring) | complete against the host models |
+| 15.4 recovery: AmdCore's ladder over the kernel rings (soft recovery, per-queue reset, IP soft reset, full reset with the blocks' suspend / resume, IB tests, VRAM lost), the hardware side over a running bring-up (GC / SDMA queue and soft resets, MES RESUME, SMU reset, POST) | `AmdNavi3xRecovery.hpp/.cpp`, `AmdNavi3xGcBlock` (`reset_ring`, `soft_reset`), `AmdNavi3xGcHost` (`reset_ring`, `forget_after_reset`), `AmdNavi3xGcInit` (`restart_from`), `AmdNavi3xSdmaBlock` (`reset_queue`, `soft_reset`) | AmdNavi3xRecoveryTest (threads: engine models on three kernel rings, a scripted hardware side, AmdCore's sequencer over recording blocks), AmdNavi3xGcBlockTest (`test_recovery`), AmdNavi3xGcHostTest (`test_reset_ring`) | complete against the host models; `AmdNavi3xRecoveryEngines` over a whole bring-up waits on N2 (R10) |
+| 14.4 / 14.5 the interrupt side of a running device: the router with the kernel timelines bound, the sink (kernel ring faults, VM faults with the hub's status, RAS), IH polling and the x86-64 MSI line with its work thread | `AmdNavi3xInterrupts.hpp/.cpp` | AmdNavi3xInterruptsTest (entries through a real OSSSYS 6.0 IH ring, a fake interrupt controller, four threads polling) | complete against the host models; the line outside x86-64 is polled `[gap]` |
 | 15.3 GFX clock and power gating, 15.1 HDP 6 / ATHUB 3 / MMHUB 3 clock gating, 15.4 per-queue MMIO resets, pipe resets, GFX soft reset, CP index mutex | `AmdNavi3xPower.hpp/.cpp` | AmdNavi3xPowerTest | complete against the host models; PERF clock `[gap]`; NBIO (BIF) clock gating open (K3) |
 | 11.3 and Swizzle.md swizzle modes, equations, DCC / HTILE equations, FDCC control, DCC store rules, modifiers | `AmdNavi3xSurface.hpp/.cpp`, `AmdNavi3xSwizzleTables.hpp` (generated by `generate_swizzle.py`) | AmdNavi3xSurfaceTest | complete against the document; mip-tail and level layout `[gap]` |
 | 11.4 descriptors and targets, GDS switch, 11.5 rings, 11.6 sync packets, 11.7 preamble, 16.3 rules | `AmdNavi3xState.hpp/.cpp`, `AmdNavi3xRenderRegisters.hpp` (generated by `generate_render_registers.py`) | AmdNavi3xStateTest | complete against the host models |
@@ -153,7 +237,7 @@ layer. Measured against Navi3x.md, the existing code:
 | 7.3 GC init as one ordered step list (plan per load type, undo on failure, suspend / resume), the GC block of AmdCore's sequencer (7.1 step 7) | `AmdNavi3xGcInit.hpp/.cpp`, `AmdNavi3xGcSteps.hpp/.cpp` | AmdNavi3xGcInitTest (threads; PSP / RS64 end to end on the GC register model) | complete against the host models; the KIQ, queue mapping, ring tests and SMU firmware steps are the host's (`IGcInitHost`, N1b) |
 | 7.3 steps 8 and 14.5 to 14.7: the KIQ (MES KIQ pipe or legacy KIQ), kernel queue MQDs and mapping through the KIQ, ring tests, SMU firmware hand-off | `AmdNavi3xGcHost.hpp/.cpp` | AmdNavi3xGcHostTest (CP models of `FakeAmdNavi3xCp.hpp` on the KIQ and on each kernel ring; the 7.3 init end to end with this host, its failure at the ring tests undone, suspend / resume) | complete against the host models; the legacy KIQ's pipe / queue is the caller's (Open gaps) |
 | 4 BARs, Resizable BAR, visible VRAM, APU carve-out (A7) | `AmdNavi3xBars.hpp/.cpp` | AmdNavi3xInstanceTest | complete against the host models (AmdgpuCore's `FakeAmdCorePci`) |
-| 18 step 1: the driver instance (identification, BARs, discovery, facts, the 7.2 step 6 check, the VRAM byte view, the optional bring-up) and the registration with the PCI patterns of A6 (N1a) | `AmdNavi3xInstance.hpp/.cpp`, `AmdNavi3xRegistration.cpp` | AmdNavi3xInstanceTest (through DriverRegistry / DriverHost; board: `FakeAmdNavi3xBoard.hpp`) | complete against the host models as a probe, with the VBIOS, reset host and POST built in `start()`; with the bring-up the blocks' late init, the INFO answers (`info()`) attached after start and resume and detached before stop and suspend, and the VRAM-lost counter; the bring-up option is off by default (N1b-2, Open gaps) |
+| 18 step 1: the driver instance (identification, BARs, discovery, facts, the 7.2 step 6 check, the VRAM byte view, the optional bring-up) and the registration with the PCI patterns of A6 (N1a) | `AmdNavi3xInstance.hpp/.cpp`, `AmdNavi3xRegistration.cpp` | AmdNavi3xInstanceTest (through DriverRegistry / DriverHost; board: `FakeAmdNavi3xBoard.hpp`) | complete against the host models as a probe, with the VBIOS, reset host and POST built in `start()`; with the bring-up the blocks' late init, the INFO answers (`info()`) attached after start and resume and detached before stop and suspend, and the VRAM-lost counter; the kernel rings and the interrupt side built after the bring-up and resume, taken down before stop and suspend; the bring-up runs by default where it is safe (`BringUpMode::kWhenPossible`, N1b-2), never yet with every block on one model (N2) |
 | 17.1 the render node's INFO answers: `amd_core::IAmdInfoDevice` (DEV_INFO, HW_IP_INFO / COUNT, FW_VERSION of every GC 11 firmware, MEMORY / VRAM_GTT / VRAM_USAGE, GDS, READ_MMR_REG with the 15.6 allow list, SE / SH select and GFXOFF held, TIMESTAMP, SENSOR on the discrete SMU 13.0.0 / 13.0.7 / 13.0.10 metrics, VBIOS / VBIOS INFO, VRAM_LOST_COUNTER), detach / attach safe against concurrent queries; the facts built from discovery, GC init, the SMU and the video BIOS, and the live host over the bring-up | `AmdNavi3xInfoDevice.hpp/.cpp`, `AmdNavi3xInfoHost.hpp/.cpp` | AmdNavi3xInfoDeviceTest (through AmdCore's `amd_info_ioctl`; the GC register model; made-up firmware headers, PSP containers, pptable and ImageBuilder VBIOS; every refusal; 4 query threads while the main thread detaches and attaches 300 times) | complete against the host models; APU sensors, CRTC / VIDEO_CAPS / RAS, PCIe gen and facts looked up (Open gaps) |
 | 17.1 DEV_INFO GC 11 fields, UQ_FW_AREAS work areas, 16.5 queue modes and `userq_ip_mask`, 7.6 gc_info cache geometry and MALL size, 16.3 report (L2) | `AmdNavi3xInfo.hpp/.cpp` | AmdNavi3xInfoTest (DEV_INFO byte layout through AmdCore's `build_device_info`; truncation and bit flips of the discovery binary) | complete against the host models; the DEV_INFO answer of the device instance is N1b |
 | 16.4 register shadowing: SET_Q_PREEMPTION_MODE under COND_EXEC, off by default on kernel queues | `AmdNavi3xSubmit.hpp/.cpp` | AmdNavi3xSubmitTest | complete against the host models |
@@ -168,7 +252,14 @@ layer. Measured against Navi3x.md, the existing code:
 | Section 4 "Option ROM / video BIOS", AtomBios.md 5.1, 5.2, 7.1, 7.4: the image (VRAM copy, PCI expansion ROM BAR, SMUIO ROM port) in the amdgpu order, the un-posted VRAM copy dropped, the BIOS scratch base, smc_dpm_info | `AmdNavi3xVbios.hpp/.cpp` | AmdNavi3xVbiosTest (ImageBuilder images of the AtomBios unit; ROM BAR sizing and restore, the ROM port with REGS_ROM_OFFSET_CTRL, truncation at every length, bit flips, every refusal, allocation failure at every index), AmdNavi3xInstanceTest | complete against the host models; ATRM / VFCT / SPM / platform ROM not reachable (Open gaps, R11) |
 | 15.4 "Mode 1" host side, FirmwarePspSmu.md 6.1 / 6.2: engine-hung flag, PCI save / restore, bus mastering, PSP bootloader wait per MP0 version | `AmdNavi3xResetHost.hpp/.cpp` | AmdNavi3xVbiosTest (MP0 13.0.0 / 13.0.4 / 15.0.0, time-out after 10 basic waits, unknown MP0, missing base), AmdNavi3xInstanceTest | complete against the host models |
 | AmdgpuCore.md 7.4 / 7.5, AtomBios.md 6.1, 7.6: the POST (interpreter host over AmdCoreMmio and the PCI bus, ASIC_Init v2.1 after a reset and when not posted), `IAsicPost` of the bring-up | `AmdNavi3xPost.hpp/.cpp` | AmdNavi3xVbiosTest (ASIC_Init run on the register model, the hung flag cleared, a 1.x / missing ASIC_Init, bootloader time-out, configuration writes that keep the status bits, allocation failure at every index), AmdNavi3xBringUpTest (POST after the reset, refused without one) | complete against the host models |
+| 17.2, 10.3, 10.7: user-queue MQDs (gfx, compute, SDMA) from `UserqMqdProperties`, their sizes, the shadow info, the HQD priorities | `AmdNavi3xUserq.hpp/.cpp` | AmdNavi3xUserqTest (every field of 10.3 / 10.7, every refusal with nothing written) | complete against the host models; the priority mapping is the unit's (Open gaps) |
+| 9.2 step 4, AmdgpuCore.md 9.2 step 4, 12: the firmware scan-out (the DCN from the DCE entry through DisplayCore, D1VGA_CONTROL, HUBP0 viewport x HUBPREQ0 pitch) and the reservation from VRAM offset 0; the instance's bring-up modes | `AmdNavi3xScanout.hpp/.cpp`, `AmdNavi3xInstance` (`measure_scanout`, `bring_up_blocker`, `BringUpMode`) | AmdNavi3xScanoutTest (DCN 3.2.0 / 3.2.1 / 3.1.4 / 3.5, the table's bases, VGA, HUBP, no display, unknown and non-DCN engines, unknown segment bases, larger than VRAM, VF, 8 MiB left, 2000 random and bit-flipped register sets, a dead device; strict register model: nothing else read, nothing written), AmdNavi3xInstanceTest (`test_scanout_reservation`, the probe-only reasons) | complete against the host models; never read on a chip |
+| 17.2, 14.4, 15.4, AmdgpuCore.md 10.11: the device side of user queues (GTT page pool, seq64 area, `AmdCoreUserqDevice`, ADD_QUEUE / REMOVE_QUEUE to the current MES held off during a recovery, the end-of-pipe / SDMA fence interrupts, the watchdog and the reset request, the device half of `IUserqPlatform`), its instance wiring | `AmdNavi3xUserqDevice.hpp/.cpp`, `AmdNavi3xInterrupts` (`set_user_queues`), `AmdNavi3xInstance` (step 13) | AmdNavi3xUserqTest (the pool over the real kernel memory with four threads; AmdCore's `AmdCoreUserqManager` end to end over AmdgpuCore's MES model: CREATE, the MQD in the pool, ADD_QUEUE, USERQ_SIGNAL and the end-of-pipe interrupt, the watchdog, FREE, no MES, a free waiting through a recovery, a hung MES), AmdNavi3xInterruptsTest (`test_user_queues`) | complete against the host models; the render-node file (R14) and the restore after a full reset (R15) are integration requests; the instance's step 13 runs only with a whole bring-up (N2) |
 | 7.1 step 8, 10.7: the SDMA block (the kernel queue of every instance, NBIO doorbell route, ring tests, suspend / resume) | `AmdNavi3xSdmaBlock.hpp/.cpp` | AmdNavi3xGcBlockTest (`test_sdma`: a hung instance undone, one instance, refusals, stages out of order) | complete against the host models; SDMA trap interrupts are routed by the GC block's 7.3 step 16, their IRQ handlers are not bound (Open gaps) |
+| 11.1 to 11.4, 11.9, 11.14 (Navi1x.md GFX10.3 model with the Navi3x.Registers.md layouts): the NGG primitive shader for both GcnIsa ABIs, subgroup sizing, late allocation, pixel stage, rasteriser, depth-stencil, blend with RB+, viewport / guard band / scissor in soft-float, draw packets | `AmdNavi3xGdState.hpp/.cpp` | AmdNavi3xGdStateTest | complete against the host models (formulas checked in host floats) |
+| 9.1 / 10.5 (G8): GPU memory for the 3D device in GTT chunks and dedicated buffers, an IB as a kernel job on the gfx ring | `AmdNavi3xGdQueue.hpp/.cpp` | AmdNavi3xGraphicsDeviceTest (fake GTT and job ring; `AmdNavi3xKernelRings` on `FakeAmdNavi3xCp`) | complete against the host models |
+| 17.3, 10.5, 10.7, 9.5, 11.4, 15.4: command submission through the kernel queues (`IAmdCsDevice`: a scheduler and job ring per kernel ring, the CS frames on the rings' fence timelines, VMIDs of GFXHUB, the ring table by priority, the recovery's scheduler hooks), the instance's step 14 | `AmdNavi3xJobRing.hpp/.cpp`, `AmdNavi3xCs.hpp/.cpp`, `AmdNavi3xSubmit` (`job_words`, the CS fields of `GfxJob`), `AmdNavi3xKernelRings` (`submit_frame`, `resubmit`), `AmdNavi3xRecovery` (`IRecoverySchedulers`) | AmdNavi3xCsTest, AmdNavi3xSubmitTest (`test_cs_fields`) | complete against the host models; the render-node file is R14; PASID mapping, SPM VMID, secure compute IBs and kernel-queue gfx shadowing are not carried (Open gaps); step 14 runs only with a whole bring-up (N2) |
+| G8: the `graphics::IGraphicsDevice` (resources, shaders through `AmdIsaShaderBackend`, pipelines, command buffers, submit with clears, descriptors and the end-of-pass barrier, present) | `AmdNavi3xGraphicsDevice.hpp/.cpp` | AmdNavi3xGraphicsDeviceTest (PM4 reader over a fake queue; end to end over the kernel gfx ring) | complete against the host models; never run on a chip; not handed to the 3D stack (R16); not on AArch64 |
 
 ## Checklist
 
@@ -259,7 +350,14 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
 - [x] G5 Attribute, tessellation and scratch rings (11.5).
 - [x] G6 RELEASE_MEM / ACQUIRE_MEM and PWS barriers (11.6).
 - [x] G7 State preamble (11.7).
-- [ ] G8 The `IGraphicsDevice` the 3D stack uses.
+- [x] G8a (wave 2 review round pass 1) The kernel ring schedulers G8 sits on (`AmdNavi3xKernelRings`) and the IH router binding of the
+  EOP / SDMA trap interrupts to their fence timelines (14.5, `AmdNavi3xInterrupts`), built by the instance after the bring-up.
+- [x] G8 (wave 2 implementation pass 4) The `IGraphicsDevice` the 3D stack uses (`AmdNavi3xGraphicsDevice`): its resources, shaders
+  through the GcnIsa unit's GFX11 backend (both register ABIs), pipelines, command buffers and submit over the gfx kernel ring of G8a
+  (`AmdNavi3xGdRingQueue`), the GFX11 draw state (`AmdNavi3xGdState`) and `present()`. Tests: `AmdNavi3xGdStateTest`,
+  `AmdNavi3xGraphicsDeviceTest` (over a fake queue with a PM4 reader, over a fake GTT and job ring, and end to end over
+  `AmdNavi3xKernelRings` on the fake CP). The features it does not offer are refused, not faked (G-FEATURES under Open gaps); handing the
+  device to the 3D stack is integration request R16. Not on AArch64 (the interface carries floats, G-ARCH).
 
 ### H. Display, video, other engines (12, 13)
 
@@ -292,7 +390,7 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
 - [x] K7 Mode 1 / mode 2 / BACO through the SMU by MP1 version (15.4): `choose_reset_method` (with the forced option), `AmdNavi3xReset`
   (mode 1 through Mode1Reset or the debug mailbox, the PSP when the SMU has no mode-1 path; mode 2 with GfxDriverResetRecovery where the
   PMFW has it; BACO; PrepareMp1ForReset). The `amd_core::IRecoveryPlatform` that ladders per-queue reset (K5), soft reset (K6) and these
-  resets belongs to the device instance (N1).
+  resets is `AmdNavi3xRecovery` (N1b-2i, wave 2 review round pass 2).
 - [x] K8 PCIe ASPM on NBIO 4.3 (15.5).
 - [x] K9 GPU clock counter and timestamps (15.6); the SMUIO segment base comes from IP discovery.
 
@@ -320,8 +418,24 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
   TCP / SQC / GL1C / GL2C caches from `gc_info` v1.2-v1.5, MALL with the Strix Halo doubling, `userq_ip_mask`), the gfx shadow / CSA /
   EOP and SDMA CSA answers of `IAmdInfoDevice::gfx_shadow` / `sdma_csa` (`AmdNavi3xInfo`). `enabled_rb_pipes_mask_hi` needs R6 (every
   GC 11 part has at most 24 backends, so the high word is 0; a wider mask is refused). The instance answering INFO with them is N1b.
-- [ ] M2 User queues (17.2) through AmdCore userq.
-- [ ] M3 Kernel queues exposed (17.3).
+- [x] M2 (wave 2 third round pass 3) User queues (17.2) through AmdCore userq: the GC 11 MQDs of 10.3 / 10.7 for user queues
+  (`AmdNavi3xUserq`), the device side (`AmdNavi3xUserqDevice`: GTT page pool, seq64 area, `AmdCoreUserqDevice`, the MES side held off
+  during a recovery, the device half of `IUserqPlatform`), the user-queue interrupts of 14.4 routed to it, its watchdog and failed
+  removals taking the full reset, `InstanceOptions::user_queues`. Host test AmdNavi3xUserqTest (AmdCore's manager end to end). Open,
+  with their causes: the render-node file that gives each process its manager over the process VM, the GEM doorbell buffer and the
+  write-pointer page (R14: a shared per-open-file object outside this unit; INFO keeps reporting no user-queue slots until then), and
+  the re-adding of every queue after a full reset (`restore_user_queues`, R15: `AmdCoreUserqManager` has no way to take its queues as
+  lost without REMOVE_QUEUE to a MES that no longer knows them). Since wave 2 implementation pass 6 the instance offers every
+  `amdgpu_user_queue` mode (`InstanceOptions::queue_mode`): mode 2 gives the GC block one gfx ring and no compute ring, the MES every
+  VMID but 0 (9.1), builds no kernel-queue command submission and offers no kernel ring in HW_IP_INFO (AmdNavi3xMesBlockTest,
+  AmdNavi3xBringUpTest, AmdNavi3xInfoTest `test_kernel_queues_disabled` / `submission_rings`).
+- [x] M3 (wave 2 implementation pass 5) Kernel queues exposed (17.3): `AmdNavi3xCs` (`amd_core::IAmdCsDevice`) with one
+  `AmdCoreScheduler` and one `AmdNavi3xJobRing` per kernel ring, the CS frames of 10.5 / 10.7 on the kernel rings' timelines, the VM
+  switch through GFXHUB's VMID manager, the GDS switch, user fences, the ring table by IP type and priority, the recovery hooks
+  (guilty job, blame, re-emission, cancel, kill), the instance's step 14. Host tests AmdNavi3xCsTest and AmdNavi3xSubmitTest
+  (`test_cs_fields`). Open, with their causes (Open gaps): the per-process file that runs AmdCore's CS ioctls over it (part of R14),
+  the PASID mapping and SPM VMID updates (no register index in the hardware document), secure compute IBs (refused with EINVAL), kernel
+  gfx shadowing (the shadow chunk is not used: no shadow buffer on kernel queues), F32 DE metadata only with a CSA.
 
 ### N. Plumbing
 
@@ -401,8 +515,19 @@ Bring-up order (section 18), small items. `[x]` done and tested against the host
   reset magic) after init, the INFO answers attached after start and resume, detached before stop, suspend and release, and the
   VRAM-lost counter from the reset magic at resume. Host tests: AmdNavi3xInfoDeviceTest (new, threads), a new case in
   AmdNavi3xInstanceTest.
-- [ ] N1b-2 The rest of the bring-up in `start()`: the recovery ladder platform of K7 (it needs the kernel ring schedulers of G8 for
-  its stop / restart / guilty-job steps); `bring_up` on by default once it runs (it also needs the scanout reservation of H1).
+- [x] N1b-2i (wave 2 review round pass 2) The recovery ladder platform of K7: `AmdNavi3xRecovery` (an `amd_core::IRecoveryPlatform`
+  over `AmdCoreRecovery`, `AmdCoreBringUp` and the bring-up's `amd_core::ResetMagic`) and `AmdNavi3xRecoveryEngines` (the GC block's
+  `reset_ring` / `soft_reset`, the SDMA block's `reset_queue` / `soft_reset`, the SMU reset, the POST). The kernel rings keep each
+  unfinished job's IBs (`resubmit`, `mark_failed`, `failed`) and run the IB test (`test_ib`). The instance builds it with the kernel rings
+  (`recovery()`, `recover_if_needed()`, run by `service_interrupts()`), with the method of `choose_reset_method` and the new
+  `InstanceOptions::reset_method`. Host tests: AmdNavi3xRecoveryTest (new, threads), `test_recovery` in AmdNavi3xGcBlockTest,
+  `test_reset_ring` in AmdNavi3xGcHostTest, `test_resubmit` in AmdNavi3xKernelRingsTest.
+- [x] N1b-2 (wave 2 implementation pass 6) The rest of the bring-up in `start()`: the firmware scan-out of 9.2 step 4 measured through
+  DisplayCore's DCN registers in every start (`AmdNavi3xScanout`, `facts().scanout`) and kept from VRAM offset 0 with
+  `reserved_vram_bytes` (`facts().reserved_vram`), and the bring-up on by default (`BringUpMode::kWhenPossible`: it runs where it is
+  safe, the GPU is left probe-only with the reason otherwise; `kRequired` makes every reason a failure; `kOff`). Host tests:
+  AmdNavi3xScanoutTest (new), AmdNavi3xInstanceTest (`test_scanout_reservation`, the registry start now probe-only for the lent
+  window's missing CPU view). A start with the whole bring-up running is N2.
 - [ ] N2 (partly: `AmdNavi3xGcInitTest` runs the PSP / RS64 GC init end to end on the register model; since wave 2 pass 4
   `AmdNavi3xGcHostTest` runs it with the real host, the KIQ and every kernel ring on CP models) A model of the whole GC bring-up
   for an end-to-end host test, and a multi-threaded test of the GC lock users. In wave 2 fourth round pass 4 the newer bring-up tests
@@ -412,7 +537,10 @@ ThreadSanitizer report. The ten threaded tests (Firmware, Nbio, Hub, Sdma, Submi
   Clock, Queues, Ih, and since wave 2 pass 3 GcInit and Instance) pass under g++ `-fsanitize=thread` with no report. Since wave 2 second
   round pass 1 AmdNavi3xBringUpTest runs COMMON, GMC and IH on one register model built from a discovery table, up to a PSP that does not
   answer, with every failure undone; a PSP load that succeeds needs a PSP model over this unit's memory (FirmwarePspSmu's `FakeAmdFwPsp`
-  reads buffers through its own fake GPU only: R10). The end-to-end model waits on the rest of N1b-2.
+  reads buffers through its own fake GPU only: R10). The end-to-end model of a start with the whole bring-up running (PSP, SMU, GC,
+  SDMA and MES on one model, then steps 10 to 14 of the instance) waits on that PSP model (R10). Wave 2 implementation pass 6 built
+  CsTest, MesBlockTest, InstanceTest, ScanoutTest, BringUpTest, UserqTest and RecoveryTest the same way (`build/hosttmp/navi3x-tsan-p6/run.sh`):
+  no ThreadSanitizer report.
 
 ## Never run on hardware
 
@@ -423,6 +551,14 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 
 | Gap | Cause |
 |---|---|
+| CS: PASID mapping and SPM VMID (wave 2 implementation pass 5) | `AmdNavi3xJobRing` reports neither ability to `AmdCoreVmidManager`: the hardware document gives no index for the IH PASID lookup register of a VMID nor for the RLC_SPM_MC_CNTL VMID field on GC 11, so a CS job's PASID is not written into the IH table (faults of CS jobs are reported without their PASID) and SPM_VMID (perf counters) is not switched. Needs the register facts. |
+| CS: secure compute IBs (wave 2 implementation pass 5) | A compute ring has no FRAME_CONTROL; the TMZ state of a compute IB would go through the IB's own bit, which Navi3x.md 10.5 does not describe. A CS job with a secure compute IB finishes with EINVAL (a fence-only frame) and nothing of it runs. |
+| CS: kernel-queue gfx shadowing (wave 2 implementation pass 5) | The CP_GFX_SHADOW chunk's shadow / CSA / GDS addresses are taken, but only the CSA is used (F32 DE metadata); the shadow-enable SET_Q_PREEMPTION_MODE of 10.5 needs a shadow buffer registered with the kernel queue's MQD, which the kernel gfx queue does not have. DE metadata is skipped without a CSA. |
+| CS: the writeback-only fence flag (wave 2 implementation pass 5) | AmdCore's `fence_writeback_only` (the user fence without its interrupt) maps to no extra bit on GC 11: the user fence's RELEASE_MEM never raises an interrupt, so the flag has no effect. |
+| G-FACTS: values of the 3D device the GC 11 documents leave open | Taken from other documents and recorded here rather than guessed: the sampler codes SQ_TEX_CLAMP (0 wrap, 1 mirror, 2 clamp to last texel, 3 mirror once to last texel, 6 clamp to border), SQ_TEX_XY_FILTER (0 point, 1 bilinear) and SQ_TEX_BORDER_COLOR (0 transparent black, 1 opaque black, 2 opaque white), SQ_RSRC_IMG_2D = 9 and SQ_SEL_* (0, 1, X..W = 4..7) from `Vega.Registers.md` / the Southern and Sea Islands documents (the Navi3x companions give the fields, not the codes); RSRC1 FLOAT_MODE 0xC0 (GcnShaderIsa.md MODE bits: f32 denormals flushed, f16/f64 kept) and RSRC3_GS CU_EN 0xFFFF / WAVE_LIMIT 0x3F, RSRC4_GS CU_EN 1, VGT_GS_MAX_VERT_OUT 1 from the existing Strix Halo driver (`Soc21/AmdGfx11Draw.cpp`, which runs on the Framework Desktop); late allocation from the GFX10 NGG rule of Navi1x.md 11.2 with the 1024 parameter-cache lines of Navi3x.md 11.7. The existing driver sizes subgroups 128 / 128 with PRIM_GRP_SIZE 252; this unit follows Navi1x.md 11.4 (256 / 256, PRIM_GRP_SIZE = the primitives), never checked on a chip. The RB+ (SX) registers have no GFX11 rule in the documents (Navi1x.md says they stay 0 on GFX10.1): target 0 is declared 8_8_8_8 with the 8-bit epsilon, SX_MRT0_BLEND_OPT BLEND_DISABLED without blending and the SX optimisation turned off with blending, which is always correct but may cost bandwidth. VGT_PRIMITIVE_TYPE is written with a plain SET_UCONFIG_REG (Navi3x.Commands.md gives SET_UCONFIG_REG_INDEX index 1 as reserved on GFX11). |
+| G-FEATURES: what the 3D device refuses | Not offered, and refused at creation or submit rather than drawn some other way: depth bias and the other kFeature2RasterizerState state, multisampling, more than one colour target, mipmaps, arrays, cube and 3D textures, texture views, anisotropy, comparison samplers, custom border colours, formats other than B8G8R8A8 / R8G8B8A8 Unorm and D32Float (with stencil), instancing (a draw of several instances draws one: no kFeatureInstancing in DeviceInfo), per-instance attributes, separate back-face stencil, wide lines and sized points, queries, compute, streamout, geometry and tessellation shaders, HTILE and DCC compression. These are further work on the same state and descriptor code, not hardware limits. |
+| G-ARCH: no 3D device on AArch64 | `graphics::IGraphicsDevice` carries floats in its structures and the AArch64 kernel is built without floating point: `AmdNavi3xGraphicsDevice` is compiled out there (`AMD_NAVI3X_GRAPHICS_DEVICE`). `AmdNavi3xGdState` and `AmdNavi3xGdQueue` build on every architecture (floats as bit patterns through `emulation::softfloat`). |
+| I-UCONFIG: the shared packet table's user-config range | AmdgpuCore's `pm4::register_range(kUconfig)` ends at 0xC400 (AmdgpuCore.Packets.md), but the GC 11 user-config space is 0x30000-0x3FFFF (Navi3x.Registers.md) and the attribute ring's `SPI_GS_THROTTLE_CNTL1` is at 0x31110. `AmdNavi3xState::emit_register_writes` writes user-config packets itself with REG_OFFSET up to 0x3FFF; AmdgpuCore's table should be widened (integration request R16 lists it). |
 | Registers named but not indexed by the companion | `GRBM_CNTL` and `DB_RING_CONTROL` (used by 7.3 step 9) and `CC_GC_SHADER_RATE_CONFIG` and `CC_GC_EDC_CONFIG` (entries 36 and 37 of the 11.0.3 IMU RLC RAM table) have no index in Navi3x.KernelRegisters.md. `generate_registers.py` supplements them (segment 0: 0x0DA0, 0x13BB, 0x10BC, 0x1E38, the same in the 11.0.0, 11.0.3 and 11.5.0 headers), taken from the Linux register headers; the companion should list them. |
 | SR-IOV virtual functions | `AmdNavi3xCommonBlock::sw_init` refuses a VF (`BlockStatus::kVirtualFunction`) before any write: a VF's COMMON block registers the host mailbox interrupts (the soc21 xgpu mailbox), which neither Navi3x.md nor this unit describes. Running as a VF needs that mailbox documented and built. |
 | Golden list conflict | Navi3x.md 16.1 says the driver applies `gc_11_0_1` and then `gc_11_0` on GC 11.0.1 / 11.0.4 and `gc_11_0` on every chip; Navi3x.GoldenRegisters.md says `gc_11_0` applies to "every other" GC. `apply_golden` follows 16.1 (the main document); the companion needs to be settled. Nothing is written under SR-IOV. |
@@ -438,7 +574,7 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | IH SRAM power gating off | Navi3x.md 14.3 gives only the enable sequence. `disable_sram_power_gating` (the IH block's `set_power_gating(false)`, which AmdCore's suspend calls) clears the two `MEM_POWER_CTRL_EN` bits, the first step of that sequence, and leaves the deep-sleep selection, so the memories stay powered until it is enabled again. The document should say what the driver writes to turn it off. |
 | RLC stop: no serdes wait | Navi3x.md 7.4 says to wait for the serdes to be idle after `RLC_CNTL` = 0, but the serdes status registers are not in the companion; the Linux GFX11 `rlc_stop` also only writes `RLC_CNTL` (looked up). `rlc_stop` writes only `RLC_CNTL`. |
 | A7 BAR sizing | `driver::IPciBus` has no BAR-size query: `probe_memory_bar` sizes a BAR by the standard all-ones probe with memory decoding off; the resize is AmdCore's `AmdCorePciFunction`. The rebar option defaults to on. |
-| Bring-up off by default (N1b-2) | `InstanceOptions::bring_up` runs `AmdNavi3xBringUp` (COMMON, GMC, IH, PSP, SMU, GC, SDMA, MES) in `start()`, but defaults to off: no display, no recovery and no user-space interface sit on top of it yet, and the VRAM the boot firmware still scans out of is not known to the instance (`reserved_vram_bytes`, 9.2 step 4 needs DCN registers: "Scanout reservation"), so the GART table, the PSP's TMR and ring could overwrite the boot frame buffer. `status()` says "probe only" without it. A chip whose PSP bootloader already ran (7.2 step 6) is reported in `facts()` and `status()`; with the option the instance passes its `AmdNavi3xResetHost` and `AmdNavi3xPost`, so `AmdNavi3xBringUp` resets it through the SMU, POSTs it and goes on (since wave 2 fifth round pass 5). |
+| Bring-up by default (N1b-2, wave 2 implementation pass 6) | `InstanceOptions::bring_up` defaults to `BringUpMode::kWhenPossible` (the hardware-on-by-default rule): `AmdNavi3xBringUp` (COMMON, GMC, IH, PSP, SMU, GC, SDMA, MES) runs in `start()` when the firmware scan-out was measured (or `reserved_vram_bytes` is set), the VRAM window's mapping takes byte access (x86-64 only until R9: `vram_view_byte_access`), the VRAM window has a CPU byte view and a firmware source exists; otherwise `status()` says "probe only: bring-up not safe here: <reason>". Nothing drives the display yet (H1): the boot frame buffer keeps scanning out of the reserved VRAM, and user space reaches the device only once R14 / R16 exist. A Navi 3x whose display engine the scan-out code cannot read (a DCN DisplayCore does not list, a missing register) stays probe-only rather than risk the frame buffer. A chip whose PSP bootloader already ran (7.2 step 6) is reported in `facts()` and `status()`; with the option the instance passes its `AmdNavi3xResetHost` and `AmdNavi3xPost`, so `AmdNavi3xBringUp` resets it through the SMU, POSTs it and goes on (since wave 2 fifth round pass 5). |
 | VBIOS sources (wave 2 fifth round pass 5) | AtomBios.md 7.1.1 names ACPI ATRM and VFCT, SPM (located through SRAT) and the platform ROM besides the VRAM copy, the ROM BAR and the ROM port. `driver::DriverServices` offers no ACPI method call, no ACPI table lookup and no SRAT, and the boot services' PCI option ROM image is gone after ExitBootServices, so `AmdNavi3xVbios` answers "absent" for those sources and the order moves on. On an APU (VFCT first, no ROM port) this leaves the VRAM copy (the carve-out, which BAR 0 maps) and the ROM BAR. Integration request R11. The disabled-ROM sequence of 7.1.3 is amdgpu's for SI / CIK / VI only. |
 | VBIOS posted test before the image (wave 2 fifth round pass 5) | 7.1.1 step 4 takes the VRAM copy only when the GPU does not need posting, but the test of 7.4 rule 6 reads BIOS_SCRATCH_7 at the scratch base that only the image's firmware_info gives. `AmdNavi3xVbios` takes the VRAM copy first, reads BIOS_SCRATCH_7 at its scratch base, and on a discrete chip drops it and tries the later sources when the bit is clear. An image that validates but whose scratch base is wrong would be trusted; needs the hardware test. |
 | ASIC_Init on GC 11 (wave 2 fifth round pass 5) | AmdgpuCore.md 7.5 says GC 11.0.0 and later wait for the PSP bootloader and then run the atomfirmware ASIC_Init with the boot clocks. `AmdNavi3xPost` runs it through the AtomBios interpreter with no PLL or MC space (amdgpu has neither on any chip); what a real Navi 3x ASIC_Init table touches has not been seen (no image was run): needs the hardware test. |
@@ -453,7 +589,8 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | GFXHUB 11.5.0 (GC 11.5.x / 11.7.x) | Navi3x.KernelRegisters.md's 11.5.0 section lists only 18 of the 46 hub registers the enable and flush use (its sources do not include `gfxhub_v11_5_0.c`). `generate_hubs.py` marks the rest absent, so `enable`, `flush_cpu` and `emit_vm_flush` refuse with `kAbsent` on those chips. The generated `at(Gc1150)` of `AmdNavi3xRegisters.hpp` falls back to 11.0.0 indices for GCVM registers the 11.5.0 section does not list; the hub code does not use it. The companion needs the 11.5.0 GCVM indices. |
 | MMHUB 3.4.x | has no registers in the companion: `mmhub_table` returns null and the hub is refused. MMHUB 3.3.x's SAW registers are listed but no step of 9.3 uses them. No MMHUB lists `FB_LOCATION_TOP`, so `read_vram_location` reads base only and the size comes from the caller. |
 | PASID lookup table (9.5 step 5) | `IH_VMID_0_LUT` / `IH_VMID_0_LUT_MM` have no index in the companion, so the ring flush does not write the VMID-to-PASID entry and a flush by PASID without the KIQ / MES is not possible. |
-| Scanout reservation (9.4) | `D1VGA_CONTROL` and the HUBP0 / HUBPREQ0 registers that 9.4 reads to keep the firmware frame buffer are not in the companion (they are DCN registers); the DisplayCore unit has to supply them. |
+| Scanout reservation (9.2 step 4, wave 2 implementation pass 6) | The registers come from DisplayCore's tables (`AmdNavi3xScanout`). Read in the document's way: D1VGA_CONTROL is instance 1 of DisplayCore's `D{n}VGA_CONTROL`; a DCN without it (3.5 and later in DisplayCore's tables) is taken as having no VGA block, so VGA mode off (DisplayCore.md 7.2 step 2 also only touches the instances a version has); the HUBP / HUBPREQ instance 0 is the first pipe; the reservation's 9 MiB minimum (Vega 10, Raven, Renoir, Apple boards) applies to no GC 11 part; a size larger than VRAM is refused as not a programmed scan-out (`kImpossible`), which leaves the GPU probe-only. Never read on a chip: whether the firmware's GOP frame buffer always starts at VRAM offset 0 on Navi 3x and the APUs is a hardware test (19). |
+| MES HQD masks with kernel queues off (16.5 mode 2, wave 2 implementation pass 6) | Navi3x.md 10.2 gives `gfx_hqd_mask` "the same formula" as compute: all queues of a pipe except `ceil(kernel_rings / pipes)`. With one kernel gfx ring the unit keeps queue 0 of gfx pipe 0 and gives pipe 1 no mask (the topology has one gfx pipe, as with RS64 or TMZ), and every compute queue goes to the MES. Whether the MES wants gfx pipe 1 as well in mode 2 is not in the document. |
 | Conditional execution scope (10.5) | The `COND_EXEC` guard covers the VM switch to the last IB and not the fence and the frame end, so a skipped job still signals its fence (the document does not say where the skip ends). |
 | GDS_COMPUTE_MAX_WAVE_ID (10.5 step 5) | The document names `SET_CONFIG_REG`, but the register (dword 0x3348) is outside the config range of 10.3; it is written with `WRITE_DATA` to the register. |
 | DE-meta GDS address (10.5) | The GDS backup area is the page-aligned tail of the CSA (Navi1x.md); a tail that is not page aligned would round up past the CSA, so `csa_gds_backup_address` refuses it. |
@@ -480,7 +617,20 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | GC block load modes | `AmdNavi3xGcBlock` offers the PSP load only (`GcBlockConfig::load` other than kPsp is refused with kBadConfig): the RLC-backdoor and direct loads of 7.3 run in AmdNavi3xGcInitTest but the device never selects them (FirmwarePspSmu.md: PSP load on every GC 11 part). |
 | MES aggregated-doorbell page (wave 2 fourth round pass 4) | Navi3x.md 10.2 says "MES doorbell page start + 2 x level" without placing the page. `AmdNavi3xMesBlock` takes the 4 KiB page at 32-bit slot 0x800 (BAR byte 0x2000), past the kernel assignment of 4.1 (the last index 0x190 is slot 0x320); the reference driver puts it in the page after its kernel doorbell range (`db_start_dw_offset`); that this is slot 0x800 on GC 11 was not confirmed. The block refuses a page outside the doorbell BAR. Needs the hardware test. |
 | MES event-log size and firmware contexts | Navi3x.md 7.5 step 2.1 and 10.2 give no event-log size: `MesBlockConfig::event_log_bytes` is the caller's (0, off, by default; `BringUpConfig::mes_event_log_bytes`). 10.2 sets `use_rs64mem_for_proc_gang_ctx` "when the firmware keeps process and gang contexts" without saying how the driver knows: `MesBlockConfig::firmware_contexts` is off by default and the bring-up does not set it. |
-| Kernel ring fences and interrupts | (still open after wave 2 sixth round pass 6) The kernel gfx / compute / SDMA rings run their ring tests by register and write-back polling; their fence timelines and the IH router binding of the EOP / SDMA trap interrupts (14.5) wait on the IGraphicsDevice (G8) and the scheduler entities. |
+| Kernel ring fences and interrupts | Closed in wave 2 review round pass 1: `AmdNavi3xKernelRings` gives every kernel ring its fence timeline and `AmdNavi3xInterrupts` binds them into the router (G8a). The scheduler entities of user contexts (several submitters with priorities on one ring, AmdgpuCore.md 10.6 entities) are not built: the kernel rings take jobs in submission order under the ring's lock. |
+| IH line outside x86-64 | `AmdNavi3xInstance` sends the IH's message as an MSI only on x86-64 (0xFEE00000 \| APIC id << 12, as Navi4x). On AArch64, RISC-V and LoongArch the message address belongs to the interrupt controller (GICv3 ITS, IMSIC, AVEC), which `IInterruptLines` does not describe, so the owner polls `service_interrupts()` and the fence waits poll their slots. Needs a message-address service in the shared driver layer. |
+| Soft recovery on GC 11 (wave 2 review round pass 2) | AmdgpuCore.md 15.2 gives the wave kill for GC 9 (SQ_CMD CMD 3 "kill", MODE 1 broadcast, CHECK_VMID 1, the VM id, inside RLC safe mode); Navi3x.md 15.4 does not repeat it for GC 11. `AmdNavi3xRecoveryEngines::kill_waves` writes the GC 11 `SQ_CMD` (segment 0, 0x111B, fields of Navi3x.KernelRegisters.md) the same way, on the assumption (not checked against any source) that the GC 11 SQ takes the same command. Kernel jobs run with VM id 0, so the kill is for VM id 0. Needs the fact in Navi3x.md. |
+| MQD after a per-queue reset (wave 2 review round pass 2) | 15.4 says the MQD is restored and the queue remapped. `AmdNavi3xGcHost::reprogram_ring` builds the MQD again from the ring (the same fields the bring-up wrote, read and write pointers 0) instead of copying a saved MQD back: the kernel rings start again from word 0 after `ring.init()`, so the saved pointers would be wrong. The fence slot must keep its address (checked). |
+| Jobs after lost VRAM (wave 2 review round pass 2) | After a full reset that lost VRAM, the unfinished kernel jobs fail (`force_completion`) instead of being written again: their IBs and buffers lived in memory that is gone. Without lost VRAM the innocent jobs are written again; the guilty one always fails. |
+| User-queue HQD priorities (wave 2 third round pass 3) | Navi3x.md 10.3 says the user queues' pipe and queue priorities come "from the queue's priority" and names the values (pipe priority 1 normal, 2 high; queue priority 15 and gfx PRIORITY_LEVEL 1 for the maximum) without the mapping from the four user levels. `userq_hqd_priority` takes low: pipe 0; normal-low and normal-high: pipe 1, queue 0; high: pipe 2, queue 15, gfx high. The MES gang priority (10.2) is AmdCore's mapping. Needs the fact in the document. |
+| User queues after a full reset (wave 2 third round pass 3) | `AmdNavi3xRecovery::restore_user_queues` adds nothing back: after the reset the MES knows no user queue, and `AmdCoreUserqManager` can only re-add queues it took off with REMOVE_QUEUE (`suspend` / `resume`). Integration request R15. Until then a full reset leaves the user queues off the hardware: their fences time out and the watchdog asks for another reset. |
+| SDMA user queues and TMZ (wave 2 third round pass 3) | `v11_sdma_mqd` has no TMZ field: protected SDMA work is marked per packet (the COPY TMZ bit, 10.7). A SECURE SDMA queue (which AmdCore allows only with TMZ on) gets the same descriptor. |
+| User-queue GTT (wave 2 third round pass 3) | The kernel memory hands out at most 64 buffers, so the user queues' MQDs and context pages come from `AmdNavi3xUserqPool`: up to 20 chunks of 64 pages (1280 pages: 512 gangs with an MQD page each and 128 process contexts), page runs within a chunk. A device with more queues than that answers ENOMEM. |
+| No coredump sink (wave 2 review round pass 2) | AmdgpuCore.md 15.4 step 2 takes a device coredump before a full reset. `driver::DriverServices` has nowhere to put one, so `skip_coredump()` answers true. |
+| No RAS to restore; user queues not restored (wave 2 review round pass 2) | `resume_ras()` of the ladder does nothing: the RAS block is not built (no TA is started, see below). `restore_user_queues()` adds nothing back although M2 is built: R15 (see User queues after a full reset). |
+| Job time-out check is owner-driven (wave 2 review round pass 2) | The recovery runs when the owner calls `service_interrupts()` (or `recover_if_needed()`): the instance starts no watchdog thread of its own. With the x86-64 MSI line the IH is processed by the work thread, but the job time-out is still found only by that call. A timer service in `driver::DriverServices` would let the instance arm one. |
+| Guilty job failure kept by the unit (wave 2 review round pass 2) | `AmdCoreFences` signals a sequence as finished or force-fails every unfinished one; it cannot fail one sequence while the later ones finish. `AmdNavi3xKernelRings` keeps a list of the last 128 failed sequences per ring (`mark_failed`) and `wait()` answers `kFailed` for them; the timeline itself shows them as finished. Integration request R13. |
+| Kernel ring job time-out | `AmdNavi3xKernelRings::hung()` takes the 2000 ms of AmdgpuCore.md 10.6 (`kDefaultJobTimeoutMs`) unless the owner passes another value; Navi3x.md gives no GC 11 value. |
 | KIQ ring re-initialised by the host | `AmdCoreRing::init()` gives back its write-back slots and takes the lowest free ones again; the KIQ's `AmdCoreFences` keeps the fence slot it was built on. `AmdNavi3xGcHost::start_kiq` refuses (kRing) when the re-init moved that slot (R7). |
 | loongarch64 compile warnings | The warnings of the loongarch64 compile (two per source) are the clang driver's "triple-implied ABI conflicts with provided target-abi 'lp64s'", from the flags `scripts/driver-unit-check.sh` takes from `build-loongarch64` (`cmake/loongarch64.cmake` passes `-mabi=lp64s` with the `loongarch64-unknown-elf` triple). None is in this unit's code: x86_64, aarch64 and riscv64 compile with 0 warnings. Contract 8.6 (no warnings) therefore cannot hold for loongarch64 until R8 is applied. |
 | Hardware tests | Every item of Navi3x.md section 19 "Needs a hardware test" applies; nothing of this unit has run on a GPU. |
@@ -488,7 +638,7 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 | NBIO 7.11.4 clock gating | No `CPM_CONTROL` / `PCIE_CNTL2` index for NBIF 6.3.1 / 4.10 in the companion: `set_clock_gating` returns kAbsent. |
 | HDP_CLK_CNTL on HDP 6.1.0 | The companion lists HDP 6.0.0 only; the 6.1.0 index 0xD5 is taken from 15.1. ATHUB 3.0.1 / 3.3.0 / 3.4.2 `ATHUB_MISC_CNTL` indices (0xD7, 0xD8) likewise come from 15.1, not the companion. |
 | INFO facts looked up (wave 2 sixth round pass 6) | Navi3x.md 17.1 and AmdgpuCore.md leave these open; looked up in the Linux driver (recorded, not transcribed). SENSOR on SMU 13.0.0 / 13.0.7: GFX_SCLK is the post-deep-sleep average gfx clock while AverageGfxActivity is at most 15 %, the pre-deep-sleep one otherwise (MHz, x100 by AmdCore); GFX_MCLK is CurrClock[UCLK]; GPU_LOAD AverageGfxActivity; GPU_AVG_POWER AverageSocketPower; VDDGFX AvgVoltage[GFX]; GPU_INPUT_POWER, VDDNB and GPU_TEMP are not read by the SMU there (EOPNOTSUPP), which the INFO ioctl answers as EINVAL. The pstate clocks: gfx peak = the pptable's GameClockAc when non-zero and below the gfx DPM maximum, else that maximum; gfx standard = BaseClockAc by the same rule; UCLK standard and peak = the UCLK DPM maximum; min = the DPM minima. FW_VERSION: MEC2 is 0 on GC 11; IMU and SMC report feature 0 (SMC = GetSmuVersion); sOS reports the header ucode version with the sOS descriptor version as feature; TOC and TA report the descriptor version as both; MES / MES_KIQ report the raw CP_MES_GP3_LO word, the KIQ's read with pipe 1 of ME 3 selected. GDS: GWS 64 and OA 16 entries (the 4 KiB GDS is the document's). READ_MMR_REG answers GB_ADDR_CONFIG from GC init's cached value. |
-| INFO answers not given (wave 2 sixth round pass 6) | The APU sensors (SMU 13.0.4 / 13.0.11, 14.0.x, 15.0.x metrics) are not answered (EINVAL as with DPM off): their SmuMetrics_t semantics are not in the document. CRTC_FROM_ID, VIDEO_CAPS and the RAS queries answer as a device without display, video and RAS (H1 / H2, RAS off). DEV_INFO's PCIe generation and width masks are 0: this unit has no link-capability query (the slot cap of the SMU's PCIe levels is the caller's). User queues are reported off (`userq_ip_mask` 0) until M2. |
+| INFO answers not given (wave 2 sixth round pass 6) | The APU sensors (SMU 13.0.4 / 13.0.11, 14.0.x, 15.0.x metrics) are not answered (EINVAL as with DPM off): their SmuMetrics_t semantics are not in the document. CRTC_FROM_ID, VIDEO_CAPS and the RAS queries answer as a device without display, video and RAS (H1 / H2, RAS off). DEV_INFO's PCIe generation and width masks are 0: this unit has no link-capability query (the slot cap of the SMU's PCIe levels is the caller's). User queues are reported off (`userq_ip_mask` 0) until the render-node file of R14 exists, although the device side (M2) is built. |
 | MMHUB 3.0.2 / 3.4.x `MM_ATC_L2_MISC_CG` | Not in the companion. Navi 33 (3.0.2) has no MC clock-gating flag, so nothing is lost there; 3.4.x (GC 11.7) is refused with kBadConfig. |
 
 ## Integration requests
@@ -498,8 +648,9 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 - Change: add the line `src/Hardware/GraphicsProcessingUnit/AMD/Navi3x` after the AmdgpuCore and FirmwarePspSmu lines.
 - Why: the kernel build does not compile the unit until it is listed; the manifest now names `register_amd_navi3x`.
 - Without it: nothing of the unit is in a kernel image; every part is checked by its host tests only. Once listed, a Navi 3x adapter
-  that no other driver took gets an `amd-navi3x` probe instance (identification, VRAM size); the existing Soc21 Strix Halo driver
-  keeps the GPU it drives, since the pool offers the units only adapters left without a driver.
+  that no other driver took gets an `amd-navi3x` instance (identification, VRAM size, and since wave 2 implementation pass 6 the
+  bring-up wherever it is safe: N1b-2); the existing Soc21 Strix Halo driver keeps the GPU it drives, since the pool offers the units
+  only adapters left without a driver.
 
 ### R2: AmdCore `imu_image_optional` against Navi3x.md 8.1
 - File: `src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFirmware.cpp` (`imu_image_optional`)
@@ -561,7 +712,9 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
   the uncached device mapping that `map_registers` gives.
 - Why: `AmdNavi3xInstance::vram_cpu()` hands the bring-up a byte view of the mapped VRAM window; byte copies to an uncached mapping are
   slow on x86-64 and unaligned accesses to Arm Device memory fault.
-- Without it: the bring-up option (off by default) uses the uncached mapping, which is correct on x86-64 only.
+- Without it: the bring-up uses the uncached mapping, which takes byte copies on x86-64 only. Elsewhere
+  `InstanceOptions::vram_view_byte_access` (`kVramViewByteAccessSafe`) is false, so the default `kWhenPossible` leaves the GPU
+  probe-only ("VRAM window mapped uncached") and `kRequired` fails (AmdNavi3xInstanceTest `test_scanout_reservation`, review after pass 6).
 
 ### R11: ACPI access for the video BIOS sources
 - File: `src/Hardware/Driver/DriverRegistry.hpp` (`DriverServices`) and its kernel implementation
@@ -579,6 +732,55 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 - Why: a family unit's bring-up hands the PSP buffers from its own memory (GART / VRAM addresses), which the model cannot read today.
 - Without it: AmdNavi3xBringUpTest stops at a PSP that does not answer; the PSP block itself is tested end to end over the fake GPU
   (AmdNavi3xPspBlockTest).
+### R12: message-signalled interrupt addresses outside x86-64
+- File: `src/Hardware/Driver/InterruptLines.hpp` (and the kernel's `KernelInterruptLines`)
+- Change: let `allocate_message_line()` return the message address and data for the platform's interrupt controller (GICv3 ITS
+  doorbell, RISC-V IMSIC page, LoongArch AVEC), not only the x86 vector.
+- Why: `AmdNavi3xInstance` (like Navi4x) can program the IH's MSI only with the x86 address form.
+- Without it: on AArch64, RISC-V and LoongArch the IH is polled (`service_interrupts()`); the kernel ring waits still finish by polling
+  their fence slots.
+
+### R13: AmdCore per-sequence failure on a fence timeline
+- File: `src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFences.hpp/.cpp`
+- Change: `fail(uint64_t sequence)`: mark one unfinished sequence failed, so that its waiters see the failure when the fence passes it.
+- Why: the recovery of 15.4 fails the guilty job and lets the innocent jobs after it finish.
+- Without it: `AmdNavi3xKernelRings` keeps its own failed list (the last 128 per ring) and `wait()` reports it; a waiter on the
+  `driver::FenceTimeline` itself sees the guilty job as finished.
+
+### R14: a render-node file for the GC 11 user queues and command submission
+
+- Command submission (M3): the same per-open-file object builds an `amd_core::AmdCoreCsFile` over `AmdNavi3xInstance::cs()` (the
+  `IAmdCsDevice`) with the process VM's `ICsVm` and the BO list, and dispatches DRM_AMDGPU_CS / CTX / WAIT_CS / WAIT_FENCES /
+  FENCE_TO_HANDLE through it.
+- Change: a per-open-file object (as Navi4x's R9 asks for its unit) that builds, per process, amd_core's `AmdCoreUserqManager` over
+  `AmdNavi3xUserqDevice::core()` / `mes()` with a class derived from `AmdNavi3xUserqPlatform` adding the process half of
+  `IUserqPlatform` (the process VM's `IUserqAddressSpace`, user copies, the GEM DOORBELL buffer pin, the write-pointer page's GART
+  binding, `read_wptr`), maps the seq64 area into the process VM (`AmdCoreSeq64::map_into`), dispatches DRM_AMDGPU_USERQ /
+  USERQ_SIGNAL / USERQ_WAIT through `AmdCoreUserqSync`, and suspends / resumes its managers around the device's suspend. INFO's
+  `userq_slots` / `queue_mode` follow once it exists (`AmdNavi3xInfoHost` reports kernel queues only until then).
+- Why: the GEM objects, the process VM and the file live in the shared render-node layer, not in a unit.
+- Unit side: `AmdNavi3xInstance::user_queues()` (with `InstanceOptions::queue_mode` 1 or 2), `AmdNavi3xUserqPlatform`, and for M3
+  `AmdNavi3xInstance::cs()`.
+
+### R15: AmdCore user queues lost in a reset
+
+- Change: an `AmdCoreUserqManager` call that marks every added queue as off the hardware without REMOVE_QUEUE (the MES that knew them
+  is gone after a full reset of 15.4), so that `resume()` adds them again with their kept ADD_QUEUE requests; and after lost VRAM
+  fails their fences (ECANCELED) instead. A device-wide list of managers on `AmdCoreUserqDevice` for the recovery to walk.
+- Why: `restore_user_queues` (AmdgpuCore.md 15.4 step 8) cannot be written without it; see Open gaps.
+- Unit side: `AmdNavi3xRecovery::restore_user_queues` and the instance's `recover_if_needed`, which already holds the MES side off for
+  the whole recovery.
+
+### R16: hand the GC 11 3D device to the 3D stack, and widen AmdCore's user-config range
+
+`AmdNavi3xGraphicsDevice` needs an owner outside the unit: once the instance's bring-up has the gfx kernel ring (G8a), the kernel's 3D
+stack (`ScheduledDevice` over an `IGraphicsDevice`, contract 4.3) should construct `AmdNavi3xGdKernelGtt` over the instance's
+`AmdNavi3xMemory`, `AmdNavi3xGdKernelRing` over `AmdNavi3xKernelRings` (`gfx_ring()`), `AmdNavi3xGdRingQueue`, and the device with a
+`GdChip` filled from the GC bring-up (shader engines, `max_render_backends`, the fewest good CUs of an active shader array, the GL2 size
+from gc_info, the kernel's PA_SC_TILE_STEERING_OVERRIDE), give it the screen for `present()`, and offer it where the 3D stack picks its
+device. The unit cannot do this itself: the 3D stack's device selection lives outside the unit folder. Separately, AmdgpuCore's
+`pm4::register_range(RegisterSpace::kUconfig)` should end at 0x10000 for GC 10 and later (Navi1x.md 5, Navi3x.Registers.md), so that
+`set_registers()` can write the whole user-config space (I-UCONFIG).
 
 ## How to check
 
@@ -586,15 +788,17 @@ Navi3x.md section 19 "Needs a hardware test" all apply.
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --clean
 ```
 
-Run one test with `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --test AmdNavi3xNbioTest`. Twenty-six tests are linked with `-pthread` in `Driver.unit` (Firmware, Nbio, Hub, Sdma, Submit, Clock, Queues, Ih, Lsdma, PspLoad, Reset, ResetPsp, GcInit, GcHost, Instance, SocBlocks, IhBlock, PspBlock, FwDevice, FirmwareSet, BringUp, Smu, GcBlock, MesBlock, Vbios, InfoDevice). The review after wave 2 pass 6 built the first seventeen with g++ `-fsanitize=thread` (clang's TSan runtime is not installed here; sources and flags from `scripts/driver_units.py test-command`, output in `build/hosttmp/navi3x-tsan-review/`, run under `setarch -R`), and wave 2 fourth round pass 4 the newer ones (`build/hosttmp/navi3x-tsan-p4/`): every one passes with no ThreadSanitizer report. On hardware, once R1 is applied, look for the boot-log line of the instance: `identified NAVI31 (probe only: ...)` (with `[PSP bootloader already ran: reset needed before init]` when 7.2 step 6 says so) or the failing step (`not a GC 11 part`, `BARs: too small`, ...).
+Run one test with `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi3x --test AmdNavi3xNbioTest`. Thirty-two tests are linked with `-pthread` in `Driver.unit` (Firmware, Nbio, Hub, Sdma, Submit, Clock, Queues, Ih, Lsdma, PspLoad, Reset, ResetPsp, GcInit, GcHost, Instance, SocBlocks, IhBlock, PspBlock, FwDevice, FirmwareSet, BringUp, Smu, GcBlock, MesBlock, Vbios, InfoDevice, KernelRings, Interrupts, Recovery, Userq, Cs, Scanout). The review after wave 2 pass 6 built the first seventeen with g++ `-fsanitize=thread` (clang's TSan runtime is not installed here; sources and flags from `scripts/driver_units.py test-command`, output in `build/hosttmp/navi3x-tsan-review/`, run under `setarch -R`), and wave 2 fourth round pass 4 the newer ones (`build/hosttmp/navi3x-tsan-p4/`): every one passes with no ThreadSanitizer report. Wave 2 review round pass 1 built the two new threaded tests (KernelRings, Interrupts) the same way (`build/hosttmp/navi3x-tsan-rr1/`): no report. Wave 2 third round pass 3 built Userq, Interrupts, Recovery and
+KernelRings the same way (`build/hosttmp/navi3x-tsan-p3r/run.sh`): Recovery reported a race in the test's CP model (`FakeAmdNavi3xCp`
+wrote fence and read-pointer slots with plain stores while the driver reads them atomically), fixed in the model; then no report. On hardware, once R1 is applied, look for the boot-log line of the instance: `identified NAVI31 (memory, interrupts, firmware, GC, SDMA, MES and kernel rings up; ...)`, or `identified NAVI31 (probe only: bring-up not safe here: <reason>)` (with `[PSP bootloader already ran: reset needed before init]` when 7.2 step 6 says so) or the failing step (`not a GC 11 part`, `BARs: too small`, ...).
 
-Last result (review after wave 2 sixth round pass 6, `--clean`):
+Last result (review after wave 2 implementation pass 6; the whole check with `--clean` after the last source change):
 
 ```
-compile x86_64: ok (46 sources, 0 warnings)
-compile aarch64: ok (46 sources, 0 warnings)
-compile riscv64: ok (46 sources, 0 warnings)
-compile loongarch64: ok (46 sources, 92 warnings)   (toolchain ABI-flag warnings, R8)
-test AmdNavi3x*Test: 36 of 36 passed
+compile x86_64: ok (57 sources, 0 warnings)
+compile aarch64: ok (57 sources, 0 warnings)
+compile riscv64: ok (57 sources, 0 warnings)
+compile loongarch64: ok (57 sources, 114 warnings)   (toolchain ABI-flag warnings, R8)
+test AmdNavi3x*Test: 44 of 44 passed
 driver-unit-check: AmdNavi3x passed
 ```

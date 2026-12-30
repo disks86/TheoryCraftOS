@@ -46,7 +46,8 @@
 //
 // Layout the device programs around the code (ShaderMetadata::target, indices below):
 //   vertex   the UVS holds the position at dwords 0..3, varying slot j at 4 + 4j, the point size (when written) after the last slot;
-//            ShaderLink::location of an output is its varying slot (kNoLocation for the position and the point size)
+//            ShaderLink::location of an output is its varying slot (kNoLocation for the position and the point size). The slots are the
+//            outputs in declaration order, except that those compile_vertex() is told are read flat come after all the others (kFlatSlots)
 //   fragment coefficient set k is CF(4k .. 4k + 3); set 0 is W (for FITRP), varying slot j component c is set 1 + 4j + c;
 //            ShaderLink::location of an input is its varying slot. Colour target t is written as four F32 values to pixel output
 //            registers 4t .. 4t + 3 (compile(); compile_for_targets() packs U8888 targets into one register each, the targets taking the
@@ -71,8 +72,12 @@
 // Fixed-point texel data is returned as float (.FCNORM); results are F32. Each sampled SAMP[i] has a block of eight shared registers after
 // the IMM rows (in SAMP order), which the device fills from ShaderUniform::Kind::Target entries (usc_uniform below).
 //
-// Not translated (ShaderError::Unsupported with a message naming the opcode): KILL / KILL_IF, the fragment position and face inputs,
-// TXB / TXL on a cube-map array (the dialect puts both the LOD and the layer in .w).
+// The fragment position input (IN[POSITION], at most one): x and y are moved from the special registers x_p / y_p in the prologue; z and w,
+// when a source swizzle names them, are FITR'd (1D, without perspective) from the coefficient set kCoefficientZ (after the varyings') and
+// from the W set 0. The input has no varying slot (its ShaderLink location is kNoLocation).
+//
+// Not translated (ShaderError::Unsupported with a message naming the opcode): KILL / KILL_IF, the face input (FACE: face_orient's value is
+// not in the document), TXB / TXL on a cube-map array (the dialect puts both the LOD and the layer in .w).
 //
 // Locking: none; compile() keeps no state between calls (reentrant) and allocates from the allocator given at construction.
 #pragma once
@@ -97,16 +102,52 @@ inline constexpr uint32_t kPixelOutputs = 8;        // fragment: pixel output re
 inline constexpr uint32_t kPixelOutputFormat = 9;   // fragment: bit t set: colour target t is one U8888 register (else four F32 registers)
 inline constexpr uint32_t kGroups = 10;             // instruction groups in the code
 inline constexpr uint32_t kDepthFeedback = 11;      // fragment: 1 when the program feeds its depth back (DEPTHF): the device draws it with
-                                                    // PASSTYPE DEPTH_FEEDBACK and the ISP vistest bit; 0 otherwise
+                                                    // ISPA PASSTYPE DEPTH_FEEDBACK; 0 otherwise
 inline constexpr uint32_t kTextureStateBase = 12;   // shared register of the first sampled texture's state block, or 0xFFFFFFFF
 inline constexpr uint32_t kTextureCount = 13;       // state blocks (one per sampled SAMP, in SAMP order, kTextureStateWords apart)
 inline constexpr uint32_t kPixelOutputBases = 14;   // fragment: bits 4t + 3 .. 4t: the first pixel output register of colour target t
+inline constexpr uint32_t kFlatSlots = 15;          // vertex: the last kFlatSlots of the kVaryingSlots slots are the flat outputs (compile_vertex)
+inline constexpr uint32_t kTextureTargets2D = 16;   // bit i: SAMP[i] is sampled and declared 2D (not an array): what a 2D image (TEXTYPE 2D or
+                                                    // STRIDE) bound to it answers with SMP2D
+// Fragment: the coefficient set the program iterates the window depth from (POSITION.z read: the device iterates the TSP vertex's
+// unclamped z, OUTPUT_SEL tsp_unclamped_z_pres, into it), or 0xFFFFFFFF. It lies after the varyings' sets (1 + 4 * kVaryingSlots).
+// POSITION.x / .y come from the special registers x_p / y_p (the pixel's centre in window coordinates, Mesa's reading: status file),
+// POSITION.w is the iterated 1 / w of set 0 (kCoefficientW is then 0 even when no varying is perspective-correct).
+inline constexpr uint32_t kCoefficientZ = 17;
 }  // namespace usc_target
 
 // How a colour target's value leaves the program in the pixel output registers (compile_for_targets): F32x4 as four F32 registers (the PBE
 // reads them with SOURCE_FORMAT F16_PER_CHANNEL's 32-bit registers), U8888 as one word of four unsigned normalised bytes, red in bits 7:0,
 // green 15:8, blue 23:16, alpha 31:24 (the PBE reads it with SOURCE_FORMAT 8_PER_CHANNEL). The targets take the registers in order.
 enum class UscColourFormat : uint8_t { F32x4 = 0, U8888 = 1 };
+
+// The format of a vertex input in memory (compile_vertex), numbered as graphics::VertexFormat (Graphics3D/IGraphicsDevice.hpp; the graphics header
+// cannot be included here, it has float members the AArch64 kernel does not compile): values 0..47 are type * 4 + components - 1 with the types
+// Float, Unorm8, Snorm8, Uint8, Sint8, Unorm16, Snorm16, Uint16, Sint16, Half, Uint32, Sint32; then the packed Bgra8Unorm (48), Rgb10A2Unorm (49),
+// Rgb10A2Uint (50), Rg11B10Float (51), Bgrx8Unorm (52). The vertex PDS program fetches usc_vertex_format_dwords() whole dwords of the attribute
+// into VI(4i) .. VI(4i + n - 1) as they are in memory; the program converts them:
+//   Float, Uint32, Sint32   read where they are; nothing to convert.
+//   Unorm / Snorm           the field (shifted out and masked, or sign-extended by a left and an arithmetic right shift), converted to float
+//                           (UNPCK U32 / S32) and divided by 2^n - 1 (2^(n-1) - 1) with one correction step, q = x r, q + (x - q d) r, which
+//                           gives the correctly rounded quotient for every value of 8, 10, 16 and 2 bits; Snorm then clamped to -1.
+//   Uint / Sint             the field zero- or sign-extended (an integer input).
+//   Half, Rg11B10Float      a normal value rebiased in the integer unit ((field << (23 - m)) + (112 << 23)), a denormal one converted as
+//                           field * 2^(-14 - m), infinity and NaN as (field << (23 - m)) | 0x7F800000, chosen by two selects; the half's sign
+//                           ORed in. No floating-point denormal is ever an operand (a core that flushes them still gets the exact value).
+// Components the format does not have read 0, the fourth 1 (the integer 1 for an integer format), as literals of the program.
+enum class UscVertexFormat : uint8_t {
+  Float1 = 0, Float2, Float3, Float4,
+  Unorm8x1 = 4, Unorm8x2, Unorm8x3, Unorm8x4, Snorm8x1 = 8, Snorm8x2, Snorm8x3, Snorm8x4, Uint8x1 = 12, Uint8x2, Uint8x3, Uint8x4,
+  Sint8x1 = 16, Sint8x2, Sint8x3, Sint8x4, Unorm16x1 = 20, Unorm16x2, Unorm16x3, Unorm16x4, Snorm16x1 = 24, Snorm16x2, Snorm16x3, Snorm16x4,
+  Uint16x1 = 28, Uint16x2, Uint16x3, Uint16x4, Sint16x1 = 32, Sint16x2, Sint16x3, Sint16x4, Half1 = 36, Half2, Half3, Half4,
+  Uint32x1 = 40, Uint32x2, Uint32x3, Uint32x4, Sint32x1 = 44, Sint32x2, Sint32x3, Sint32x4,
+  Bgra8Unorm = 48, Rgb10A2Unorm = 49, Rgb10A2Uint = 50, Rg11B10Float = 51, Bgrx8Unorm = 52,
+};
+inline constexpr uint32_t kUscVertexFormats = 53;
+// The bytes of one attribute in memory and the dwords the vertex PDS program fetches for it (the bytes rounded up to dwords); 0 for a value
+// that is not a format.
+uint32_t usc_vertex_format_bytes(UscVertexFormat format);
+inline uint32_t usc_vertex_format_dwords(UscVertexFormat format) { return (usc_vertex_format_bytes(format) + 3) / 4; }
 
 // The shared registers of one sampled texture: ShaderUniform entries of Kind::Target whose `bits` say which word of which SAMP goes there
 // (PowerVrRogue.ControlStream.md, rogue/texstate.xml). Words 0..3: IMAGE_WORD0 bits 31:0 and 63:32, then IMAGE_WORD1 (or STRIDE_IMAGE_WORD1)
@@ -146,6 +187,15 @@ class PvrRogueShaderBackend final : public gpu::IShaderBackend {
   // it does not give.
   [[nodiscard]] gpu::ShaderError compile_for_targets(const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
                                                      ArrayView<const UscColourFormat> formats, gpu::ShaderBinary& out) const;
+  // A vertex program whose input IN[i] has the memory format inputs[i] (inputs past the array: Float4); the conversions above. BadArgument for a
+  // value that is not a format or a stage other than Vertex. compile() is this with Float4 everywhere (the code is the same as before).
+  // With `point_size` the UVS has a point size (kPointSizeOffset), the float of bits `point_size_bits` (a constant), in place of the program's PSIZE
+  // if it writes one: what a device whose points are one pixel names in OUTPUT_SEL psprite_size_pres.
+  // The outputs whose semantic and index match an entry of `flat_outputs` (the fragment program's flat inputs) take the last varying slots,
+  // in declaration order, after the interpolated ones (target word kFlatSlots); entries no output matches are ignored.
+  [[nodiscard]] gpu::ShaderError compile_vertex(const gpu::ShaderSource& source, const gpu::ShaderOptions& options, ArrayView<const UscVertexFormat> inputs,
+                                                gpu::ShaderBinary& out, bool point_size = false, uint32_t point_size_bits = 0,
+                                                ArrayView<const gpu::ShaderLink> flat_outputs = ArrayView<const gpu::ShaderLink>()) const;
 
  private:
   allocators::IAllocator& allocator_;

@@ -233,13 +233,16 @@ class IntelXe2Submission final : public IXe2GtClient {
   IntelXe2Submission& operator=(const IntelXe2Submission&) = delete;
 
   // Starts the completion thread (false: there is none, and the work runs from poll() and the waits).
-  bool start_worker();
+  [[nodiscard]] bool start_worker();
   // What a GT has, once its fuses are read (7.4) and its GuC's interface version is known (10.5): replaces the GT's part of
   // config.engines and its two per-GT flags. For the owner that builds the backend before every GT is probed (IntelXe2Stack); called
   // before the GT's first queue exists (its golden recording), so no queue was built from the old values.
   void set_gt_config(Gt gt, EngineMask gt_engines, bool indirect_ring_state, bool thread_group_preemption);
 
   [[nodiscard]] Xe2SubmitStatus create_queue(const Xe2QueueDesc& desc, uint64_t* token);
+  // A kernel queue (kernel priority; its jobs may run batches from the GGTT, Xe2SubmitJob::batch_ppgtt false): one context, no
+  // group, no parallel width. For the driver's own batches on an engine (13.2.3 step 7: the OA configuration).
+  [[nodiscard]] Xe2SubmitStatus create_kernel_queue(const Xe2QueueDesc& desc, uint64_t* token);
   [[nodiscard]] Xe2SubmitStatus submit(uint64_t token, const Xe2SubmitJob& job, uint64_t* fence);
   // A kernel migration job (9.8, 10.6) on the GT's migration queue.
   [[nodiscard]] Xe2SubmitStatus submit_migration(Gt gt, const Xe2MigrationJob& job, uint64_t* fence);

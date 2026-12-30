@@ -56,6 +56,7 @@
 #include "Hardware/Driver/FirmwareSource.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareSet.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFwDevice.hpp"
@@ -107,6 +108,8 @@ struct BringUpConfig {
   bool aspm = false;                           // 7.2 step 1, discrete chips (when the link supports it)
   bool msi = true;                             // 14.3
   bool s3_resume = false;                      // 7.2 step 6: read C2PMSG_81 twice 100 ms apart
+  // 16.5 `amdgpu_user_queue` = 2: one kernel gfx ring and no kernel compute rings (3), and every VMID but 0 given to the MES (9.1).
+  bool kernel_queues_disabled = false;
   IResetHost* reset_host = nullptr;            // 7.2 step 6: the PCI steps of a mode-1 reset; null: a dirty chip is refused
   IAsicPost* post = nullptr;                   // 7.2 step 6: the POST after that reset (AmdgpuCore.md 7.5 rule 4); null: refused after it
   uint32_t bios_scratch0_dword = 0;            // AtomBios.md 5.1 (BACO resets); 0: not known
@@ -159,6 +162,7 @@ class AmdNavi3xBringUp final : private amd_core::IBringUpPlatform, private IIhWr
   AmdNavi3xNbio* nbio() { return nbio_.get(); }
   AmdNavi3xCommonBlock* common() { return common_.get(); }
   AmdNavi3xGmcBlock* gmc() { return gmc_.get(); }
+  AmdNavi3xHub* mmhub() { return mmhub_.get(); }
   AmdNavi3xIhBlock* ih_block() { return ih_block_.get(); }
   AmdNavi3xIh* ih() { return ih_.get(); }
   AmdNavi3xPspBlock* psp() { return psp_.get(); }
@@ -168,11 +172,20 @@ class AmdNavi3xBringUp final : private amd_core::IBringUpPlatform, private IIhWr
   AmdNavi3xGcBlock* gc_block() { return gc_block_.get(); }
   AmdNavi3xSdmaBlock* sdma_block() { return sdma_block_.get(); }
   AmdNavi3xMesBlock* mes_block() { return mes_block_.get(); }
+  // The configurations the last init() gave the GC and MES blocks (kept after a failed init, for the owner's report).
+  const GcBlockConfig& gc_config() const { return gc_config_; }
+  const MesBlockConfig& mes_config() const { return mes_config_; }
   amd_core::AmdCoreWriteback* writeback() { return writeback_.get(); }
   const GttBuffer& ib_pool(uint32_t index) const { return ib_pools_[index < kIbPools ? index : 0]; }
-  ConstByteView reset_magic() const { return ConstByteView(magic_, magic_bytes_); }
-  // Whether the GART table still holds the recorded magic (false: VRAM was lost, 15.4).
+  // The reset magic of late init (15.4): recorded, and whether the GART table still holds it (false: VRAM was lost). The recovery of 15.4
+  // records a new one through magic() after VRAM was lost.
+  bool reset_magic_recorded() const { return magic_.recorded(); }
   bool reset_magic_intact() const;
+  amd_core::ResetMagic& magic() { return magic_; }
+  // The first bytes of the GART table as the CPU maps it (the magic's source).
+  ConstByteView gart_table() const { return memory_.reset_magic(); }
+  // AmdCore's block sequencer over the list (the recovery of 15.4 suspends and resumes through it); null before init().
+  amd_core::AmdCoreBringUp* sequencer() { return sequencer_.get(); }
 
  private:
   // --- IBringUpPlatform
@@ -240,8 +253,7 @@ class AmdNavi3xBringUp final : private amd_core::IBringUpPlatform, private IIhWr
   GttBuffer writeback_buffer_;
   UniquePointer<amd_core::AmdCoreWriteback> writeback_;
   GttBuffer ib_pools_[kIbPools];
-  uint8_t magic_[kResetMagicBytes] = {};
-  uint32_t magic_bytes_ = 0;
+  amd_core::ResetMagic magic_;
   uint32_t c2pmsg81_ = 0;
   bool reset_done_ = false;
   ResetStatus reset_status_ = ResetStatus::kOk;

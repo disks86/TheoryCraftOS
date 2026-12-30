@@ -29,7 +29,8 @@
 
 namespace navi2xpspside {
 
-enum class Fault : uint8_t { kNone, kMissingSos, kRingRefused };
+// kNoVcnAddress: the PSP loads the VCN images but reports no firmware address for them.
+enum class Fault : uint8_t { kNone, kMissingSos, kRingRefused, kNoVcnAddress };
 
 class PspSide {
  public:
@@ -47,6 +48,8 @@ class PspSide {
   virtual bool status_psp_failed() const = 0;
   virtual bool failed_at_ring() const = 0;     // the last report stopped at the KM ring step
   virtual bool report_clean() const = 0;       // the last report has no failed step
+  // LOAD_IP_FW commands of one GFX firmware type (0xD VCN, 0x3A VCN1, 0x31 / 0x32 VCN0_RAM / VCN1_RAM), counted over the whole run.
+  virtual uint32_t ip_fw_loads_of_type(uint32_t type) const = 0;
   // Called on every PSP command (before it completes).
   std::function<void()> on_command;
 };
@@ -54,5 +57,8 @@ class PspSide {
 std::unique_ptr<PspSide> make_navi21_psp_side(Fault fault = Fault::kNone, bool virtual_function = false);
 
 inline constexpr uint32_t kLoadIpFw = 6;
+inline constexpr uint32_t kFwTypeVcn = 0xD, kFwTypeVcn1 = 0x3A, kFwTypeVcn0Ram = 0x31, kFwTypeVcn1Ram = 0x32;
+// Where the model PSP places the VCN images (inside Navi 21's 16 GiB FB aperture at 0x80'0000'0000).
+inline constexpr uint64_t kVcnTmr = 0x0000008300000000ull, kVcnTmrStride = 0x100000;
 
 }  // namespace navi2xpspside

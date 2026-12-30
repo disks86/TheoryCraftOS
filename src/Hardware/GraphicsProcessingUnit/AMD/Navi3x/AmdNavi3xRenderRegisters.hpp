@@ -840,6 +840,974 @@ struct SpiGfxScratchBaseHi {
   static constexpr uint32_t kIndex = 0x1BC;
   static constexpr Field kData{0, 8};
 };
+struct SpiShaderPgmLoEs {
+  static constexpr uint32_t kOffset = 0x0B320;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0xC8;
+};
+struct SpiShaderPgmRsrc1Gs {
+  static constexpr uint32_t kOffset = 0x0B228;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x8A;
+  static constexpr Field kVgprs{0, 6};
+  static constexpr Field kSgprs{6, 4};
+  static constexpr Field kPriority{10, 2};
+  static constexpr Field kFloatMode{12, 8};
+  static constexpr Field kPriv{20, 1};
+  static constexpr Field kDx10Clamp{21, 1};
+  static constexpr Field kIeeeMode{23, 1};
+  static constexpr Field kCuGroupEnable{24, 1};
+  static constexpr Field kMemOrdered{25, 1};
+  static constexpr Field kFwdProgress{26, 1};
+  static constexpr Field kWgpMode{27, 1};
+  static constexpr Field kGsVgprCompCnt{29, 2};
+  static constexpr Field kFp16Ovfl{31, 1};
+};
+struct SpiShaderPgmRsrc2Gs {
+  static constexpr uint32_t kOffset = 0x0B22C;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x8B;
+  static constexpr Field kScratchEn{0, 1};
+  static constexpr Field kUserSgpr{1, 5};
+  static constexpr Field kTrapPresent{6, 1};
+  static constexpr Field kExcpEn{7, 9};
+  static constexpr Field kEsVgprCompCnt{16, 2};
+  static constexpr Field kOcLdsEn{18, 1};
+  static constexpr Field kLdsSize{19, 8};
+  static constexpr Field kUserSgprMsb{27, 1};
+  static constexpr Field kSharedVgprCnt{28, 4};
+};
+struct SpiShaderPgmRsrc3Gs {
+  static constexpr uint32_t kOffset = 0x0B21C;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x87;
+  static constexpr Field kCuEn{0, 16};
+  static constexpr Field kWaveLimit{16, 6};
+  static constexpr Field kLockLowThreshold{22, 4};
+  static constexpr Field kGroupFifoDepth{26, 6};
+};
+struct SpiShaderPgmRsrc4Gs {
+  static constexpr uint32_t kOffset = 0x0B204;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x81;
+  static constexpr Field kCuEn{0, 1};
+  static constexpr Field kReserved{1, 13};
+  static constexpr Field kPhThrottleEn{14, 1};
+  static constexpr Field kSpiThrottleEn{15, 1};
+  static constexpr Field kSpiShaderLateAllocGs{16, 7};
+  static constexpr Field kInstPrefSize{23, 6};
+  static constexpr Field kTrapOnStart{29, 1};
+  static constexpr Field kTrapOnEnd{30, 1};
+  static constexpr Field kImageOp{31, 1};
+};
+struct SpiShaderUserDataGs0 {
+  static constexpr uint32_t kOffset = 0x0B230;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x8C;
+};
+struct SpiShaderPgmLoPs {
+  static constexpr uint32_t kOffset = 0x0B020;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x8;
+};
+struct SpiShaderPgmHiPs {
+  static constexpr uint32_t kOffset = 0x0B024;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x9;
+  static constexpr Field kMemBase{0, 8};
+};
+struct SpiShaderPgmRsrc1Ps {
+  static constexpr uint32_t kOffset = 0x0B028;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0xA;
+  static constexpr Field kVgprs{0, 6};
+  static constexpr Field kSgprs{6, 4};
+  static constexpr Field kPriority{10, 2};
+  static constexpr Field kFloatMode{12, 8};
+  static constexpr Field kPriv{20, 1};
+  static constexpr Field kDx10Clamp{21, 1};
+  static constexpr Field kIeeeMode{23, 1};
+  static constexpr Field kCuGroupDisable{24, 1};
+  static constexpr Field kMemOrdered{25, 1};
+  static constexpr Field kFwdProgress{26, 1};
+  static constexpr Field kLoadProvokingVtx{27, 1};
+  static constexpr Field kFp16Ovfl{29, 1};
+};
+struct SpiShaderPgmRsrc2Ps {
+  static constexpr uint32_t kOffset = 0x0B02C;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0xB;
+  static constexpr Field kScratchEn{0, 1};
+  static constexpr Field kUserSgpr{1, 5};
+  static constexpr Field kTrapPresent{6, 1};
+  static constexpr Field kWaveCntEn{7, 1};
+  static constexpr Field kExtraLdsSize{8, 8};
+  static constexpr Field kExcpEn{16, 9};
+  static constexpr Field kLoadCollisionWaveid{25, 1};
+  static constexpr Field kLoadIntrawaveCollision{26, 1};
+  static constexpr Field kUserSgprMsb{27, 1};
+  static constexpr Field kSharedVgprCnt{28, 4};
+};
+struct SpiShaderPgmRsrc4Ps {
+  static constexpr uint32_t kOffset = 0x0B004;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0x1;
+  static constexpr Field kCuEn{0, 16};
+  static constexpr Field kInstPrefSize{16, 6};
+  static constexpr Field kTrapOnStart{29, 1};
+  static constexpr Field kTrapOnEnd{30, 1};
+  static constexpr Field kImageOp{31, 1};
+};
+struct SpiShaderUserDataPs0 {
+  static constexpr uint32_t kOffset = 0x0B030;
+  static constexpr Space kSpace = Space::kSh;
+  static constexpr uint32_t kIndex = 0xC;
+};
+struct VgtShaderStagesEn {
+  static constexpr uint32_t kOffset = 0x28B54;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2D5;
+  static constexpr Field kLsEn{0, 2};
+  static constexpr Field kHsEn{2, 1};
+  static constexpr Field kEsEn{3, 2};
+  static constexpr Field kGsEn{5, 1};
+  static constexpr Field kVsEn{6, 2};
+  static constexpr Field kDynamicHs{8, 1};
+  static constexpr Field kVsWaveIdEn{12, 1};
+  static constexpr Field kPrimgenEn{13, 1};
+  static constexpr Field kOrderedIdMode{14, 1};
+  static constexpr Field kMaxPrimgrpInWave{15, 4};
+  static constexpr Field kGsFastLaunch{19, 2};
+  static constexpr Field kHsW32En{21, 1};
+  static constexpr Field kGsW32En{22, 1};
+  static constexpr Field kVsW32En{23, 1};
+  static constexpr Field kNggWaveIdEn{24, 1};
+  static constexpr Field kPrimgenPassthruEn{25, 1};
+  static constexpr Field kPrimgenPassthruNoMsg{26, 1};
+};
+struct GeCntl {
+  static constexpr uint32_t kOffset = 0x3096C;
+  static constexpr Space kSpace = Space::kUconfig;
+  static constexpr uint32_t kIndex = 0x25B;
+  static constexpr Field kPrimsPerSubgrp{0, 9};
+  static constexpr Field kVertsPerSubgrp{9, 9};
+  static constexpr Field kBreakSubgrpAtEoi{18, 1};
+  static constexpr Field kPacketToOnePa{19, 1};
+  static constexpr Field kBreakPrimgrpAtEoi{20, 1};
+  static constexpr Field kPrimGrpSize{21, 9};
+  static constexpr Field kGcrDisable{30, 1};
+  static constexpr Field kDisPgSizeAdjustForStrip{31, 1};
+};
+struct GeMaxOutputPerSubgroup {
+  static constexpr uint32_t kOffset = 0x287FC;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1FF;
+  static constexpr Field kMaxVertsPerSubgroup{0, 10};
+};
+struct GeNggSubgrpCntl {
+  static constexpr uint32_t kOffset = 0x28B4C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2D3;
+  static constexpr Field kPrimAmpFactor{0, 9};
+  static constexpr Field kThdsPerSubgrp{9, 9};
+};
+struct GePcAlloc {
+  static constexpr uint32_t kOffset = 0x30980;
+  static constexpr Space kSpace = Space::kUconfig;
+  static constexpr uint32_t kIndex = 0x260;
+  static constexpr Field kOversubEn{0, 1};
+  static constexpr Field kNumPcLines{1, 10};
+};
+struct VgtPrimitiveidEn {
+  static constexpr uint32_t kOffset = 0x28A84;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2A1;
+  static constexpr Field kPrimitiveidEn{0, 1};
+  static constexpr Field kDisableResetOnEoi{1, 1};
+  static constexpr Field kNggDisableProvokReuse{2, 1};
+};
+struct VgtGsMaxVertOut {
+  static constexpr uint32_t kOffset = 0x28B38;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2CE;
+  static constexpr Field kMaxVertOut{0, 11};
+};
+struct VgtGsInstanceCnt {
+  static constexpr uint32_t kOffset = 0x28B90;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2E4;
+  static constexpr Field kEnable{0, 1};
+  static constexpr Field kCnt{2, 7};
+  static constexpr Field kEnMaxVertOutPerGsInstance{31, 1};
+};
+struct VgtGsOutPrimType {
+  static constexpr uint32_t kOffset = 0x30998;
+  static constexpr Space kSpace = Space::kUconfig;
+  static constexpr uint32_t kIndex = 0x266;
+  static constexpr Field kOutprimType{0, 6};
+};
+struct VgtPrimitiveType {
+  static constexpr uint32_t kOffset = 0x30908;
+  static constexpr Space kSpace = Space::kUconfig;
+  static constexpr uint32_t kIndex = 0x242;
+  static constexpr Field kPrimType{0, 6};
+};
+struct VgtIndexType {
+  static constexpr uint32_t kOffset = 0x3090C;
+  static constexpr Space kSpace = Space::kUconfig;
+  static constexpr uint32_t kIndex = 0x243;
+  static constexpr Field kIndexType{0, 2};
+  static constexpr Field kDisableInstancePacking{14, 1};
+};
+struct VgtDrawInitiator {
+  static constexpr uint32_t kOffset = 0x287F0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1FC;
+  static constexpr Field kSourceSelect{0, 2};
+  static constexpr Field kMajorMode{2, 2};
+  static constexpr Field kSpriteEnR6xx{4, 1};
+  static constexpr Field kNotEop{5, 1};
+  static constexpr Field kUseOpaque{6, 1};
+  static constexpr Field kRegRtIndex{29, 3};
+};
+struct VgtReuseOff {
+  static constexpr uint32_t kOffset = 0x28AB4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2AD;
+  static constexpr Field kReuseOff{0, 1};
+};
+struct SpiVsOutConfig {
+  static constexpr uint32_t kOffset = 0x286C4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B1;
+  static constexpr Field kVsExportCount{1, 5};
+  static constexpr Field kNoPcExport{7, 1};
+  static constexpr Field kPrimExportCount{8, 5};
+};
+struct SpiShaderIdxFormat {
+  static constexpr uint32_t kOffset = 0x28708;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1C2;
+  static constexpr Field kIdx0ExportFormat{0, 4};
+};
+struct SpiShaderPosFormat {
+  static constexpr uint32_t kOffset = 0x2870C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1C3;
+  static constexpr Field kPos0ExportFormat{0, 4};
+  static constexpr Field kPos1ExportFormat{4, 4};
+  static constexpr Field kPos2ExportFormat{8, 4};
+  static constexpr Field kPos3ExportFormat{12, 4};
+  static constexpr Field kPos4ExportFormat{16, 4};
+};
+struct PaClVsOutCntl {
+  static constexpr uint32_t kOffset = 0x2881C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x207;
+  static constexpr Field kClipDistEna0{0, 1};
+  static constexpr Field kClipDistEna1{1, 1};
+  static constexpr Field kClipDistEna2{2, 1};
+  static constexpr Field kClipDistEna3{3, 1};
+  static constexpr Field kClipDistEna4{4, 1};
+  static constexpr Field kClipDistEna5{5, 1};
+  static constexpr Field kClipDistEna6{6, 1};
+  static constexpr Field kClipDistEna7{7, 1};
+  static constexpr Field kCullDistEna0{8, 1};
+  static constexpr Field kCullDistEna1{9, 1};
+  static constexpr Field kCullDistEna2{10, 1};
+  static constexpr Field kCullDistEna3{11, 1};
+  static constexpr Field kCullDistEna4{12, 1};
+  static constexpr Field kCullDistEna5{13, 1};
+  static constexpr Field kCullDistEna6{14, 1};
+  static constexpr Field kCullDistEna7{15, 1};
+  static constexpr Field kUseVtxPointSize{16, 1};
+  static constexpr Field kUseVtxEdgeFlag{17, 1};
+  static constexpr Field kUseVtxRenderTargetIndx{18, 1};
+  static constexpr Field kUseVtxViewportIndx{19, 1};
+  static constexpr Field kUseVtxKillFlag{20, 1};
+  static constexpr Field kVsOutMiscVecEna{21, 1};
+  static constexpr Field kVsOutCcdist0VecEna{22, 1};
+  static constexpr Field kVsOutCcdist1VecEna{23, 1};
+  static constexpr Field kVsOutMiscSideBusEna{24, 1};
+  static constexpr Field kUseVtxLineWidth{27, 1};
+  static constexpr Field kUseVtxVrsRate{28, 1};
+  static constexpr Field kBypassVtxRateCombiner{29, 1};
+  static constexpr Field kBypassPrimRateCombiner{30, 1};
+};
+struct PaClNggCntl {
+  static constexpr uint32_t kOffset = 0x28838;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x20E;
+  static constexpr Field kVertexReuseOff{0, 1};
+  static constexpr Field kIndexBufEdgeFlagEna{1, 1};
+  static constexpr Field kVertexReuseDepth{2, 8};
+};
+struct SpiPsInputEna {
+  static constexpr uint32_t kOffset = 0x286CC;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B3;
+  static constexpr Field kPerspSampleEna{0, 1};
+  static constexpr Field kPerspCenterEna{1, 1};
+  static constexpr Field kPerspCentroidEna{2, 1};
+  static constexpr Field kPerspPullModelEna{3, 1};
+  static constexpr Field kLinearSampleEna{4, 1};
+  static constexpr Field kLinearCenterEna{5, 1};
+  static constexpr Field kLinearCentroidEna{6, 1};
+  static constexpr Field kLineStippleTexEna{7, 1};
+  static constexpr Field kPosXFloatEna{8, 1};
+  static constexpr Field kPosYFloatEna{9, 1};
+  static constexpr Field kPosZFloatEna{10, 1};
+  static constexpr Field kPosWFloatEna{11, 1};
+  static constexpr Field kFrontFaceEna{12, 1};
+  static constexpr Field kAncillaryEna{13, 1};
+  static constexpr Field kSampleCoverageEna{14, 1};
+  static constexpr Field kPosFixedPtEna{15, 1};
+};
+struct SpiPsInputAddr {
+  static constexpr uint32_t kOffset = 0x286D0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B4;
+  static constexpr Field kPerspSampleEna{0, 1};
+  static constexpr Field kPerspCenterEna{1, 1};
+  static constexpr Field kPerspCentroidEna{2, 1};
+  static constexpr Field kPerspPullModelEna{3, 1};
+  static constexpr Field kLinearSampleEna{4, 1};
+  static constexpr Field kLinearCenterEna{5, 1};
+  static constexpr Field kLinearCentroidEna{6, 1};
+  static constexpr Field kLineStippleTexEna{7, 1};
+  static constexpr Field kPosXFloatEna{8, 1};
+  static constexpr Field kPosYFloatEna{9, 1};
+  static constexpr Field kPosZFloatEna{10, 1};
+  static constexpr Field kPosWFloatEna{11, 1};
+  static constexpr Field kFrontFaceEna{12, 1};
+  static constexpr Field kAncillaryEna{13, 1};
+  static constexpr Field kSampleCoverageEna{14, 1};
+  static constexpr Field kPosFixedPtEna{15, 1};
+};
+struct SpiPsInControl {
+  static constexpr uint32_t kOffset = 0x286D8;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B6;
+  static constexpr Field kNumInterp{0, 6};
+  static constexpr Field kParamGen{6, 1};
+  static constexpr Field kOffchipParamEn{7, 1};
+  static constexpr Field kLatePcDealloc{8, 1};
+  static constexpr Field kNumPrimInterp{9, 5};
+  static constexpr Field kBcOptimizeDisable{14, 1};
+  static constexpr Field kPsW32En{15, 1};
+};
+struct SpiPsInputCntl0 {
+  static constexpr uint32_t kOffset = 0x28644;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x191;
+  static constexpr Field kOffsetField{0, 6};
+  static constexpr Field kDefaultVal{8, 2};
+  static constexpr Field kFlatShade{10, 1};
+  static constexpr Field kRotatePcPtr{11, 1};
+  static constexpr Field kPrimAttr{12, 1};
+  static constexpr Field kPtSpriteTex{17, 1};
+  static constexpr Field kDup{18, 1};
+  static constexpr Field kFp16InterpMode{19, 1};
+  static constexpr Field kUseDefaultAttr1{20, 1};
+  static constexpr Field kDefaultValAttr1{21, 2};
+  static constexpr Field kPtSpriteTexAttr1{23, 1};
+  static constexpr Field kAttr0Valid{24, 1};
+  static constexpr Field kAttr1Valid{25, 1};
+};
+struct SpiBarycCntl {
+  static constexpr uint32_t kOffset = 0x286E0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B8;
+  static constexpr Field kPerspCenterCntl{0, 1};
+  static constexpr Field kPerspCentroidCntl{4, 1};
+  static constexpr Field kLinearCenterCntl{8, 1};
+  static constexpr Field kLinearCentroidCntl{12, 1};
+  static constexpr Field kPosFloatLocation{16, 2};
+  static constexpr Field kPosFloatUlc{20, 1};
+  static constexpr Field kFrontFaceAllBits{24, 1};
+};
+struct SpiInterpControl0 {
+  static constexpr uint32_t kOffset = 0x286D4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1B5;
+  static constexpr Field kFlatShadeEna{0, 1};
+  static constexpr Field kPntSpriteEna{1, 1};
+  static constexpr Field kPntSpriteOvrdX{2, 3};
+  static constexpr Field kPntSpriteOvrdY{5, 3};
+  static constexpr Field kPntSpriteOvrdZ{8, 3};
+  static constexpr Field kPntSpriteOvrdW{11, 3};
+  static constexpr Field kPntSpriteTop1{14, 1};
+};
+struct SpiShaderColFormat {
+  static constexpr uint32_t kOffset = 0x28714;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1C5;
+  static constexpr Field kCol0ExportFormat{0, 4};
+  static constexpr Field kCol1ExportFormat{4, 4};
+  static constexpr Field kCol2ExportFormat{8, 4};
+  static constexpr Field kCol3ExportFormat{12, 4};
+  static constexpr Field kCol4ExportFormat{16, 4};
+  static constexpr Field kCol5ExportFormat{20, 4};
+  static constexpr Field kCol6ExportFormat{24, 4};
+  static constexpr Field kCol7ExportFormat{28, 4};
+};
+struct SpiShaderZFormat {
+  static constexpr uint32_t kOffset = 0x28710;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1C4;
+  static constexpr Field kZExportFormat{0, 4};
+};
+struct PaClVportXscale {
+  static constexpr uint32_t kOffset = 0x2843C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x10F;
+};
+struct PaClVportXoffset {
+  static constexpr uint32_t kOffset = 0x28440;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x110;
+};
+struct PaClVportYscale {
+  static constexpr uint32_t kOffset = 0x28444;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x111;
+};
+struct PaClVportYoffset {
+  static constexpr uint32_t kOffset = 0x28448;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x112;
+};
+struct PaClVportZscale {
+  static constexpr uint32_t kOffset = 0x2844C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x113;
+};
+struct PaClVportZoffset {
+  static constexpr uint32_t kOffset = 0x28450;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x114;
+};
+struct PaScVportZmin0 {
+  static constexpr uint32_t kOffset = 0x282D0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0xB4;
+};
+struct PaScVportZmax0 {
+  static constexpr uint32_t kOffset = 0x282D4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0xB5;
+};
+struct PaClVteCntl {
+  static constexpr uint32_t kOffset = 0x28818;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x206;
+  static constexpr Field kVportXScaleEna{0, 1};
+  static constexpr Field kVportXOffsetEna{1, 1};
+  static constexpr Field kVportYScaleEna{2, 1};
+  static constexpr Field kVportYOffsetEna{3, 1};
+  static constexpr Field kVportZScaleEna{4, 1};
+  static constexpr Field kVportZOffsetEna{5, 1};
+  static constexpr Field kVtxXyFmt{8, 1};
+  static constexpr Field kVtxZFmt{9, 1};
+  static constexpr Field kVtxW0Fmt{10, 1};
+  static constexpr Field kPerfcounterRef{11, 1};
+};
+struct PaSuVtxCntl {
+  static constexpr uint32_t kOffset = 0x28BE4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2F9;
+  static constexpr Field kPixCenter{0, 1};
+  static constexpr Field kRoundMode{1, 2};
+  static constexpr Field kQuantMode{3, 3};
+};
+struct PaSuHardwareScreenOffset {
+  static constexpr uint32_t kOffset = 0x28234;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x8D;
+  static constexpr Field kHwScreenOffsetX{0, 9};
+  static constexpr Field kHwScreenOffsetY{16, 9};
+};
+struct PaClGbVertClipAdj {
+  static constexpr uint32_t kOffset = 0x28BE8;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2FA;
+};
+struct PaClGbVertDiscAdj {
+  static constexpr uint32_t kOffset = 0x28BEC;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2FB;
+};
+struct PaClGbHorzClipAdj {
+  static constexpr uint32_t kOffset = 0x28BF0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2FC;
+};
+struct PaClGbHorzDiscAdj {
+  static constexpr uint32_t kOffset = 0x28BF4;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2FD;
+};
+struct PaScVportScissor0Tl {
+  static constexpr uint32_t kOffset = 0x28250;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x94;
+  static constexpr Field kTlX{0, 15};
+  static constexpr Field kTlY{16, 15};
+  static constexpr Field kWindowOffsetDisable{31, 1};
+};
+struct PaScVportScissor0Br {
+  static constexpr uint32_t kOffset = 0x28254;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x95;
+  static constexpr Field kBrX{0, 15};
+  static constexpr Field kBrY{16, 15};
+};
+struct PaScWindowScissorTl {
+  static constexpr uint32_t kOffset = 0x28204;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x81;
+  static constexpr Field kTlX{0, 15};
+  static constexpr Field kTlY{16, 15};
+  static constexpr Field kWindowOffsetDisable{31, 1};
+};
+struct PaScWindowScissorBr {
+  static constexpr uint32_t kOffset = 0x28208;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x82;
+  static constexpr Field kBrX{0, 15};
+  static constexpr Field kBrY{16, 15};
+};
+struct PaScWindowOffset {
+  static constexpr uint32_t kOffset = 0x28200;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x80;
+  static constexpr Field kWindowXOffset{0, 16};
+  static constexpr Field kWindowYOffset{16, 16};
+};
+struct PaScCliprectRule {
+  static constexpr uint32_t kOffset = 0x2820C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x83;
+  static constexpr Field kClipRule{0, 16};
+};
+struct PaScModeCntl0 {
+  static constexpr uint32_t kOffset = 0x28A48;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x292;
+  static constexpr Field kMsaaEnable{0, 1};
+  static constexpr Field kVportScissorEnable{1, 1};
+  static constexpr Field kLineStippleEnable{2, 1};
+  static constexpr Field kSendUnlitStilesToPkr{3, 1};
+  static constexpr Field kAlternateRbsPerTile{5, 1};
+  static constexpr Field kCoarseTileStartsOnEvenRb{6, 1};
+};
+struct PaScModeCntl1 {
+  static constexpr uint32_t kOffset = 0x28A4C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x293;
+  static constexpr Field kWalkSize{0, 1};
+  static constexpr Field kWalkAlignment{1, 1};
+  static constexpr Field kWalkAlign8PrimFitsSt{2, 1};
+  static constexpr Field kWalkFenceEnable{3, 1};
+  static constexpr Field kWalkFenceSize{4, 3};
+  static constexpr Field kSupertileWalkOrderEnable{7, 1};
+  static constexpr Field kTileWalkOrderEnable{8, 1};
+  static constexpr Field kTileCoverDisable{9, 1};
+  static constexpr Field kTileCoverNoScissor{10, 1};
+  static constexpr Field kZmmLineExtent{11, 1};
+  static constexpr Field kZmmLineOffset{12, 1};
+  static constexpr Field kZmmRectExtent{13, 1};
+  static constexpr Field kKillPixPostHiZ{14, 1};
+  static constexpr Field kKillPixPostDetailMask{15, 1};
+  static constexpr Field kPsIterSample{16, 1};
+  static constexpr Field kMultiShaderEnginePrimDiscardEnable{17, 1};
+  static constexpr Field kMultiGpuSupertileEnable{18, 1};
+  static constexpr Field kGpuIdOverrideEnable{19, 1};
+  static constexpr Field kGpuIdOverride{20, 4};
+  static constexpr Field kMultiGpuPrimDiscardEnable{24, 1};
+  static constexpr Field kForceEovCntdwnEnable{25, 1};
+  static constexpr Field kForceEovRezEnable{26, 1};
+  static constexpr Field kOutOfOrderPrimitiveEnable{27, 1};
+  static constexpr Field kOutOfOrderWaterMark{28, 3};
+};
+struct PaScAaConfig {
+  static constexpr uint32_t kOffset = 0x28BE0;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2F8;
+  static constexpr Field kMsaaNumSamples{0, 3};
+  static constexpr Field kAaMaskCentroidDtmn{4, 1};
+  static constexpr Field kMaxSampleDist{13, 4};
+  static constexpr Field kMsaaExposedSamples{20, 3};
+  static constexpr Field kDetailToExposedMode{24, 2};
+  static constexpr Field kCoverageToShaderSelect{26, 2};
+  static constexpr Field kSampleCoverageEncoding{28, 1};
+  static constexpr Field kCoveredCentroidIsCenter{29, 1};
+};
+struct PaScAaMaskX0y0X1y0 {
+  static constexpr uint32_t kOffset = 0x28C38;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x30E;
+  static constexpr Field kAaMaskX0y0{0, 16};
+  static constexpr Field kAaMaskX1y0{16, 16};
+};
+struct PaScAaMaskX0y1X1y1 {
+  static constexpr uint32_t kOffset = 0x28C3C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x30F;
+  static constexpr Field kAaMaskX0y1{0, 16};
+  static constexpr Field kAaMaskX1y1{16, 16};
+};
+struct PaScEdgerule {
+  static constexpr uint32_t kOffset = 0x28230;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x8C;
+  static constexpr Field kErTri{0, 4};
+  static constexpr Field kErPoint{4, 4};
+  static constexpr Field kErRect{8, 4};
+  static constexpr Field kErLineLr{12, 6};
+  static constexpr Field kErLineRl{18, 6};
+  static constexpr Field kErLineTb{24, 4};
+  static constexpr Field kErLineBt{28, 4};
+};
+struct PaSuScModeCntl {
+  static constexpr uint32_t kOffset = 0x28814;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x205;
+  static constexpr Field kCullFront{0, 1};
+  static constexpr Field kCullBack{1, 1};
+  static constexpr Field kFace{2, 1};
+  static constexpr Field kPolyMode{3, 2};
+  static constexpr Field kPolymodeFrontPtype{5, 3};
+  static constexpr Field kPolymodeBackPtype{8, 3};
+  static constexpr Field kPolyOffsetFrontEnable{11, 1};
+  static constexpr Field kPolyOffsetBackEnable{12, 1};
+  static constexpr Field kPolyOffsetParaEnable{13, 1};
+  static constexpr Field kVtxWindowOffsetEnable{16, 1};
+  static constexpr Field kProvokingVtxLast{19, 1};
+  static constexpr Field kPerspCorrDis{20, 1};
+  static constexpr Field kMultiPrimIbEna{21, 1};
+  static constexpr Field kRightTriangleAlternateGradientRef{22, 1};
+  static constexpr Field kNewQuadDecomposition{23, 1};
+  static constexpr Field kKeepTogetherEnable{24, 1};
+};
+struct PaClClipCntl {
+  static constexpr uint32_t kOffset = 0x28810;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x204;
+  static constexpr Field kUcpEna0{0, 1};
+  static constexpr Field kUcpEna1{1, 1};
+  static constexpr Field kUcpEna2{2, 1};
+  static constexpr Field kUcpEna3{3, 1};
+  static constexpr Field kUcpEna4{4, 1};
+  static constexpr Field kUcpEna5{5, 1};
+  static constexpr Field kPsUcpYScaleNeg{13, 1};
+  static constexpr Field kPsUcpMode{14, 2};
+  static constexpr Field kClipDisable{16, 1};
+  static constexpr Field kUcpCullOnlyEna{17, 1};
+  static constexpr Field kBoundaryEdgeFlagEna{18, 1};
+  static constexpr Field kDxClipSpaceDef{19, 1};
+  static constexpr Field kDisClipErrDetect{20, 1};
+  static constexpr Field kVtxKillOr{21, 1};
+  static constexpr Field kDxRasterizationKill{22, 1};
+  static constexpr Field kDxLinearAttrClipEna{24, 1};
+  static constexpr Field kVteVportProvokeDisable{25, 1};
+  static constexpr Field kZclipNearDisable{26, 1};
+  static constexpr Field kZclipFarDisable{27, 1};
+  static constexpr Field kZclipProgNearEna{28, 1};
+};
+struct PaSuPointSize {
+  static constexpr uint32_t kOffset = 0x28A00;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x280;
+  static constexpr Field kHeight{0, 16};
+  static constexpr Field kWidth{16, 16};
+};
+struct PaSuPointMinmax {
+  static constexpr uint32_t kOffset = 0x28A04;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x281;
+  static constexpr Field kMinSize{0, 16};
+  static constexpr Field kMaxSize{16, 16};
+};
+struct PaSuLineCntl {
+  static constexpr uint32_t kOffset = 0x28A08;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x282;
+  static constexpr Field kWidth{0, 16};
+};
+struct PaScLineCntl {
+  static constexpr uint32_t kOffset = 0x28BDC;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2F7;
+  static constexpr Field kExpandLineWidth{9, 1};
+  static constexpr Field kLastPixel{10, 1};
+  static constexpr Field kPerpendicularEndcapEna{11, 1};
+  static constexpr Field kDx10DiamondTestEna{12, 1};
+  static constexpr Field kExtraDxDyPrecision{13, 1};
+};
+struct DbDepthControl {
+  static constexpr uint32_t kOffset = 0x28800;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x200;
+  static constexpr Field kStencilEnable{0, 1};
+  static constexpr Field kZEnable{1, 1};
+  static constexpr Field kZWriteEnable{2, 1};
+  static constexpr Field kDepthBoundsEnable{3, 1};
+  static constexpr Field kZfunc{4, 3};
+  static constexpr Field kBackfaceEnable{7, 1};
+  static constexpr Field kStencilfunc{8, 3};
+  static constexpr Field kStencilfuncBf{20, 3};
+  static constexpr Field kEnableColorWritesOnDepthFail{30, 1};
+  static constexpr Field kDisableColorWritesOnDepthPass{31, 1};
+};
+struct DbStencilControl {
+  static constexpr uint32_t kOffset = 0x2842C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x10B;
+  static constexpr Field kStencilfail{0, 4};
+  static constexpr Field kStencilzpass{4, 4};
+  static constexpr Field kStencilzfail{8, 4};
+  static constexpr Field kStencilfailBf{12, 4};
+  static constexpr Field kStencilzpassBf{16, 4};
+  static constexpr Field kStencilzfailBf{20, 4};
+};
+struct DbStencilrefmask {
+  static constexpr uint32_t kOffset = 0x28430;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x10C;
+  static constexpr Field kStenciltestval{0, 8};
+  static constexpr Field kStencilmask{8, 8};
+  static constexpr Field kStencilwritemask{16, 8};
+  static constexpr Field kStencilopval{24, 8};
+};
+struct DbStencilrefmaskBf {
+  static constexpr uint32_t kOffset = 0x28434;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x10D;
+  static constexpr Field kStenciltestvalBf{0, 8};
+  static constexpr Field kStencilmaskBf{8, 8};
+  static constexpr Field kStencilwritemaskBf{16, 8};
+  static constexpr Field kStencilopvalBf{24, 8};
+};
+struct DbRenderControl {
+  static constexpr uint32_t kOffset = 0x28000;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x0;
+  static constexpr Field kDepthClearEnable{0, 1};
+  static constexpr Field kStencilClearEnable{1, 1};
+  static constexpr Field kDepthCopy{2, 1};
+  static constexpr Field kStencilCopy{3, 1};
+  static constexpr Field kResummarizeEnable{4, 1};
+  static constexpr Field kStencilCompressDisable{5, 1};
+  static constexpr Field kDepthCompressDisable{6, 1};
+  static constexpr Field kCopyCentroid{7, 1};
+  static constexpr Field kCopySample{8, 4};
+  static constexpr Field kDecompressEnable{12, 1};
+  static constexpr Field kPsInvokeDisable{14, 1};
+  static constexpr Field kOreoMode{16, 2};
+  static constexpr Field kForceOreoMode{18, 1};
+  static constexpr Field kForceExportOrder{19, 1};
+  static constexpr Field kMaxAllowedTilesInWave{20, 4};
+};
+struct DbRenderOverride {
+  static constexpr uint32_t kOffset = 0x2800C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x3;
+  static constexpr Field kForceHizEnable{0, 2};
+  static constexpr Field kForceHisEnable0{2, 2};
+  static constexpr Field kForceHisEnable1{4, 2};
+  static constexpr Field kForceShaderZOrder{6, 1};
+  static constexpr Field kFastZDisable{7, 1};
+  static constexpr Field kFastStencilDisable{8, 1};
+  static constexpr Field kNoopCullDisable{9, 1};
+  static constexpr Field kForceColorKill{10, 1};
+  static constexpr Field kForceZRead{11, 1};
+  static constexpr Field kForceStencilRead{12, 1};
+  static constexpr Field kForceFullZRange{13, 2};
+  static constexpr Field kDisableViewportClamp{16, 1};
+  static constexpr Field kIgnoreScZrange{17, 1};
+  static constexpr Field kDisableFullyCovered{18, 1};
+  static constexpr Field kForceZLimitSumm{19, 2};
+  static constexpr Field kMaxTilesInDtt{21, 5};
+  static constexpr Field kDisableTileRateTiles{26, 1};
+  static constexpr Field kForceZDirty{27, 1};
+  static constexpr Field kForceStencilDirty{28, 1};
+  static constexpr Field kForceZValid{29, 1};
+  static constexpr Field kForceStencilValid{30, 1};
+  static constexpr Field kPreserveCompression{31, 1};
+};
+struct DbCountControl {
+  static constexpr uint32_t kOffset = 0x28004;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1;
+  static constexpr Field kPerfectZpassCounts{1, 1};
+  static constexpr Field kDisableConservativeZpassCounts{2, 1};
+  static constexpr Field kEnhancedConservativeZpassCounts{3, 1};
+  static constexpr Field kSampleRate{4, 3};
+  static constexpr Field kZpassEnable{8, 4};
+  static constexpr Field kZfailEnable{12, 4};
+  static constexpr Field kSfailEnable{16, 4};
+  static constexpr Field kDbfailEnable{20, 4};
+  static constexpr Field kSliceEvenEnable{24, 4};
+  static constexpr Field kSliceOddEnable{28, 4};
+};
+struct DbEqaa {
+  static constexpr uint32_t kOffset = 0x28804;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x201;
+  static constexpr Field kMaxAnchorSamples{0, 3};
+  static constexpr Field kPsIterSamples{4, 3};
+  static constexpr Field kMaskExportNumSamples{8, 3};
+  static constexpr Field kAlphaToMaskNumSamples{12, 3};
+  static constexpr Field kHighQualityIntersections{16, 1};
+  static constexpr Field kIncoherentEqaaReads{17, 1};
+  static constexpr Field kInterpolateCompZ{18, 1};
+  static constexpr Field kInterpolateSrcZ{19, 1};
+  static constexpr Field kStaticAnchorAssociations{20, 1};
+  static constexpr Field kAlphaToMaskEqaaDisable{21, 1};
+  static constexpr Field kOverrasterizationAmount{24, 3};
+  static constexpr Field kEnablePostzOverrasterization{27, 1};
+};
+struct DbAlphaToMask {
+  static constexpr uint32_t kOffset = 0x28B70;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x2DC;
+  static constexpr Field kAlphaToMaskEnable{0, 1};
+  static constexpr Field kAlphaToMaskOffset0{8, 2};
+  static constexpr Field kAlphaToMaskOffset1{10, 2};
+  static constexpr Field kAlphaToMaskOffset2{12, 2};
+  static constexpr Field kAlphaToMaskOffset3{14, 2};
+  static constexpr Field kOffsetRound{16, 1};
+};
+struct CbTargetMask {
+  static constexpr uint32_t kOffset = 0x28238;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x8E;
+  static constexpr Field kTarget0Enable{0, 4};
+  static constexpr Field kTarget1Enable{4, 4};
+  static constexpr Field kTarget2Enable{8, 4};
+  static constexpr Field kTarget3Enable{12, 4};
+  static constexpr Field kTarget4Enable{16, 4};
+  static constexpr Field kTarget5Enable{20, 4};
+  static constexpr Field kTarget6Enable{24, 4};
+  static constexpr Field kTarget7Enable{28, 4};
+};
+struct CbShaderMask {
+  static constexpr uint32_t kOffset = 0x2823C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x8F;
+  static constexpr Field kOutput0Enable{0, 4};
+  static constexpr Field kOutput1Enable{4, 4};
+  static constexpr Field kOutput2Enable{8, 4};
+  static constexpr Field kOutput3Enable{12, 4};
+  static constexpr Field kOutput4Enable{16, 4};
+  static constexpr Field kOutput5Enable{20, 4};
+  static constexpr Field kOutput6Enable{24, 4};
+  static constexpr Field kOutput7Enable{28, 4};
+};
+struct CbColorControl {
+  static constexpr uint32_t kOffset = 0x28808;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x202;
+  static constexpr Field kDisableDualQuad{0, 1};
+  static constexpr Field kEnable1fragPsInvoke{1, 1};
+  static constexpr Field kDegammaEnable{3, 1};
+  static constexpr Field kMode{4, 3};
+  static constexpr Field kRop3{16, 8};
+};
+struct CbBlend0Control {
+  static constexpr uint32_t kOffset = 0x28780;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1E0;
+  static constexpr Field kColorSrcblend{0, 5};
+  static constexpr Field kColorCombFcn{5, 3};
+  static constexpr Field kColorDestblend{8, 5};
+  static constexpr Field kAlphaSrcblend{16, 5};
+  static constexpr Field kAlphaCombFcn{21, 3};
+  static constexpr Field kAlphaDestblend{24, 5};
+  static constexpr Field kSeparateAlphaBlend{29, 1};
+  static constexpr Field kEnable{30, 1};
+  static constexpr Field kDisableRop3{31, 1};
+};
+struct CbBlendRed {
+  static constexpr uint32_t kOffset = 0x28414;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x105;
+};
+struct CbBlendGreen {
+  static constexpr uint32_t kOffset = 0x28418;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x106;
+};
+struct CbBlendBlue {
+  static constexpr uint32_t kOffset = 0x2841C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x107;
+};
+struct CbBlendAlpha {
+  static constexpr uint32_t kOffset = 0x28420;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x108;
+};
+struct SxPsDownconvert {
+  static constexpr uint32_t kOffset = 0x28754;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1D5;
+  static constexpr Field kMrt0{0, 4};
+  static constexpr Field kMrt1{4, 4};
+  static constexpr Field kMrt2{8, 4};
+  static constexpr Field kMrt3{12, 4};
+  static constexpr Field kMrt4{16, 4};
+  static constexpr Field kMrt5{20, 4};
+  static constexpr Field kMrt6{24, 4};
+  static constexpr Field kMrt7{28, 4};
+};
+struct SxBlendOptEpsilon {
+  static constexpr uint32_t kOffset = 0x28758;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1D6;
+  static constexpr Field kMrt0Epsilon{0, 4};
+  static constexpr Field kMrt1Epsilon{4, 4};
+  static constexpr Field kMrt2Epsilon{8, 4};
+  static constexpr Field kMrt3Epsilon{12, 4};
+  static constexpr Field kMrt4Epsilon{16, 4};
+  static constexpr Field kMrt5Epsilon{20, 4};
+  static constexpr Field kMrt6Epsilon{24, 4};
+  static constexpr Field kMrt7Epsilon{28, 4};
+};
+struct SxBlendOptControl {
+  static constexpr uint32_t kOffset = 0x2875C;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1D7;
+  static constexpr Field kMrt0ColorOptDisable{0, 1};
+  static constexpr Field kMrt0AlphaOptDisable{1, 1};
+  static constexpr Field kMrt1ColorOptDisable{4, 1};
+  static constexpr Field kMrt1AlphaOptDisable{5, 1};
+  static constexpr Field kMrt2ColorOptDisable{8, 1};
+  static constexpr Field kMrt2AlphaOptDisable{9, 1};
+  static constexpr Field kMrt3ColorOptDisable{12, 1};
+  static constexpr Field kMrt3AlphaOptDisable{13, 1};
+  static constexpr Field kMrt4ColorOptDisable{16, 1};
+  static constexpr Field kMrt4AlphaOptDisable{17, 1};
+  static constexpr Field kMrt5ColorOptDisable{20, 1};
+  static constexpr Field kMrt5AlphaOptDisable{21, 1};
+  static constexpr Field kMrt6ColorOptDisable{24, 1};
+  static constexpr Field kMrt6AlphaOptDisable{25, 1};
+  static constexpr Field kMrt7ColorOptDisable{28, 1};
+  static constexpr Field kMrt7AlphaOptDisable{29, 1};
+  static constexpr Field kPixenZeroOptDisable{31, 1};
+};
+struct SxMrt0BlendOpt {
+  static constexpr uint32_t kOffset = 0x28760;
+  static constexpr Space kSpace = Space::kContext;
+  static constexpr uint32_t kIndex = 0x1D8;
+  static constexpr Field kColorSrcOpt{0, 3};
+  static constexpr Field kColorDstOpt{4, 3};
+  static constexpr Field kColorCombFcn{8, 3};
+  static constexpr Field kAlphaSrcOpt{16, 3};
+  static constexpr Field kAlphaDstOpt{20, 3};
+  static constexpr Field kAlphaCombFcn{24, 3};
+};
 
 namespace desc {
 struct SqBufRsrcWord0 {
@@ -1246,6 +2214,212 @@ inline constexpr uint32_t kBcSwizzleWxyz = 3;
 inline constexpr uint32_t kBcSwizzleZyxw = 4;
 inline constexpr uint32_t kBcSwizzleYxwz = 5;
 }  // namespace SqImgRsrcWord3BcSwizzle
+namespace VgtStagesEsEn {
+inline constexpr uint32_t kEsStageOff = 0;
+inline constexpr uint32_t kEsStageDs = 1;
+inline constexpr uint32_t kEsStageReal = 2;
+}  // namespace VgtStagesEsEn
+namespace SpiShaderFormat {
+inline constexpr uint32_t kSpiShaderNone = 0;
+inline constexpr uint32_t kSpiShader1comp = 1;
+inline constexpr uint32_t kSpiShader2comp = 2;
+inline constexpr uint32_t kSpiShader4compress = 3;
+inline constexpr uint32_t kSpiShader4comp = 4;
+}  // namespace SpiShaderFormat
+namespace SpiShaderExFormat {
+inline constexpr uint32_t kSpiShaderZero = 0;
+inline constexpr uint32_t kSpiShader32R = 1;
+inline constexpr uint32_t kSpiShader32Gr = 2;
+inline constexpr uint32_t kSpiShader32Ar = 3;
+inline constexpr uint32_t kSpiShaderFp16Abgr = 4;
+inline constexpr uint32_t kSpiShaderUnorm16Abgr = 5;
+inline constexpr uint32_t kSpiShaderSnorm16Abgr = 6;
+inline constexpr uint32_t kSpiShaderUint16Abgr = 7;
+inline constexpr uint32_t kSpiShaderSint16Abgr = 8;
+inline constexpr uint32_t kSpiShader32Abgr = 9;
+}  // namespace SpiShaderExFormat
+namespace ZOrder {
+inline constexpr uint32_t kLateZ = 0;
+inline constexpr uint32_t kEarlyZThenLateZ = 1;
+inline constexpr uint32_t kReZ = 2;
+inline constexpr uint32_t kEarlyZThenReZ = 3;
+}  // namespace ZOrder
+namespace CBMode {
+inline constexpr uint32_t kCbDisable = 0;
+inline constexpr uint32_t kCbNormal = 1;
+inline constexpr uint32_t kCbEliminateFastClear = 2;
+inline constexpr uint32_t kCbDccDecompress = 3;
+inline constexpr uint32_t kCbReserved = 4;
+}  // namespace CBMode
+namespace BlendOp {
+inline constexpr uint32_t kBlendZero = 0;
+inline constexpr uint32_t kBlendOne = 1;
+inline constexpr uint32_t kBlendSrcColor = 2;
+inline constexpr uint32_t kBlendOneMinusSrcColor = 3;
+inline constexpr uint32_t kBlendSrcAlpha = 4;
+inline constexpr uint32_t kBlendOneMinusSrcAlpha = 5;
+inline constexpr uint32_t kBlendDstAlpha = 6;
+inline constexpr uint32_t kBlendOneMinusDstAlpha = 7;
+inline constexpr uint32_t kBlendDstColor = 8;
+inline constexpr uint32_t kBlendOneMinusDstColor = 9;
+inline constexpr uint32_t kBlendSrcAlphaSaturate = 10;
+inline constexpr uint32_t kBlendConstantColor = 11;
+inline constexpr uint32_t kBlendOneMinusConstantColor = 12;
+inline constexpr uint32_t kBlendSrc1Color = 13;
+inline constexpr uint32_t kBlendInvSrc1Color = 14;
+inline constexpr uint32_t kBlendSrc1Alpha = 15;
+inline constexpr uint32_t kBlendInvSrc1Alpha = 16;
+inline constexpr uint32_t kBlendConstantAlpha = 17;
+inline constexpr uint32_t kBlendOneMinusConstantAlpha = 18;
+}  // namespace BlendOp
+namespace CombFunc {
+inline constexpr uint32_t kCombDstPlusSrc = 0;
+inline constexpr uint32_t kCombSrcMinusDst = 1;
+inline constexpr uint32_t kCombMinDstSrc = 2;
+inline constexpr uint32_t kCombMaxDstSrc = 3;
+inline constexpr uint32_t kCombDstMinusSrc = 4;
+}  // namespace CombFunc
+namespace CompareFrag {
+inline constexpr uint32_t kFragNever = 0;
+inline constexpr uint32_t kFragLess = 1;
+inline constexpr uint32_t kFragEqual = 2;
+inline constexpr uint32_t kFragLequal = 3;
+inline constexpr uint32_t kFragGreater = 4;
+inline constexpr uint32_t kFragNotequal = 5;
+inline constexpr uint32_t kFragGequal = 6;
+inline constexpr uint32_t kFragAlways = 7;
+}  // namespace CompareFrag
+namespace StencilOp {
+inline constexpr uint32_t kStencilKeep = 0;
+inline constexpr uint32_t kStencilZero = 1;
+inline constexpr uint32_t kStencilOnes = 2;
+inline constexpr uint32_t kStencilReplaceTest = 3;
+inline constexpr uint32_t kStencilReplaceOp = 4;
+inline constexpr uint32_t kStencilAddClamp = 5;
+inline constexpr uint32_t kStencilSubClamp = 6;
+inline constexpr uint32_t kStencilInvert = 7;
+inline constexpr uint32_t kStencilAddWrap = 8;
+inline constexpr uint32_t kStencilSubWrap = 9;
+inline constexpr uint32_t kStencilAnd = 10;
+inline constexpr uint32_t kStencilOr = 11;
+inline constexpr uint32_t kStencilXor = 12;
+inline constexpr uint32_t kStencilNand = 13;
+inline constexpr uint32_t kStencilNor = 14;
+inline constexpr uint32_t kStencilXnor = 15;
+}  // namespace StencilOp
+namespace VgtDiPrimType {
+inline constexpr uint32_t kDiPtNone = 0;
+inline constexpr uint32_t kDiPtPointlist = 1;
+inline constexpr uint32_t kDiPtLinelist = 2;
+inline constexpr uint32_t kDiPtLinestrip = 3;
+inline constexpr uint32_t kDiPtTrilist = 4;
+inline constexpr uint32_t kDiPtTrifan = 5;
+inline constexpr uint32_t kDiPtTristrip = 6;
+inline constexpr uint32_t kDiPt2dRectangle = 7;
+inline constexpr uint32_t kDiPtUnused1 = 8;
+inline constexpr uint32_t kDiPtPatch = 9;
+inline constexpr uint32_t kDiPtLinelistAdj = 10;
+inline constexpr uint32_t kDiPtLinestripAdj = 11;
+inline constexpr uint32_t kDiPtTrilistAdj = 12;
+inline constexpr uint32_t kDiPtTristripAdj = 13;
+inline constexpr uint32_t kDiPtUnused3 = 14;
+inline constexpr uint32_t kDiPtUnused4 = 15;
+inline constexpr uint32_t kDiPtUnused5 = 16;
+inline constexpr uint32_t kDiPtRectlist = 17;
+inline constexpr uint32_t kDiPtLineloop = 18;
+inline constexpr uint32_t kDiPtQuadlist = 19;
+inline constexpr uint32_t kDiPtQuadstrip = 20;
+inline constexpr uint32_t kDiPtPolygon = 21;
+}  // namespace VgtDiPrimType
+namespace VgtGsOutprimType {
+inline constexpr uint32_t kPointlist = 0;
+inline constexpr uint32_t kLinestrip = 1;
+inline constexpr uint32_t kTristrip = 2;
+inline constexpr uint32_t kRect2d = 3;
+inline constexpr uint32_t kRectlist = 4;
+}  // namespace VgtGsOutprimType
+namespace VgtIndexTypeMode {
+inline constexpr uint32_t kVgtIndex16 = 0;
+inline constexpr uint32_t kVgtIndex32 = 1;
+inline constexpr uint32_t kVgtIndex8 = 2;
+}  // namespace VgtIndexTypeMode
+namespace VgtDiSourceSelect {
+inline constexpr uint32_t kDiSrcSelDma = 0;
+inline constexpr uint32_t kDiSrcSelImmediate = 1;
+inline constexpr uint32_t kDiSrcSelAutoIndex = 2;
+inline constexpr uint32_t kDiSrcSelReserved = 3;
+}  // namespace VgtDiSourceSelect
+namespace SxBlendOpt {
+inline constexpr uint32_t kBlendOptPreserveNoneIgnoreAll = 0;
+inline constexpr uint32_t kBlendOptPreserveAllIgnoreNone = 1;
+inline constexpr uint32_t kBlendOptPreserveC1IgnoreC0 = 2;
+inline constexpr uint32_t kBlendOptPreserveC0IgnoreC1 = 3;
+inline constexpr uint32_t kBlendOptPreserveA1IgnoreA0 = 4;
+inline constexpr uint32_t kBlendOptPreserveA0IgnoreA1 = 5;
+inline constexpr uint32_t kBlendOptPreserveNoneIgnoreA0 = 6;
+inline constexpr uint32_t kBlendOptPreserveNoneIgnoreNone = 7;
+}  // namespace SxBlendOpt
+namespace SxOptCombFcn {
+inline constexpr uint32_t kOptCombNone = 0;
+inline constexpr uint32_t kOptCombAdd = 1;
+inline constexpr uint32_t kOptCombSubtract = 2;
+inline constexpr uint32_t kOptCombMin = 3;
+inline constexpr uint32_t kOptCombMax = 4;
+inline constexpr uint32_t kOptCombRevsubtract = 5;
+inline constexpr uint32_t kOptCombBlendDisabled = 6;
+inline constexpr uint32_t kOptCombSafeAdd = 7;
+}  // namespace SxOptCombFcn
+namespace SxDownconvertFormat {
+inline constexpr uint32_t kSxRtExportNoConversion = 0;
+inline constexpr uint32_t kSxRtExport32R = 1;
+inline constexpr uint32_t kSxRtExport32A = 2;
+inline constexpr uint32_t kSxRtExport101111 = 3;
+inline constexpr uint32_t kSxRtExport2101010 = 4;
+inline constexpr uint32_t kSxRtExport8888 = 5;
+inline constexpr uint32_t kSxRtExport565 = 6;
+inline constexpr uint32_t kSxRtExport1555 = 7;
+inline constexpr uint32_t kSxRtExport4444 = 8;
+inline constexpr uint32_t kSxRtExport1616Gr = 9;
+inline constexpr uint32_t kSxRtExport1616Ar = 10;
+inline constexpr uint32_t kSxRtExport999E5 = 11;
+inline constexpr uint32_t kSxRtExport21010107e3 = 12;
+inline constexpr uint32_t kSxRtExport21010106e4 = 13;
+}  // namespace SxDownconvertFormat
+namespace SxBlendOptEpsilonMrt0Epsilon {
+inline constexpr uint32_t kExact = 0;
+inline constexpr uint32_t k10bitFormat05 = 2;
+inline constexpr uint32_t k10bitFormat075 = 3;
+inline constexpr uint32_t k8bitFormat05 = 6;
+inline constexpr uint32_t k8bitFormat075 = 7;
+inline constexpr uint32_t k6bitFormat05 = 10;
+inline constexpr uint32_t k6bitFormat075 = 11;
+inline constexpr uint32_t k5bitFormat05 = 12;
+inline constexpr uint32_t k5bitFormat075 = 13;
+inline constexpr uint32_t k4bitFormat05 = 14;
+inline constexpr uint32_t k4bitFormat075 = 15;
+}  // namespace SxBlendOptEpsilonMrt0Epsilon
+namespace QuantMode {
+inline constexpr uint32_t kX168FixedPoint116th = 0;
+inline constexpr uint32_t kX168FixedPoint18th = 1;
+inline constexpr uint32_t kX168FixedPoint14th = 2;
+inline constexpr uint32_t kX168FixedPoint12 = 3;
+inline constexpr uint32_t kX168FixedPoint1 = 4;
+inline constexpr uint32_t kX168FixedPoint1256th = 5;
+inline constexpr uint32_t kX1410FixedPoint11024th = 6;
+inline constexpr uint32_t kX1212FixedPoint14096th = 7;
+}  // namespace QuantMode
+namespace PaSuVtxCntlRoundMode {
+inline constexpr uint32_t kXTruncate = 0;
+inline constexpr uint32_t kXRound = 1;
+inline constexpr uint32_t kXRoundToEven = 2;
+inline constexpr uint32_t kXRoundToOdd = 3;
+}  // namespace PaSuVtxCntlRoundMode
+namespace OreoMode {
+inline constexpr uint32_t kOmodeBlend = 0;
+inline constexpr uint32_t kOmodeOThenB = 1;
+inline constexpr uint32_t kOmodePThenOThenB = 2;
+inline constexpr uint32_t kOmodeReserved3 = 3;
+}  // namespace OreoMode
 }  // namespace enums
 
 }  // namespace hardware::amd_navi3x::reg::render

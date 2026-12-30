@@ -237,6 +237,9 @@ struct GsDesc {
   bool writes_stream_output = false;   // User: the kernel writes stream output
   bool stream_output_active = false;
   uint32_t vertices_per_primitive = 1; // StreamOutput: the SVBI post-increment value, 1 to 3
+  // GS_INVOCATION_COUNT and GS_PRIMITIVES_COUNT (11.10) count this stage's threads: off for the driver's stream-output kernel, which is
+  // no geometry shader of the API's.
+  bool statistics = true;
   Scratch scratch;
 };
 inline constexpr uint32_t kGsDwords = 7;

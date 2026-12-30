@@ -63,7 +63,7 @@ struct SclkParams {
 };
 enum class DpmLevelStatus : uint8_t {
   Ok,
-  BadClock,      // an engine or reference clock of 0, or a post divider of 0
+  BadClock,      // a reference clock of 0 or a post divider of 0 (an engine clock of 0 gives fbdiv 0, the SPLL table's first entry)
   DoesNotFit,    // fbdiv, a divider or a spread value beyond its field
   BadSpread,     // a spread entry with a rate of 0, or one that gives clk_s = 0
 };

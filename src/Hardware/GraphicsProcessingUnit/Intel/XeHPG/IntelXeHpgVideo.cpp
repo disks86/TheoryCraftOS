@@ -21,6 +21,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgCommandBuilder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgVideoCommandTables.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgWorkarounds.hpp"
 
 namespace hardware::intel_xehpg {
 
@@ -258,18 +259,23 @@ XeHpgStatus XeHpgVideoFrame::huc_s2l(const HucS2lJob& job) {
 XeHpgStatus XeHpgVideoFrame::vd_control(uint32_t dword1, uint32_t dword2) {
   // VD_CONTROL_STATE (HCP) or AVP_VD_CONTROL_STATE (AV1): the same body (VD_CONTROL_STATE_BODY at dword 1).
   const uint32_t header = plan_.pipe == VideoPipe::Avp ? vcmd::avp_vd_control_state::kHeader : vcmd::vd_control_state::kHeader;
+  // Wa_16021867713 (Meteor Lake / Arrow Lake media 13.00, as Mesa applies it): every VD_CONTROL_STATE sets VDBOX Pipeline
+  // Architecture Clockgate Disable (body dword 0 bit 1) besides the kernel's VDBOX clock-gating register.
+  const UserWorkaround* wa = find_user_workaround(16021867713ull);
+  if (wa != nullptr && user_workaround_applies(*wa, identity_))
+    dword1 |= 1u << st::vd_control_state_body::kVdboxPipelineArchitectureClockgateDisable.lo;
   const uint32_t words[3] = {header, dword1, dword2};
   return put(w_, ArrayView<const uint32_t>(words, 3));
 }
 
-XeHpgStatus XeHpgVideoFrame::pipe_mode_select(ArrayView<const uint32_t> command) {
+XeHpgStatus XeHpgVideoFrame::pipe_mode_select(ArrayView<const uint32_t> command, bool reinitialize) {
   const bool first = state_ == State::Begun || state_ == State::HucDone;
   if (!first && state_ != State::Picture) [[unlikely]] return XeHpgStatus::NotReady;
   if (setup_.huc_s2l && state_ == State::Begun) [[unlikely]] return XeHpgStatus::NotReady;   // the S2L run comes first
   if (command.size() != plan_.pipe_mode_dwords || (command[0] & kHeaderIdentityMask) != (plan_.pipe_mode_header & kHeaderIdentityMask))
       [[unlikely]]
     return XeHpgStatus::BadArgument;
-  const bool init = first && plan_.vd_control;
+  const bool init = (first || reinitialize) && plan_.vd_control;
   const uint64_t dwords = (init ? 3u : 0u) + 2u + command.size();
   if (!w_.room(dwords)) [[unlikely]] return XeHpgStatus::NoSpace;
   // VD_CONTROL_STATE_BODY dword 1 bit 0: pipeline initialization.

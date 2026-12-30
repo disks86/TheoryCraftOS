@@ -60,6 +60,8 @@ inline constexpr uint32_t kGfxMetaDataBytes = 4096;
 struct JobIb {
   uint64_t gpu = 0;          // 4-byte aligned
   uint32_t words = 0;        // 1 .. 2^20 - 1
+  bool preemptible = false;  // gfx: PRE_ENB on this IB (AMDGPU_IB_FLAG_PREEMPT of a CS IB); also set for every IB by GfxJob::preemptible
+  bool secure = false;       // gfx: inside a TMZ frame (AMDGPU_IB_FLAG_SECURE; GfxJob::per_ib_secure)
 };
 
 struct GfxJob {
@@ -85,11 +87,21 @@ struct GfxJob {
   ArrayView<const uint32_t> de_resume_payload;    // with pre_resume: the 27-dword record saved at preemption
   bool set_gds_max_wave_id = false;      // compute: GDS_COMPUTE_MAX_WAVE_ID before the IB
   uint32_t gds_max_wave_id = 0;
+  // CS jobs (AmdNavi3xJobRing):
+  ArrayView<const uint32_t> vm_extra;    // words written verbatim after the VM switch of step 2 (the GDS switch of 11.4), inside the guard
+  bool memory_sync = false;              // ACQUIRE_MEM with every cache (0xC3B1) before the IBs (an IB asked for EMIT_MEM_SYNC)
+  bool per_ib_secure = false;            // gfx: FRAME_CONTROL follows each IB's `secure` (an end and a new begin where it changes) instead
+                                         // of `tmz`
+  bool user_fence = false;               // the CS user fence: a 64-bit RELEASE_MEM of `user_fence_value` without an interrupt, before step 6
+  uint64_t user_fence_gpu = 0;           // 8-byte aligned
+  uint64_t user_fence_value = 0;
   // Step 6.
   uint64_t fence_gpu = 0;
   uint64_t sequence = 0;
   uint32_t fence_flags = 0;              // amd_core::kFenceFlag*
 };
+// The words emit_job() writes for `job` (before the ring's padding), for the ring reservation of a CS job.
+uint32_t job_words(const GfxJob& job);
 
 // Writes one job (10.5 steps 1 to 6; step 7 is the ring's commit). On failure the writer is refused and the reservation must be undone.
 [[nodiscard]] SubmitStatus emit_job(AmdNavi3xGc& gc, amd_core::AmdCorePm4Writer& writer, const GfxJob& job);

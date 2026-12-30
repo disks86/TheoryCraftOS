@@ -97,13 +97,15 @@ void test_tiled_offsets() {
   // An offset at or past 2^48 is refused (nothing wraps).
   CHECK(!tiled_offset(TileMode::Linear, 128 * 1024, 0, 0xFFFFFFFFu).has_value());
   CHECK(tiled_offset(TileMode::Linear, 128 * 1024, 0, 0x7FFFFFFu).has_value());
-  // 9.6 swizzle on the CPU path: X uses bit 9 ^ bit 10, Y bit 9, W none.
+  // 9.6 swizzle on the CPU path: X uses bit 9 ^ bit 10, Y and W bit 9 (W: the reference driver's stencil mapping, status file).
   const uint64_t x = tiled_offset(TileMode::X, 1024, 0, 1).value_or(0);   // 512: bit 9 set
   CHECK(cpu_offset(TileMode::X, 1024, 0, 1, true).value_or(0) == (x ^ 64));
   CHECK(cpu_offset(TileMode::X, 1024, 0, 3, true).value_or(0) == 1536);  // bits 9 and 10: no flip
   CHECK(cpu_offset(TileMode::Y, 256, 0, 32 + 0, true).value_or(0) == tiled_offset(TileMode::Y, 256, 0, 32).value_or(1));
   CHECK(cpu_offset(TileMode::Y, 256, 16, 0, true).value_or(0) == (512u ^ 64u));
-  CHECK(cpu_offset(TileMode::W, 256, 8, 0, true).value_or(0) == 512);
+  CHECK(cpu_offset(TileMode::W, 256, 8, 0, true).value_or(0) == (512u ^ 64u));
+  CHECK(cpu_offset(TileMode::W, 256, 8, 8, true).value_or(0) == 512u);   // (row 8 sets bit 6, which bit 9 clears)
+  CHECK(cpu_offset(TileMode::W, 256, 8, 0, false).value_or(0) == 512);
   CHECK(cpu_offset(TileMode::Y, 256, 16, 0, false).value_or(0) == 512);
   // Stencil pitch: twice the width in whole tiles.
   CHECK(stencil_pitch(1).value_or(0) == 128 && stencil_pitch(64).value_or(0) == 128 && stencil_pitch(65).value_or(0) == 256);
@@ -119,6 +121,28 @@ SurfaceDesc color(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, Tile
   d.layers = layers;
   d.tiling = tiling;
   return d;
+}
+
+// 11.11: the Y-tiled view of a W-tiled stencil buffer reaches the same byte as the stencil pixel it stands for, every pixel of two tile
+// rows and columns; the reverse formula undoes it, and the 16 x 2 blocks of the view are the 8 x 4 blocks of the buffer.
+void test_stencil_view() {
+  printf("stencil view\n");
+  constexpr uint32_t kPitch = 256;   // two W tiles across: 128 pixels, a 256-pixel-wide view
+  uint32_t bad = 0, round_trip = 0, blocks = 0;
+  std::vector<uint8_t> seen(size_t(kPitch) * 64, 0);
+  for (uint32_t y = 0; y < 64; ++y)
+    for (uint32_t x = 0; x < kPitch; ++x) {
+      uint32_t wx = 0, wy = 0, bx = 0, by = 0;
+      stencil_view_to_w(x, y, &wx, &wy);
+      const Optional<uint64_t> as_y = tiled_offset(TileMode::Y, kPitch, x, y), as_w = tiled_offset(TileMode::W, kPitch, wx, wy);
+      bad += !as_y.has_value() || !as_w.has_value() || as_y.value() != as_w.value();
+      bad += cpu_offset(TileMode::Y, kPitch, x, y, true).value_or(1) != cpu_offset(TileMode::W, kPitch, wx, wy, true).value_or(2);
+      w_to_stencil_view(wx, wy, &bx, &by);
+      round_trip += bx != x || by != y;
+      blocks += (wx >> 3) != (x >> 4) || (wy >> 2) != (y >> 1);
+      if (wx < 128 && wy < 128) bad += seen[size_t(wy) * 128 + wx]++ != 0;   // (every stencil pixel once)
+    }
+  CHECK(bad == 0 && round_trip == 0 && blocks == 0);
 }
 
 void test_format_lookup() {
@@ -214,9 +238,25 @@ void test_multisampled() {
   d.height = 48;
   CHECK(compute_layout(d, &l) == LayoutError::Ok && l.layer_pitch == 96 + 48 + 44);
   uint32_t sx = 0, sy = 0;
-  CHECK(interleaved_sample(5, 7, 0, &sx, &sy) && sx == 10 && sy == 14);
+  // 11.11's interleave: pixel 5 is the odd one of the pair 4, 5 (view columns 8 to 11), row 7 the odd one of 6, 7 (rows 12 to 15).
+  CHECK(interleaved_sample(5, 7, 0, &sx, &sy) && sx == 9 && sy == 13);
   CHECK(interleaved_sample(5, 7, 3, &sx, &sy) && sx == 11 && sy == 15);
-  CHECK(interleaved_sample(5, 7, 1, &sx, &sy) && sx == 11 && sy == 14 && !interleaved_sample(5, 7, 4, &sx, &sy));
+  CHECK(interleaved_sample(5, 7, 1, &sx, &sy) && sx == 11 && sy == 13 && !interleaved_sample(5, 7, 4, &sx, &sy));
+  CHECK(interleaved_sample(4, 6, 2, &sx, &sy) && sx == 8 && sy == 14);
+  // Every sample of a 4 x 4 block of pixels lands on its own position of the 8 x 8 view block: a bijection.
+  {
+    bool seen[8][8] = {};
+    uint32_t distinct = 0;
+    for (uint32_t y = 0; y < 4; ++y)
+      for (uint32_t x = 0; x < 4; ++x)
+        for (uint32_t s = 0; s < 4; ++s)
+          if (interleaved_sample(x, y, s, &sx, &sy) && sx < 8 && sy < 8 && !seen[sy][sx]) {
+            seen[sy][sx] = true;
+            ++distinct;
+          }
+    CHECK(distinct == 64);
+  }
+  CHECK(!interleaved_sample(PipelineLimits::kMax2dSize, 0, 0, &sx, &sy));
   // Forbidden multisampled surfaces.
   d = color(64, 64, 2, 1, TileMode::Y);
   d.samples = 4;
@@ -451,6 +491,7 @@ void test_fence_registers() {
 }  // namespace
 
 int main() {
+  test_stencil_view();
   test_tile_formulas();
   test_tiled_offsets();
   test_format_lookup();

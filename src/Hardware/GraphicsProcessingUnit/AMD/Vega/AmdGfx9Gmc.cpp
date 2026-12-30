@@ -428,7 +428,22 @@ GmcStatus AmdGfx9Gmc::set_fault_interrupts(bool enable) {
   return GmcStatus::kOk;
 }
 
+void AmdGfx9Gmc::attach_kiq(amd_core::AmdCoreKiq* kiq, bool write_wait) {
+  kernel::ScopedMutex guard(kiq_mutex_);
+  kiq_ = kiq;
+  kiq_write_wait_ = write_wait;
+}
+
+bool AmdGfx9Gmc::kiq_attached() {
+  kernel::ScopedMutex guard(kiq_mutex_);
+  return kiq_ != nullptr;
+}
+
 HubStatus AmdGfx9Gmc::flush_vmid(uint32_t vmid, HubId id, FlushType type) {
+  {
+    kernel::ScopedMutex guard(kiq_mutex_);
+    if (kiq_ != nullptr) return hub(id).kiq_flush(*kiq_, vmid, type, kiq_write_wait_, hive_heavyweight_first());
+  }
   return hub(id).flush(vmid, type, virtual_function_, hive_heavyweight_first());
 }
 
@@ -441,7 +456,20 @@ HubStatus AmdGfx9Gmc::flush_vmid_all_hubs(uint32_t vmid, FlushType type) {
 }
 
 HubStatus AmdGfx9Gmc::flush_pasid(uint32_t pasid, FlushType type, bool all_hubs, uint32_t* flushed) {
-  if (pasid == 0 || pasid > kVmidPasidMask || bases_.athub == 0) [[unlikely]] return HubStatus::kBadConfig;
+  if (pasid == 0 || pasid > kVmidPasidMask || static_cast<uint32_t>(type) > 2) [[unlikely]] return HubStatus::kBadConfig;
+  {
+    kernel::ScopedMutex guard(kiq_mutex_);
+    if (kiq_ != nullptr) {
+      if (flushed) *flushed = 0;
+      if (hive_heavyweight_first() &&
+          kiq_->invalidate_tlbs(pasid, static_cast<uint32_t>(FlushType::kHeavyweight), all_hubs) != amd_core::KiqStatus::kOk) [[unlikely]] {
+        return HubStatus::kKiqFailed;
+      }
+      return kiq_->invalidate_tlbs(pasid, static_cast<uint32_t>(type), all_hubs) == amd_core::KiqStatus::kOk ? HubStatus::kOk
+                                                                                                             : HubStatus::kKiqFailed;
+    }
+  }
+  if (bases_.athub == 0) [[unlikely]] return HubStatus::kBadConfig;
   uint32_t mask = 0;
   for (uint32_t vmid = 1; vmid < kVmidCount; ++vmid) {
     const uint32_t mapping = mmio_.read(bases_.athub + reg::athub::kAtcVmid0PasidMapping.offset + vmid);

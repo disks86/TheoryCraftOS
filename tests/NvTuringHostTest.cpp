@@ -27,6 +27,7 @@
 #include <thread>
 #include <vector>
 #include "FakeNvTuringCheck.hpp"
+#include "FakeNvTuringDisplayVbios.hpp"
 #include "FakeNvTuringHost.hpp"
 #include "FakeNvTuringPci.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringInstance.hpp"
@@ -347,6 +348,28 @@ void suspend() {
   CHECK(host.suspend() == F::Timeout && !host.running());
 }
 
+// 7.2 step 7 on the host (start_ctxsw): refused while stopped; a firmware source without the ACR files is reported (Files, the first
+// name) and the host keeps running with its copy channels; the full chain against falcon models is NvTuringAcrTest.
+struct NoFiles final : hardware::driver::IFirmwareSource {
+  bool read(StringView, ByteBuffer&) override { return false; }
+};
+
+void ctxsw() {
+  Board b(0x164);
+  NvTuringHost host(b.gpu.arena);
+  NoFiles files;
+  CHECK(host.start_ctxsw(files, nullptr).status == hardware::nv_falcon::NvFalconStatus::Unsupported);
+  CHECK(host.start(b.setup()).ok());
+  const NvTuringInstmemCounts before = host.instmem().counts();
+  const NvTuringAcrResult r = host.start_ctxsw(files, nullptr);
+  CHECK(r.step == NvTuringAcrStep::Files && r.status == hardware::nv_falcon::NvFalconStatus::NoFirmware && r.missing.view().equals("nvidia/tu104/sec2/desc.bin"));
+  CHECK(host.running() && !host.acr().running() && host.instmem().counts().objects == before.objects);
+  NvTuringHostChannel* ch = nullptr;
+  CHECK(host.create_copy_channel(2, &ch) == F::Ok);
+  host.stop();
+  CHECK(!host.running());
+}
+
 // Several kernel threads create, use and destroy channels at once while another one raises BAR2 faults and runs the interrupt path:
 // every submission is run by the model and fenced, every channel is given back, and the rebinds leave BAR2 bound.
 void threads(uint16_t chipset) {
@@ -494,13 +517,30 @@ struct InstanceBoard final : hardware::driver::IRegisterSpaceSource {
   bool map_bar2 = true;
 };
 
+// The kernel's register mapper lending plain memory (BAR1 as the CPU would see it).
+struct PlainMapper final : hardware::IRegisterMapper {
+  bool map_registers(uint64_t, uint64_t length, hardware::MmioRegion* region) override {
+    windows.emplace_back(length, 0);
+    *region = hardware::MmioRegion(reinterpret_cast<uint64_t>(windows.back().data()), length);
+    return true;
+  }
+  bool combine_writes(uint64_t, uint64_t) override {
+    ++combined;
+    return true;
+  }
+  std::vector<std::vector<uint8_t>> windows;
+  int combined = 0;
+};
+
 void instance(uint16_t chipset) {
   {
     InstanceBoard board(chipset);
     NvTuringInstance inst(hardware::driver::DriverBindContext{board.services(), nullptr, board.pci.info_, 0});
     CHECK(inst.start());
-    if (strcmp(inst.status(), "identified; host: running") != 0) printf("  chipset %#x: %s\n", chipset, inst.status());
-    CHECK(inst.running() && strcmp(inst.status(), "identified; host: running") == 0 && inst.host() != nullptr);
+    // Step 10 needs the CPU's mapping of BAR1, which these services do not lend.
+    const char* want = "identified; host: running; display: not started: no CPU mapping of BAR1";
+    if (strcmp(inst.status(), want) != 0) printf("  chipset %#x: %s\n", chipset, inst.status());
+    CHECK(inst.running() && strcmp(inst.status(), want) == 0 && inst.host() != nullptr && inst.display() == nullptr);
     CHECK(inst.video_codec() == nullptr);   // no video without GSP-RM (13.1)
     NvTuringHost* host = inst.host();
     if (host == nullptr) return;
@@ -513,6 +553,28 @@ void instance(uint16_t chipset) {
     CHECK(inst.resume() && inst.host() != nullptr && inst.host()->channels() == 0);
     inst.stop();
     CHECK(inst.host() == nullptr && board.gpu.arena.live_device_allocations() == 0);
+  }
+  {
+    // Step 10 through the instance: the VBIOS from the PROM window, the display over the host's VRAM and BAR1. This host model has no
+    // display engine (no heads), so the display start fails at the engine and is undone; the host keeps running.
+    InstanceBoard board(chipset);
+    const std::vector<uint8_t> rom = turing_vbios();
+    for (size_t i = 0; i + 4 <= rom.size(); i += 4) {
+      uint32_t w = 0;
+      memcpy(&w, rom.data() + i, 4);
+      board.gpu.regs.poke(0x300000 + i, w);
+    }
+    PlainMapper mapper;
+    hardware::driver::DriverServices services = board.services();
+    services.registers = &mapper;
+    NvTuringInstance inst(hardware::driver::DriverBindContext{services, nullptr, board.pci.info_, 0});
+    CHECK(inst.start() && inst.host() != nullptr && inst.display() == nullptr && inst.host_display() == nullptr);
+    const char* prefix = "identified; host: running; display: ";
+    if (strncmp(inst.status(), prefix, strlen(prefix)) != 0) printf("  chipset %#x: %s\n", chipset, inst.status());
+    CHECK(strncmp(inst.status(), prefix, strlen(prefix)) == 0 && inst.display_bios() == nullptr);
+    CHECK(!mapper.windows.empty());   // the display's block was mapped through BAR1 before the engine refused
+    inst.stop();
+    CHECK(board.gpu.arena.live_device_allocations() == 0);
   }
   {
     InstanceBoard board(chipset);
@@ -536,6 +598,126 @@ void instance(uint16_t chipset) {
   }
 }
 
+// 7.2 steps 7 and 8 on the host without GSP-RM: init_graphics() (topology and the GR init), then make_golden() with a FECS that finds
+// the golden channel in VRAM the way the GPU would (the instance block from the bind word, the context pointer at + 0x210 through the
+// kernel space's page tables) and saves an image into the context buffer; the global buffers mapped and their VAs in the 11.2 writes;
+// the golden channel given back; stop_graphics() and teardown giving the buffers back; a failed save undoing everything.
+class HostFecs final : public INvTuringGrCtxFecs {
+ public:
+  explicit HostFecs(FakeNvTuringHost& gpu) : gpu_(gpu) {}
+  hardware::nv_falcon::NvFalconStatus bind_pointer(uint32_t word) override {
+    instance_ = uint64_t(word & 0x0fffffffu) << 12;
+    const uint32_t lo = gpu_.vram32(instance_ + 0x210), hi = gpu_.vram32(instance_ + 0x214);
+    pointer_ = (uint64_t(hi) << 32) | (lo & ~0xfffull);
+    pointer_valid = (word & 0x80000000u) != 0 && (lo & 4u) != 0;
+    FakeNvTuringHost::Physical p;
+    found = gpu_.translate(gpu_.vram32(instance_ + 0x200), gpu_.vram32(instance_ + 0x204), pointer_, &p) && !p.system;
+    image_ = p.address;
+    return hardware::nv_falcon::NvFalconStatus::Ok;
+  }
+  hardware::nv_falcon::NvFalconStatus wfi_golden_save(uint32_t) override {
+    if (!save_ok) return hardware::nv_falcon::NvFalconStatus::FirmwareError;
+    header_seen = gpu_.vram32(image_ + 0x1c) == 1;
+    for (uint32_t i = 0; i < kBytes; i += 4) gpu_.set_vram32(image_ + i, 0xc0000000u + i);
+    gpu_.set_vram32(image_ + kNvTuringGrImageMagicOffset, kNvTuringGrImageMagic);
+    return hardware::nv_falcon::NvFalconStatus::Ok;
+  }
+  static constexpr uint32_t kBytes = 0x3000;
+  bool save_ok = true, pointer_valid = false, found = false, header_seen = false;
+  uint64_t instance() const { return instance_; }
+
+ private:
+  FakeNvTuringHost& gpu_;
+  uint64_t instance_ = 0, pointer_ = 0, image_ = 0;
+};
+
+void put_le32(std::vector<uint8_t>& out, uint32_t v) {
+  for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+void graphics_engine() {
+  Board b(0x164);
+  NvTuringHost host(b.gpu.arena);
+  NvTuringGrFirmware gr(b.gpu.arena);
+  std::vector<uint8_t> nonctx, ctx, bundle, method, veid;
+  put_le32(nonctx, 0x404000), put_le32(nonctx, 1);
+  put_le32(ctx, 0x405000), put_le32(ctx, 0), put_le32(ctx, 0x11);
+  put_le32(bundle, 0x3000), put_le32(bundle, 0x21);
+  put_le32(method, (0x0100u << 16) | 0xc597u), put_le32(method, 0x31);
+  put_le32(veid, 0x1000), put_le32(veid, 8);
+  auto cv = [](const std::vector<uint8_t>& v) { return ConstByteView(v.data(), v.size()); };
+  CHECK(gr.load_turing(cv(nonctx), cv(ctx), cv(bundle), cv(method), cv(veid)) == NvTuringFirmwareStatus::Ok);
+  HostFecs fecs(b.gpu);
+  // Refused while stopped.
+  CHECK(host.init_graphics(gr).gr == NvTuringGrStatus::Unsupported && host.make_golden(gr, fecs, HostFecs::kBytes).gr == NvTuringGrStatus::Unsupported);
+  CHECK(host.start(b.setup()).ok());
+  // No GPCs reported: the topology is refused, nothing written.
+  NvTuringGraphicsResult r = host.init_graphics(gr);
+  CHECK(r.step == NvTuringGraphicsStep::Topology && r.gr == NvTuringGrStatus::BadTopology);
+  // One GPC of two TPCs in one PPC, two ROPs.
+  b.gpu.regs.define(0x409604).reset_value(0x00020001u);
+  b.gpu.regs.define(0x12006c).reset_value(2);
+  b.gpu.regs.define(0x502608).reset_value(2);
+  b.gpu.regs.define(0x500c30).reset_value(0x3);
+  b.gpu.regs.define(0x404170).self_clearing(0x10);   // FE_PWR_MODE: the request bit drops once the mode is reached
+  CHECK(host.make_golden(gr, fecs, HostFecs::kBytes).gr == NvTuringGrStatus::Unsupported);   // before init_graphics
+  r = host.init_graphics(gr);
+  CHECK(r.ok());
+  if (!r.ok()) printf("  init_graphics: %s %s\n", nv_turing_graphics_step_name(r.step), nv_turing_gr_status_name(r.gr));
+  CHECK(host.gr_topology().gpc_nr == 1 && host.gr_topology().tpc_total == 2 && host.gr_engine_status() == 0x002640u);
+  CHECK(host.init_graphics(gr).gr == NvTuringGrStatus::Unsupported);   // once
+  // A save that fails: everything given back, no image. The first VRAM clear makes the host's clear channel (it stays), so the second
+  // failure is the one that shows nothing else is kept.
+  fecs.save_ok = false;
+  r = host.make_golden(gr, fecs, HostFecs::kBytes);
+  CHECK(r.step == NvTuringGraphicsStep::Golden && r.golden.step == NvTuringGoldenStep::Save && r.gr == NvTuringGrStatus::Firmware);
+  CHECK(!host.graphics_ready() && host.golden_image().size() == 0 && host.gr_buffers().pagepool == 0);
+  const NvTuringInstmemCounts before = host.instmem().counts();
+  r = host.make_golden(gr, fecs, HostFecs::kBytes);
+  CHECK(r.golden.step == NvTuringGoldenStep::Save && host.instmem().counts().objects == before.objects && host.instmem().counts().bytes == before.bytes);
+  // Sizes FECS does not report.
+  CHECK(host.make_golden(gr, fecs, 0x80).gr == NvTuringGrStatus::BadArgument && host.make_golden(gr, fecs, 0x1002).gr == NvTuringGrStatus::BadArgument);
+  // The golden context.
+  fecs.save_ok = true;
+  r = host.make_golden(gr, fecs, HostFecs::kBytes);
+  CHECK(r.ok());
+  if (!r.ok()) printf("  make_golden: %s %s / %s\n", nv_turing_graphics_step_name(r.step), nv_turing_gr_status_name(r.gr), nv_turing_golden_step_name(r.golden.step));
+  CHECK(fecs.pointer_valid && fecs.found && fecs.header_seen);
+  CHECK(host.graphics_ready() && host.golden_image().size() == HostFecs::kBytes);
+  if (host.golden_image().size() == HostFecs::kBytes) {
+    const ConstByteView img = host.golden_image();
+    CHECK(img[0] == 0x00 && img[3] == 0xc0 && img[0x100] == 0x00 && img[0x101] == 0x01 && img[0x103] == 0xc0);
+    CHECK(img[0xfc] == 0xde && img[0xfd] == 0xc0 && img[0xfe] == 0x0d && img[0xff] == 0x60);
+  }
+  // The global buffers: mapped, in VRAM, and their VAs in the 11.2 writes (straight to BAR0 for the golden channel).
+  const NvTuringGrCtxBuffers& g = host.gr_buffers();
+  CHECK(g.pagepool != 0 && g.bundle != 0 && g.attrib != 0 && g.unknown != 0 && (g.attrib & 0xfff) == 0);
+  CHECK(b.gpu.regs.peek(0x40800c) == uint32_t(g.pagepool >> 8) && b.gpu.regs.peek(0x408004) == uint32_t(g.bundle >> 8) &&
+        b.gpu.regs.peek(0x419e00) == uint32_t(g.attrib >> 12) && b.gpu.regs.peek(0x408070) == uint32_t(g.unknown >> 8));
+  FakeNvTuringHost::Physical p;
+  const uint32_t lo = b.gpu.vram32(fecs.instance() + 0x200), hi = b.gpu.vram32(fecs.instance() + 0x204);
+  CHECK(b.gpu.translate(lo, hi, g.attrib, &p) && !p.system && b.gpu.translate(lo, hi, g.unknown + host.gr_sizes().unknown - 4, &p) && !p.system);
+  // The golden channel went back; the four buffers stay.
+  CHECK(host.instmem().counts().objects == before.objects + 4);
+  CHECK(host.make_golden(gr, fecs, HostFecs::kBytes).gr == NvTuringGrStatus::Unsupported);   // once
+  host.stop_graphics();
+  CHECK(!host.graphics_ready() && host.instmem().counts().objects == before.objects && host.instmem().counts().bytes == before.bytes);
+  // start_graphics without the ACR files: the ctxsw step is reported, the host keeps running.
+  NoFiles files;
+  NvTuringHost second(b.gpu.arena);
+  r = second.start_graphics(files, gr);
+  CHECK(r.gr == NvTuringGrStatus::Unsupported && r.step == NvTuringGraphicsStep::None);   // stopped
+  host.stop();
+  CHECK(second.start(b.setup()).ok());
+  r = second.start_graphics(files, gr);
+  CHECK(r.step == NvTuringGraphicsStep::Ctxsw && r.acr.step == NvTuringAcrStep::Files && second.running() && !second.graphics_ready());
+  // A golden context made and kept until stop(), which gives everything back.
+  r = second.make_golden(gr, fecs, HostFecs::kBytes);
+  CHECK(r.ok() && second.graphics_ready());
+  second.stop();
+  CHECK(!second.graphics_ready() && second.instmem().counts().objects == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -548,6 +730,8 @@ int main() {
   copy_channel(0x174);
   faults();
   suspend();
+  ctxsw();
+  graphics_engine();
   failures();
   threads(0x164);
   threads(0x174);

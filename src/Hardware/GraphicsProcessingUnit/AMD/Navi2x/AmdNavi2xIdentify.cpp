@@ -147,6 +147,8 @@ IdentifyStatus identify_from_discovery(const DiscoveryTable& table, const amd_co
   if (dcn && (harvest.dmu & 1u) == 0) {
     id.dcn = dcn->version;
     id.display_pipes = display_pipes(id.dcn);
+    for (uint32_t i = 0; i < 3 && i < dcn->base_count; ++i) id.dcn_bases[i] = dcn->base[i];
+    id.dcn_base_count = dcn->base_count < 3 ? dcn->base_count : 3;
   }
   *out = id;
   return IdentifyStatus::kOk;

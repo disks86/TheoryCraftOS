@@ -33,8 +33,12 @@
 //      the reset magic).
 // A failure at any step undoes the steps before it (step() names it; status() is the boot-log text), so nothing stays enabled or allocated.
 //
-// The display block (I1) has no place in the list yet; the pre-OS frame buffer is kept whole (kPreOsReserveBytes) until the display
-// block can read its size (9.1). The VCN block is built when the identification found a VCN instance that is not harvested.
+// Before step 8 the size of the pre-OS frame buffer is read from the display registers (9.1, AmdNavi2xPreOsFramebuffer) and kept out of
+// the GPU memory's allocators. The display block (12, 18 item 10: AmdNavi2xDisplayBlock over AmdNavi2xDisplayEngine and the VBIOS's
+// command tables) is built on the discrete chips whose DCN is 3.0.0 (Navi 21 / 22) from the VBIOS's dce_info clocks and display paths;
+// it is left out on the APUs (their display goes through the APU display mailbox, not written yet) and on DCN 3.0.2 / 3.0.3 until
+// DisplayCore's register tables for them are fixed (status file, R13), so that the rest of those devices still starts. The VCN block is
+// built when the identification found a VCN instance that is not harvested.
 //
 // Threads: start(), stop(), suspend() and resume() run one at a time (the device's start, stop and power transitions). The temperature may
 // be read from any thread while running (the SMU's metrics lock).
@@ -46,10 +50,13 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomInterpreter.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPost.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xBringUp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xDisplayBlock.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xDisplayVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xFirmwareBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xGcBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xInfoDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPowerPlay.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xPreOsFramebuffer.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xSdmaBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xSmu.hpp"
@@ -60,9 +67,6 @@
 
 namespace hardware::amd_navi2x {
 
-// 9.1: the bottom of VRAM kept for the frame buffer the firmware left scanning out, until the display block reads its real size from
-// D1VGA_CONTROL and the primary pipe's viewport (DCN registers, I1): a 3840 x 2160 x 4-byte surface rounded up to 32 MiB.
-inline constexpr uint64_t kPreOsReserveBytes = 32ull << 20;
 
 struct EnginesConfig {
   const amd_core::DiscoveryTable* table = nullptr;
@@ -71,7 +75,9 @@ struct EnginesConfig {
   const driver::DriverServices* services = nullptr; // the VBIOS's expansion-ROM mapping
   uint64_t vram_bytes = 0;
   ByteView vram_cpu;                                // the CPU view of VRAM (BAR 0, or the carve-out of an APU)
-  uint64_t reserved_low = kPreOsReserveBytes;
+  // 9.1: the pre-OS frame buffer is measured from the display registers; with `measure_preos` false `reserved_low` is kept instead.
+  bool measure_preos = true;
+  uint64_t reserved_low = 0;
   driver::IRegisterSpace* doorbells = nullptr;      // BAR 2
   uint64_t doorbell_bar_physical = 0;
   uint32_t compute_rings = kMaxComputeRings;
@@ -80,6 +86,8 @@ struct EnginesConfig {
   // F7A0113 / F7A0114. Empty when unknown (DriverServices carries no SMBIOS yet: status file, R12), which keeps indirect SRAM on.
   StringView system_firmware_version;
   bool video = true;                                // build the VCN / JPEG block (when the chip has a VCN instance left)
+  bool display = true;                              // build the display block (where the chip's display is supported, see above)
+  bool seamless_boot = false;                       // the display keeps the firmware's mode (DisplayCore.md 7.2 step 8)
   // The identity INFO reports (17): the PCI device ID and revision, and STRAP_ATI_REV_ID (1.2).
   uint16_t device_id = 0;
   uint8_t pci_revision = 0;
@@ -104,6 +112,8 @@ enum class EnginesStep : uint8_t {
   kSuspend,
   kResume,
   kInfo,            // the INFO facts could not be built or attached (info_status())
+  kPreOsFb,         // the display registers of the pre-OS frame buffer could not be read (preos_status())
+  kDisplay,         // the VBIOS's display clocks or paths were refused, or the display identity (display_atom_error(), display_status())
 };
 const char* engines_step_name(EnginesStep step);
 
@@ -145,12 +155,17 @@ class AmdNavi2xEngines final : private IFirmwareVersionSink, private IResetPlatf
   AmdNavi2xGcBlock* gc() { return gc_ ? gc_.get() : nullptr; }
   AmdNavi2xSdmaBlock* sdma() { return sdma_ ? sdma_.get() : nullptr; }
   AmdNavi2xVcnBlock* vcn() { return vcn_ ? vcn_.get() : nullptr; }
+  AmdNavi2xDisplayBlock* display() { return display_ ? display_.get() : nullptr; }
+  amd_atom::AtomError display_atom_error() const { return display_atom_error_; }
+  amd_display::AmdDisplayStatus display_status() const { return display_status_; }
   const AmdNavi2xVbios& vbios() const { return vbios_; }
   const AmdNavi2xPowerPlay& power_play() const { return power_play_; }
   AmdNavi2xFwDevice& fw_device() { return fw_; }
   VbiosStatus vbios_status() const { return vbios_status_; }
   amd_atom::AtomError atom_error() const { return atom_error_; }
   SmuSetupStatus smu_setup_status() const { return smu_setup_; }
+  PreOsFbStatus preos_status() const { return preos_status_; }
+  const PreOsFbReport& preos_framebuffer() const { return preos_; }
   Navi2xResetStatus reset_status() const { return reset_status_; }
   PowerPlayError power_play_error() const { return power_play_error_; }
   // What start() did on the way: a reset before init, and ASIC_Init runs (start and resume).
@@ -159,7 +174,7 @@ class AmdNavi2xEngines final : private IFirmwareVersionSink, private IResetPlatf
 
  private:
   // --- IFirmwareVersionSink: the PSP read the files (software init, before any hardware init).
-  void firmware_read(const CpFirmwareVersions& cp, uint32_t sdma_version) override;
+  void firmware_read(const PspFileVersions& versions) override;
   // --- IResetPlatform (15.1)
   void set_engine_hung_flag(bool hung) override;
   [[nodiscard]] bool save_pci_config() override { return pci_.save_config(); }
@@ -204,6 +219,10 @@ class AmdNavi2xEngines final : private IFirmwareVersionSink, private IResetPlatf
   [[nodiscard]] bool reset_if_needed();
   [[nodiscard]] bool build_power_play();
   [[nodiscard]] bool build_blocks();
+  // The display block when the chip has a supported display; false: kDisplay or kOutOfMemory in step_.
+  [[nodiscard]] bool build_display();
+  // The AtomBios interpreter over the VBIOS (made once; ASIC_Init and the display's command tables share it).
+  [[nodiscard]] bool ensure_interpreter();
   PspFirmwareRequest psp_request() const;
 
   amd_core::AmdCoreMmio& mmio_;
@@ -220,11 +239,18 @@ class AmdNavi2xEngines final : private IFirmwareVersionSink, private IResetPlatf
   AmdNavi2xPowerPlay power_play_;
   UniquePointer<amd_atom::AmdAtomInterpreter> atom_;
   amd_atom::AtomScratchPlan scratch_;
+  PspFileVersions file_versions_;   // what the PSP's software init read (FW_VERSION of 17)
   UniquePointer<AmdNavi2xSmu> smu_;
   UniquePointer<IAmdNavi2xPspOwner> psp_;
   UniquePointer<AmdNavi2xGcBlock> gc_;
   UniquePointer<AmdNavi2xSdmaBlock> sdma_;
   UniquePointer<AmdNavi2xVcnBlock> vcn_;
+  DisplayIdentity display_identity_;
+  UniquePointer<AmdNavi2xDisplayVbios> display_vbios_;
+  UniquePointer<AmdNavi2xDisplayEngine> display_engine_;
+  UniquePointer<AmdNavi2xDisplayBlock> display_;
+  amd_atom::AtomError display_atom_error_ = amd_atom::AtomError::None;
+  amd_display::AmdDisplayStatus display_status_ = amd_display::AmdDisplayStatus::Ok;
   AmdNavi2xInfoDevice info_;
   InfoHost info_host_{*this};
   InfoStatus info_status_ = InfoStatus::kOk;
@@ -234,6 +260,8 @@ class AmdNavi2xEngines final : private IFirmwareVersionSink, private IResetPlatf
   VbiosStatus vbios_status_ = VbiosStatus::kOk;
   amd_atom::AtomError atom_error_ = amd_atom::AtomError::None;
   SmuSetupStatus smu_setup_ = SmuSetupStatus::kOk;
+  PreOsFbStatus preos_status_ = PreOsFbStatus::kOk;
+  PreOsFbReport preos_;
   Navi2xResetStatus reset_status_ = Navi2xResetStatus::kOk;
   PowerPlayError power_play_error_ = PowerPlayError::kNone;
   uint32_t saved_command_ = 0;   // the command half of the PCI command dword before start() (restored when start() fails)

@@ -46,7 +46,7 @@ bool apply_l2_host_ways(IntelXe2Steering& steering, Gt gt, const Xe2GtWorkaround
 bool clear_l2_host_ways(IntelXe2Steering& steering, const Xe2GtWorkarounds& primary_wa);
 
 // Step 5 on one GT. `flat_ccs` is the probed state (7.1 step 15), not the platform's claim. Returns whether it applied.
-bool apply_compressed_one_way_coherency(IntelXe2Steering& steering, IntelXe2Mmio& mmio, Gt gt, uint16_t graphics_version,
+[[nodiscard]] bool apply_compressed_one_way_coherency(IntelXe2Steering& steering, IntelXe2Mmio& mmio, Gt gt, uint16_t graphics_version,
                                         bool flat_ccs);
 
 // Step 10 (primary GT only). Returns whether it applied.

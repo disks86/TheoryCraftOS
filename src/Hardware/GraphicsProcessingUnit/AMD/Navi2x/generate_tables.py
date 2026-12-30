@@ -8,6 +8,7 @@
 #   AmdNavi2xPipeRegisters.hpp  every pipeline register of Navi2x.Registers.md with offset, write path and fields, and its enumerations
 #   AmdNavi2xTables.hpp     the PCI IDs of Navi2x.md 1.1, the product names of Navi2x.ProductNames.md, the golden tables of
 #                           Navi2x.GoldenRegisters.md, the clear-state extents and the cleaner shader of Navi2x.ClearState.md
+#   AmdNavi2xDisplayRegisters.hpp  the DCN 3.0 / 3.1 registers of the pre-OS frame-buffer size (9.1), from DisplayCore's register companions
 #   AmdNavi2xPowerPlayLayouts.hpp  the size and the board-section and temperature-limit fields of the Sienna Cichlid and Beige Goby
 #                           PPTable layouts (FirmwarePspSmu.TablesSmu9to12.md) and of atom_smc_dpm_info_v4_9 (AtomBios.FirmwareTables.md)
 #
@@ -893,6 +894,106 @@ def emit_power_play(layouts, dpm):
     return '\n'.join(lines)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# The display registers of 9.1 (the pre-OS frame buffer), from DisplayCore.RegistersDcn30.md and DisplayCore.RegistersDcn31.md
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# (register, field) pairs: D1VGA_CONTROL.D1VGA_MODE_ENABLE, the primary pipe's viewport height and surface pitch.
+SCANOUT_REGISTERS = [
+    ('D{n}VGA_CONTROL', 'D1VGA_MODE_ENABLE', 'D1VgaControl', 1),
+    ('HUBP{n}_DCSURF_PRI_VIEWPORT_DIMENSION', 'PRI_VIEWPORT_HEIGHT', 'Hubp0PriViewportDimension', 0),
+    ('HUBPREQ{n}_DCSURF_SURFACE_PITCH', 'PITCH', 'Hubpreq0SurfacePitch', 0),
+]
+# The companion sections: the full table of each family's reference version, then the diff sections of the other versions of GC 10.3.
+SCANOUT_SECTIONS = [
+    ('DisplayCore.RegistersDcn30.md', '## DCN 3.0 (Sienna Cichlid, Navy Flounder)',
+     ['## DCN 3.0.1 (Van Gogh)', '## DCN 3.0.2 (Dimgrey Cavefish)', '## DCN 3.0.3 (Beige Goby)']),
+    ('DisplayCore.RegistersDcn31.md', '## DCN 3.1.2, 3.1.3 (Yellow Carp)', ['## DCN 3.1.5 (GC 10.3.6)', '## DCN 3.1.6 (GC 10.3.7)']),
+]
+DISPLAY_ROW = re.compile(r'^\| ([\w{}]+) \| (\d) \| ([^|]+) \| ([^|]*) \| (.*) \|$')
+
+
+def display_offset(spec, instance, where):
+    spec = spec.strip()
+    m = re.match(r'^(0x[0-9A-Fa-f]+)( \+ n\*0x[0-9A-Fa-f]+)?$', spec)
+    if m:
+        stride = int(m.group(2).split('*')[1], 16) if m.group(2) else 0
+        return int(m.group(1), 16) + stride * instance
+    for part in spec.split():
+        m = re.match(r'^(\d+):(0x[0-9A-Fa-f]+)$', part)
+        if not m:
+            fail('%s: bad offset "%s"' % (where, spec))
+        if int(m.group(1)) == instance:
+            return int(m.group(2), 16)
+    fail('%s: no instance %d in "%s"' % (where, instance, spec))
+
+
+def scanout_registers():
+    out = None
+    for name, reference, diffs in SCANOUT_SECTIONS:
+        text = read(name)
+        lines = text.split('\n')
+        heads = [i for i, l in enumerate(lines) if l.startswith('## ')]
+
+        def section(title):
+            starts = [i for i in heads if lines[i].startswith(title)]
+            if len(starts) != 1:
+                fail('%s: section "%s" not found once' % (name, title))
+            start = starts[0]
+            end = min([i for i in heads if i > start] + [len(lines)])
+            return lines[start + 1:end]
+
+        found = {}
+        for line in section(reference):
+            m = DISPLAY_ROW.match(line)
+            if not m:
+                continue
+            for reg, field, label, instance in SCANOUT_REGISTERS:
+                if m.group(1) != reg:
+                    continue
+                if label in found:
+                    fail('%s: %s listed twice' % (name, reg))
+                fm = re.search(re.escape(field) + r'\[(\d+)(?::(\d+))?\]', m.group(5))
+                if not fm:
+                    fail('%s: %s has no field %s' % (name, reg, field))
+                hi = int(fm.group(1))
+                lo = int(fm.group(2)) if fm.group(2) else hi
+                found[label] = (int(m.group(2)), display_offset(m.group(3), instance, name + ' ' + reg), lo, hi - lo + 1)
+        if len(found) != len(SCANOUT_REGISTERS):
+            fail('%s: missing %s' % (name, [l for _, _, l, _ in SCANOUT_REGISTERS if l not in found]))
+        # A diff section that lists one of them must give the same place and fields ("(same)").
+        for title in diffs:
+            for line in section(title):
+                m = DISPLAY_ROW.match(line)
+                if not m:
+                    continue
+                for reg, field, label, instance in SCANOUT_REGISTERS:
+                    if m.group(1) != reg:
+                        continue
+                    seg, offset, _, _ = found[label]
+                    if int(m.group(2)) != seg or display_offset(m.group(3), instance, title) != offset or m.group(5).strip() != '(same)':
+                        fail('%s %s: %s changed; the unit takes one layout for every GC 10.3 display' % (name, title, reg))
+        if out is None:
+            out = found
+        elif out != found:
+            fail('%s: the DCN 3.1 registers differ from DCN 3.0; the unit takes one layout' % name)
+    return out
+
+
+def emit_scanout(regs):
+    lines = [LICENSE, '',
+             '// Generated by generate_tables.py from docs/Hardware/AMD/DisplayCore.RegistersDcn30.md and DisplayCore.RegistersDcn31.md (the',
+             '// same places on DCN 3.0, 3.0.1, 3.0.2, 3.0.3, 3.1.2/3.1.3, 3.1.5 and 3.1.6; the script checks every diff section). Do not edit.',
+             '#pragma once', '#include <stdint.h>', '', 'namespace hardware::amd_navi2x::dcn {', '',
+             '// A display register: its segment of the display IP (DisplayCore.md 4), its dword offset there, and the one field 9.1 reads.',
+             'struct DisplayReg {', '  uint8_t segment;', '  uint32_t offset;', '  uint8_t field_shift;', '  uint8_t field_bits;',
+             '  constexpr uint32_t take(uint32_t value) const { return (value >> field_shift) & ((1u << field_bits) - 1u); }', '};', '']
+    for _, field, label, instance in SCANOUT_REGISTERS:
+        seg, offset, lo, bits = regs[label]
+        lines.append('inline constexpr DisplayReg k%s{%d, 0x%04X, %d, %d};   // field %s' % (label, seg, offset, lo, bits, field))
+    lines += ['', '}  // namespace hardware::amd_navi2x::dcn', '']
+    return '\n'.join(lines)
+
+
 def main():
     opcodes_cp, gfx_mqd, compute_mqd = cp_packets()
     with open(os.path.join(here, 'AmdNavi2xCpPackets.hpp'), 'w', encoding='utf-8') as f:
@@ -923,6 +1024,10 @@ def main():
     with open(os.path.join(here, 'AmdNavi2xPowerPlayLayouts.hpp'), 'w', encoding='utf-8') as f:
         f.write(emit_power_play(layouts, dpm))
     print('power-play layouts %d, smc_dpm_info board section %d bytes' % (len(layouts), dpm[2] - dpm[1]))
+    scanout = scanout_registers()
+    with open(os.path.join(here, 'AmdNavi2xDisplayRegisters.hpp'), 'w', encoding='utf-8') as f:
+        f.write(emit_scanout(scanout))
+    print('display registers %d' % len(scanout))
 
 
 if __name__ == '__main__':

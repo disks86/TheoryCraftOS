@@ -31,6 +31,8 @@
 #include "FakeNvTegraHost1x.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDrm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraEngine.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraJpeg.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraNvenc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraRegistration.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraUapi.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVic.hpp"
@@ -119,7 +121,7 @@ void test_tegra210() {
     if (!instance) return;
     const std::string status = instance->status();
     CHECK(status.rfind("running: tegra210 host1x HW05, 14 channels, 192 syncpoints", 0) == 0);
-    CHECK(ends_with(status, ", engines: vic nvdec; video: NVDEC on tegra210: MPEG-1/2 decode; VIC 4.0 composition"));
+    CHECK(ends_with(status, ", engines: vic nvdec; video: NVDEC on tegra210: MPEG-1/2, VC-1, VP9, HEVC decode; VIC 4.0 composition"));
     if (status.find(", engines: vic nvdec") == std::string::npos) printf("  status: %s\n", status.c_str());
     // The NVDEC engine is the instance's video codec device; opening a session powers it like a channel does.
     IVideoCodecDevice* video = instance->video_codec();
@@ -136,6 +138,7 @@ void test_tegra210() {
     NvTegraEngine* vic_engine = nv_tegra_engine(*instance, host1x_class::kVic);
     NvTegraEngine* nvdec_engine = nv_tegra_engine(*instance, host1x_class::kNvDec);
     CHECK(drm && vic_engine && nvdec_engine && !nv_tegra_engine(*instance, host1x_class::kNvJpg));
+    CHECK(nv_tegra_jpeg_device(*instance) == nullptr);   // (the NVJPG node is disabled)
     if (!drm || !vic_engine || !nvdec_engine) return;
     CHECK(!vic_engine->powered() && board.resources.enable_count(vic_node, "vic") == 0);   // nothing is powered until a channel is opened
 
@@ -183,7 +186,8 @@ void test_tegra210() {
 
 void test_tegra234() {
   FakeNvTegraBoard board(NvTegraSoc::Tegra234);
-  FakeNvTegraEngine jpg0(board.arena, &board.log), jpg1(board.arena, &board.log), nvdec(board.arena, &board.log);
+  FakeNvTegraEngine jpg0(board.arena, &board.log), jpg1(board.arena, &board.log), nvdec(board.arena, &board.log), nvenc(board.arena, &board.log);
+  board.extra_spaces[0x154c0000] = &nvenc;
   board.extra_spaces[0x15380000] = &jpg0;
   board.extra_spaces[0x15540000] = &jpg1;
   board.extra_spaces[0x15480000] = &nvdec;
@@ -191,6 +195,7 @@ void test_tegra234() {
   FalconImageLayout plain;
   plain.vic = false;
   firmware.images["nvidia/tegra234/nvjpg.bin"] = make_falcon_image(plain);
+  firmware.images["nvidia/tegra234/nvenc.bin"] = make_falcon_image(plain);
   board.firmware = &firmware;
   FakePlatformBus bus;
   (void)bus.add(board.device);
@@ -201,6 +206,7 @@ void test_tegra234() {
   FakePlatformBus::add_reference(dec, RefKind::Clock, "fuse", 1, {2});
   FakePlatformBus::add_reference(dec, RefKind::Clock, "tsec_pka", 1, {3});
   const uint32_t dec_index = bus.add(dec);
+  (void)bus.add(engine_node("nvenc@154c0000", "nvidia,tegra234-nvenc", 0x154c0000, "nvenc", "nvenc", 0x2a));
   bus.set_property(dec_index, "nvidia,bl-manifest-offset", be32(0x1000));
   bus.set_property(dec_index, "nvidia,os-code-offset", {0, 0, 0, 0, 0, 0x02, 0, 0});   // a two-cell value
   // A class property that does not belong to the engine: the node is left alone.
@@ -218,8 +224,41 @@ void test_tegra234() {
       return;
     }
     const std::string status = instance->status();
-    CHECK(status.find(", engines: nvjpg nvjpg1 nvdec") != std::string::npos);
-    if (status.find(", engines: nvjpg nvjpg1 nvdec") == std::string::npos) printf("  status: %s\n", status.c_str());
+    CHECK(status.find(", engines: nvjpg nvjpg1 nvdec nvenc") != std::string::npos);
+    if (status.find(", engines: nvjpg nvjpg1 nvdec nvenc") == std::string::npos) printf("  status: %s\n", status.c_str());
+    // The first NVJPG engine is the instance's JPEG decoding device; a session powers and boots it.
+    CHECK(ends_with(status, "; NVJPG on tegra234: JPEG decode; NVENC on tegra234: H.264 and HEVC encode"));
+    if (!ends_with(status, "; NVJPG on tegra234: JPEG decode; NVENC on tegra234: H.264 and HEVC encode")) printf("  status: %s\n", status.c_str());
+    // The NVENC engine is the instance's H.264 encoding device, reached through the video codec device too; an encoder powers and boots it (no
+    // engine model here: the probe takes the first interface revision, and the pictures fall back to the CPU).
+    NvTegraNvencDevice* nvenc_device = nv_tegra_nvenc_device(*instance);
+    CHECK(nvenc_device != nullptr && nvenc_device->can_encode(VideoCodec::H264) && instance->video_codec() != nullptr);
+    if (nvenc_device && instance->video_codec()) {
+      IVideoCodecDevice* codec = instance->video_codec();
+      CHECK(codec->can_encode(VideoCodec::H264) && codec->can_decode(VideoCodec::Mpeg2) && codec->can_encode(VideoCodec::Hevc) && !codec->can_encode(VideoCodec::Av1));
+      EncoderConfig ec;
+      ec.codec = VideoCodec::H264;
+      ec.width = ec.height = 32;
+      ec.input = PixelFormat::I420;
+      UniquePointer<IVideoEncoder> encoder = codec->create_encoder(ec);
+      NvTegraEngine* enc_engine = nv_tegra_engine(*instance, host1x_class::kNvEnc);
+      CHECK(encoder.get() != nullptr && enc_engine && enc_engine->powered() && nvenc.falcon_started && nvenc.violations.empty());
+      ec.codec = VideoCodec::Hevc;
+      UniquePointer<IVideoEncoder> hevc = codec->create_encoder(ec);
+      CHECK(hevc.get() != nullptr && hevc->codec() == VideoCodec::Hevc);
+      ec.codec = VideoCodec::Av1;
+      CHECK(!codec->create_encoder(ec));
+    }
+    NvTegraJpegDevice* jpeg = nv_tegra_jpeg_device(*instance);
+    CHECK(jpeg != nullptr && jpeg->can_decode(VideoCodec::Mjpeg) && !jpeg->can_decode(VideoCodec::Mpeg2));
+    if (jpeg) {
+      DecoderConfig dc;
+      dc.codec = VideoCodec::Mjpeg;
+      UniquePointer<IVideoDecoder> session = jpeg->create_decoder(dc);
+      NvTegraEngine* jpg_engine = nv_tegra_engine(*instance, host1x_class::kNvJpg);
+      CHECK(session.get() != nullptr && jpg_engine && jpg_engine->powered() && jpg0.falcon_started);
+    }
+    CHECK(!nv_tegra_engine(*instance, host1x_class::kNvJpg)->powered());
     NvTegraDrmDevice* drm = nv_tegra_drm_device(*instance);
     CHECK(drm != nullptr);
     if (!drm) return;
@@ -227,7 +266,7 @@ void test_tegra234() {
     NvTegraDrmFile file(*drm, user);
     uint32_t context = 0, version = 0;
     CHECK(channel_open(file, host1x_class::kNvJpg1, &context, &version) == 0 && version == 0x23);
-    CHECK(jpg1.falcon_started && !jpg0.falcon_started && jpg1.reg(0x30) == 0x6b && jpg1.violations.empty());
+    CHECK(jpg1.falcon_started && jpg1.reg(0x30) == 0x6b && jpg1.violations.empty() && jpg0.violations.empty());   // (jpg0 was booted by the JPEG session above)
     // NVDEC: no memory-controller service lends carveout 1 here.
     CHECK(channel_open(file, host1x_class::kNvDec, &context, &version) == E::kEnodev);
     NvTegraEngine* dec_engine = nv_tegra_engine(*instance, host1x_class::kNvDec);

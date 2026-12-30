@@ -104,6 +104,16 @@ void every_family() {
     CHECK(probe != nullptr && probe->vram_bytes() == c.vram && probe->temperature_millicelsius() == -1);
     CHECK(probe->start() && probe->resume());   // already running: both answer true
     CHECK(instance->identity().decoded42.chipset == c.chipset);
+    // The ShaderIsa unit's SM 7.x compiler for the chip (DriverArchitecture.md 4.4), by the family of the chipset.
+    gpu::IShaderBackend* backend = instance->shader_backend();
+    CHECK(backend != nullptr);
+    if (backend != nullptr) {
+      const char* wanted = c.chipset < 0x170 ? "NVIDIA SM 7.5 (Turing)" : c.chipset < 0x180 ? "NVIDIA SM 8.x (Ampere)"
+                           : c.chipset < 0x190 ? "NVIDIA SM 9.0 (Hopper)" : c.chipset < 0x1a0 ? "NVIDIA SM 8.9 (Ada)"
+                           : c.chipset < 0x1b0 ? "NVIDIA SM 10.x (Blackwell A)" : "NVIDIA SM 12.x (Blackwell B)";
+      CHECK(strcmp(backend->name(), wanted) == 0);
+      CHECK(backend->supports(gpu::ShaderBackendStage::Vertex) && backend->supports(gpu::ShaderBackendStage::Fragment));
+    }
     const bool fsp = board.hopper_or_later();
     CHECK(instance->dma_bits() == (fsp ? 52 : 47));
     CHECK(instance->bars().bar0.bytes == 0x1000000 && instance->bars().bar1.bytes == 0x10000000 && instance->bars().bar2.bytes == 0x2000000);
@@ -304,10 +314,12 @@ void suspend_resume() {
     if (!instance) return;
     CHECK(bound.host.suspend_all() == 1);
     CHECK(!instance->running() && strcmp(instance->status(), "suspended") == 0 && instance->probe() == nullptr);
+    CHECK(instance->shader_backend() == nullptr);   // the compiler is offered only while the instance runs
     CHECK((board.pci.command() & 0x6) == 0);
     CHECK(instance->suspend());   // twice: nothing
     CHECK(bound.host.resume_all() == 1);
     CHECK(instance->running() && instance->probe() != nullptr && instance->vram_bytes() == (uint64_t{8} << 30));
+    CHECK(instance->shader_backend() != nullptr && strcmp(instance->shader_backend()->name(), "NVIDIA SM 8.x (Ampere)") == 0);
     CHECK(instance->resume());    // running: nothing
     // Suspend and resume do not use up message lines: the line of the first start is kept (the platform cannot take one back).
     const uint32_t lines_left = board.lines.message_lines_left;

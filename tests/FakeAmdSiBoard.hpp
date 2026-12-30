@@ -182,6 +182,9 @@ class FakeAmdSiBoard {
     gpu.bar.poke(0x2A00, 0x50000300);
     // GFX6 RLC_STAT: graphics clock and power on, RLC idle (the GUI-idle wait of 15.1 passes).
     if (!gfx7) gpu.bar.poke(0xC34C, 0x6);
+    // DMA_STATUS_REG / SDMA0_STATUS_REG of both engines (5.6 +0x34): idle (bit 0), so the 15.6 hang test sees a healthy card.
+    gpu.bar.poke(0xD034, 1);
+    gpu.bar.poke(0xD834, 1);
     install_cp();
     install_ih();
     if (gfx7) install_mec();

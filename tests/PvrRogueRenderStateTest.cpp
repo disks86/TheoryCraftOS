@@ -175,6 +175,11 @@ void test_pbe_words() {
   CHECK(w[0] == (uint64_t{31} << 34 | 3u << 29 | 0u << 26 | 1u << 23 | 2u << 20));
   // REG_WORD1: maxclip_x 45:32 = 63, maxclip_y 13:0 = 31, the minimum clips and sizes 0. REG_WORD2: 0.
   CHECK(w[1] == (uint64_t{63} << 32 | 31u) && w[2] == 0);
+  // A multisampled pass: REG_WORD0 downscale (bit 56), the rest unchanged.
+  ColourTargetDesc resolved = t;
+  resolved.downscale = true;
+  uint64_t r[3] = {};
+  CHECK(pbe_target_words(core, resolved, r) && r[0] == (w[0] | uint64_t{1} << 56) && r[1] == w[1] && r[2] == 0);
   // An odd stride counts from 0 in units of two pixels: 65 -> 32.
   ColourTargetDesc odd = t;
   odd.stride_pixels = 65;
@@ -251,17 +256,17 @@ FragmentJobDesc fragment() {
   f.background.pixel_program = 0x1230;
   f.background.upload_code = 0x4560;
   f.background.upload_data = 0x7890;
-  f.background.upload_data_bytes = 20;   // 5 units of 4
+  f.background.upload_data_bytes = 80;   // 5 units of 4 dwords (TA / CR sizes count registers: csb::set_register_bytes)
   f.background.upload_temp_bytes = 0;    // one unit given
-  f.background.shared_bytes = 40;        // 3 units of 16
+  f.background.shared_bytes = 136;       // 3 units of 16 registers (the last one partly used)
   f.partial_render_background = f.background;
   f.partial_render_background.pixel_program = 0x2000;
   for (uint32_t i = 0; i < kUscClearRegisters; ++i) f.clear_registers[i] = 0x1111'1111u * (i + 1);
   f.pixel_output_registers = 4;
   f.end_of_tile.data = 0xABC0;
-  f.end_of_tile.data_bytes = 24;          // const_size 6
-  f.end_of_tile.temp_stride_bytes = 8;    // temp_stride 2
-  f.end_of_tile.shared_bytes = 48;        // usc_sr_size 3
+  f.end_of_tile.data_bytes = 96;          // const_size 6 (units of 4 dwords)
+  f.end_of_tile.temp_stride_bytes = 32;   // temp_stride 2
+  f.end_of_tile.shared_bytes = 192;       // usc_sr_size 3 (units of 16 registers)
   f.view_index = 2;
   return f;
 }
@@ -395,13 +400,18 @@ void test_fragment() {
   f.background.pixel_program = 0x1238;
   CHECK(refused(bxs, f));
   f = fragment();
-  f.background.shared_bytes = 512 * 16;   // usc_sharedsize 9 bits
+  f.background.shared_bytes = 512 * 64;   // usc_sharedsize 9 bits
+  CHECK(refused(bxs, f));
+  f.background.shared_bytes = 511 * 64;   // the largest
+  CHECK(write_fragment_stream(bxs, f, out) == GpuStatus::Ok);
+  f = fragment();
+  f.end_of_tile.data_bytes = 31 * 16 + 1;   // const_size 5 bits: one byte past the largest
   CHECK(refused(bxs, f));
   f = fragment();
   f.end_of_tile.data = 0x1'0000'0000ull;  // EVENT_PIXEL_PDS_DATA holds a 32-bit offset
   CHECK(refused(bxs, f));
   f = fragment();
-  f.end_of_tile.data_bytes = 32 * 4;      // const_size 5 bits
+  f.end_of_tile.data_bytes = 32 * 16;     // const_size 5 bits
   CHECK(refused(bxs, f));
   CHECK(refused(RenderCore{nullptr, kBxs}, fragment()));
   // A BRN47217 core cannot send FRAG through this kernel interface.

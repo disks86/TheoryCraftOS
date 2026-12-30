@@ -32,6 +32,8 @@
 // whose lock 9.4 requires to be shared by both hubs.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMes.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xGfxOff.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMmio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
 #include "Kernel/Sync.hpp"
@@ -88,7 +90,17 @@ struct HubConfig {
   bool retry_faults = false;                    // RETRY_PERMISSION_OR_INVALID_PAGE_FAULT of contexts 1..15
   bool stop_on_faults = true;                   // step 9: 1 stops on faults, 0 redirects them to the dummy page
 };
-enum class HubStatus : uint8_t { kOk, kBadConfig, kSemaphoreTimeout, kAckTimeout, kDeviceLost, kPoweredOff, kBadVmid };
+enum class HubStatus : uint8_t {
+  kOk,
+  kBadConfig,
+  kSemaphoreTimeout,
+  kAckTimeout,
+  kDeviceLost,
+  kPoweredOff,
+  kBadVmid,
+  kFirmware,    // the MES refused or did not answer a flush request (6.7)
+  kGfxOffBusy,  // the PMFW refused DisallowGfxOff: the graphics core may be off, its registers were not touched (15.2)
+};
 const char* hub_status_name(HubStatus status);
 
 // 9.5: the fault status and its client.
@@ -139,6 +151,13 @@ class AmdNavi4xVmHub {
 // 9.4: the direct TLB flush through invalidation engine 17, for both hubs under one lock. The HDP is flushed first (6.5), a GFXHUB
 // flush is skipped (kPoweredOff) while the graphics core is powered off, MMHUB takes the engine semaphore and, outside a virtual
 // function, sets the private cache invalidation bit afterwards. Every poll is the device time-out in 1 us steps.
+//
+// 6.7: once the MES runs (set_firmware()), steps 2 and 3 go to the firmware as one MISC "write register, wait for register" request
+// on the pipe amd_core routes MISC to (the KIQ pipe with the unified MES, else the scheduler pipe); the semaphore and the private cache
+// invalidation stay direct. A direct GFXHUB flush (no firmware) holds GFXOFF off around its register accesses (15.2).
+//
+// 9.4 flush by PASID: with the unified MES at scheduler version 0x84 or later, INV_TLBS on the KIQ pipe for GFXHUB and, for all hubs,
+// MMHUB; otherwise every VMID whose PASID (recorded by map_pasid(), which also writes the IH lookup table) matches is flushed.
 enum class FlushType : uint8_t { kLegacy = 0, kHeavyweight = 2 };
 uint32_t invalidate_request(uint32_t vmid, FlushType type);
 class AmdNavi4xTlb {
@@ -157,15 +176,41 @@ class AmdNavi4xTlb {
   // 9.4: bind a page directory to VMID n on a hub, then flush it.
   [[nodiscard]] HubStatus bind(Hub hub, uint32_t vmid, uint64_t page_directory);
 
+  // 6.7 / 9.4: the firmware route. `misc`: the MES pipe that takes MISC requests (null: flush directly). `pasid`: the pipe that takes
+  // INV_TLBS (only with the unified MES at scheduler version 0x84 or later; null otherwise). Both pipes must stay alive until cleared
+  // (set_firmware(nullptr, nullptr) before the MES stops).
+  void set_firmware(amd_core::AmdCoreMes* misc, amd_core::AmdCoreMes* pasid);
+  bool firmware_route() const;
+  // 15.2: GFXOFF held off around a direct GFXHUB flush (null: GFXOFF is not used).
+  void set_gfxoff(AmdNavi4xGfxOff* gfxoff) { __atomic_store_n(&gfxoff_, gfxoff, __ATOMIC_RELEASE); }
+
+  // 9.4: the PASID of `vmid` on `hub` (0: none) into the IH lookup table, and remembered for flush_pasid(). False for a VMID above 15
+  // or a part without the table.
+  [[nodiscard]] bool map_pasid(Hub hub, uint32_t vmid, uint16_t pasid);
+  uint16_t pasid_of(Hub hub, uint32_t vmid) const;
+  // The same record without the register write, for a lookup-table write a ring emits itself (10.2 frame).
+  void record_pasid(Hub hub, uint32_t vmid, uint16_t pasid);
+  // 9.4 flush by PASID (`all_hubs`: MMHUB as well). INV_TLBS through the MES when it offers it, else the VMIDs that hold the PASID now
+  // (none holding it: nothing is cached, kOk). kBadVmid for PASID 0.
+  [[nodiscard]] HubStatus flush_pasid(uint16_t pasid, bool all_hubs, FlushType type = FlushType::kLegacy);
+  // Requests sent to the firmware (6.7, INV_TLBS) since construction.
+  uint64_t firmware_flushes() const { return __atomic_load_n(&firmware_flushes_, __ATOMIC_RELAXED); }
+
  private:
   [[nodiscard]] HubStatus flush_locked(Hub hub, uint32_t vmid, FlushType type);
+  [[nodiscard]] HubStatus request_locked(AmdNavi4xMmio& m, const HubRegisters& h, Hub hub, uint32_t vmid, FlushType type);
 
   AmdNavi4xVmHub& gfx_;
   AmdNavi4xVmHub& mm_;
   HdpRemap hdp_;
   bool virtual_function_;
   bool gfx_powered_ = false;
-  kernel::Mutex lock_;
+  AmdNavi4xGfxOff* gfxoff_ = nullptr;
+  amd_core::AmdCoreMes* misc_ = nullptr;    // under lock_
+  amd_core::AmdCoreMes* pasid_ = nullptr;   // under lock_
+  uint16_t pasids_[kHubCount][kHubVmids] = {};   // under lock_
+  uint64_t firmware_flushes_ = 0;
+  mutable kernel::Mutex lock_;
 };
 
 // 9.3: MMHUB clock gating (DISABLE_RDRET/WRRET_TAP_CHAIN_FGCG of DAGB0/DAGB1_CNTL_MISC2 cleared to gate, set to stop gating) and

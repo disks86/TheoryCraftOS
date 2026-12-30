@@ -457,7 +457,9 @@ bool IntelXe2Gt::resume(bool lost_state) {
   const Gt gt = config_.gt;
   AllWells wells(*parts_.forcewake, gt);
   if (!wells.ok()) [[unlikely]] return fail(GtStep::Forcewake);
-  // 15.3 resume step 5: the restart sequence, then the firmware (guc_restarted() turns power gating on and wakes the client).
+  // 15.3 resume step 2: C6 off until the GuC is back (RC_CONTROL and RC_STATE written 0; no GuC to ask).
+  (void)rc6_take_back(*parts_.mmio, gt, nullptr);
+  // Step 5: the restart sequence, then the firmware (guc_restarted() turns power gating on and wakes the client).
   restart_registers();
   if (lost_state && gsc_ != nullptr) gsc_->lost_power();
   guc_error_ = uc_->resume();

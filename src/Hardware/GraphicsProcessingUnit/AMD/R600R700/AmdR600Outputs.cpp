@@ -99,6 +99,7 @@ void add_encoder(AmdR600Output& o, uint16_t encoder_object, uint16_t device) {
   if (!id.valid || id.type != kTypeEncoder || id.id == 0) return;
   if (!encoder_is_internal(id.id)) {
     o.external_encoder = true;
+    if (o.ext_encoder == 0) o.ext_encoder = id.id, o.ext_encoder_enum = id.enum_id;
     return;
   }
   if (encoder_is_analog(id.id)) {
@@ -116,6 +117,27 @@ void finish_ddc(const amd_atom::AmdAtomImage& image, const AmdR600Chip& chip, bo
   if (amd_atom::find_i2c_line(image, line_id, i2c_fixup(chip), &line) != amd_atom::AtomError::None) return;   // no such line: no DDC
   o.ddc = lines_of(line);
   o.has_ddc = o.ddc.valid;
+}
+
+// RadeonKmsCore 12.11 "DDC router": the first router of the path with an I2C record whose line the BIOS describes.
+void add_router(const amd_atom::AmdAtomImage& image, const AmdR600Chip& chip, const amd_atom::AtomDisplayPath& path, AmdR600Output& o) {
+  for (uint32_t r = 0; r < path.router_count && r < amd_atom::kMaxPathObjects && !o.ddc_router.valid; ++r) {
+    const amd_atom::AtomPathRouter& router = path.routers[r];
+    if (!router.found || !router.has_i2c || router.position == 0xFF) continue;
+    amd_atom::AtomI2cLine line;
+    if (amd_atom::find_i2c_line(image, router.i2c_line, i2c_fixup(chip), &line) != amd_atom::AtomError::None) continue;
+    const amd_radeon::RadeonI2cLines bus = lines_of(line);
+    if (!bus.valid) continue;
+    amd_radeon::DdcRouter d;
+    d.valid = true;
+    d.address = router.i2c_address;
+    d.ddc_valid = router.has_ddc_mux;
+    d.ddc_mux_pins = router.ddc_mux_pin, d.ddc_mux_state = router.ddc_mux_state;
+    d.cd_valid = router.has_cd_mux;
+    d.cd_mux_pins = router.cd_mux_pin, d.cd_mux_state = router.cd_mux_state;
+    o.ddc_router = d;
+    o.router_bus = bus;
+  }
 }
 
 AmdR600OutputsStatus status_of(amd_atom::AtomError e) {
@@ -182,6 +204,7 @@ AmdR600OutputsStatus from_object_table(const amd_atom::AmdAtomImage& image, cons
     }
     o->devices = static_cast<uint16_t>(o->devices | path.device_tag);
     o->router = o->router || path.router_count != 0;
+    add_router(image, chip, path, *o);
     for (uint32_t e = 0; e < path.encoder_count; ++e) add_encoder(*o, path.encoders[e].object, path.device_tag);
   }
   out->object_table = true;
@@ -233,6 +256,10 @@ AmdR600OutputsStatus from_supported_devices(const amd_atom::AmdAtomImage& image,
 bool encoder_is_analog(uint8_t id) {
   return id == at::kEncoderObjectIdInternalDac1 || id == at::kEncoderObjectIdInternalDac2 || id == at::kEncoderObjectIdInternalKldscpDac1 ||
          id == at::kEncoderObjectIdInternalKldscpDac2;
+}
+
+bool AmdR600Output::dp_bridge() const {
+  return ext_encoder == at::kEncoderObjectIdNutmeg || ext_encoder == at::kEncoderObjectIdTravis;
 }
 
 bool encoder_is_internal(uint8_t id) {
@@ -416,9 +443,12 @@ bool edid_sink(ConstByteView edid, AmdR600EdidSink* out) {
   AmdR600EdidSink s;
   s.digital = (edid[20] & 0x80) != 0;
   const uint64_t blocks = edid.size() / 128;
-  for (uint64_t b = 1; b < blocks && !s.hdmi; ++b) {
+  for (uint64_t b = 1; b < blocks; ++b) {
     const ConstByteView ext = edid.subview(b * 128, 128);
-    if (ext[0] == 0x02 && block_checksum_ok(ext)) s.hdmi = cta_has_hdmi_vsdb(ext);
+    if (ext[0] != 0x02 || !block_checksum_ok(ext)) continue;
+    s.hdmi = s.hdmi || cta_has_hdmi_vsdb(ext);
+    // CTA-861 7.5: byte 3 bit 6 "basic audio" (revision 2 and later; revision 1 has no flags byte).
+    s.audio = s.audio || (ext[1] >= 2 && (ext[3] & 0x40) != 0);
   }
   *out = s;
   return true;

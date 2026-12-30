@@ -44,8 +44,10 @@ def two_column(body, pattern=r'\|\s*`([A-Za-z0-9_]+)`\s*\|\s*`?(0x[0-9A-Fa-f]+|\
 def struct(body):
     # Rows "| `0x000` | 4 | `uint32_t` | `Version` |" -> (offset, size, type, name, count)
     rows = []
-    for m in re.finditer(r'\|\s*`(0x[0-9A-Fa-f]+)`\s*\|\s*(\d+)\s*\|\s*`([A-Za-z0-9_]+)`\s*\|\s*`([A-Za-z0-9_]+)(?:\[(\d+)\])?`\s*\|', body):
-        rows.append((int(m.group(1), 16), int(m.group(2)), m.group(3), m.group(4), int(m.group(5)) if m.group(5) else 1))
+    # A two-dimensional array ("Row[2][4]") counts every element.
+    for m in re.finditer(r'\|\s*`(0x[0-9A-Fa-f]+)`\s*\|\s*(\d+)\s*\|\s*`([A-Za-z0-9_]+)`\s*\|\s*`([A-Za-z0-9_]+)(?:\[(\d+)\])?(?:\[(\d+)\])?`\s*\|', body):
+        count = (int(m.group(5)) if m.group(5) else 1) * (int(m.group(6)) if m.group(6) else 1)
+        rows.append((int(m.group(1), 16), int(m.group(2)), m.group(3), m.group(4), count))
     total = int(re.search(r'Struct, (\d+) bytes', body).group(1))
     return rows, total
 
@@ -171,6 +173,23 @@ def main():
         out.append('}  // namespace %s' % ident)
     union = section(text, '`SmuMetrics_NV1X_t`')
     out.append('inline constexpr uint32_t kMetricsUnionBytes = %s;   // SmuMetrics_NV1X_t' % re.search(r'(?:Union|Struct), (\d+) bytes', union).group(1))
+    out.append('')
+
+    out.append('// Section 3: the watermark-range table (TABLE_WATERMARKS) and the clock domains of its rows (WM_CLOCK_e).')
+    for title, ident in (('WatermarkRowGeneric_t', 'watermark_row'), ('Watermarks_t', 'watermarks')):
+        rows, total = struct(section(text, '`%s`' % title))
+        out.append('namespace %s {' % ident)
+        emit_fields(out, rows, total, title)
+        out.append('}  // namespace %s' % ident)
+    wm = re.search(r'`WM_CLOCK_e`: (.*?)\.\n', s2).group(1)
+    out.append('namespace wm_clock {')
+    for m in re.finditer(r'WM_([A-Z]+) = (\d+)', wm):
+        out.append('inline constexpr uint8_t k%s = %s;' % (pascal_upper(m.group(1)), m.group(2)))
+    out.append('}  // namespace wm_clock')
+    wm_ranges = [v for n, v in two_column(s2, r'\|\s*`(NUM_WM_RANGES)`\s*\|\s*`?(\d+)`?\s*\|')]
+    if len(wm_ranges) != 1:
+        raise SystemExit('NUM_WM_RANGES not found once')
+    out.append('inline constexpr uint32_t kNumWmRanges = %d;' % wm_ranges[0])
     out.append('')
 
     s4 = section(text, '4. Video BIOS power-play table (SMU 11.0 format)')

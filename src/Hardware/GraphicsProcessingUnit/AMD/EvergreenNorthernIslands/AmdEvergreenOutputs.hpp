@@ -23,9 +23,13 @@
 // DC_GPIO_HPD_A, 0x64B4). SupportedDevicesInfo is obsolete on these chips (AtomBios.md 12.2.1: AMD marks it so from R600 on) and every
 // DCE4 image carries the object table: an image without one has no outputs. TV and component paths are not outputs (12.2 step 2).
 //
-// Outputs that this layer does not drive are kept in the list, marked, so the monitor code can show the connector: a path through a
-// DDC/data router (Apple boards), or through an external encoder (the DP bridges Nutmeg and Travis, or another external encoder); the
-// mode set refuses them (status file).
+// A path through a DDC/data router (Apple boards: an I2C GPIO expander that switches a shared DDC or clock/data pair, RadeonKmsCore
+// 12.11) keeps the router of the connector's position: its I2C line and address and the mux pins and states of its DDC and clock/data
+// path records. A path through an external encoder (the DP bridges Nutmeg and Travis, or another external encoder) keeps that encoder's
+// object id and instance (ExternalEncoderControl selects ENCODER1 to ENCODER3 by the instance, AtomBios.md 12.10). Outputs that this
+// layer does not drive are kept in the list, marked, so the monitor code can show the connector: a router without an I2C record or whose
+// line is not in GPIO_I2C_Info, and an external encoder whose instance is not 1 to 3 or which has no encoder on the chip in front of it;
+// the mode set refuses them.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDisplayObjects.hpp"
@@ -61,7 +65,10 @@ struct AmdEvergreenOutput {
   bool hbr2 = false;                             // the digital encoder's capability record says HBR2 capable and enabled
   OutputBridge bridge = OutputBridge::None;      // an external encoder on the path
   uint8_t bridge_encoder = 0;                    // its ENCODER_OBJECT_ID
+  uint8_t bridge_enum = 0;                       // its GRAPH_OBJECT_ENUM_ID (the instance, 1-based)
   bool router = false;                           // a path goes through a DDC/data router
+  amd_radeon::DdcRouter ddc_router;              // that router (valid: it has an I2C record for this connector)
+  amd_radeon::RadeonI2cLines router_lines;       // the router's own I2C line
   bool has_ddc = false;
   bool shared_ddc = false;                       // another output uses the same DDC line
   uint8_t ddc_id = 0;                            // the line's sucI2cId (the AUX engine of a DP connector is its low nibble)
@@ -73,8 +80,17 @@ struct AmdEvergreenOutput {
   bool displayport() const {
     return connector == amd_radeon::AtomConnector::DisplayPort || connector == amd_radeon::AtomConnector::Edp;
   }
-  // What the mode set drives: internal encoders on a path without a router or bridge.
-  bool drivable() const { return !router && bridge == OutputBridge::None && (analog_encoder != 0 || digital_encoder != 0); }
+  // A DisplayPort bridge (Nutmeg DP-to-VGA, Travis DP-to-LVDS) is in front of the connector: the digital encoder sends DisplayPort to it.
+  bool dp_bridge() const { return bridge == OutputBridge::Nutmeg || bridge == OutputBridge::Travis; }
+  // An external encoder ExternalEncoderControl can address: instance 1 to 3, driven by an encoder on the chip.
+  bool bridge_usable() const { return bridge_enum >= 1 && bridge_enum <= 3 && digital_encoder != 0; }
+  // A router this layer can switch: its I2C record and line are known.
+  bool router_usable() const { return ddc_router.valid && router_lines.valid; }
+  // What the mode set drives: internal encoders, an external encoder it can address, and no router or one it can switch.
+  bool drivable() const {
+    return (!router || router_usable()) && (bridge == OutputBridge::None || bridge_usable()) &&
+           (analog_encoder != 0 || digital_encoder != 0);
+  }
 };
 
 struct AmdEvergreenOutputs {
@@ -96,6 +112,10 @@ struct BoardIds {
   uint16_t device = 0, subsystem_vendor = 0, subsystem_device = 0;
 };
 
+// A path's router as RadeonKmsCore's router code takes it: the 7-bit address, the DDC and clock/data mux pins (ucMuxControlPin, a pin
+// mask) and the connector's states. Not valid for a router the object table does not have, one the connector is not a destination of,
+// or one without an I2C record.
+amd_radeon::DdcRouter ddc_router_of(const amd_atom::AtomPathRouter& router);
 // The GPIO registers of a GPIO_I2C_Info entry as RadeonKmsCore's I2C code takes them (byte offsets, one bit each).
 amd_radeon::RadeonI2cLines i2c_lines_of(const amd_atom::AtomI2cLine& line);
 

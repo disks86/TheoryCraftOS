@@ -330,7 +330,11 @@ void AmdNavi4xInfo::device_state(amd_core::AmdInfoDeviceState& out) {
     out.dpm_mclk_min = uclk->mhz[0] * 100;
     out.dpm_mclk_max = uclk->mhz[uclk->count - 1] * 100;
   }
-  if (live && device_.mmio_) out.trunc_coord = reg::kTaCntl2_TruncateCoordMode.take(device_.mmio_->read(reg::kTaCntl2)) != 0;
+  if (live && device_.mmio_) {
+    // TA_CNTL2 is a graphics-core register: GFXOFF held off around the read (15.2); a refused hold reports the mode as off.
+    GfxOffHold hold(&e->gfxoff());
+    if (hold.ok()) out.trunc_coord = reg::kTaCntl2_TruncateCoordMode.take(device_.mmio_->read(reg::kTaCntl2)) != 0;
+  }
   out.sriov_vf = amd_core::sriov_is_vf(device_.facts_.virtualization);   // 15.9 (RCC_IOV_FUNC_IDENTIFIER)
   out.passthrough = amd_core::sriov_passthrough(device_.facts_.virtualization);
   out.pa_sc_tile_steering_override = 0;
@@ -430,6 +434,9 @@ Optional<ArrayView<const amd_core::AmdInfoVideoCodec>> AmdNavi4xInfo::video_code
 bool AmdNavi4xInfo::Mmr::read(uint32_t se, uint32_t sh, uint32_t dword_offset, uint32_t* value) {
   kernel::ScopedMutex guard(device_.lifecycle_);
   if (!device_.engines_ || !device_.engines_->running() || !device_.mmio_) [[unlikely]] return false;
+  // 15.2: a direct read of graphics-core registers keeps the core on.
+  GfxOffHold hold(&device_.engines_->gfxoff());
+  if (!hold.ok()) [[unlikely]] return false;
   AmdNavi4xUserRegisters registers(*device_.mmio_, device_.engines_->gfx_index());
   return registers.read(se, sh, dword_offset, value);
 }

@@ -23,6 +23,7 @@
 // the doorbell. Every ring-level packet (header and body) is recorded in `packets`, in ring order, for the tests to decode.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <vector>
 #include "RegisterModel.hpp"
 #include "Utility/ArrayView.hpp"
@@ -45,6 +46,8 @@ class FakeAmdNavi3xCp {
   // The queue was programmed again from its MQD (a resume): the engine reads from ring word 0.
   void restart() { rptr_ = 0; }
   bool stalled = false;
+  // Called with each ring-level packet after it ran (a KIQ model maps queues with it: MAP_QUEUES loads a fresh MQD).
+  std::function<void(const std::vector<uint32_t>&)> on_packet;
   uint32_t skipped = 0, bad = 0, ibs = 0, fences = 0;
   std::vector<std::vector<uint32_t>> packets;
   // The recorded packets with type-3 opcode `opcode`.
@@ -68,7 +71,9 @@ class FakeAmdNavi3xCp {
       ++bad;
       return;
     }
-    *at = value;
+    // The driver reads fence and pointer slots with atomic loads from other threads, as it reads the CP's DMA writes: store them
+    // atomically, so the model is race-free under ThreadSanitizer.
+    __atomic_store_n(at, value, __ATOMIC_RELEASE);
   }
   void run_ring(uint64_t wptr) {
     if (stalled) return;
@@ -79,10 +84,11 @@ class FakeAmdNavi3xCp {
       for (uint64_t i = 0; i < used && i < 64; ++i) words.push_back(at(i));
       packets.push_back(words);
       rptr_ += used;
+      if (on_packet) on_packet(packets.back());
     }
     if (wb_.size() >= 2 && rptr_slot_ < wb_.size() - 1) {
-      wb_[rptr_slot_] = static_cast<uint32_t>(rptr_);
-      wb_[rptr_slot_ + 1] = static_cast<uint32_t>(rptr_ >> 32);
+      __atomic_store_n(&wb_[rptr_slot_], static_cast<uint32_t>(rptr_), __ATOMIC_RELEASE);
+      __atomic_store_n(&wb_[rptr_slot_ + 1], static_cast<uint32_t>(rptr_ >> 32), __ATOMIC_RELEASE);
     }
   }
   // Words from `start` of a ring (wrapping) or of the IB memory.

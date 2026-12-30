@@ -541,6 +541,25 @@ NvTuringFifoStatus NvTuringChannel::submit(driver::IRegisterSpace& bar0, driver:
   return from_wait(ring.kick(*config_.userd, &usermode, token_));
 }
 
+NvTuringFifoStatus NvTuringChannel::submit_entries(driver::IRegisterSpace& bar0, driver::ITimeSource& time,
+                                                   ArrayView<const mf::NvMemFifoGpEntry> entries) {
+  if (killed_) [[unlikely]] return S::Killed;
+  if (!live_ || entries.empty() || entries.size() > config_.gpfifo_entries - 1) [[unlikely]] return S::BadArgument;
+  for (const mf::NvMemFifoGpEntry& entry : entries) {
+    uint32_t w0 = 0;
+    uint32_t w1 = 0;
+    if (mf::nvmf_encode_gp_entry(mchip_, entry, &w0, &w1) != mf::NvMemFifoGpError::None) [[unlikely]] return S::BadArgument;
+  }
+  mf::NvMemFifoGpfifoRing& ring = ring_.value();
+  const W reserved = ring.reserve(*config_.userd, time, static_cast<uint32_t>(entries.size()));
+  if (reserved == W::Timeout) [[unlikely]] return S::NoRoom;
+  if (reserved != W::Ok) [[unlikely]] return from_wait(reserved);
+  // Encoded above and reserved: none of the pushes can fail.
+  for (const mf::NvMemFifoGpEntry& entry : entries) (void)ring.push(entry);
+  driver::RegisterWindow usermode(bar0, kNvTuringUsermodeBase, kNvTuringUsermodeBytes);
+  return from_wait(ring.kick(*config_.userd, &usermode, token_));
+}
+
 uint32_t NvTuringChannel::reclaim() {
   if (!ring_.has_value()) return 0;
   (void)ring_.value().update_get(*config_.userd);

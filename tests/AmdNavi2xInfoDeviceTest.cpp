@@ -177,6 +177,7 @@ InfoDeviceFacts navi21_facts() {
   gfx.count = 2; gfx.mhz[0] = 500; gfx.mhz[1] = 2575;
   uclk.count = 4; uclk.mhz[0] = 96; uclk.mhz[3] = 1000;
   f.pstates_known = info_pstate_clocks(v(11, 0, 7), gfx, uclk, &f.pstates);
+  f.smu_backend = fw::swsmu::Backend::SiennaCichlid;
   return f;
 }
 
@@ -229,11 +230,17 @@ void test_pstates() {
   uclk.valid = false;   // UCLK DPM off: peak 0
   CHECK(info_pstate_clocks(v(11, 0, 7), gfx, uclk, &p));
   CHECK_EQ(p.uclk_peak, 0);
-  // The APUs (11.5, 13.0.x) have no such table here.
+  // The APUs (11.5, 13.0.x) keep no pstate table: every clock 0, as the reference answers.
+  for (IpVersion apu : {v(11, 5, 0), v(11, 5, 2), v(13, 0, 1), v(13, 0, 3), v(13, 0, 5), v(13, 0, 8)}) {
+    p.gfx_standard = p.gfx_peak = p.uclk_standard = p.uclk_peak = 7;
+    CHECK(info_pstate_clocks(apu, gfx, uclk, &p));
+    CHECK_EQ(p.gfx_standard, 0); CHECK_EQ(p.gfx_peak, 0); CHECK_EQ(p.uclk_standard, 0); CHECK_EQ(p.uclk_peak, 0);
+  }
+  // Not a GC 10.3 MP1 version (Navi 1x's 11.0.0, 13.0.4 of GC 11): refused, `out` unchanged.
   p = InfoPstateClocks{};
-  CHECK(!info_pstate_clocks(v(11, 5, 0), gfx, uclk, &p));
-  CHECK(!info_pstate_clocks(v(13, 0, 1), gfx, uclk, &p));
   CHECK(!info_pstate_clocks(v(11, 0, 9), gfx, uclk, &p));
+  CHECK(!info_pstate_clocks(v(11, 0, 0), gfx, uclk, &p));
+  CHECK(!info_pstate_clocks(v(13, 0, 4), gfx, uclk, &p));
   CHECK_EQ(p.gfx_standard, 0);
 }
 
@@ -471,9 +478,193 @@ void test_sensors(fw::MetricsLayout layout) {
   dev.detach();
 }
 
+// --- the APU metrics tables (Van Gogh legacy and current, Yellow Carp class, 13.0.5), built from the companions' field offsets
+
+struct ApuMetrics {
+  std::vector<uint8_t> bytes;
+  fw::swsmu::Backend backend;
+  bool legacy;
+  ApuMetrics(fw::swsmu::Backend b, bool legacy_table) : backend(b), legacy(legacy_table) {
+    uint32_t n = 0;
+    if (legacy) {
+      if (!fw::swsmu_layout_bytes("smu11_driver_if_vangogh.h", "SmuMetrics_legacy_t", &n)) printf("no legacy layout\n");
+    } else {
+      fw::SmuTableInfo info;
+      if (!fw::swsmu_table(b, fw::swsmu::Table::SmuMetrics, &info)) printf("no metrics table\n");
+      n = info.bytes;
+    }
+    bytes.assign(n, 0);
+  }
+  bool set(const char* path, int64_t value) {
+    fw::SmuField f;
+    const bool found = legacy ? fw::swsmu_layout_field("smu11_driver_if_vangogh.h", "SmuMetrics_legacy_t", StringView(path), &f)
+                              : fw::swsmu_table_field(backend, fw::swsmu::Table::SmuMetrics, StringView(path), &f);
+    return found && fw::write_field(ByteView(bytes.data(), bytes.size()), f, value);
+  }
+};
+
+struct ApuCase {
+  const char* name;
+  fw::swsmu::Backend backend;
+  fw::MetricsLayout layout;
+  bool legacy;
+  uint32_t expected_bytes;
+};
+
+void test_apu_sensors() {
+  const ApuCase cases[] = {
+      {"vangogh-legacy", fw::swsmu::Backend::Vangogh, fw::MetricsLayout::VangoghLegacy, true, 0x64},
+      {"vangogh", fw::swsmu::Backend::Vangogh, fw::MetricsLayout::Vangogh, false, 0xA8},
+      {"yellow-carp", fw::swsmu::Backend::YellowCarp, fw::MetricsLayout::Single, false, 0x74},
+      {"13.0.5", fw::swsmu::Backend::Smu13_0_5, fw::MetricsLayout::Single, false, 0x24},
+  };
+  for (const ApuCase& c : cases) {
+    printf("  APU sensors: %s\n", c.name);
+    ApuMetrics m(c.backend, c.legacy);
+    CHECK_EQ(m.bytes.size(), c.expected_bytes);
+    const bool vangogh = c.backend == fw::swsmu::Backend::Vangogh;
+    const char* p = c.layout == fw::MetricsLayout::Vangogh ? "Current." : "";
+    char path[64];
+    auto set = [&](const char* field, int64_t value) {
+      snprintf(path, sizeof(path), "%s%s", p, field);
+      CHECK(m.set(path, value));
+    };
+    set("GfxclkFrequency", 1600);
+    set("MemclkFrequency", 2750);
+    set("GfxTemperature", 5467);               // 54.67 degrees: cut to 54
+    // Activity: hundredths of a percent, except Van Gogh's current table (whole percent).
+    set("GfxActivity", c.layout == fw::MetricsLayout::Vangogh ? 37 : 3799);
+    set("CurrentSocketPower", 14250);          // mW
+    if (c.layout == fw::MetricsLayout::Vangogh) CHECK(m.set("Average.CurrentSocketPower", 12500));
+    set(vangogh ? "Voltage[2]" : "Voltage[0]", 1125);   // VDDGFX, mV
+    set("Voltage[1]", 862);                    // VDDNB (VDDSOC), mV
+    // A decoy in the other voltage slots, so a wrong index shows.
+    if (vangogh) set("Voltage[0]", 9999);
+
+    AmdNavi2xInfoDevice dev;
+    FakeHost host;
+    host.table = m.bytes;
+    host.metrics_layout = c.layout;
+    host.svi = uint32_t{0x58u << 16};         // present, but the APUs read VDDGFX from the metrics
+    InfoDeviceFacts facts = navi21_facts();
+    facts.smu_backend = c.backend;
+    CHECK(info_pstate_clocks(c.backend == fw::swsmu::Backend::Vangogh ? v(11, 5, 0) : c.backend == fw::swsmu::Backend::Smu13_0_5
+                                 ? v(13, 0, 5) : v(13, 0, 3), DpmClockTable{}, DpmClockTable{}, &facts.pstates));
+    facts.pstates_known = true;                // all zeros: the APUs keep no pstate table
+    CHECK(dev.attach(identity(Chip::kVanGogh, 1), facts, host) == InfoAttachStatus::kOk);
+    FakeFile file;
+    auto sensor = [&](uint32_t type) { return info(dev, file, d::kAmdgpuInfoSensor, 4, {type}); };
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), 0);
+    CHECK_EQ(file.u32(), 1600);                // MHz (the device answers 10 kHz, the query divides)
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxMclk), 0);
+    CHECK_EQ(file.u32(), 2750);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuTemp), 0);
+    CHECK_EQ(file.u32(), 54000);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuLoad), 0);
+    CHECK_EQ(file.u32(), 37);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorVddgfx), 0);
+    CHECK_EQ(file.u32(), 1125);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorVddnb), 0);
+    CHECK_EQ(file.u32(), 862);
+    uint32_t value = 0;
+    if (c.layout == fw::MetricsLayout::VangoghLegacy) {
+      // Average power is the one socket-power reading; no input power.
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuAvgPower, &value), 0);
+      CHECK_EQ(value, 14250);
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuInputPower, &value), kEinval);
+      CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuInputPower), kEinval);
+    } else if (c.layout == fw::MetricsLayout::Vangogh) {
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuAvgPower, &value), 0);
+      CHECK_EQ(value, 12500);                  // the Average half
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuInputPower, &value), 0);
+      CHECK_EQ(value, 14250);                  // the Current half
+    } else {
+      // No average power: the INFO query falls back to the input power.
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuAvgPower, &value), kEinval);
+      CHECK_EQ(dev.read_sensor(core::InfoSensor::kGpuInputPower, &value), 0);
+      CHECK_EQ(value, 14250);
+      CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuAvgPower), 0);
+      CHECK_EQ(file.u32(), 14);                // watts
+    }
+    if (c.layout != fw::MetricsLayout::VangoghLegacy) {
+      CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuInputPower), 0);
+      CHECK_EQ(file.u32(), 14);
+    }
+    // No pstate table on the APUs: 0, without a metrics read.
+    const int reads = host.metric_reads;
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorStablePstateGfxSclk), 0);
+    CHECK_EQ(file.u32(), 0);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorPeakPstateGfxMclk), 0);
+    CHECK_EQ(file.u32(), 0);
+    CHECK_EQ(host.metric_reads, reads);
+    // Hundredths below one degree read 0; the largest 16-bit value converts without overflow.
+    set("GfxTemperature", 99);
+    host.table = m.bytes;
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuTemp), 0);
+    CHECK_EQ(file.u32(), 0);
+    set("GfxTemperature", 0xFFFF);
+    host.table = m.bytes;
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuTemp), 0);
+    CHECK_EQ(file.u32(), 655000);
+    // A refused transfer and a truncated copy are refused, the latter at every field past its end.
+    host.metrics_status = fw::SmuStatus::Failed;
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorVddgfx), kEinval);
+    host.metrics_status = fw::SmuStatus::Ok;
+    host.table.resize(4);                      // GfxclkFrequency (offset 0) still inside, the rest not
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), 0);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuLoad), kEinval);
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorVddnb), kEinval);
+    host.table.clear();
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), kEinval);
+    // The same chip reporting another layout (a firmware change across a reset): the reader follows it.
+    if (vangogh) {
+      ApuMetrics other(c.backend, !c.legacy);
+      const bool now_current = c.legacy;
+      CHECK(other.set(now_current ? "Current.GfxclkFrequency" : "GfxclkFrequency", 800));
+      host.table = other.bytes;
+      host.metrics_layout = now_current ? fw::MetricsLayout::Vangogh : fw::MetricsLayout::VangoghLegacy;
+      CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), 0);
+      CHECK_EQ(file.u32(), 800);
+    }
+    // A layout the back end does not write: refused.
+    host.table = m.bytes;
+    host.metrics_layout = fw::MetricsLayout::SiennaV2;
+    CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), kEinval);
+    dev.detach();
+  }
+
+  // Bit flips in the activity and the clock: whatever the bytes, a reading is a bounded conversion or a refusal, never a wrap.
+  {
+    InfoSensorReader r;
+    CHECK(r.init(fw::swsmu::Backend::YellowCarp, fw::MetricsLayout::Single));
+    CHECK(r.reports(core::InfoSensor::kVddgfx) && r.reports(core::InfoSensor::kGpuInputPower));
+    CHECK(!r.reports(core::InfoSensor::kGpuAvgPower));
+    CHECK(!r.reports(core::InfoSensor::kStablePstateSclk));
+    ApuMetrics m(fw::swsmu::Backend::YellowCarp, false);
+    InfoPstateClocks pstates;
+    for (uint32_t bit = 0; bit < m.bytes.size() * 8; ++bit) {
+      std::vector<uint8_t> flipped = m.bytes;
+      flipped[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+      uint32_t value = 0;
+      CHECK_EQ(r.read(ConstByteView(flipped.data(), flipped.size()), core::InfoSensor::kGfxSclk, pstates, &value), 0);
+      CHECK(value <= 0xFFFFu * 100u);
+      CHECK_EQ(r.read(ConstByteView(flipped.data(), flipped.size()), core::InfoSensor::kGpuLoad, pstates, &value), 0);
+      CHECK(value <= 0xFFFFu / 100u);
+    }
+    // Sienna Cichlid reads VDDGFX from the SVI register; the APUs do not.
+    CHECK(InfoSensorReader::vddgfx_from_svi(fw::swsmu::Backend::SiennaCichlid));
+    CHECK(!InfoSensorReader::vddgfx_from_svi(fw::swsmu::Backend::Vangogh));
+    InfoSensorReader sienna;
+    CHECK(sienna.init(fw::swsmu::Backend::SiennaCichlid, fw::MetricsLayout::SiennaV3));
+    CHECK(!sienna.reports(core::InfoSensor::kVddgfx) && !sienna.reports(core::InfoSensor::kVddnb));
+    CHECK(!sienna.reports(core::InfoSensor::kGpuInputPower) && sienna.reports(core::InfoSensor::kGpuAvgPower));
+  }
+}
+
 void test_sensor_refusals() {
   FakeFile file;
-  // An APU layout: the metric sensors are refused, and without a pstate table so are the pstate ones.
+  // A layout the back end does not write (Van Gogh's on Sienna Cichlid): the metric sensors are refused, and without a pstate table so
+  // are the pstate ones.
   {
     AmdNavi2xInfoDevice dev;
     FakeHost host;
@@ -503,15 +694,22 @@ void test_sensor_refusals() {
   // Overflow of the unit conversion: refused rather than wrapped.
   {
     InfoSensorReader r;
-    CHECK(r.init(fw::MetricsLayout::SiennaV1));
+    CHECK(r.init(fw::swsmu::Backend::SiennaCichlid, fw::MetricsLayout::SiennaV1));
     InfoPstateClocks p;
     p.gfx_peak = 0xFFFFFFFFu;
     uint32_t value = 0;
     CHECK_EQ(r.read(ConstByteView(), core::InfoSensor::kPeakPstateSclk, p, &value), kEinval);
     InfoSensorReader none;
-    CHECK(!none.init(fw::MetricsLayout::Navi10));
+    CHECK(!none.init(fw::swsmu::Backend::SiennaCichlid, fw::MetricsLayout::Navi10));
     CHECK(!none.ready());
     CHECK_EQ(none.read(ConstByteView(), core::InfoSensor::kGpuLoad, p, &value), kEinval);
+    // Pairs GC 10.3 does not have: a Van Gogh layout under Yellow Carp, Single under Van Gogh, a Navi 1x back end, no back end.
+    CHECK(!none.init(fw::swsmu::Backend::YellowCarp, fw::MetricsLayout::Vangogh));
+    CHECK(!none.init(fw::swsmu::Backend::Vangogh, fw::MetricsLayout::Single));
+    CHECK(!none.init(fw::swsmu::Backend::Navi10, fw::MetricsLayout::Navi10));
+    CHECK(!none.init(fw::swsmu::Backend::Count, fw::MetricsLayout::Single));
+    CHECK(!none.ready());
+    CHECK(!none.reports(core::InfoSensor::kGpuLoad));
   }
 }
 
@@ -587,8 +785,14 @@ void test_build_facts() {
   in.vcn_firmware = 0x0310C000;
   in.gfx_dpm = &gfx;
   in.uclk_dpm = &uclk;
+  in.pcie_gen_mask = 0x000F000F;   // gen 4 on both sides (AmdNavi2xPcieLinkTest has the walk)
+  in.pcie_mlw_mask = 0x003F003F;   // x16
   InfoDeviceFacts f;
   CHECK(build_info_facts(in, &f) == InfoStatus::kOk);
+  CHECK_EQ(f.state.pcie_gen_mask, 0x000F000F);
+  CHECK_EQ(f.state.pcie_mlw_mask, 0x003F003F);
+  CHECK_EQ(core::info_pcie_gen(f.state.pcie_gen_mask), 4);
+  CHECK_EQ(core::info_pcie_lanes(f.state.pcie_mlw_mask), 16);
   CHECK_EQ(f.state.device_id, 0x73BF);
   CHECK_EQ(f.state.pci_rev, 0xC1);
   CHECK_EQ(f.state.family, 143);
@@ -608,6 +812,7 @@ void test_build_facts() {
   CHECK_EQ(f.gb_addr_config, 0x444);
   CHECK(f.video.decode.size() > 0);
   CHECK(f.sensors && f.pstates_known);
+  CHECK(f.smu_backend == fw::swsmu::Backend::SiennaCichlid);
   CHECK_EQ(f.pstates.gfx_standard, 1825);
   CHECK_EQ(f.pstates.gfx_peak, 2250);
   CHECK_EQ(f.firmware.get(core::InfoFirmware::kVcn, 0).version, 0x0310C000);
@@ -617,6 +822,47 @@ void test_build_facts() {
   bool has_av1 = false;
   for (const VideoCap& c : f.video.decode) has_av1 |= c.codec == VideoCodec::kAv1;
   CHECK(has_av1);
+  // No file versions passed: the PSP's images answer zeros.
+  CHECK_EQ(f.firmware.get(core::InfoFirmware::kRlc, 0).version, 0);
+  CHECK_EQ(f.firmware.get(core::InfoFirmware::kSos, 0).version, 0);
+
+  // The file versions of the PSP's software init: every entry they give, the SDMA feature on every instance, SMC kept from the
+  // running PMFW, MEC2 as the file says.
+  {
+    PspFileVersions files;
+    files.set(core::InfoFirmware::kRlc, 0x80, 0x2A);
+    files.set(core::InfoFirmware::kRlcSrlc, 0x100, 0x10);
+    files.set(core::InfoFirmware::kRlcp, 0x300, 0x30);
+    files.set(core::InfoFirmware::kSos, 0x00210001, 0x00210001);
+    files.set(core::InfoFirmware::kAsd, 0x00300001, 0x00300001);
+    files.set(core::InfoFirmware::kTaRap, 0x00300006, 0x00300006);
+    files.set(core::InfoFirmware::kDmcub, 0x01020300, 0);
+    files.set(core::InfoFirmware::kPfp, 0x80, 0x22);
+    files.set(core::InfoFirmware::kMec2, 0x90, 0x23);
+    files.set(core::InfoFirmware::kSdma, 0x50, 0x46);
+    files.set(core::InfoFirmware::kSmc, 0x00112233, 7);   // the file's version: not the one reported
+    in.files = &files;
+    CHECK(build_info_facts(in, &f) == InfoStatus::kOk);
+    const auto is = [&](core::InfoFirmware which, uint32_t index, uint32_t version, uint32_t feature) {
+      const core::AmdInfoFirmware e = f.firmware.get(which, index);
+      return e.version == version && e.feature == feature;
+    };
+    CHECK(is(core::InfoFirmware::kRlc, 0, 0x80, 0x2A));
+    CHECK(is(core::InfoFirmware::kRlcSrlc, 0, 0x100, 0x10));
+    CHECK(is(core::InfoFirmware::kRlcp, 0, 0x300, 0x30));
+    CHECK(is(core::InfoFirmware::kSos, 0, 0x00210001, 0x00210001));
+    CHECK(is(core::InfoFirmware::kAsd, 0, 0x00300001, 0x00300001));
+    CHECK(is(core::InfoFirmware::kTaRap, 0, 0x00300006, 0x00300006));
+    CHECK(is(core::InfoFirmware::kDmcub, 0, 0x01020300, 0));
+    CHECK(is(core::InfoFirmware::kPfp, 0, 0x80, 0x22));
+    CHECK(is(core::InfoFirmware::kMec2, 0, 0x90, 0x23));
+    CHECK(is(core::InfoFirmware::kMe, 0, 0x70, 0x2A));    // not in the files: from the CP versions
+    CHECK(is(core::InfoFirmware::kSdma, 0, 0x50, 0x46) && is(core::InfoFirmware::kSdma, 3, 0x50, 0x46));
+    CHECK(is(core::InfoFirmware::kSdma, 4, 0, 0));        // no fifth instance
+    CHECK(is(core::InfoFirmware::kSmc, 0, 0x3A4900, 0));  // GetSmuVersion, not the file
+    CHECK(is(core::InfoFirmware::kTaXgmi, 0, 0, 0) && is(core::InfoFirmware::kToc, 0, 0, 0));
+    in.files = nullptr;
+  }
 
   // VCN instance 0 harvested: no AV1, no JPEG; the remaining instance still decodes.
   id.vcn_instances = 1;
@@ -690,6 +936,7 @@ int main() {
   test_sensors(fw::MetricsLayout::SiennaV1);
   test_sensors(fw::MetricsLayout::SiennaV2);
   test_sensors(fw::MetricsLayout::SiennaV3);
+  test_apu_sensors();
   test_sensor_refusals();
   test_threads();
   if (g_failed) {

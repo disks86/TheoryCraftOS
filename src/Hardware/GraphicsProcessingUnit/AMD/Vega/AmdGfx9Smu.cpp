@@ -110,6 +110,10 @@ ApuSmuStatus AmdGfx9ApuSmu::send(Request request, uint32_t* result, uint32_t arg
       case Request::kPowerGateMmhub: message = kRvMsgPowerGateMmHub; break;
       case Request::kGetSmuVersion: message = kRvMsgGetSmuVersion; break;
       case Request::kMode2Reset: message = kRvMsgDeviceDriverReset; break;
+      case Request::kPowerUpVcn: message = kRvMsgPowerUpVcn; break;
+      case Request::kPowerDownVcn: message = kRvMsgPowerDownVcn; break;
+      case Request::kPowerUpJpeg:
+      case Request::kPowerDownJpeg: return ApuSmuStatus::kNotSupported;   // JPEG 1.0 is part of VCN 1.0 (13.2)
     }
     // The powerplay mailbox always writes the argument register (6.7); the messages without one get 0. The answer of
     // GetSmuVersion is read back from the argument register.
@@ -124,6 +128,10 @@ ApuSmuStatus AmdGfx9ApuSmu::send(Request request, uint32_t* result, uint32_t arg
       case Request::kPowerGateMmhub: return ApuSmuStatus::kNotSupported;   // 7.2 step 5.3 is the Raven family's only
       case Request::kGetSmuVersion: message = amd_fw::swsmu::Message::GetSmuVersion; break;
       case Request::kMode2Reset: message = amd_fw::swsmu::Message::GfxDeviceDriverReset; break;
+      case Request::kPowerUpVcn: message = amd_fw::swsmu::Message::PowerUpVcn; break;
+      case Request::kPowerDownVcn: message = amd_fw::swsmu::Message::PowerDownVcn; break;
+      case Request::kPowerUpJpeg: message = amd_fw::swsmu::Message::PowerUpJpeg; break;
+      case Request::kPowerDownJpeg: message = amd_fw::swsmu::Message::PowerDownJpeg; break;
     }
     status = swsmu_.get()->send(message, argument, result);
   }
@@ -150,6 +158,14 @@ ApuSmuStatus AmdGfx9ApuSmu::read_smu_version(uint32_t* raw) {
 
 ApuSmuStatus AmdGfx9ApuSmu::sdma_power(bool up) {
   return record(send(up ? Request::kPowerUpSdma : Request::kPowerDownSdma));
+}
+
+ApuSmuStatus AmdGfx9ApuSmu::vcn_power(bool up) {
+  return record(send(up ? Request::kPowerUpVcn : Request::kPowerDownVcn));
+}
+
+ApuSmuStatus AmdGfx9ApuSmu::jpeg_power(bool up) {
+  return record(send(up ? Request::kPowerUpJpeg : Request::kPowerDownJpeg));
 }
 
 ApuSmuStatus AmdGfx9ApuSmu::mode2_reset() {
@@ -216,6 +232,43 @@ amd_fw::SmuStatus AmdGfx9ApuSmu::smu_status() {
 uint32_t AmdGfx9ApuSmu::failures() {
   kernel::ScopedMutex guard(mutex_);
   return failures_;
+}
+
+AmdGfx9DgpuSmu::AmdGfx9DgpuSmu(amd_fw::IAmdFwDevice& device, driver::ITimeSource& time, Chip chip, uint64_t polls)
+    : device_(device), time_(time), chip_(chip), polls_(polls) {}
+
+ApuSmuStatus AmdGfx9DgpuSmu::init() {
+  if (!supported(chip_)) [[unlikely]] return ApuSmuStatus::kNotSupported;
+  if (ready()) return ApuSmuStatus::kOk;
+  amd_fw::SmuTraits traits;
+  if (!amd_fw::smu_traits(fw_chip(chip_), fw_version(chip_info(chip_).ip.mp1), false, &traits)) [[unlikely]] {
+    return ApuSmuStatus::kNoMailbox;
+  }
+  const bool powerplay = traits.family == amd_fw::SmuFamily::Powerplay11;
+  const bool swsmu = traits.family == amd_fw::SmuFamily::Swsmu && traits.backend == amd_fw::swsmu::Backend::Arcturus;
+  // The family must be the one named above for the chip (vega20_smumgr on Vega 20, arcturus_ppt on Arcturus).
+  if ((chip_ == Chip::kVega20 && !powerplay) || (chip_ == Chip::kArcturus && !swsmu)) [[unlikely]] return ApuSmuStatus::kNoMailbox;
+  amd_fw::ResolvedMailbox mailbox;
+  if (!amd_fw::resolve_mailbox(device_, traits.mailbox, &mailbox) || mailbox.argument_count == 0) [[unlikely]] {
+    return ApuSmuStatus::kNoMailbox;
+  }
+  if (powerplay) {
+    legacy_.emplace(device_.registers(), time_, mailbox, amd_fw::LegacyKind::Powerplay, polls_ != 0 ? polls_ : amd_fw::kPowerplayPolls);
+  } else {
+    swsmu_.emplace(device_.registers(), time_, mailbox, amd_fw::swsmu::kBackends[static_cast<uint32_t>(traits.backend)],
+                   polls_ != 0 ? polls_ : amd_fw::kSwsmuPolls);
+  }
+  return ApuSmuStatus::kOk;
+}
+
+ApuSmuStatus AmdGfx9DgpuSmu::prepare_mp1_for_unload() {
+  if (!supported(chip_)) [[unlikely]] return ApuSmuStatus::kNotSupported;
+  if (!ready()) [[unlikely]] return ApuSmuStatus::kNoMailbox;
+  // vega20_set_mp1_state / the swsmu set_mp1_state: the message without an argument (the powerplay mailbox writes 0 there, 6.7).
+  smu_status_ = legacy_.has_value() ? legacy_.get()->send(kVega20MsgPrepareMp1ForUnload)
+                                    : swsmu_.get()->send(amd_fw::swsmu::Message::PrepareMp1ForUnload);
+  if (smu_status_ != amd_fw::SmuStatus::Ok) [[unlikely]] return ApuSmuStatus::kSmuFailed;
+  return ApuSmuStatus::kOk;
 }
 
 }  // namespace hardware::amd_gfx9

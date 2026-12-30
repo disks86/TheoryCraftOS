@@ -520,6 +520,87 @@ void test_snapshot_threads() {
 
 }  // namespace
 
+// SENSOR with a DPM sensor source (J5d2b): the clocks of the current level in MHz, the temperature, ENOENT while DPM is off, EINVAL for
+// the sensors these parts do not have and for a source that cannot answer; a source swapped while readers run.
+struct FakeSensors final : IAmdSiDpmSensors {
+  std::atomic<bool> running{true};
+  std::atomic<bool> clocks_ok{true};
+  std::atomic<int32_t> temp{45000};
+  bool dpm_running() override { return running.load(); }
+  bool current_clocks(uint32_t* sclk, uint32_t* mclk) override {
+    if (!clocks_ok.load()) return false;
+    *sclk = 92500;
+    *mclk = 137500;
+    return true;
+  }
+  bool temperature(int32_t* milli) override {
+    *milli = temp.load();
+    return true;
+  }
+};
+
+void test_sensors() {
+  FakeAmdSiGpu gpu(Gen::Gfx6);
+  drivertest::FakeDriverTime time;
+  AmdSiRegisterAccess access(gpu.bar, Generation::Gfx6, time);
+  AmdSiInfo info(access, nullptr);
+  info.set_facts(bonaire_facts());
+  FakeFile file;
+  auto sensor = [&](uint32_t type) {
+    Query q(d::kAmdgpuInfoSensor, 4);
+    put(q.args, d::drm_amdgpu_info::sensor_info_type, type);
+    return core::amd_info_ioctl(q.view(), info, file);
+  };
+  const uint64_t enoent = static_cast<uint64_t>(int64_t{core::info_err::kEnoent});
+  const uint64_t einval = static_cast<uint64_t>(int64_t{core::info_err::kEinval});
+  CHECK(!info.dpm_enabled());
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), enoent);
+  static FakeSensors sensors;
+  info.set_dpm_sensors(&sensors);
+  CHECK(info.dpm_enabled());
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), 0);
+  CHECK_EQ(file.u32(0), 925);    // MHz
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxMclk), 0);
+  CHECK_EQ(file.u32(0), 1375);
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuTemp), 0);
+  CHECK_EQ(file.u32(0), 45000);
+  sensors.temp = -3000;
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGpuTemp), 0);
+  CHECK_EQ(file.u32(0), 0);
+  // Not on these parts: load, power, voltages, the stable and peak clocks.
+  for (const uint32_t type : {d::kAmdgpuInfoSensorGpuLoad, d::kAmdgpuInfoSensorGpuAvgPower, d::kAmdgpuInfoSensorVddnb,
+                              d::kAmdgpuInfoSensorVddgfx, d::kAmdgpuInfoSensorStablePstateGfxSclk,
+                              d::kAmdgpuInfoSensorPeakPstateGfxMclk}) {
+    CHECK_EQ(sensor(type), einval);
+  }
+  sensors.clocks_ok = false;
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), einval);
+  sensors.clocks_ok = true;
+  sensors.running = false;
+  CHECK_EQ(sensor(d::kAmdgpuInfoSensorGfxSclk), enoent);
+  sensors.running = true;
+  // Readers while the source comes and goes.
+  std::atomic<bool> stop{false};
+  std::atomic<int> bad{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      while (!stop.load()) {
+        uint32_t v = 0;
+        const int r = info.read_sensor(core::InfoSensor::kGfxSclk, &v);
+        if (r == 0 && v != 92500) ++bad;
+        if (r != 0 && r != core::info_err::kEinval) ++bad;
+      }
+    });
+  }
+  for (int i = 0; i < 2000; ++i) info.set_dpm_sensors(i % 2 ? &sensors : nullptr);
+  stop = true;
+  for (std::thread& t : readers) t.join();
+  CHECK_EQ(bad.load(), 0);
+  info.set_dpm_sensors(nullptr);
+  CHECK(!info.dpm_enabled());
+}
+
 int main() {
   test_family_and_helpers();
   test_allow_list();
@@ -529,6 +610,7 @@ int main() {
   test_timestamp_and_absent_parts();
   test_vbios();
   test_snapshot_threads();
+  test_sensors();
   if (g_failed) {
     printf("AmdSiInfoTest: %d failure(s)\n", g_failed);
     return 1;

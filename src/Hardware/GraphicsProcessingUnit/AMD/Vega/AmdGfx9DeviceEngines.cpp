@@ -34,10 +34,11 @@ ArrayView<uint32_t> words_of(ByteView bytes) {
 // The file order of files_.
 constexpr Firmware kFileOrder[] = {Firmware::kPfp, Firmware::kMe,  Firmware::kCe,  Firmware::kMec, Firmware::kMec2,
                                    Firmware::kRlc, Firmware::kSdma0, Firmware::kSdma1, Firmware::kSmc, Firmware::kCap,
-                                   Firmware::kSos, Firmware::kAsd, Firmware::kTa};
-enum FileIndex : uint32_t { kPfp, kMe, kCe, kMec, kMec2, kRlc, kSdma0, kSdma1, kSmc, kCap, kSos, kAsd, kTa };
+                                   Firmware::kSos, Firmware::kAsd, Firmware::kTa, Firmware::kVcn, Firmware::kUvd};
+enum FileIndex : uint32_t { kPfp, kMe, kCe, kMec, kMec2, kRlc, kSdma0, kSdma1, kSmc, kCap, kSos, kAsd, kTa, kVcn, kUvd };
 // Files whose absence is not an error by itself: parse_firmware decides for the CP/RLC/SDMA/SMU/CAP files (the MEC2 and CAP images are
-// optional, 8.1); the sOS, ASD and TA files are optional for the loader (APUs: in the platform firmware).
+// optional, 8.1); the sOS, ASD and TA files are optional for the loader (APUs: in the platform firmware); the VCN image is optional for
+// the bring-up (without it the video engine stays off, D59), and so is the UVD 7 image (D61).
 constexpr bool optional_file(uint32_t index) { return index == kMec2 || index == kCap || index >= kSos; }
 
 // 9.8: the UMC 6.7 address conversion uses the DF 3.6 hash settings, read once here (a register read only). Without them (no DF 3.6,
@@ -105,18 +106,47 @@ AmdGfx9DeviceEngines::AmdGfx9DeviceEngines(allocators::IAllocator& allocator, dr
       identity_(identity),
       external_revision_(external_revision),
       apu_smu_(fw, time, gc, identity),
+      dgpu_smu_(fw, time, identity.chip),
       umc_ras_(fw.mmio(), identity.chip, fw.chip_bases(), umc_ras_params(fw, identity.chip)),
       files_{ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator),
              ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator),
-             ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator)} {
+             ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator), ByteBuffer(allocator)} {
   // The APU SMU runs from the platform firmware (7.4): its mailbox is resolved now; nothing is sent.
   if (AmdGfx9ApuSmu::supported(identity.chip)) apu_smu_status_ = apu_smu_.init();
+  // The discrete RAS chips' PMFW mailbox, for PrepareMp1ForUnload only; resolved now, nothing sent.
+  if (AmdGfx9DgpuSmu::supported(identity.chip)) dgpu_smu_status_ = dgpu_smu_.init();
 }
 
 AmdGfx9DeviceEngines::~AmdGfx9DeviceEngines() {
   drop_psp();
   if (image_buffer_.valid()) fw_.release(image_buffer_);
   if (arena_.valid()) gtt_.release(arena_);
+  if (cp_table_ && heap_) (void)heap_->release(cp_table_offset_);
+}
+
+bool AmdGfx9DeviceEngines::place_cp_table(ArrayView<const uint32_t> table, uint64_t* mc_address) {
+  *mc_address = 0;
+  if (!heap_ || !vram_ || table.empty()) [[unlikely]] return false;
+  const uint64_t bytes = table.size() * 4;
+  if (cp_table_ && bytes > cp_table_bytes_) [[unlikely]] return false;   // the bring-up's buffer has one size for its lifetime
+  if (!cp_table_) {
+    const Optional<uint64_t> offset = heap_->allocate(bytes, 0x1000);
+    if (!offset) [[unlikely]] return false;
+    cp_table_offset_ = *offset;
+    cp_table_bytes_ = bytes;
+    cp_table_ = true;
+  }
+  // RLC_JUMP_TABLE_RESTORE: address >> 8 in 32 bits (7.7 step 6).
+  const uint64_t mc = vram_mc_start_ + cp_table_offset_;
+  if (mc < vram_mc_start_ || (mc >> 40) != 0) [[unlikely]] return false;
+  uint64_t at = cp_table_offset_;
+  for (uint32_t word : table) {
+    if (!vram_->write32(at, word)) [[unlikely]] return false;
+    at += 4;
+  }
+  if (nbio_) nbio_->hdp_flush();   // 10.4: the words written through the BAR or MM_INDEX reach VRAM before the RLC reads them
+  *mc_address = mc;
+  return true;
 }
 
 bool AmdGfx9DeviceEngines::allocate(uint64_t bytes, uint64_t alignment, BringUpBuffer* out) {
@@ -176,6 +206,8 @@ bool AmdGfx9DeviceEngines::read_files() {
     files_[i].clear();
     const Optional<FirmwareName> name = firmware_name(identity_, kFileOrder[i], options);
     if (!name) continue;   // the chip loads no such image
+    if (i == kVcn && !loads_vcn1(identity_.chip)) continue;   // VCN 2.x is not brought up yet (I1)
+    if (i == kUvd && !loads_uvd7(identity_.chip)) continue;
     if (!firmware_->read(StringView(name->c_str()), files_[i])) {
       files_[i].clear();
       if (!optional_file(i)) [[unlikely]] {
@@ -210,6 +242,8 @@ bool AmdGfx9DeviceEngines::prepare() {
   files.sdma[1] = files_[kSdma1].view();
   files.smc = files_[kSmc].view();
   files.cap = files_[kCap].view();
+  files.vcn = files_[kVcn].view();
+  files.uvd = files_[kUvd].view();
   Firmware failed = Firmware::kPfp;
   const PspPlanError parsed = parse_firmware(identity_.chip, files, false, &parsed_, &failed);
   if (parsed != PspPlanError::kNone) [[unlikely]] {
@@ -275,7 +309,9 @@ bool AmdGfx9DeviceEngines::prepare() {
     return false;
   }
   loader_ = UniquePointer<amd_fw::AmdFwPspLoader>::make(allocator_, fw_, *psp_, *this);
-  if (!loader_) [[unlikely]] {
+  // The RAS TA of the RAS chips (D57): on bare metal only (this driver binds no VF).
+  if (loader_ && ras_.enabled) ras_ta_ = UniquePointer<amd_fw::AmdFwRasTa>::make(allocator_, *psp_, fw_, false);
+  if (!loader_ || (ras_.enabled && !ras_ta_)) [[unlikely]] {
     drop_psp();
     fw_.release(image_buffer_);
     error_ = MicrocodeError::kNoMemory;
@@ -285,9 +321,38 @@ bool AmdGfx9DeviceEngines::prepare() {
   return true;
 }
 
-void AmdGfx9DeviceEngines::drop_psp() {
+void AmdGfx9DeviceEngines::stop_tas() {
+  // The RAS TA first (the loader's suspend unloads the others, then the ASD and the TMR). A PSP that does not answer leaves nothing to
+  // keep: the session is gone for this driver either way (AmdFwRasTa::terminate).
+  if (ras_ta_ && ras_ta_->initialized()) (void)ras_ta_->terminate();
+  ta_started_ = 0;
   if (loaded_ && loader_) (void)loader_->suspend();
   loaded_ = false;
+}
+
+void AmdGfx9DeviceEngines::start_ras_ta() {
+  ras_result_ = RasTaResult();
+  if (!ras_.enabled) return;
+  ras_result_.tried = true;
+  const ConstByteView image = has_ta_ ? ta_.image(amd_fw::TaImage::Ras).bytes : ConstByteView();
+  if (!ras_ta_ || image.empty()) {
+    // The RAS TA is optional (FirmwarePspSmu.md 8.5): without it RAS runs without the TA's services.
+    ras_result_.outcome.result = amd_fw::RasResult::NotSupported;
+    return;
+  }
+  // FirmwarePspSmu.md 8.9: the GECC boot configuration before the load, then the load with the init flags. Both failures are logged
+  // and do not fail the bring-up (7.2 step 14).
+  ras_result_.gecc_status = ras_ta_->apply_gecc_policy(ras_.dynamic_boot_config, ras_.gecc, &ras_result_.gecc);
+  amd_fw::RasInitFlags flags = ras_.flags;
+  bool poison = false;
+  if (umc_ras_.poison_mode(&poison) == UmcStatus::kOk) flags.poison_mode = poison;   // UMC 6.7 (Aldebaran); kAbsent elsewhere
+  ras_result_.outcome = ras_ta_->initialize(image, flags);
+  ras_result_.running = ras_ta_->initialized();
+}
+
+void AmdGfx9DeviceEngines::drop_psp() {
+  stop_tas();
+  ras_ta_ = UniquePointer<amd_fw::AmdFwRasTa>();
   loader_ = UniquePointer<amd_fw::AmdFwPspLoader>();
   psp_ = UniquePointer<amd_fw::AmdFwPsp>();
   prepared_ = false;
@@ -304,13 +369,20 @@ bool AmdGfx9DeviceEngines::load_microcode(bool resume, MicrocodeState* out) {
   PspLoadContext context;
   context.resume = resume && !in_reset_;
   context.in_reset = in_reset_;
-  const amd_fw::PspLoadOptions options = psp_load_options(identity_.chip, context);
+  context.ras_enabled = ras_.enabled;
+  amd_fw::PspLoadOptions options = psp_load_options(identity_.chip, context);
+  // D57: the RAS TA is started below with its init flags, not by the loader (whose TA path zeroes the shared buffer before LOAD_TA).
+  // `ras_enabled` stays set for the PrepareMp1ForUnload rule of step 10.
+  options.tas = static_cast<uint8_t>(options.tas & ~amd_fw::ta_bit(amd_fw::TaImage::Ras));
   report_ = amd_fw::PspLoadReport();
+  ta_started_ = 0;
+  for (TaStart& r : ta_results_) r = TaStart::kNotHere;
   if (loader_->load(psp_version(identity_.chip), false, inputs, options, &report_) != amd_fw::PspStatus::Ok) [[unlikely]] {
     error_ = MicrocodeError::kPspLoad;
     return false;
   }
   loaded_ = true;
+  start_ras_ta();
   out->psp_loaded = true;
   out->versions = parsed_.versions();
   out->sdma_version = parsed_.sdma_version[0];
@@ -324,8 +396,7 @@ bool AmdGfx9DeviceEngines::load_microcode(bool resume, MicrocodeState* out) {
 }
 
 void AmdGfx9DeviceEngines::unload_microcode(bool suspend) {
-  if (loaded_ && loader_) (void)loader_->suspend();
-  loaded_ = false;
+  stop_tas();
   if (!suspend) {
     drop_psp();
     if (image_buffer_.valid()) fw_.release(image_buffer_);
@@ -402,13 +473,57 @@ amd_fw::PspStatus AmdGfx9DeviceEngines::train_memory() {
   return amd_fw::PspStatus::NotSupported;
 }
 
-bool AmdGfx9DeviceEngines::prepare_mp1_for_unload() {
-  return false;   // asked only in a reset with RAS (MP0 11.0.2/11.0.4); no SMU messages from this unit yet
+bool AmdGfx9DeviceEngines::allocate_video(uint64_t bytes, GttBuffer* out) {
+  *out = GttBuffer();
+  if (gtt_.allocate(bytes, 4096, out) != GttStatus::kOk) [[unlikely]] {
+    *out = GttBuffer();
+    return false;
+  }
+  return true;
 }
 
-bool AmdGfx9DeviceEngines::ta_started(amd_fw::TaImage, uint32_t, const amd_fw::GpuBuffer&) {
-  // The RAS / XGMI / HDCP TA initialisations (FirmwarePspSmu.md 7.2 step 13) are not wired: the loader unloads the TA again.
-  return false;
+void AmdGfx9DeviceEngines::release_video(GttBuffer& buffer) {
+  if (buffer.valid()) gtt_.release(buffer);
+  buffer = GttBuffer();
+}
+
+bool AmdGfx9DeviceEngines::vcn_power(bool up) { return apu_smu_ready() && apu_smu_.vcn_power(up) == ApuSmuStatus::kOk; }
+
+VideoInputs AmdGfx9DeviceEngines::video_inputs(uint32_t gb_addr_config) const {
+  VideoInputs in;
+  in.chip = identity_.chip;
+  in.gb_addr_config = gb_addr_config;
+  in.vcn_bad = parsed_.vcn_bad;
+  const uint32_t id = static_cast<uint32_t>(amd_fw::UcodeId::Vcn);
+  if (loaded_ && report_.loaded.has(amd_fw::UcodeId::Vcn) && id < amd_fw::kUcodeIdCount) {
+    in.psp_vcn_address = report_.tmr_address[id];
+    in.vcn_ucode_bytes = static_cast<uint32_t>(parsed_.vcn.size());
+  }
+  in.uvd_bad = parsed_.uvd_bad;
+  in.uvd_version = parsed_.uvd_version;
+  constexpr amd_fw::UcodeId kUvdIds[kUvdMaxInstances] = {amd_fw::UcodeId::Uvd, amd_fw::UcodeId::Uvd1};
+  for (uint32_t i = 0; i < kUvdMaxInstances; ++i) {
+    const uint32_t uvd = static_cast<uint32_t>(kUvdIds[i]);
+    if (loaded_ && report_.loaded.has(kUvdIds[i]) && uvd < amd_fw::kUcodeIdCount) in.psp_uvd_address[i] = report_.tmr_address[uvd];
+  }
+  if (in.psp_uvd_address[0] != 0) in.uvd_ucode_bytes = static_cast<uint32_t>(parsed_.uvd.size());
+  return in;
+}
+
+bool AmdGfx9DeviceEngines::prepare_mp1_for_unload() {
+  // Asked in a reset with RAS on MP0 11.0.2 / 11.0.4 (Vega 20, Arcturus): the running PMFW is told before the PSP reloads it.
+  if (dgpu_smu_status_ != ApuSmuStatus::kOk) [[unlikely]] return false;
+  return dgpu_smu_.prepare_mp1_for_unload() == ApuSmuStatus::kOk;
+}
+
+bool AmdGfx9DeviceEngines::ta_started(amd_fw::TaImage ta, uint32_t session, const amd_fw::GpuBuffer& shared) {
+  const uint32_t index = static_cast<uint32_t>(ta);
+  if (!psp_ || index >= amd_fw::kTaImageCount) [[unlikely]] return false;
+  const TaStart result = start_loader_ta(*psp_, fw_, ta, session, shared.cpu);
+  ta_results_[index] = result;
+  if (result != TaStart::kStarted) [[unlikely]] return false;
+  ta_started_ |= amd_fw::ta_bit(ta);
+  return true;
 }
 
 }  // namespace hardware::amd_gfx9

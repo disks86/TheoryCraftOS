@@ -22,7 +22,9 @@
 // out, revisions, missing tables, failures counted), the option-ROM copy (signature, declared length, truncation), the BIOS sources
 // (ROM BAR sizing and enable with the value put back, the IGP aperture, the legacy shadow only for the boot VGA device), and the
 // display stack: no BIOS, a bad BIOS, a post that fails, a post that runs, no monitor, and every allocation failing in turn with
-// nothing leaked.
+// nothing leaked. The AUX transport of 12.12 over the real interpreter (ProcessAuxChannelTransaction echoing the request into the reply
+// area), its refusals (no table, a failing table, an oversized request), and the AUX framing and reply decoding of AmdR600DpAux with
+// truncated replies and every reply status and length.
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,6 +36,7 @@
 #include "FakeDriverTime.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Atom.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Dp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DisplayStack.hpp"
 #include "RegisterModel.hpp"
 
@@ -307,6 +310,173 @@ void test_stack() {
   CHECK(strcmp(display_status_name(AmdR600DisplayStatus::NoMonitor), "no monitor") == 0);
 }
 
+
+void test_aux_transport() {
+  Gpu g;
+  ImageBuilder ib;
+  // Table 78 (ProcessAuxChannelTransaction): scratch dword 5 (byte 20, the reply) = scratch dword 1 (byte 4, the request), then
+  // parameter dword 1 = 0x00040000 (status 0, reply length 4; the channel and HPD bytes overwritten with 0).
+  ib.command(78, {static_cast<uint8_t>(kMove + kDFb), attr(kSFb), 5, 1,
+                  static_cast<uint8_t>(kMove + kDPs), attr(kSImm), 1, 0x00, 0x00, 0x04, 0x00, kEot}, 0, 8, 1, 1);
+  ib.command(35, {0xFE, kEot}, 0, 4, 1, 1);
+  std::vector<uint8_t> bytes = ib.build();
+  amd_atom::AmdAtomImage image;
+  CHECK(image.open(ConstByteView(bytes.data(), bytes.size())) == amd_atom::AtomError::None);
+  ConfigPci pci;
+  AmdR600AtomHost host(g.mmio, &pci, PciAddress{1, 0, 0});
+  amd_r600_test::FakeAmdR600Alloc alloc;
+  {
+    amd_atom::AmdAtomInterpreter interpreter(image, host, g.time, alloc);
+    CHECK(interpreter.initialize(amd_atom::AmdAtomInterpreter::Config()) == amd_atom::AtomError::None);
+    AmdR600AtomAuxTransport transport(interpreter, image);
+    CHECK(transport.available());
+    // A native read (request 9) of 4 bytes at 0x51234: the header 34 12 95 43 at scratch byte 4, echoed into the reply.
+    amd_atom::AtomAuxTransaction t;
+    t.address = 0x51234;
+    t.request = 0x9;
+    t.read_size = 4;
+    t.channel_id = 0x92;
+    t.hpd_pin = 0;
+    const uint8_t header[4] = {0x34, 0x12, 0x95, 0x43};
+    uint8_t reply[16] = {};
+    AmdR600AuxReply r;
+    CHECK(transport.transact(t, ByteView(reply, 16), &r));
+    CHECK(r.status == 0 && r.length == 4 && memcmp(reply, header, 4) == 0 && reply[4] == 0);
+    // A reply area smaller than the reply: only what fits.
+    uint8_t two[2] = {};
+    CHECK(transport.transact(t, ByteView(two, 2), &r) && two[0] == 0x34 && two[1] == 0x12);
+    // Too long a request, an address above 20 bits: refused before the table runs, not counted as the card's failure.
+    amd_atom::AtomAuxTransaction big = t;
+    big.read_size = 17;
+    CHECK(!transport.transact(big, ByteView(reply, 16), &r));
+    amd_atom::AtomAuxTransaction far = t;
+    far.address = 0x100000;
+    CHECK(!transport.transact(far, ByteView(reply, 16), &r));
+    CHECK(transport.failures() == 0);
+    // Through the AUX framing: a 4-byte native read of 0x01234 sends 34 12 90 43 (read, size - 1 = 3, length 4), and the echo
+    // comes back as the data.
+    AmdR600DpAux aux(transport, g.time, 0x92, 0);
+    uint8_t data[4] = {};
+    CHECK(aux.dpcd_read(0x01234, ByteView(data, 4)));
+    CHECK(data[0] == 0x34 && data[1] == 0x12 && data[2] == 0x90 && data[3] == 0x43);
+  }
+  {
+    // No table 78: not available, nothing runs.
+    ImageBuilder none;
+    none.command(35, {0xFE, kEot}, 0, 4, 1, 1);
+    std::vector<uint8_t> b = none.build();
+    amd_atom::AmdAtomImage other;
+    CHECK(other.open(ConstByteView(b.data(), b.size())) == amd_atom::AtomError::None);
+    amd_atom::AmdAtomInterpreter interpreter(other, host, g.time, alloc);
+    CHECK(interpreter.initialize(amd_atom::AmdAtomInterpreter::Config()) == amd_atom::AtomError::None);
+    AmdR600AtomAuxTransport transport(interpreter, other);
+    CHECK(!transport.available());
+    amd_atom::AtomAuxTransaction t;
+    t.request = 0x9;
+    t.read_size = 1;
+    uint8_t reply[16];
+    AmdR600AuxReply r;
+    CHECK(!transport.transact(t, ByteView(reply, 16), &r) && transport.failures() == 0);
+  }
+  {
+    // A table that fails (an unknown opcode): counted, no reply.
+    ImageBuilder bad;
+    bad.command(78, {0xFE, kEot}, 0, 8, 1, 1);
+    std::vector<uint8_t> b = bad.build();
+    amd_atom::AmdAtomImage other;
+    CHECK(other.open(ConstByteView(b.data(), b.size())) == amd_atom::AtomError::None);
+    amd_atom::AmdAtomInterpreter interpreter(other, host, g.time, alloc);
+    CHECK(interpreter.initialize(amd_atom::AmdAtomInterpreter::Config()) == amd_atom::AtomError::None);
+    AmdR600AtomAuxTransport transport(interpreter, other);
+    amd_atom::AtomAuxTransaction t;
+    t.request = 0x9;
+    t.read_size = 1;
+    uint8_t reply[16];
+    AmdR600AuxReply r;
+    CHECK(!transport.transact(t, ByteView(reply, 16), &r) && transport.failures() == 1);
+    AmdR600DpAux aux(transport, g.time, 0x92, 0);
+    uint8_t data[1];
+    CHECK(!aux.dpcd_read(0, ByteView(data, 1)));
+  }
+  CHECK(alloc.live() == 0);
+}
+
+// A transport that answers every request with a set status, length and data, and keeps the last request.
+struct ScriptedAux final : IAmdR600AuxTransport {
+  uint8_t status = 0, length = 0;
+  uint8_t data[16] = {};
+  std::vector<uint8_t> last;
+  uint32_t runs = 0;
+  bool transact(const amd_atom::AtomAuxTransaction& t, ByteView reply_data, AmdR600AuxReply* reply) override {
+    ++runs;
+    // The bytes the table gets: the header, then a write's payload.
+    amd_atom::AtomAuxHeader header;
+    if (amd_atom::aux_request_header(t, &header) != amd_atom::AtomError::None) return false;
+    last.assign(header.bytes, header.bytes + 4);
+    if (t.write) last.insert(last.end(), t.payload.data(), t.payload.data() + t.payload.size());
+    reply->status = status;
+    reply->length = length;
+    const uint32_t n = length < 16 ? length : 16;
+    for (uint32_t i = 0; i < n && i < reply_data.size(); ++i) reply_data[i] = data[i];
+    return true;
+  }
+};
+
+void test_aux_framing() {
+  Gpu g;
+  ScriptedAux t;
+  AmdR600DpAux aux(t, g.time, 0x91, 0);
+  for (uint8_t i = 0; i < 16; ++i) t.data[i] = static_cast<uint8_t>(0xA0 + i);
+  // A native write of 3 bytes to 0x00102: 02 01 80 | 3-1 with length 4 + 3, then the payload.
+  t.length = 0;
+  const uint8_t payload[3] = {0x21, 0x22, 0x23};
+  CHECK(aux.dpcd_write(0x00102, ConstByteView(payload, 3)));
+  CHECK(t.last.size() == 7 && t.last[0] == 0x02 && t.last[1] == 0x01 && t.last[2] == 0x80 && t.last[3] == (0x02 | 0x70) &&
+        t.last[4] == 0x21 && t.last[6] == 0x23);
+  // A 20-bit address keeps its top nibble in byte 2.
+  t.length = 1;
+  uint8_t one = 0;
+  CHECK(aux.dpcd_read(0xF0003, ByteView(&one, 1)) && t.last[0] == 0x03 && t.last[1] == 0x00 && t.last[2] == 0x9F && t.last[3] == 0x40);
+  CHECK(one == 0xA0);
+  // The largest messages: a 16-byte read (size - 1 = 15) and a 12-byte write (size - 1 = 11; the length, 16, keeps only its low
+  // nibble in byte 3, as the table takes it). The core splits longer writes at 12 bytes: 13 bytes go as 12 + 1.
+  t.length = 16;
+  uint8_t sixteen[16] = {};
+  CHECK(aux.dpcd_read(0, ByteView(sixteen, 16)) && t.last[3] == (0x0F | 0x40) && sixteen[15] == 0xAF);
+  t.length = 0;
+  uint8_t thirteen[13] = {};
+  const uint32_t before = t.runs;
+  CHECK(aux.dpcd_write(0x100, ConstByteView(thirteen, 13)) && t.runs - before == 2);
+  CHECK(t.last.size() == 5 && t.last[3] == (0x00 | 0x50));
+  uint8_t twelve[12] = {};
+  CHECK(aux.dpcd_write(0x100, ConstByteView(twelve, 12)) && t.last.size() == 16 && t.last[3] == 0x0B);
+  // Truncated replies: an empty reply is no read; a short one is continued from where it stopped (more messages, each starting at
+  // the next address), so the read still fills the buffer.
+  t.length = 0;
+  uint8_t four[4];
+  CHECK(!aux.dpcd_read(0, ByteView(four, 4)));
+  for (uint8_t got = 1; got < 4; ++got) {
+    t.length = got;
+    const uint32_t runs = t.runs;
+    CHECK(aux.dpcd_read(0x10, ByteView(four, 4)) && t.runs - runs == (4u + got - 1) / got && four[0] == 0xA0);
+    CHECK(t.last[0] == 0x10 + (4u - 1) / got * got);
+  }
+  // Every reply status: timeouts and I/O errors fail, NACK and DEFER (after the retries) fail, an ACK with the bytes passes. Nothing
+  // reads outside the buffer whatever the length says.
+  for (uint32_t status = 0; status < 256; ++status) {
+    for (uint32_t length : {0u, 1u, 4u, 15u, 16u, 17u, 255u}) {
+      t.status = static_cast<uint8_t>(status);
+      t.length = static_cast<uint8_t>(length);
+      ByteView(four, 4).fill(0);
+      const bool ok = aux.dpcd_read(0x200, ByteView(four, 4));
+      const bool error_status = status == aux::kStatusTimeout || status == aux::kStatusFlags || status == aux::kStatusError;
+      const bool ack = (status >> 4 & AmdAux::kNativeReplyMask) == AmdAux::kNativeAck;
+      if (ok) CHECK(!error_status && ack && length >= 1 && four[0] == 0xA0);
+      if (!error_status && ack && length >= 4) CHECK(ok && four[3] == 0xA3);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +485,8 @@ int main() {
   test_rom_copy();
   test_sources();
   test_stack();
+  test_aux_transport();
+  test_aux_framing();
   if (g_failed) {
     printf("AmdR600AtomTest: %d failure(s)\n", g_failed);
     return 1;

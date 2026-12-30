@@ -587,6 +587,202 @@ void test_draw_workarounds() {
   CHECK(!cmask_image_allocation_bytes(0x1000, true, 0, 0).has_value());
 }
 
+// SET_PREDICATION and the task / mesh dispatches (11.7, 11.1, 16; layouts of Navi3x.Commands.md): the words, the 32-bit predication gate
+// of ME feature 32, and the zero-count rule of old MEC microcode.
+static void test_predication_and_taskmesh() {
+  CpFirmwareVersions old_me;
+  old_me.me_feature = 31;
+  CpFirmwareVersions new_me;
+  new_me.me_feature = 32;
+  {
+    Stream s;
+    Predication p;
+    p.op = PredicationOp::kZpass;
+    p.address = 0x0000123456789AB0ull;
+    p.draw_if_visible = true;
+    p.no_wait = true;
+    emit_set_predication(s.w, p, old_me);
+    p.continue_set = true;
+    p.address += 0x10;
+    emit_set_predication(s.w, p, old_me);
+    Predication b32;
+    b32.op = PredicationOp::kBool32;
+    b32.address = 0x4000;
+    b32.draw_if_visible = false;
+    emit_set_predication(s.w, b32, new_me);
+    emit_set_predication(s.w, Predication{}, old_me);   // clear: no address
+    CHECK(s.w.ok());
+    const std::vector<Packet> pk = s.packets();
+    CHECK_EQ(pk.size(), 4);
+    if (pk.size() == 4) {
+      CHECK_EQ(pk[0].opcode, op::kSetPredication);
+      CHECK(!pk[0].compute);
+      CHECK_EQ(pk[0].body.size(), 3);
+      CHECK_EQ(pk[0].body[0], 1u << 8 | 1u << 12 | 1u << 16);
+      CHECK_EQ(pk[0].body[1], 0x56789AB0);
+      CHECK_EQ(pk[0].body[2], 0x1234);
+      CHECK_EQ(pk[1].body[0], 1u << 8 | 1u << 12 | 1u << 16 | 1u << 31);
+      CHECK_EQ(pk[1].body[1], 0x56789AC0);
+      CHECK_EQ(pk[2].body[0], 4u << 16);
+      CHECK_EQ(pk[2].body[1], 0x4000);
+      CHECK_EQ(pk[3].body[0], 1u << 8);   // PRED_OP 0 (clear) keeps the default PRED_BOOL
+      CHECK_EQ(pk[3].body[1], 0);
+      CHECK_EQ(pk[3].body[2], 0);
+    }
+    // Refusals: 32-bit predication on ME feature 31, a 64-bit boolean accepted there, misaligned and out-of-range addresses, CONTINUE
+    // with a clear, an unknown op.
+    const auto refused = [](const Predication& q, const CpFirmwareVersions& v) {
+      Stream r;
+      emit_set_predication(r.w, q, v);
+      return !r.w.ok() && r.w.written() == 0;
+    };
+    CHECK(refused(b32, old_me));
+    Predication b64 = b32;
+    b64.op = PredicationOp::kBool64;
+    CHECK(!refused(b64, old_me));
+    Predication q = b64;
+    q.address = 0x4008;
+    CHECK(refused(q, new_me));
+    q.address = 1ull << 48;
+    CHECK(refused(q, new_me));
+    Predication c;
+    c.continue_set = true;
+    CHECK(refused(c, new_me));
+    Predication u = b64;
+    u.op = static_cast<PredicationOp>(5);
+    CHECK(refused(u, new_me));
+  }
+  {
+    // Graphics side and the direct ACE dispatch: the ring-entry register on both.
+    Stream g;
+    TaskMeshGfx mesh;
+    mesh.xyz_dim_reg = 0x24;
+    mesh.ring_entry_reg = 0x26;
+    mesh.xyz_dim_enable = true;
+    mesh.linear_dispatch = true;
+    mesh.draw_initiator = draw_initiator_auto(false);
+    emit_dispatch_taskmesh_gfx(g.w, mesh);
+    DispatchFlags f;
+    f.wave32 = true;
+    Stream a;
+    emit_dispatch_taskmesh_direct_ace(a.w, 8, 4, 2, f, 0x26);
+    CHECK(g.w.ok() && a.w.ok());
+    const std::vector<Packet> gp = g.packets(), ap = a.packets();
+    CHECK_EQ(gp.size(), 1);
+    CHECK_EQ(ap.size(), 1);
+    if (gp.size() == 1 && ap.size() == 1) {
+      CHECK_EQ(gp[0].opcode, kDispatchTaskmeshGfx);
+      CHECK(!gp[0].compute);
+      CHECK_EQ(gp[0].body.size(), 3);
+      CHECK_EQ(gp[0].body[0], 0x24u | 0x26u << 16);
+      CHECK_EQ(gp[0].body[1], 1u << 28 | 1u << 30);
+      CHECK_EQ(gp[0].body[2], draw_initiator_auto(false));
+      CHECK_EQ(ap[0].opcode, kDispatchTaskmeshDirectAce);
+      CHECK(ap[0].compute);
+      CHECK_EQ(ap[0].body.size(), 5);
+      CHECK_EQ(ap[0].body[0], 8);
+      CHECK_EQ(ap[0].body[2], 2);
+      CHECK_EQ(ap[0].body[3], dispatch_initiator(f));
+      CHECK_EQ(ap[0].body[4], 0x26);
+    }
+    Stream bad;
+    TaskMeshGfx far = mesh;
+    far.ring_entry_reg = 0x400;   // past the SH register range
+    emit_dispatch_taskmesh_gfx(bad.w, far);
+    CHECK(!bad.w.ok());
+    Stream bad2;
+    emit_dispatch_taskmesh_direct_ace(bad2.w, 1, 1, 1, f, 0x400);
+    CHECK(!bad2.w.ok() && bad2.w.written() == 0);
+  }
+  {
+    // The indirect multi ACE dispatch with a count buffer, the dispatch index and the dimensions.
+    TaskMeshIndirectAce d;
+    d.data_address = 0x0000000180000040ull;
+    d.ring_entry_reg = 0x26;
+    d.dispatch_index_enable = true;
+    d.dispatch_index_reg = 0x28;
+    d.xyz_dim_enable = true;
+    d.xyz_dim_reg = 0x24;
+    d.count = 16;
+    d.count_indirect = true;
+    d.count_address = 0x0000000180001000ull;
+    d.stride = 16;
+    d.thread_trace_marker = true;
+    Stream s;
+    emit_dispatch_taskmesh_indirect_multi_ace(s.w, d, true);
+    CHECK(s.w.ok());
+    const std::vector<Packet> p = s.packets();
+    CHECK_EQ(p.size(), 1);
+    if (p.size() == 1) {
+      CHECK_EQ(p[0].opcode, kDispatchTaskmeshIndirectMultiAce);
+      CHECK(p[0].compute);
+      CHECK_EQ(p[0].body.size(), 10);
+      CHECK_EQ(p[0].body[0], 0x80000040);
+      CHECK_EQ(p[0].body[1], 1);
+      CHECK_EQ(p[0].body[2], 0x26);
+      CHECK_EQ(p[0].body[3], 1u | 1u << 1 | 1u << 2 | 1u << 3 | 0x28u << 16);
+      CHECK_EQ(p[0].body[4], 0x24);
+      CHECK_EQ(p[0].body[5], 16);
+      CHECK_EQ(p[0].body[6], 0x80001000);
+      CHECK_EQ(p[0].body[7], 1);
+      CHECK_EQ(p[0].body[8], 16);
+      CHECK_EQ(p[0].body[9], dispatch_initiator(d.flags));
+    }
+    // Without a count buffer the count address words are 0.
+    TaskMeshIndirectAce direct = d;
+    direct.count_indirect = false;
+    direct.count_address = 0x3;   // ignored without COUNT_INDIRECT
+    Stream s2;
+    emit_dispatch_taskmesh_indirect_multi_ace(s2.w, direct, false);
+    const std::vector<Packet> p2 = s2.packets();
+    CHECK(s2.w.ok() && p2.size() == 1);
+    if (p2.size() == 1) {
+      CHECK_EQ(p2[0].body[3] & 2, 0);
+      CHECK_EQ(p2[0].body[6], 0);
+      CHECK_EQ(p2[0].body[7], 0);
+    }
+    // 16: the zero-count rule on old MEC microcode, and its gate per chip.
+    CHECK(taskmesh_indirect_plan(true, true, 0) == TaskMeshPlan::kEmit);
+    CHECK(taskmesh_indirect_plan(true, false, 0) == TaskMeshPlan::kEmit);
+    CHECK(taskmesh_indirect_plan(false, false, 0) == TaskMeshPlan::kSkip);
+    CHECK(taskmesh_indirect_plan(false, false, 3) == TaskMeshPlan::kEmit);
+    CHECK(taskmesh_indirect_plan(false, true, 3) == TaskMeshPlan::kRefuse);
+    CHECK(!taskmesh_zero_count_safe(Chip::kNavi21, 99) && taskmesh_zero_count_safe(Chip::kNavi21, 100));
+    CHECK(!taskmesh_zero_count_safe(Chip::kRaphael, 17) && taskmesh_zero_count_safe(Chip::kRaphael, 18));
+    const auto refused = [](const TaskMeshIndirectAce& q, bool safe) {
+      Stream r;
+      emit_dispatch_taskmesh_indirect_multi_ace(r.w, q, safe);
+      return !r.w.ok() && r.w.written() == 0;
+    };
+    CHECK(refused(d, false));                 // a count read from memory on old microcode
+    TaskMeshIndirectAce zero = direct;
+    zero.count = 0;
+    CHECK(refused(zero, false));              // kSkip: nothing is written
+    CHECK(!refused(zero, true));
+    TaskMeshIndirectAce q = d;
+    q.data_address = 0x1002;
+    CHECK(refused(q, true));
+    q = d;
+    q.count_address = 0x1001;
+    CHECK(refused(q, true));
+    q = d;
+    q.count_address = 1ull << 48;
+    CHECK(refused(q, true));
+    q = d;
+    q.stride = 0;
+    CHECK(refused(q, true));
+    q = d;
+    q.stride = 6;
+    CHECK(refused(q, true));
+    q = d;
+    q.dispatch_index_reg = 0x400;
+    CHECK(refused(q, true));
+    q = d;
+    q.xyz_dim_reg = 0x400;
+    CHECK(refused(q, true));
+  }
+}
+
 int main() {
   test_buffer_descriptor();
   test_image_descriptor();
@@ -600,6 +796,7 @@ int main() {
   test_sqtt_stop();
   test_perfmon();
   test_draw_workarounds();
+  test_predication_and_taskmesh();
   if (g_failed) {
     printf("AmdNavi2xCommandTest: %d failed\n", g_failed);
     return 1;

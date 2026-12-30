@@ -20,6 +20,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xConfig.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGating.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xVbios.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDceInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPciFunction.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xRegisters.hpp"
@@ -87,6 +88,8 @@ void AmdNavi1xDevice::teardown() {
   // The engines go first: halted before the rings, the clear state and the write-back slots they read are given back. GFXOFF is
   // disallowed before (15.4: no graphics MMIO while it may be active), the SMU stopped after them (its tables, the thermal alert and
   // the MP1 interrupt); the power objects live until the interrupt ring is off, since the interrupt thread reaches them.
+  info_ = UniquePointer<AmdNavi1xInfoDevice>();
+  info_power_ = UniquePointer<AmdNavi1xInfoPower>();
   if (interrupts_) interrupts_->set_sink(nullptr);
   if (power_) (void)power_->disallow_gfxoff();
   facts_.gfxoff_allowed = false;
@@ -98,6 +101,10 @@ void AmdNavi1xDevice::teardown() {
   psp_ = UniquePointer<AmdNavi1xPsp>();
   if (interrupts_) interrupts_->stop();
   interrupts_ = UniquePointer<AmdNavi1xInterrupts>();
+  display_ = UniquePointer<AmdNavi1xDisplayEngine>();   // over display_vbios_ and the registers
+  display_vbios_ = UniquePointer<AmdNavi1xDisplayVbios>();   // over the image and display_host_
+  display_host_ = UniquePointer<AmdNavi1xAtomHost>();
+  display_present_ = false;
   power_ = UniquePointer<AmdNavi1xPower>();
   smu_ = UniquePointer<AmdNavi1xSmu>();
   fw_device_ = UniquePointer<AmdNavi1xFwDevice>();
@@ -175,6 +182,55 @@ bool AmdNavi1xDevice::read_firmware() {
   return fail("firmware");
 }
 
+bool AmdNavi1xDevice::map_vram(uint64_t vram_bytes) {
+  const driver::DriverServices& services = context_.services;
+  // BAR 0: the CPU-visible part of VRAM (all of it with a resized BAR), mapped write-combined where the platform allows.
+  const uint64_t vram_bar = services.pci->memory_bar(context_.pci_device.address, kVramBar);
+  uint64_t visible = pci_bar_bytes(*services.pci, context_.pci_device.address, kVramBar);
+  visible = visible < vram_bytes ? visible : vram_bytes;
+  visible &= ~(kPage - 1);
+  if (vram_bar == 0 || visible == 0 || services.registers == nullptr) [[unlikely]] return fail("no frame-buffer BAR");
+  if (vram_cpu_.size() == visible) return true;   // mapped for the post test already, at the same size
+  MmioRegion region;
+  if (!services.registers->map_registers(vram_bar, visible, &region) || region.address() == 0 || region.length() < visible) [[unlikely]] {
+    return fail("cannot map the frame buffer");
+  }
+  (void)services.registers->combine_writes(vram_bar, visible);   // uncached if refused: slower, never incoherent
+  vram_cpu_ = view_of(region).first(visible);
+  facts_.visible_vram_bytes = visible;
+  return true;
+}
+
+bool AmdNavi1xDevice::read_vbios_and_post(bool after_reset, bool running) {
+  facts_.post = PostReport();
+  if (facts_.chip->apu) return true;   // 7.1 step 3: the system firmware posts an APU; its image is not needed by this unit
+  // AtomBios.md 7.1.1: the VRAM copy is a candidate only on a card whose memory controller is up, and not right after a reset (the copy
+  // is gone with the post). It is read before any buffer is placed in VRAM.
+  McLocation location;
+  const McStatus mc = read_mc_location(*gc_, &location);
+  if (mc == McStatus::kDeviceLost) [[unlikely]] return fail("not answering");
+  const bool vram_copy = mc == McStatus::kOk && !after_reset;
+  if (vram_copy && !map_vram(location.vram_bytes)) [[unlikely]] return false;
+  read_vbios(vram_copy);
+  if (running) return true;   // a chip left initialised is posted; it is reset later in this pass and posted on the next
+  // Nothing to post with: the card is used as the firmware left it (the memory bring-up refuses it when RCC_CONFIG_MEMSIZE reports no
+  // VRAM; on a discrete chip the IP discovery table at the top of VRAM could not have been read then either).
+  if (!facts_.vbios_found) return true;
+  AmdNavi1xAtomHost host(*mmio_, context_.services.pci, context_.pci_device.address);
+  facts_.post = post_card(vbios_image_, host, *context_.services.time, *context_.services.allocator, after_reset);
+  if (!facts_.post.ok()) [[unlikely]] {
+    if (facts_.post.step == PostStep::kOutOfMemory) return fail("out of memory");
+    FixedString<64> detail;
+    if (!detail.append(post_step_name(facts_.post.step)) || !detail.append(": ") ||
+        !detail.append(amd_atom::atom_error_name(facts_.post.error))) [[unlikely]] {
+      (void)detail.assign(post_step_name(facts_.post.step));
+    }
+    return fail("post", detail.c_str());
+  }
+  // After ASIC_Init the memory bring-up reads the memory controller's location again (and maps BAR 0 anew if the VRAM size changed).
+  return true;
+}
+
 bool AmdNavi1xDevice::bring_up_memory() {
   const driver::DriverServices& services = context_.services;
   McLocation location;
@@ -186,22 +242,7 @@ bool AmdNavi1xDevice::bring_up_memory() {
     return fail("no room for the GART");
   }
   facts_.vram_bytes = location.vram_bytes;
-
-  // BAR 0: the CPU-visible part of VRAM (all of it with a resized BAR), mapped write-combined where the platform allows.
-  const uint64_t vram_bar = services.pci->memory_bar(context_.pci_device.address, kVramBar);
-  uint64_t visible = pci_bar_bytes(*services.pci, context_.pci_device.address, kVramBar);
-  visible = visible < location.vram_bytes ? visible : location.vram_bytes;
-  visible &= ~(kPage - 1);
-  if (vram_bar == 0 || visible == 0 || services.registers == nullptr) [[unlikely]] return fail("no frame-buffer BAR");
-  MmioRegion region;
-  if (!services.registers->map_registers(vram_bar, visible, &region) || region.address() == 0 || region.length() < visible) [[unlikely]] {
-    return fail("cannot map the frame buffer");
-  }
-  (void)services.registers->combine_writes(vram_bar, visible);   // uncached if refused: slower, never incoherent
-  vram_cpu_ = view_of(region).first(visible);
-  facts_.visible_vram_bytes = visible;
-  // AtomBios.md 7.1.1: the video BIOS, while its copy at the start of VRAM is untouched (before any buffer is placed there or a reset).
-  read_vbios();
+  if (!map_vram(location.vram_bytes)) [[unlikely]] return false;
 
   // 9.2 step 4: what the firmware left scanning out stays reserved (amd_core's rule; Navi 1x keeps no fixed 9 MiB).
   amd_core::StolenVramInput stolen_input;
@@ -262,6 +303,8 @@ bool AmdNavi1xDevice::bring_up_interrupts() {
   setup.psp_loads_firmware = firmware_->path() != LoadPath::kDirect;
   setup.sdma_instances = 2;   // every Navi 1x chip (7.1 step 1: Cyan Skillfish too)
   setup.power_sources = !facts_.chip->apu;   // 15.6: THM, ROM_SMUIO CTF and the MP1 message (Cyan Skillfish has no thermal alert of 15.6)
+  prepare_display();
+  if (display_present_) setup.display_sources = display_sources_.view();
   const InterruptsStatus status = interrupts_->start(setup);
   if (status == InterruptsStatus::kNoMemory) [[unlikely]] return fail("out of memory");
   if (status != InterruptsStatus::kOk) [[unlikely]] return fail("interrupt handler", interrupts_status_name(status));
@@ -397,6 +440,14 @@ void AmdNavi1xDevice::disable_clock_gating() {
 }
 
 void AmdNavi1xDevice::stop_engines() {
+#if defined(AMD_NAVI1X_GRAPHICS_DEVICE)
+  graphics_device_ = UniquePointer<AmdNavi1xGraphicsDevice>();   // its memory back through the queue, before the queue and the ring go
+#endif
+  gd_queue_ = UniquePointer<AmdNavi1xGdRingQueue>();
+  facts_.graphics_device_ready = false;
+  detach_screen();   // the output put out while the engine still runs
+  if (display_) display_->stop();   // its interrupts off and the HPD pins disabled; the object lives until the interrupt ring is off
+  facts_.display_running = false;
   disable_clock_gating();   // un-gated while the engines and the RLC still run
   video_ = UniquePointer<AmdNavi1xVideo>();   // JPEG and VCN stopped and powered down through the SMU, the doorbell range closed
   facts_.video_running = false;
@@ -427,6 +478,172 @@ bool AmdNavi1xDevice::bring_up_sdma() {
   }
   facts_.sdma_running = true;
   return true;
+}
+
+void AmdNavi1xDevice::prepare_display() {
+  display_present_ = false;
+  const uint8_t strap = facts_.chip->apu ? 0 : strap_revision(gc_->read(reg::nbio::kRccDev0Epf0Strap0), false);
+  const uint8_t revision = external_revision(*facts_.chip, strap);
+  if (display_identity(*facts_.chip, layout_, context_.pci_device.device_id, revision, &display_identity_) != amd_display::AmdDisplayStatus::Ok) {
+    return;   // no DCN 2.0 block in the layout (Cyan Skillfish's fixed layout): no display
+  }
+  amd_display::AmdDisplayResources resources;
+  if (!amd_display::amd_display_resources(display_identity_.identity, &resources)) [[unlikely]] return;
+  display_sources_ = display_irq_sources(display_identity_.identity.version, resources.otgs);
+  display_present_ = true;
+}
+
+graphics::IGraphicsDevice* AmdNavi1xDevice::graphics_device() {
+#if defined(AMD_NAVI1X_GRAPHICS_DEVICE)
+  return started_ && facts_.graphics_device_ready && graphics_device_ ? graphics_device_.get() : nullptr;
+#else
+  return nullptr;   // AArch64: graphics::IGraphicsDevice carries floats, which this kernel is built without (status file)
+#endif
+}
+
+void AmdNavi1xDevice::bring_up_graphics_device() {
+#if defined(AMD_NAVI1X_GRAPHICS_DEVICE)
+  const driver::DriverServices& services = context_.services;
+  amd_core::AmdCoreRing* ring = gfx_ ? gfx_->gfx_ring() : nullptr;
+  if (ring == nullptr || !ring->ready() || !memory_ || !writeback_) [[unlikely]] {
+    facts_.graphics_device = "no graphics ring";
+    return;
+  }
+  gd_queue_ = UniquePointer<AmdNavi1xGdRingQueue>::make(*services.allocator, *services.allocator, *memory_, *ring, *writeback_, *services.time);
+  if (!gd_queue_ || !gd_queue_->init()) [[unlikely]] {
+    facts_.graphics_device = gd_queue_ ? gd_queue_status_name(gd_queue_->last_status()) : "out of memory";
+    gd_queue_ = UniquePointer<AmdNavi1xGdRingQueue>();
+    return;
+  }
+  GdChip chip;
+  chip.info = facts_.chip;
+  chip.config = gfx_->config();
+  chip.me_feature_version = firmware_ ? firmware_->versions().me_feature : 0;
+  graphics_device_ = UniquePointer<AmdNavi1xGraphicsDevice>::make(*services.allocator, *services.allocator, chip, *gd_queue_);
+  if (!graphics_device_ || !graphics_device_->initialize()) [[unlikely]] {
+    facts_.graphics_device = graphics_device_ ? "initialisation refused" : "out of memory";
+    graphics_device_ = UniquePointer<AmdNavi1xGraphicsDevice>();
+    gd_queue_ = UniquePointer<AmdNavi1xGdRingQueue>();
+    return;
+  }
+  graphics_device_->set_screen(facts_.screen_lit && screen_ ? screen_.get() : nullptr);
+  facts_.graphics_device_ready = true;
+  facts_.graphics_device = "running";
+#else
+  facts_.graphics_device = "not on AArch64";
+#endif
+}
+
+void AmdNavi1xDevice::bring_up_display() {
+  const driver::DriverServices& services = context_.services;
+  DisplayStart& out = facts_.display;
+  out = DisplayStart{};
+  facts_.display_running = false;
+  if (!display_present_ || facts_.chip->apu) return;   // kAbsent: Cyan Skillfish's image is not read by this unit
+  if (!facts_.vbios_found) {
+    out.step = DisplayStartStep::kNoVbios;
+    return;
+  }
+  amd_display::AmdDisplayResources resources;
+  if (!amd_display::amd_display_resources(display_identity_.identity, &resources)) [[unlikely]] return;
+  const uint32_t transmitters = resources.dig_link_encoders != 0 ? resources.dig_link_encoders : resources.stream_encoders;
+  display_host_ = UniquePointer<AmdNavi1xAtomHost>::make(*services.allocator, *mmio_, services.pci, context_.pci_device.address);
+  if (display_host_) {
+    display_vbios_ = UniquePointer<AmdNavi1xDisplayVbios>::make(*services.allocator, vbios_image_, *display_host_, *services.time,
+                                                                *services.allocator, resources.otgs, transmitters);
+  }
+  UniquePointer<amd_atom::AtomFwDisplayInfo> info = UniquePointer<amd_atom::AtomFwDisplayInfo>::make(*services.allocator);
+  if (!display_vbios_ || !info) [[unlikely]] {
+    out.step = DisplayStartStep::kOutOfMemory;
+    return;
+  }
+  out.vbios_error = display_vbios_->open();
+  if (out.vbios_error != amd_atom::AtomError::None) [[unlikely]] {
+    out.step = out.vbios_error == amd_atom::AtomError::OutOfMemory ? DisplayStartStep::kOutOfMemory : DisplayStartStep::kVbios;
+    return;
+  }
+  out.vco_source = display_vbios_->clocks().vco_source;
+  // DC_GPIO_HPD_A's absolute dword: segment 2 of the display block.
+  const uint32_t hpd_a = display_identity_.segments.base[kDcGpioHpdASegment] + kDcGpioHpdADword;
+  out.vbios_error = display_links(vbios_image_, transmitters, hpd_a, *info, &display_links_);
+  if (out.vbios_error != amd_atom::AtomError::None) [[unlikely]] {
+    out.step = DisplayStartStep::kLinks;
+    return;
+  }
+  out.links = display_links_.count;
+  out.skipped_paths = display_links_.skipped;
+  display_ = UniquePointer<AmdNavi1xDisplayEngine>::make(*services.allocator, *registers_, *services.time, display_identity_, *display_vbios_);
+  if (!display_) [[unlikely]] {
+    out.step = DisplayStartStep::kOutOfMemory;
+    return;
+  }
+  DisplayEngineSetup setup;
+  setup.chip = facts_.chip;
+  setup.crystal_khz = display_vbios_->clocks().crystal_khz;
+  setup.dentist_vco_khz = display_vbios_->clocks().dentist_vco_khz;
+  setup.links = &display_links_;
+  setup.smu = power_ ? static_cast<IAmdNavi1xDisplaySmu*>(power_.get()) : nullptr;
+  if (display_->start(setup, &out.engine) != amd_display::AmdDisplayStatus::Ok) [[unlikely]] {
+    out.step = DisplayStartStep::kEngine;
+    return;   // the object stays (stopped) until teardown: the interrupt thread may still look at it
+  }
+  out.step = DisplayStartStep::kNone;
+  facts_.display_running = true;
+  bring_up_screen();
+}
+
+void AmdNavi1xDevice::detach_screen() {
+  if (screen_) screen_->detach();
+  facts_.screen_lit = false;
+  if (screen_buffer_.valid() && memory_) memory_->release(screen_buffer_);
+  screen_buffer_ = amd_fw::GpuBuffer{};
+}
+
+void AmdNavi1xDevice::bring_up_screen() {
+  const driver::DriverServices& services = context_.services;
+  facts_.screen_lit = false;
+  facts_.screen = ScreenStatus::kDetached;
+  if (!memory_ || !display_ || !display_vbios_) [[unlikely]] return;
+  if (!memory_->allocate(kScanoutSurfaceBytes, kScanoutSurfaceAlignment, amd_fw::Placement::Vram, &screen_buffer_)) [[unlikely]] {
+    facts_.screen = ScreenStatus::kOutOfMemory;
+    return;
+  }
+  const bool first = !screen_;
+  if (first) {
+    screen_ = UniquePointer<AmdNavi1xScreen>::make(*services.allocator, *services.allocator, *services.time, name_.c_str());
+    if (!screen_) [[unlikely]] {
+      facts_.screen = ScreenStatus::kOutOfMemory;
+      detach_screen();
+      return;
+    }
+  }
+  ScreenAttachment a;
+  a.engine = display_.get();
+  a.vbios = display_vbios_.get();
+  a.links_control = display_vbios_.get();
+  a.smu = power_ ? static_cast<IAmdNavi1xDisplaySmu*>(power_.get()) : nullptr;
+  a.links = &display_links_;
+  a.dccg_reference_khz = display_vbios_->clocks().crystal_khz;
+  a.dentist_vco_khz = display_vbios_->clocks().dentist_vco_khz;
+  a.memory.surface = screen_buffer_.cpu.first(kScanoutSurfaceBytes);
+  a.memory.surface_mc = screen_buffer_.gpu_address;
+  const uint64_t bar = services.pci->memory_bar(context_.pci_device.address, kVramBar);
+  a.memory.bus_address = bar != 0 && screen_buffer_.vram_physical < vram_cpu_.size() ? bar + screen_buffer_.vram_physical : 0;
+  a.memory.vram_bytes = facts_.vram_bytes;
+  a.memory.has_pci = true;
+  a.memory.pci = context_.pci_device.address;
+  // A screen that was lit lights the same display again; a new one lights its primary connector.
+  const bool attached = screen_->attach(a);
+  const bool lit = attached && (screen_->lit() || screen_->initialize());
+  facts_.screen = screen_->last_status();
+  facts_.screen_lit = lit;
+  if (!lit && first) {
+    // Nothing lit at the first start: no screen is offered (the firmware's framebuffer stays the display).
+    screen_->detach();
+    screen_ = UniquePointer<AmdNavi1xScreen>();
+    if (screen_buffer_.valid() && memory_) memory_->release(screen_buffer_);
+    screen_buffer_ = amd_fw::GpuBuffer{};
+  }
 }
 
 void AmdNavi1xDevice::bring_up_video() {
@@ -544,6 +761,8 @@ bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
 
   // Section 8: every image, before the device is changed.
   if (!read_firmware()) [[unlikely]] return false;
+  // 7.1 step 3: the video BIOS and the post (discrete chips).
+  if (!read_vbios_and_post(!reset_allowed, running)) [[unlikely]] return false;
 
   // 7.2: NBIO.
   // The whole family takes the NBIO 2.3 code (Navi1x.md opening and 1.3 note 4; Cyan Skillfish's 2.1.1 included): its layout, its bases.
@@ -580,6 +799,10 @@ bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
   if (!bring_up_sdma()) [[unlikely]] return false;
   // 13: VCN and JPEG (their power gating is the SMU's, their clock gating the engines' own start).
   bring_up_video();
+  // 12: the display engine (DisplayCore 7.2), after the SMU it asks for clocks and watermark ranges.
+  bring_up_display();
+  // 4.3: the 3D device on the graphics ring (and the screen present() copies into).
+  if (graphics) bring_up_graphics_device();
   // 7.1 step 5 (late): clock gating; the SMU-owned power gating (ATHUB, VCN, JPEG) came up with the SMU features. Display is not driven.
   if (!enable_clock_gating()) [[unlikely]] return false;
   // 7.1 step 12: GFXOFF allowed, the register side first (15.4), when the SMU enabled the feature and the graphics core runs.
@@ -589,12 +812,19 @@ bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
     facts_.gfxoff_allowed = true;
   }
 
+  // Section 17: the INFO answers from the state reached.
+  if (!build_info()) [[unlikely]] return false;
+
   name_.clear();
   if (!name_.append("AMD ") || !name_.append(facts_.chip->name) || !name_.append(" (RDNA)")) [[unlikely]] {
     (void)name_.assign(facts_.chip->name);
   }
   if (facts_.power_running) {
-    (void)status_.assign(graphics ? (facts_.video_running ? kStatusGraphicsSmuVideoRunning : kStatusGraphicsAndSmuRunning) : kStatusSmuNoGcLayout);
+    const char* status = !graphics                ? kStatusSmuNoGcLayout
+                         : facts_.display_running ? (facts_.video_running ? kStatusAllRunning : kStatusGraphicsSmuDisplayRunning)
+                         : facts_.video_running   ? kStatusGraphicsSmuVideoRunning
+                                                  : kStatusGraphicsAndSmuRunning;
+    (void)status_.assign(status);
   } else {
     (void)status_.assign(graphics ? kStatusGraphicsRunning : kStatusNoGcLayout);
   }
@@ -604,6 +834,7 @@ bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
 
 void AmdNavi1xDevice::stop() {
   teardown();
+  screen_ = UniquePointer<AmdNavi1xScreen>();   // detached by teardown(); the driver goes away
   (void)status_.assign("stopped");
 }
 
@@ -612,6 +843,8 @@ bool AmdNavi1xDevice::suspend() {
   // translating, before the memory goes to sleep. resume() runs the sequence again (with the reset of 15.1 if the sOS stayed alive).
   // GFXOFF disallowed first (no graphics MMIO while it may be active); SDMA and the graphics core next: their engines halted and their
   // buffers given back (resume() brings them up again from the top); then the SMU's tables and interrupts.
+  info_ = UniquePointer<AmdNavi1xInfoDevice>();   // its snapshot describes engines that stop now; resume() builds it again
+  info_power_ = UniquePointer<AmdNavi1xInfoPower>();
   if (power_) (void)power_->disallow_gfxoff();
   facts_.gfxoff_allowed = false;
   stop_engines();
@@ -636,19 +869,29 @@ bool AmdNavi1xDevice::resume() {
 constexpr uint32_t kLegacyBiosScratch0 = 0x05C9;   // FirmwarePspSmu: BIOS_SCRATCH_0 on legacy images
 
 void AmdNavi1xDevice::on_interrupt(const IhClassified& event, const amd_core::IvEntry& iv) {
+  if (event.event == IhEvent::kDisplay) {
+    // The engine lives until the interrupt ring is off; it answers nothing before its start() finished or after stop(). The context id of
+    // a display entry is the first source-data word (DisplayCore.md 14).
+    AmdNavi1xDisplayEngine* display = display_ ? display_.get() : nullptr;
+    if (display == nullptr) return;
+    const Optional<AmdNavi1xDisplayEngine::Event> seen = display->handle_interrupt(iv.client, iv.source, iv.data[0]);
+    AmdNavi1xScreen* screen = screen_ ? screen_.get() : nullptr;   // lives until stop(), after the interrupt ring is off
+    if (seen && seen->irq.kind == amd_display::AmdDisplayIrqKind::Hpd && screen != nullptr) screen->note_hotplug();
+    return;
+  }
   if (event.event != IhEvent::kThermal && event.event != IhEvent::kSmu) return;
   AmdNavi1xPower* power = power_ ? power_.get() : nullptr;   // lives until the interrupt ring is off (teardown)
   if (power != nullptr) (void)power->handle_interrupt(iv);
 }
 
-void AmdNavi1xDevice::read_vbios() {
+void AmdNavi1xDevice::read_vbios(bool posted) {
   facts_.vbios_found = false;
   if (facts_.chip->apu) return;   // Cyan Skillfish: no power-play table (15.6); its image is not needed by this unit
   const driver::DriverServices& services = context_.services;
   vbios_ = UniquePointer<ByteBuffer>::make(*services.allocator, *services.allocator);
   if (!vbios_) [[unlikely]] return;
-  const bool posted = gc_->read(reg::nbio::kRccDev0Epf0RccConfigMemsize) != 0;
-  const amd_atom::AtomFetchResult result = fetch_vbios(*registers_, vram_cpu_, layout_, posted, *vbios_, &vbios_image_);
+  const amd_atom::AtomFetchResult result = fetch_vbios(*registers_, posted ? ConstByteView(vram_cpu_) : ConstByteView(), layout_, posted, *vbios_,
+                                                       &vbios_image_);
   facts_.vbios_found = result.ok();
   facts_.vbios_source = static_cast<uint8_t>(result.source);
 }
@@ -704,6 +947,51 @@ bool AmdNavi1xDevice::bring_up_power() {
     return fail("SMU", detail.c_str());
   }
   facts_.power_running = true;
+  return true;
+}
+
+bool AmdNavi1xDevice::build_info() {
+  if (!facts_.graphics_running || !gfx_) return true;   // no GC configuration to describe: no INFO device (Cyan Skillfish)
+  const driver::DriverServices& services = context_.services;
+  const ChipInfo& chip = *facts_.chip;
+  InfoChipInput input;
+  input.device_id = context_.pci_device.device_id;
+  input.pci_revision = facts_.pci_revision;
+  input.strap_revision = chip.apu ? 0 : strap_revision(gc_->read(reg::nbio::kRccDev0Epf0Strap0), false);
+  // The GPU counter's clock is the crystal of the video BIOS's display tables (dce_refclk, 27 MHz when the table leaves it 0).
+  amd_atom::AtomDisplayClocks clocks;
+  if (facts_.vbios_found && amd_atom::read_display_clocks(vbios_image_, &clocks) == amd_atom::AtomError::None) {
+    input.xclk_10khz = clocks.crystal_10khz;
+  }
+  // The harvested GL2 channels: CGTS_TCC_DISABLE and CGTS_USER_TCC_DISABLE, TCC_DISABLE [31:16] with HI_TCC_DISABLE [15:8] above it.
+  const uint32_t tcc = gc_->read(reg::gc::kCgtsTccDisable) | gc_->read(reg::gc::kCgtsUserTccDisable);
+  input.tcc_disabled_mask = uint64_t{reg::gc::kCgtsTccDisable_TccDisable.take(tcc)} |
+                            (uint64_t{reg::gc::kCgtsTccDisable_HiTccDisable.take(tcc)} << 16);
+
+  InfoSnapshot snapshot;
+  if (info_device_state(chip, chip.gc_info, gfx_->config(), input, snapshot.state) != InfoStatus::kOk) [[unlikely]] {
+    return fail("INFO", "GC configuration not describable");
+  }
+  amd_core::PageTableGeometry geometry;
+  if (page_geometry(&geometry)) snapshot.state.max_pfn = geometry.max_pfn;
+  snapshot.firmware = firmware_->versions();
+  snapshot.accel_working = facts_.graphics_running && facts_.sdma_running;
+  snapshot.gfx_ready = facts_.graphics_running;
+  snapshot.sdma_ready = facts_.sdma_running;
+  snapshot.vcn_ready = snapshot.jpeg_ready = facts_.video_running;
+  // No ring is open to user submissions: the unit has no command-submission path for user mode (graphics_device() is not offered), so
+  // user_rings stays 0 for every IP type rather than announcing rings nobody can submit to.
+  snapshot.memory.real_vram = facts_.vram_bytes;
+  snapshot.memory.visible_vram = facts_.visible_vram_bytes;
+  snapshot.memory.gtt_size = kDefaultGartBytes;
+  snapshot.memory.vram_manager_used = false;   // no user-mode VRAM manager: usage reads 0
+  if (vbios_ && facts_.vbios_found) snapshot.vbios = vbios_->view();
+  if (power_) {
+    info_power_ = UniquePointer<AmdNavi1xInfoPower>::make(*services.allocator, *power_, chip, facts_.pci_revision);
+    if (!info_power_) [[unlikely]] return fail("out of memory");
+  }
+  info_ = UniquePointer<AmdNavi1xInfoDevice>::make(*services.allocator, chip, *gc_, info_power_ ? info_power_.get() : nullptr, snapshot);
+  if (!info_) [[unlikely]] return fail("out of memory");
   return true;
 }
 

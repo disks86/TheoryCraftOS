@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressDpm.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenBtcDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenDefs.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPowerStates.hpp"
@@ -28,6 +29,7 @@ namespace hardware::amd_evergreen {
 namespace {
 
 namespace eg = reg::eg;
+namespace btc = reg::btc;
 namespace r7 = reg::r7;
 namespace r730 = reg::r730;
 namespace sl = smc_layout;
@@ -190,7 +192,7 @@ void cy_mc_address_list(CyMcRegisterTable* table) {
 uint32_t cy_mc_valid_mask(const CyMcRegisterTable& table) {
   uint32_t valid = 0;
   const uint32_t last = table.last < cy_dpm::kMcSetRegisters ? table.last : cy_dpm::kMcSetRegisters;
-  const uint32_t entries = table.entry_count < cy_dpm::kMaxMcRanges ? table.entry_count : cy_dpm::kMaxMcRanges;
+  const uint32_t entries = table.entry_count < cy_dpm::kMaxMcEntries ? table.entry_count : cy_dpm::kMaxMcEntries;
   for (uint32_t r = 0; r < last; ++r) {
     for (uint32_t e = 1; e < entries; ++e) {
       if (table.entries[e - 1].data[r] != table.entries[e].data[r]) {
@@ -203,7 +205,7 @@ uint32_t cy_mc_valid_mask(const CyMcRegisterTable& table) {
 }
 
 uint32_t cy_mc_entry_for(const CyMcRegisterTable& table, uint32_t mclk_10khz) {
-  const uint32_t entries = table.entry_count < cy_dpm::kMaxMcRanges ? table.entry_count : cy_dpm::kMaxMcRanges;
+  const uint32_t entries = table.entry_count < cy_dpm::kMaxMcEntries ? table.entry_count : cy_dpm::kMaxMcEntries;
   uint32_t i = 0;
   for (; i < entries; ++i) {
     if (mclk_10khz <= table.entries[i].mclk_max) break;
@@ -214,7 +216,7 @@ uint32_t cy_mc_entry_for(const CyMcRegisterTable& table, uint32_t mclk_10khz) {
 bool cy_serialize_mc_set(const CyMcRegisterTable& table, uint32_t entry, ByteView out) {
   if (out.size() != sl::smc_evergreen_mcregisterset::kSize) [[unlikely]] return false;
   out.fill(0);
-  if (entry >= cy_dpm::kMaxMcRanges) [[unlikely]] return false;
+  if (entry >= cy_dpm::kMaxMcEntries) [[unlikely]] return false;
   BeWriter w(out);
   const uint32_t last = table.last < cy_dpm::kMcSetRegisters ? table.last : cy_dpm::kMcSetRegisters;
   uint32_t slot = 0;
@@ -226,7 +228,7 @@ bool cy_serialize_mc_set(const CyMcRegisterTable& table, uint32_t entry, ByteVie
   return w.ok();
 }
 
-bool cy_serialize_mc_table(const CyMcRegisterTable& table, const CyState& boot, ByteView out) {
+bool cy_serialize_mc_table(const CyMcRegisterTable& table, const CyState& boot, ByteView out, const CyLevel* ulv) {
   namespace mr = sl::smc_evergreen_mcregisters;
   namespace ma = sl::smc_evergreen_mcregisteraddress;
   constexpr uint32_t kSet = sl::smc_evergreen_mcregisterset::kSize;
@@ -243,7 +245,8 @@ bool cy_serialize_mc_table(const CyMcRegisterTable& table, const CyState& boot, 
   }
   w.u8(mr::kLast, slot);
   if (!w.ok()) [[unlikely]] return false;
-  const uint32_t sets[cy_dpm::kMcSets] = {cy_mc_entry_for(table, boot.levels[0].mclk_10khz), 0,
+  const uint32_t sets[cy_dpm::kMcSets] = {cy_mc_entry_for(table, boot.levels[0].mclk_10khz),
+                                          ulv ? cy_mc_entry_for(table, ulv->mclk_10khz) : 0,
                                           cy_mc_entry_for(table, boot.levels[0].mclk_10khz),
                                           cy_mc_entry_for(table, boot.levels[1].mclk_10khz),
                                           cy_mc_entry_for(table, boot.levels[2].mclk_10khz)};
@@ -349,9 +352,11 @@ uint32_t cy_refresh_rate(uint32_t ramcfg, uint32_t misc0, uint32_t sclk) {
   return (scaled - 32) / 64;
 }
 
-bool cy_thresholds(const CyState& state, uint32_t bsp, uint32_t high_bsp, uint32_t at[cy_dpm::kLevels]) {
+bool cy_thresholds(const CyState& state, uint32_t bsp, uint32_t high_bsp, uint32_t at[cy_dpm::kLevels], const CyActivity& activity) {
   const int64_t low = state.levels[0].sclk_10khz, medium = state.levels[1].sclk_10khz, high = state.levels[2].sclk_10khz;
-  constexpr int64_t rlp = cy_dpm::kRlp, rmp = cy_dpm::kRmp, lhp = cy_dpm::kLhp, lmp = cy_dpm::kLmp, ah = cy_dpm::kActivityHysteresis;
+  const int64_t rlp = activity.rlp, rmp = activity.rmp, lhp = activity.lhp, lmp = activity.lmp;
+  constexpr int64_t ah = cy_dpm::kActivityHysteresis;
+  if (rlp > 100 || rmp > 100 || lhp > 100 || lmp > 100) [[unlikely]] return false;
   uint8_t l[cy_dpm::kLevels], r[cy_dpm::kLevels];
   l[0] = 0;
   r[2] = 100;
@@ -460,7 +465,15 @@ void AmdEvergreenCypressDpm::setup(const CyBoard& board, amd_radeon::IAmdRadeonU
   const AmdEvergreenChip& chip = hw_.chip;
   dll_default_on_ = chip.is(Family::Cypress) || chip.is(Family::Hemlock) || chip.is(Family::Juniper);
   gfx_clock_gating_ = !(chip.is(Family::Cypress) || chip.is(Family::Hemlock));
+  btc_ = chip.btc();
+  if (btc_) gfx_clock_gating_ = btc_board_.gfx_clock_gating;
   set_up_ = true;
+}
+
+void AmdEvergreenCypressDpm::setup_btc(const CyBtcBoard& btc) {
+  kernel::ScopedMutex guard(lock_);
+  btc_board_ = btc;
+  if (btc_) gfx_clock_gating_ = btc.gfx_clock_gating;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -681,8 +694,11 @@ CyDpmStatus AmdEvergreenCypressDpm::level_value(const CyLevel& in, uint8_t water
   out->display_watermark = watermark;
   CyDpmStatus status = sclk_value(in.sclk_10khz, out);
   if (status != CyDpmStatus::Ok) [[unlikely]] return status;
-  // The stutter threshold of the Cypress chips is 0 (stutter off), so only EDC and strobe set mcFlags.
+  // The stutter threshold of the Cypress chips is 0 (stutter off), so only EDC and strobe set mcFlags there; BTC enables self-refresh
+  // stutter on GDDR5 for the levels at or below its threshold (15.7.1).
   out->mc_flags = 0;
+  const uint32_t stutter = btc_ ? btc_board_.stutter_threshold_10khz : 0;
+  if (gddr5_ && stutter != 0 && in.mclk_10khz <= stutter) out->mc_flags |= sl::kSmcMcStutterEn;
   const bool barts = hw_.chip.dce5();
   if (gddr5_) {
     out->mc_flags |= in.mclk_10khz > cy_dpm::kEdcReadThreshold ? sl::kSmcMcEdcRdFlag : 0;
@@ -712,7 +728,8 @@ CyDpmStatus AmdEvergreenCypressDpm::state_value(const CyState& state, CySmcSwSta
                                                             sl::kPpsmcDisplayWatermarkHigh};
   static constexpr uint8_t kArb[cy_dpm::kLevels] = {cy_dpm::kArbF1, cy_dpm::kArbF2, cy_dpm::kArbF3};
   uint32_t at[cy_dpm::kLevels];
-  if (!cy_thresholds(state, bsp_, high_bsp_, at)) [[unlikely]] return CyDpmStatus::BadState;
+  const CyActivity activity = btc_ ? btc_activity(state.uvd, btc_board_.uvd_high_speed) : CyActivity();
+  if (!cy_thresholds(state, bsp_, high_bsp_, at, activity)) [[unlikely]] return CyDpmStatus::BadState;
   for (uint32_t i = 0; i < cy_dpm::kLevels; ++i) {
     CySmcLevel& level = out->levels[i];
     const CyDpmStatus status = level_value(state.levels[i], kWatermarks[i], &level);
@@ -797,10 +814,54 @@ CyDpmStatus AmdEvergreenCypressDpm::acpi_state() {
   l.spll_func_cntl_3 = clocks_.spll_func_cntl_3;
   l.sclk = 0;
   mvdd_value(0, &l.mvdd);
-  if (dynamic_ac_timing_) l.ac_index = 1;
+  if (dynamic_ac_timing_) l.ac_index = btc_ ? 0 : 1;   // 15.7.1: BTC's ACPI state uses set 0 (set 1 is the ULV state's)
   table_.acpi.levels[1] = l;
   table_.acpi.levels[2] = l;
   return CyDpmStatus::Ok;
+}
+
+CyDpmStatus AmdEvergreenCypressDpm::ulv_state() {
+  // 15.7.1 ULV: the level three times, arbiter set F0, MC register set 1, the DC flag; the ULV control registers.
+  CySmcLevel level;
+  const CyDpmStatus status = level_value(btc_board_.ulv_level, sl::kPpsmcDisplayWatermarkLow, &level);
+  if (status != CyDpmStatus::Ok) [[unlikely]] return status;
+  level.arb = cy_dpm::kArbF0;
+  level.ac_index = dynamic_ac_timing_ ? 1 : 0;
+  for (CySmcLevel& l : table_.ulv.levels) l = level;
+  table_.ulv.flags |= sl::kPpsmcSwstateFlagDc;
+  write(btc::kCgUlvControl, btc_dpm::kUlvControl);
+  write(btc::kCgUlvParameter, btc_dpm::kUlvParameter);
+  return CyDpmStatus::Ok;
+}
+
+bool AmdEvergreenCypressDpm::btc_mc_registers() {
+  if (!btc_board_.vbios_mc) {
+    btc_mc_status_ = BtcMcStatus::NoRanges;
+    return false;
+  }
+  BtcMcInputs in;
+  in.pmg_cmd_emrs = read(btc::kMcPmgCmdEmrs);
+  in.pmg_cmd_mrs = read(btc::kMcPmgCmdMrs);
+  in.pmg_cmd_mrs1 = read(btc::kMcPmgCmdMrs1);
+  in.gddr5 = gddr5_;
+  btc_mc_status_ = btc_mc_table(*btc_board_.vbios_mc, in, &mc_);
+  return btc_mc_status_ == BtcMcStatus::Ok;
+}
+
+void AmdEvergreenCypressDpm::btc_arb_set0(const CyLevel& level) {
+  // Arbiter set 0: the DRAM timings ATOM writes for the clock pair, the refresh rate (POWERMODE0) and the burst time (STATE0).
+  (void)atom_.set_engine_dram_timings(level.sclk_10khz, level.mclk_10khz);   // a failure keeps the set's current timings
+  const uint32_t refresh = cy_refresh_rate(read(r7::kMcArbRamcfg), read(r7::kMcSeqMisc0), level.sclk_10khz);
+  update(btc::kMcArbRfshRate, btc::kMcArbRfshRate_Powermode0.mask(), btc::kMcArbRfshRate_Powermode0.place(refresh));
+  const uint32_t burst = cy_burst_time(gddr5_, level.sclk_10khz, level.mclk_10khz);
+  update(btc::kMcArbBurstTime, btc::kMcArbBurstTime_State0.mask(), btc::kMcArbBurstTime_State0.place(burst));
+}
+
+void AmdEvergreenCypressDpm::btc_clock_gating(bool enable) {
+  const BtcCgSequences cg = btc_cg_sequences(hw_.chip);
+  if (btc_board_.gfx_clock_gating) btc_apply_sequence(hw_.mmio, enable ? cg.cgcg_enable : cg.cgcg_disable);
+  if (btc_board_.mg_clock_gating) btc_apply_sequence(hw_.mmio, enable ? cg.mgcg_enable : cg.mgcg_disable);
+  if (btc_board_.light_sleep) btc_apply_sequence(hw_.mmio, enable ? cg.sysls_enable : cg.sysls_disable);
 }
 
 void AmdEvergreenCypressDpm::program_response_times() {
@@ -959,18 +1020,25 @@ void AmdEvergreenCypressDpm::set_uvd(const CyState& state) {
 CyDpmStatus AmdEvergreenCypressDpm::enable(const AmdEvergreenFirmware& firmware, const CyState& boot) {
   kernel::ScopedMutex guard(lock_);
   if (!set_up_) [[unlikely]] return CyDpmStatus::NotSetUp;
-  if (!hw_.chip.evergreen_discrete()) [[unlikely]] return CyDpmStatus::NotEvergreen;
+  if (!hw_.chip.evergreen_discrete() && !hw_.chip.btc()) [[unlikely]] return CyDpmStatus::NotEvergreen;
   return enable_locked(firmware, boot);
 }
 
 CyDpmStatus AmdEvergreenCypressDpm::enable_locked(const AmdEvergreenFirmware& firmware, const CyState& boot) {
   const uint32_t general = read(eg::kGeneralPwrmgt);
-  // 1. Restore clock gating after a reset; refuse when DPM runs.
-  if (gfx_clock_gating_ && eg::kGeneralPwrmgt_GlobalPwrmgtEn.take(general) &&
-      !eg::kSclkPwrmgtCntl_DynGfxClkOffEn.take(read(eg::kSclkPwrmgtCntl))) {
+  // 1. Restore clock gating after a reset (BTC: the default sequences of PowerTables section 1); refuse when DPM runs.
+  if (btc_) {
+    const BtcCgSequences cg = btc_cg_sequences(hw_.chip);
+    if (btc_board_.gfx_clock_gating) btc_apply_sequence(hw_.mmio, cg.cgcg_default);
+    if (eg::kGeneralPwrmgt_GlobalPwrmgtEn.take(general)) [[unlikely]] return CyDpmStatus::AlreadyEnabled;
+    if (btc_board_.mg_clock_gating) btc_apply_sequence(hw_.mmio, cg.mgcg_default);
+    if (btc_board_.light_sleep) btc_apply_sequence(hw_.mmio, cg.sysls_default);
+  } else if (gfx_clock_gating_ && eg::kGeneralPwrmgt_GlobalPwrmgtEn.take(general) &&
+             !eg::kSclkPwrmgtCntl_DynGfxClkOffEn.take(read(eg::kSclkPwrmgtCntl))) {
     update(eg::kSclkPwrmgtCntl, eg::kSclkPwrmgtCntl_DynGfxClkOffEn.mask(), ~0u);
   }
   if (eg::kGeneralPwrmgt_GlobalPwrmgtEn.take(general)) [[unlikely]] return CyDpmStatus::AlreadyEnabled;
+  ulv_on_ = false;
   // 2. Voltage control and tables; MVDD.
   vddc_control_ = board_.vddc_control;
   vddci_control_ = board_.vddci_control;
@@ -980,13 +1048,19 @@ CyDpmStatus AmdEvergreenCypressDpm::enable_locked(const AmdEvergreenFirmware& fi
     if (!voltage_tables()) [[unlikely]] return CyDpmStatus::BadVoltageTable;
   }
   if (mvdd_control_) mvdd_configuration();
-  // 3. Dynamic AC timing.
+  // 3. Dynamic AC timing. BTC: the table comes from the VBIOS (no S0/S1 reads); then the stutter set-up of MC_PMG_AUTO_CFG.
   mc_ = CyMcRegisterTable();
   dynamic_ac_timing_ = true;
-  cy_mc_address_list(&mc_);
-  force_mc_s0(boot);
-  if (!read_ac_timings()) dynamic_ac_timing_ = false;   // no memory-clock ranges: the levels run with ACIndex 0
-  force_mc_s1(boot);
+  if (btc_) {
+    if (!btc_mc_registers()) dynamic_ac_timing_ = false;
+    uint32_t cfg = 0;
+    if (btc_pmg_auto_cfg(read(btc::kMcPmgAutoCfg), gddr5_, btc_board_.stutter_threshold_10khz, &cfg)) write(btc::kMcPmgAutoCfg, cfg);
+  } else {
+    cy_mc_address_list(&mc_);
+    force_mc_s0(boot);
+    if (!read_ac_timings()) dynamic_ac_timing_ = false;   // no memory-clock ranges: the levels run with ACIndex 0
+    force_mc_s1(boot);
+  }
   // 4. Back-bias, spread spectrum, thermal protection.
   if ((board_.platform_caps & power_state::kPlatformBackbias) != 0) {
     update(eg::kGeneralPwrmgt, eg::kGeneralPwrmgt_BackbiasPadEn.mask(), ~0u);
@@ -1065,6 +1139,7 @@ CyDpmStatus AmdEvergreenCypressDpm::enable_locked(const AmdEvergreenFirmware& fi
     table_.system_flags |= gddr5_ ? sl::kPpsmcSystemflagGddr5 : 0;
     status = initial_state(boot);
     if (status == CyDpmStatus::Ok) status = acpi_state();
+    if (status == CyDpmStatus::Ok && btc_ && btc_board_.ulv) status = ulv_state();
     if (status == CyDpmStatus::Ok) {
       table_.driver = table_.initial;
       if (!cy_serialize_table(table_, ByteView(image, sizeof image)) ||
@@ -1075,7 +1150,7 @@ CyDpmStatus AmdEvergreenCypressDpm::enable_locked(const AmdEvergreenFirmware& fi
   }
   if (status == CyDpmStatus::Ok && dynamic_ac_timing_) {
     uint8_t mc[sl::smc_evergreen_mcregisters::kSize];
-    if (!soft_register(sl::kRv770SmcSoftRegisterSeqIndex, 1) || !cy_serialize_mc_table(mc_, boot, ByteView(mc, sizeof mc)) ||
+    if (!soft_register(sl::kRv770SmcSoftRegisterSeqIndex, 1) || !cy_serialize_mc_table(mc_, boot, ByteView(mc, sizeof mc), btc_ && btc_board_.ulv ? &btc_board_.ulv_level : nullptr) ||
         !sram_.copy_big_endian(mc_register_table_, ConstByteView(mc, sizeof mc))) [[unlikely]] {
       status = CyDpmStatus::SramFailed;
     }
@@ -1096,9 +1171,13 @@ CyDpmStatus AmdEvergreenCypressDpm::enable_locked(const AmdEvergreenFirmware& fi
   update(eg::kMclkPwrmgtCntl, eg::kMclkPwrmgtCntl_MpllPwrmgtOff.mask(), 0);   // memory transitions are allowed
   // 10. Start.
   update(eg::kGeneralPwrmgt, eg::kGeneralPwrmgt_GlobalPwrmgtEn.mask(), ~0u);
-  // 11. Clock gating; the thermal auto-throttle source (digital).
-  if (gfx_clock_gating_) gfx_clock_gating(true);
-  mg_clock_gating(true);
+  // 11. Clock gating (BTC: the enable sequences); the thermal auto-throttle source (digital).
+  if (btc_) {
+    btc_clock_gating(true);
+  } else {
+    if (gfx_clock_gating_) gfx_clock_gating(true);
+    mg_clock_gating(true);
+  }
   update(r7::kCgThermalCtrl, r7::kCgThermalCtrl_DpmEventSrcMask.mask(), r7::kCgThermalCtrl_DpmEventSrcMask.place(2));
   update(eg::kGeneralPwrmgt, eg::kGeneralPwrmgt_ThermalProtectionDis.mask(),
          thermal_protection ? 0 : eg::kGeneralPwrmgt_ThermalProtectionDis.mask());
@@ -1130,12 +1209,18 @@ void AmdEvergreenCypressDpm::disable() {
     update(eg::kGeneralPwrmgt, eg::kGeneralPwrmgt_ThermalProtectionDis.mask(), ~0u);
   }
   dynamic_pcie_gen2(false);
-  if (gfx_clock_gating_) gfx_clock_gating(false);
-  mg_clock_gating(false);
+  if (btc_) {
+    if (ulv_on_) (void)message(sl::kPpsmcMsgDisableUlv);   // the SMC is stopped next either way
+    ulv_on_ = false;
+    btc_clock_gating(false);
+  } else {
+    if (gfx_clock_gating_) gfx_clock_gating(false);
+    mg_clock_gating(false);
+  }
   stop_dpm();
   smc_.halt();
   spread_spectrum(false);
-  if (dynamic_ac_timing_) force_mc_s1(boot_);
+  if (dynamic_ac_timing_ && !btc_) force_mc_s1(boot_);
   reset_smio();
   enabled_ = false;
 }
@@ -1162,12 +1247,21 @@ CyDpmStatus AmdEvergreenCypressDpm::set_state(const CyState& state) {
       if (!cy_serialize_mc_set(mc_, entry, ByteView(sets + i * kSet, kSet))) [[unlikely]] return CyDpmStatus::SramFailed;
     }
   }
+  // BTC: ULV off and the boot state's timings in arbiter set 0 before anything else.
+  const bool ulv = btc_ && btc_board_.ulv;
+  if (ulv) {
+    if (!message(sl::kPpsmcMsgDisableUlv)) [[unlikely]] return CyDpmStatus::SmcFailed;
+    ulv_on_ = false;
+    btc_arb_set0(boot_.levels[0]);
+  }
   // Restrict the levels.
   if (!message(sl::kPpsmcMsgNoForcedLevel) || !message(sl::kPpsmcMsgTwoLevelsDisabled)) [[unlikely]] return CyDpmStatus::SmcFailed;
   const bool lowering = state.levels[2].sclk_10khz < current_.levels[2].sclk_10khz;
   if (lowering) set_uvd(state);
   if (!message(sl::kPpsmcMsgHalt)) [[unlikely]] return CyDpmStatus::SmcFailed;
   if (!smc_.wait_for_inactive()) [[unlikely]] return CyDpmStatus::SmcBusy;
+  // BTC: the SMC is told whether the new state is a UVD state (its activity values are in the state built above).
+  if (btc_ && !soft_register(sl::kRv770SmcSoftRegisterUvdEnabled, state.uvd ? 1 : 0)) [[unlikely]] return CyDpmStatus::SramFailed;
   if (!sram_.copy_big_endian(uint32_t{state_table_} + sl::rv770_smc_statetable::kDriverState, ConstByteView(image, sizeof image)))
       [[unlikely]] {
     return CyDpmStatus::SramFailed;
@@ -1182,6 +1276,13 @@ CyDpmStatus AmdEvergreenCypressDpm::set_state(const CyState& state) {
   if (!lowering) set_uvd(state);
   current_ = state;
   table_.driver = smc_state;
+  // BTC: ULV when the new state's low level can drop to it.
+  const CyLevel& u = btc_board_.ulv_level;
+  if (ulv && state.levels[0].mclk_10khz == u.mclk_10khz && state.levels[0].vddci == u.vddci) {
+    btc_arb_set0(u);
+    if (!message(sl::kPpsmcMsgEnableUlv)) [[unlikely]] return CyDpmStatus::SmcFailed;
+    ulv_on_ = true;
+  }
   return status;
 }
 
@@ -1230,6 +1331,16 @@ CyMcRegisterTable AmdEvergreenCypressDpm::mc_table() const {
 bool AmdEvergreenCypressDpm::dynamic_ac_timing() const {
   kernel::ScopedMutex guard(lock_);
   return dynamic_ac_timing_;
+}
+
+bool AmdEvergreenCypressDpm::ulv_enabled() const {
+  kernel::ScopedMutex guard(lock_);
+  return ulv_on_;
+}
+
+BtcMcStatus AmdEvergreenCypressDpm::btc_mc_status() const {
+  kernel::ScopedMutex guard(lock_);
+  return btc_mc_status_;
 }
 
 bool AmdEvergreenCypressDpm::gddr5() const {

@@ -246,34 +246,44 @@ uint64_t AmdNavi4xGart::pages_in_use() {
   return in_use_;
 }
 
-MemoryStatus AmdNavi4xGart::flush_if_live() {
-  if (!live_) return MemoryStatus::kOk;
+// The flush runs after the table lock is let go: once the MES routes GFXHUB flushes (9.4), a flush is a firmware round trip, and the
+// engines read the table (never through this lock) meanwhile. Each caller still returns only after its own entries are flushed.
+MemoryStatus AmdNavi4xGart::flush(bool live) {
+  if (!live) return MemoryStatus::kOk;
   return tlb_.flush_all(0) == HubStatus::kOk ? MemoryStatus::kOk : MemoryStatus::kFlush;
 }
 
 MemoryStatus AmdNavi4xGart::map(uint64_t first_page, ArrayView<const uint64_t> bus_pages) {
-  kernel::ScopedMutex guard(lock_);
-  if (pages_ == 0) [[unlikely]] return MemoryStatus::kNotReady;
-  if (first_page > pages_ || bus_pages.size() > pages_ - first_page) [[unlikely]] return MemoryStatus::kBadRange;
-  const uint64_t flags = gart_entry_flags();
-  for (const uint64_t bus : bus_pages) {
-    uint64_t entry = 0;
-    if (!amd_core::make_pte(profile_, bus, flags, &entry)) [[unlikely]] return MemoryStatus::kBadRange;
+  bool live = false;
+  {
+    kernel::ScopedMutex guard(lock_);
+    if (pages_ == 0) [[unlikely]] return MemoryStatus::kNotReady;
+    if (first_page > pages_ || bus_pages.size() > pages_ - first_page) [[unlikely]] return MemoryStatus::kBadRange;
+    const uint64_t flags = gart_entry_flags();
+    for (const uint64_t bus : bus_pages) {
+      uint64_t entry = 0;
+      if (!amd_core::make_pte(profile_, bus, flags, &entry)) [[unlikely]] return MemoryStatus::kBadRange;
+    }
+    uint64_t page = first_page;
+    for (const uint64_t bus : bus_pages) {
+      aperture_.write64(table_offset_ + page * kGartEntryBytes, bus | flags);
+      ++page;
+    }
+    live = live_;
   }
-  uint64_t page = first_page;
-  for (const uint64_t bus : bus_pages) {
-    aperture_.write64(table_offset_ + page * kGartEntryBytes, bus | flags);
-    ++page;
-  }
-  return flush_if_live();
+  return flush(live);
 }
 
 MemoryStatus AmdNavi4xGart::unmap(uint64_t first_page, uint64_t count) {
-  kernel::ScopedMutex guard(lock_);
-  if (pages_ == 0) [[unlikely]] return MemoryStatus::kNotReady;
-  if (first_page > pages_ || count > pages_ - first_page) [[unlikely]] return MemoryStatus::kBadRange;
-  for (uint64_t page = first_page; page < first_page + count; ++page) aperture_.write64(table_offset_ + page * kGartEntryBytes, 0);
-  return flush_if_live();
+  bool live = false;
+  {
+    kernel::ScopedMutex guard(lock_);
+    if (pages_ == 0) [[unlikely]] return MemoryStatus::kNotReady;
+    if (first_page > pages_ || count > pages_ - first_page) [[unlikely]] return MemoryStatus::kBadRange;
+    for (uint64_t page = first_page; page < first_page + count; ++page) aperture_.write64(table_offset_ + page * kGartEntryBytes, 0);
+    live = live_;
+  }
+  return flush(live);
 }
 
 uint64_t AmdNavi4xGart::entry(uint64_t page) {

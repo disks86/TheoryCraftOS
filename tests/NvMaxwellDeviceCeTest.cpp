@@ -24,6 +24,7 @@
 // launch error code in bits 3:0 and no write), counts bits 13.1 does not name, reports a PRI-error read without writing, and stop()
 // leaves the board as it was.
 #include <stdio.h>
+#include <string.h>
 #include <string>
 #include "FakeNvMaxwellBoard.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellDevice.hpp"
@@ -51,6 +52,13 @@ NvMaxwellDeviceConfig config_for(FakeNvMaxwellBoard& b, uint16_t device) {
   c.bar1_bytes = nvmtest::kBoardBar1Bytes;
   c.bar2_bytes = nvmtest::kBoardBar2Bytes;
   return c;
+}
+
+// Writes the start made to registers in [from, to).
+size_t span_written(const FakeNvMaxwellBoard& b, uint64_t from, uint64_t to) {
+  size_t n = 0;
+  for (const auto& w : b.bar0.writes()) n += w.offset >= from && w.offset < to;
+  return n;
 }
 
 uint32_t status_reg(const FakeNvMaxwellBoard& b, uint32_t i) {
@@ -86,6 +94,11 @@ void test_maxwell(uint16_t chipset, uint16_t device) {
     CHECK(d.counters().ce_events == 0);
     CHECK(d.last_ce().instance == 0 && d.last_ce().status == kNonblockpipe);
     CHECK(b.bar0.peek(0x000640) == (nvmtest::kIntrAllowed | b.ce_interrupts()));
+    // 15: the board's VBIOS has no performance table (GM107) or the chip has no open clock control (GM204): no levels, nothing reclocked.
+    CHECK(d.perf() == nullptr && d.perf_missing()[0] != 0);
+    CHECK(strstr(d.perf_missing(), chipset == 0x117 ? "boot clocks kept: " : "no open clock control") != nullptr);
+    CHECK(d.set_performance_level(0) == NvMaxwellStatus::Unsupported);
+    if (chipset == 0x117) CHECK(span_written(b, 0x137000, 0x137400) == 0);
 
     // CE2: a launch error with BLOCKPIPE. The status is written back (cleared), the launch error register read and cleared with 0.
     b.bar0.poke(launch_reg(b, 2), 0x00000123);

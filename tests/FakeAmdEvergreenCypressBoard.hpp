@@ -208,7 +208,69 @@ struct BiosOptions {
   bool broken_voltage_object = false;
   bool powerplay = true;
   bool vram_info = true;
+  // BTC (15.7.1): the PowerPlay table with the version 4 header (dependency tables, DC limits, the extended header) and a ULV state;
+  // VRAM_Info 2.1 with the memory-clock register table instead of VRAM_Info 1.4.
+  bool btc = false;
+  bool btc_ulv = true;
+  bool btc_mc_table = true;
+  uint32_t btc_vddc_on_sclk_entries = 3;   // more than 32 is refused by the controller
+  // Cayman (15.7.2): the BTC table with the version 5 header (TDP 100 W, near TDP 90 W, SQ ramping from 40000, leakage current 2000,
+  // overdrive limit 20 %) and a CAC leakage table of `cayman_leakage_entries` records (0: none). Implies `btc`.
+  bool cayman = false;
+  uint32_t cayman_leakage_entries = 4;
 };
+
+// The BTC additions of the PowerPlay table: a ULV state (class 2 ULV) whose clocks are the boot low level at 900 mV.
+inline const std::vector<pp::Clock> kBtcClocks = {
+    {15700, 30000, 950, 1000},      // 0
+    {45000, 90000, 1050, 1000},     // 1
+    {85000, 120000, 0xFF01, 1100},  // 2: the board's maximum VDDC
+    {30000, 60000, 1000, 1000},     // 3
+    {50000, 80000, 1000, 1000},     // 4
+    {15700, 30000, 900, 0},         // 5: ACPI
+    {15700, 30000, 900, 1000},      // 6: ULV
+};
+inline std::vector<pp::NonClock> btc_non_clocks(bool ulv) {
+  std::vector<pp::NonClock> n = {
+      {0x0008, 0}, {0x0001, 0}, {0x0003, 0}, {0x0005, 0x4000}, {0x0003 | 0x0400, 0, 53300, 40000}, {0x1000, 0}, {0x0003, 0x1},
+  };
+  if (ulv) n.push_back({0x0000, 0, 0, 0, 0x0002});   // 7: ULV (UI class none, ATOM_PPLIB_CLASSIFICATION2_ULV)
+  return n;
+}
+inline std::vector<pp::State> btc_states(bool ulv) {
+  std::vector<pp::State> s = {{0, {0, 0, 0}}, {6, {0, 3, 1}}, {2, {0, 4, 1}}, {1, {0, 0, 3}}, {3, {0, 1, 2}}, {4, {3, 4, 4}}, {5, {5, 5, 5}}};
+  if (ulv) s.push_back({7, {6, 6, 6}});
+  return s;
+}
+
+// VRAM_Info 2.1 (ATOM_VRAM_INFO_HEADER_V2_1): one module, the memory-clock patch table of three registers (RAS varies, MISC1 varies, CAS
+// constant) over three ranges of module 0.
+inline std::vector<uint8_t> vram_info_v21() {
+  namespace btc = hardware::amd_evergreen::reg::btc;
+  constexpr uint32_t kBlock = 0x20, kRegisters = 3;
+  std::vector<uint8_t> t(kBlock, 0);
+  auto put16 = [&](uint32_t v) { t.push_back(static_cast<uint8_t>(v)), t.push_back(static_cast<uint8_t>(v >> 8)); };
+  auto put32 = [&](uint32_t v) { put16(v & 0xFFFF), put16(v >> 16); };
+  t[0x06] = kBlock;   // usMemClkPatchTblOffset
+  t[0x10] = 1;        // ucNumOfVRAMModule
+  put16((kRegisters + 1) * 3);    // usRegIndexTblSize (the last entry ends the list)
+  put16(4 + 4 * kRegisters);      // usRegDataBlkSize
+  const uint32_t regs[kRegisters] = {btc::kMcSeqRasTiming, btc::kMcSeqMisc1, btc::kMcSeqCasTiming};
+  for (const uint32_t r : regs) {
+    put16(r >> 2);
+    t.push_back(4);   // DATA_FROM_TABLE
+  }
+  put16(0), t.push_back(0x80);
+  const uint32_t mclk[3] = {40000, 80000, 125000};
+  for (uint32_t e = 0; e < 3; ++e) {
+    put32(mclk[e]);   // module 0 in bits 31:24
+    put32(0x1000 + e);
+    put32(((0x10u + e) << 16) | (0x20u + e));
+    put32(0x7777);
+  }
+  put32(0);   // END_OF_REG_DATA_BLOCK
+  return std::vector<uint8_t>(t.begin() + 4, t.end());   // the builder adds the header
+}
 
 // FirmwareInfo 2.1 (ATOM_FIRMWARE_INFO_V2_1, 92 bytes): the body after the 4-byte header.
 inline std::vector<uint8_t> firmware_info_body(const BiosOptions& o) {
@@ -224,12 +286,31 @@ inline std::vector<uint8_t> firmware_info_body(const BiosOptions& o) {
   return std::vector<uint8_t>(t.begin() + 4, t.end());
 }
 
-inline std::vector<uint8_t> cypress_bios(const BiosOptions& o = BiosOptions()) {
+inline std::vector<uint8_t> cypress_bios(const BiosOptions& options = BiosOptions()) {
   namespace data = hardware::amd_atom::data;
+  BiosOptions o = options;
+  o.btc |= o.cayman;
   amdatomtest::ImageBuilder ib;
   if (o.firmware_info) (void)ib.data(data::kFirmwareInfo, firmware_info_body(o), o.firmware_info_frev, 1);
-  if (o.powerplay) (void)ib.data(data::kPowerPlayInfo, pp::pplib(kStates, kClocks, kNonClocks), 4, 1);
-  if (o.vram_info) (void)ib.data(data::kVRAM_Info, vram_info(), 1, 4);
+  if (o.powerplay && !o.btc) (void)ib.data(data::kPowerPlayInfo, pp::pplib(kStates, kClocks, kNonClocks), 4, 1);
+  if (o.powerplay && o.btc) {
+    pp::V4Extras x;
+    x.max_sclk = 90000, x.max_mclk = 125000;
+    for (uint32_t i = 0; i < o.btc_vddc_on_sclk_entries; ++i) x.vddc_on_sclk.push_back({30000 + 30000 * i, static_cast<uint16_t>(i < 2 ? 950 + 100 * i : 1150)});
+    x.vddci_on_mclk = {{60000, 1000}, {120000, 1100}};
+    x.vddc_on_mclk = {{120000, 1000}};
+    x.max_on_dc = true;
+    x.dc = {50000, 80000, 1050, 1000};
+    if (o.cayman) {
+      x.v5 = true;
+      x.tdp = 100, x.near_tdp = 90, x.sq_ramping = 40000, x.cac_leakage = 2000, x.tdp_od = 20;
+      const uint16_t mv[4] = {900, 1000, 1100, 1150};
+      for (uint32_t i = 0; i < o.cayman_leakage_entries; ++i) x.leakage.push_back({static_cast<uint16_t>(mv[i % 4] + 5), 10 * (i + 1)});
+    }
+    (void)ib.data(data::kPowerPlayInfo, pp::pplib_v4(btc_states(o.btc_ulv), kBtcClocks, btc_non_clocks(o.btc_ulv), x), 5, 1);
+  }
+  if (o.vram_info && !(o.btc && o.btc_mc_table)) (void)ib.data(data::kVRAM_Info, vram_info(), 1, 4);
+  if (o.vram_info && o.btc && o.btc_mc_table) (void)ib.data(data::kVRAM_Info, vram_info_v21(), 2, 1);
   if (o.voltage_objects) {
     std::vector<uint8_t> objects = gpio_lut(hardware::amd_atom::kVoltageTypeVddc, {{0x0, 900}, {0x1, 1000}, {0x2, 1100}, {0x3, 1150}}, 0x3);
     const std::vector<uint8_t> vddci = gpio_lut(hardware::amd_atom::kVoltageTypeVddci, {{0x0, 1000}, {0x4, 1100}}, 0x4);
@@ -238,6 +319,24 @@ inline std::vector<uint8_t> cypress_bios(const BiosOptions& o = BiosOptions()) {
     (void)ib.data(data::kVoltageObjectInfo, objects, 3, 1);
   }
   return ib.build();
+}
+
+// The six table locations of the Cayman SMC firmware header (15.7.2: state table 0xC, soft registers 0x8, CAC table 0x14, MC register
+// table 0x20, MC arbiter table 0x2C, SPLL table 0x30).
+constexpr uint32_t kNiStateTable = 0x8000, kNiSoftRegisters = 0x8C00, kNiMcTable = 0x8D00, kNiArbTable = 0x9800, kNiCacTable = 0x9900,
+                   kNiSpllTable = 0x9E00;
+inline void ni_smc_table_locations(FakeAmdEvergreenFirmwareFiles& files, const hardware::amd_evergreen::AmdEvergreenChip& c) {
+  std::vector<uint8_t>* smc = files.file(c.firmware_name(hardware::amd_evergreen::FirmwareImage::Smc));
+  if (smc == nullptr) return;
+  auto put = [&](uint32_t at, uint32_t v) {
+    (*smc)[at] = 0, (*smc)[at + 1] = 0, (*smc)[at + 2] = static_cast<uint8_t>(v >> 8), (*smc)[at + 3] = static_cast<uint8_t>(v);
+  };
+  put(0x08, kNiSoftRegisters);
+  put(0x0C, kNiStateTable);
+  put(0x14, kNiCacTable);
+  put(0x20, kNiMcTable);
+  put(0x2C, kNiArbTable);
+  put(0x30, kNiSpllTable);
 }
 
 // The command tables of the DPM on a runner (added to whatever the test set up; `previous` keeps another answer working).

@@ -106,7 +106,7 @@ inline std::vector<uint8_t> discovery_binary(Kind kind) {
     ip(hwid::kSmuio, 0, 13, 0, 3, {0x16800, 0x16A00});
     ip(hwid::kMp1, 0, 13, 0, 5, {0x16000});
     ip(hwid::kSdma0, 0, 5, 2, 6, {0x1260});
-    ip(hwid::kUvd, 0, 3, 1, 2, {0x7800});
+    ip(hwid::kUvd, 0, 3, 1, 2, {0x7800, 0x7E00});
     ip(hwid::kDmu, 0, 3, 1, 5, {0x12, 0xC0, 0x34C0, 0x9000});
   } else {
     ip(hwid::kGc, 0, 10, kind == Kind::kNavi10 ? 1 : 3, 0, {0x1260, 0xA000, 0x1C000});
@@ -120,8 +120,10 @@ inline std::vector<uint8_t> discovery_binary(Kind kind) {
     ip(hwid::kSdma1, 0, 5, 2, 0, {0x1260});
     ip(hwid::kSdma2, 0, 5, 2, 0, {0x1C000});
     ip(hwid::kSdma3, 0, 5, 2, 0, {0x1C000});
-    ip(hwid::kUvd, 0, 3, 0, 0, {0x7800});
-    ip(hwid::kUvd, 1, 3, 0, 0, {0x7E00});
+    // VCN segments 0 and 1 of 4.2 on instance 0; instance 1 has no base in the document, the model places it after instance 0's
+    // segment 1 (which ends at 0x82B0) and below the DCN's segment 3.
+    ip(hwid::kUvd, 0, 3, 0, 0, {0x7800, 0x7E00});
+    ip(hwid::kUvd, 1, 3, 0, 0, {0x8400, 0x8A00});
     ip(hwid::kDmu, 0, 3, 0, 0, {0x12, 0xC0, 0x34C0, 0x9000});
   }
   b.dies.push_back(die);

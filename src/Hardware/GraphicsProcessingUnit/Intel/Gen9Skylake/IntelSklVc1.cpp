@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVc1.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklMocs.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPacket.hpp"
 #include "Hardware/VideoCodec/Intel/IntelTiling.hpp"
 
 namespace hardware::intel_skl {
@@ -34,7 +35,40 @@ constexpr uint8_t kGrey = 0x80;   // NV12 mid-grey (luma and both chroma)
 // B_FRACTION's index (the BFRACTION table of the VC-1 standard, 7.1.1.14) as the engine's B Scale Factor: 256 x the fraction.
 constexpr uint8_t kBScaleFactor[21] = {128, 85, 170, 64, 192, 51, 102, 153, 204, 43, 215, 37, 74, 111, 148, 185, 222, 32, 96, 160, 224};
 
+constexpr uint8_t kCodeField = 0x0C, kCodeSlice = 0x0B, kCodeFrame = 0x0D;
+
 bool starts_with_start_code(ConstByteView unit) { return unit.size() >= 4 && unit[0] == 0 && unit[1] == 0 && unit[2] == 1; }
+
+// A packet built in place (the generated field tables of the Commands companion), then copied into the job.
+template <typename Command>
+class LocalPacket {
+ public:
+  LocalPacket() { words_[0] = Command::kHeader | (Command::kDwords - Command::kBias); }
+  void set(packet::Field f, uint64_t value) { ok_ = packet_set(ArrayView<uint32_t>(words_, Command::kDwords), f, value) && ok_; }
+  bool ok() const { return ok_; }
+  void emit(intel_mfx::DwordWriter& w) const {
+    for (uint32_t word : words_) w.emit(word);
+  }
+
+ private:
+  uint32_t words_[Command::kDwords] = {};
+  bool ok_ = true;
+};
+
+// Unified MV Mode of MFD_VC1_LONG_PIC_STATE (1 one MV, 2 one MV half sample, 3 one MV half sample bilinear, 0 mixed) and the MV Mode
+// field (8: the bilinear half sample filter, plus the fast chroma bit) for the motion vector mode of a picture.
+uint32_t unified_mv_mode(int mode) {
+  return mode == vc1::kMv1Mv ? 1u : mode == vc1::kMv1MvHpel ? 2u : mode == vc1::kMv1MvHpelBilin ? 3u : 0u;
+}
+
+// Overlap smoothing where the standard applies it (8.5): Advanced profile P pictures at PQUANT 9 and above, intra pictures at 9 and above
+// or by CONDOVER.
+bool advanced_overlap(const vc1::SequenceHeader& seq, const vc1::PictureHeader& h) {
+  if (!seq.overlap) return false;
+  if (h.type == vc1::kPictureP) return h.pq >= 9;
+  if (h.type == vc1::kPictureI || h.type == vc1::kPictureBI) return h.pq >= 9 || h.condover == vc1::kCondOverAll || h.condover == vc1::kCondOverSelect;
+  return false;
+}
 
 }  // namespace
 
@@ -82,25 +116,13 @@ bool vc1_stored_bit_offset(ByteView unit, uint32_t unescaped_bits, uint32_t* sto
   return true;
 }
 
-bool vc1_pack_bitplanes(const vc1::OffloadPicture& picture, uint32_t width_mbs, uint32_t height_mbs, uint32_t pitch, ByteView out) {
-  if (!picture.pic || pitch < (width_mbs + 1) / 2 || out.size() < uint64_t{pitch} * height_mbs) [[unlikely]] return false;
-  ArrayView<const uint8_t> planes[3];
-  const int type = picture.pic->type;
-  if (type == vc1::kPictureP) {
-    planes[1] = picture.skip_plane;
-    planes[2] = picture.mv_type_plane;
-  } else if (type == vc1::kPictureB) {
-    planes[0] = picture.direct_plane;
-    planes[1] = picture.skip_plane;
-  } else {
-    planes[1] = picture.acpred_plane;
-    planes[2] = picture.overflags_plane;
-  }
-  const uint64_t mbs = uint64_t{width_mbs} * height_mbs;
+bool vc1_pack_planes(const ArrayView<const uint8_t> (&planes)[3], uint32_t width_mbs, uint32_t rows, uint32_t pitch, ByteView out) {
+  if (pitch < (width_mbs + 1) / 2 || out.size() < uint64_t{pitch} * rows) [[unlikely]] return false;
+  const uint64_t mbs = uint64_t{width_mbs} * rows;
   for (const ArrayView<const uint8_t>& plane : planes)
     if (!plane.empty() && plane.size() < mbs) [[unlikely]] return false;
-  out.first(uint64_t{pitch} * height_mbs).fill(0);
-  for (uint32_t y = 0; y < height_mbs; ++y) {
+  out.first(uint64_t{pitch} * rows).fill(0);
+  for (uint32_t y = 0; y < rows; ++y) {
     for (uint32_t x = 0; x < width_mbs; ++x) {
       const uint64_t mb = uint64_t{y} * width_mbs + x;
       uint32_t nibble = 0;
@@ -113,9 +135,43 @@ bool vc1_pack_bitplanes(const vc1::OffloadPicture& picture, uint32_t width_mbs, 
   return true;
 }
 
+bool vc1_pack_bitplanes(const vc1::OffloadPicture& picture, uint32_t width_mbs, uint32_t height_mbs, uint32_t pitch, ByteView out) {
+  if (!picture.pic) [[unlikely]] return false;
+  ArrayView<const uint8_t> planes[3];
+  const int type = picture.pic->type;
+  if (type == vc1::kPictureP) {
+    planes[1] = picture.skip_plane;
+    planes[2] = picture.mv_type_plane;
+  } else if (type == vc1::kPictureB) {
+    planes[0] = picture.direct_plane;
+    planes[1] = picture.skip_plane;
+  } else {
+    planes[1] = picture.acpred_plane;
+    planes[2] = picture.overflags_plane;
+  }
+  return vc1_pack_planes(planes, width_mbs, height_mbs, pitch, out);
+}
+
+SklVc1RefFields vc1_reference_fields(int current, int forward, int backward, bool second_field, bool tff) {
+  int top = forward, bottom = forward;
+  if (second_field) {
+    // The field of the first field's parity is this frame's own first field (the top one when the top field is first).
+    if (tff) top = current;
+    else bottom = current;
+    if (forward < 0) top = bottom = current;
+  }
+  SklVc1RefFields r;
+  r.slot[0] = top;
+  r.slot[2] = bottom;
+  r.slot[1] = backward >= 0 ? backward : top;
+  r.slot[3] = backward >= 0 ? backward : bottom;
+  return r;
+}
+
 IntelSklVc1Decoder::IntelSklVc1Decoder(allocators::IAllocator& allocator, const SharedPointer<SklVideoShared>& shared,
                                        const DecoderConfig& config)
     : allocator_(allocator), shared_(shared), config_(config), session_(allocator, shared), cpu_(allocator), bits_(allocator),
+      reader_(allocator), planes_{SklVc1Planes(allocator), SklVc1Planes(allocator)}, slice_planes_(allocator), units_(allocator),
       jobs_(allocator), out_(allocator) {}
 
 // The session first: it drains the context and frees the surfaces (release_engine) before they would go by themselves.
@@ -123,7 +179,7 @@ IntelSklVc1Decoder::~IntelSklVc1Decoder() { session_.detach(); }
 
 bool IntelSklVc1Decoder::prepare() {
   if (prepared_) return true;
-  if (!jobs_.reserve(kMaxUnits)) [[unlikely]] return false;
+  if (!jobs_.reserve(kMaxUnits) || !units_.reserve(kMaxUnits) || !reader_.init()) [[unlikely]] return false;
   if (!session_.attach(*this)) [[unlikely]] return false;
   cpu_.set_offload(this);
   // Simple and Main profile need STRUCT_C and the coded size; an Advanced profile stream may bring its headers here or in the stream.
@@ -143,7 +199,8 @@ void IntelSklVc1Decoder::release_engine() {
   for (Surface& s : surfaces_) {
     s.buffer.release();
     s.direct_mv.release();
-    s.type = kTypeNone;
+    s.direct_mv_bottom.release();
+    s.forget();
   }
   intra_row_.release();
   deblocking_row_.release();
@@ -155,11 +212,12 @@ void IntelSklVc1Decoder::release_engine() {
 void IntelSklVc1Decoder::reset() {
   cpu_.reset();
   // After a reset the stream restarts at an intra picture: no B picture may read a direct motion vector buffer from before it.
-  for (Surface& s : surfaces_) s.type = kTypeNone;
+  for (Surface& s : surfaces_) s.forget();
+  last_refdist_ = 0;
 }
 
 bool IntelSklVc1Decoder::accepts(const vc1::SequenceHeader& seq) {
-  const bool fits = !seq.interlace && seq.mb_width > 0 && seq.mb_height > 0 &&
+  const bool fits = seq.mb_width > 0 && seq.mb_height > 0 &&
                     static_cast<uint32_t>(seq.mb_width) <= IntelSklVideoDevice::kMaxWidthMbs &&
                     static_cast<uint32_t>(seq.mb_height) <= IntelSklVideoDevice::kMaxHeightMbs;
   if (!prepared_ || !fits) {
@@ -213,7 +271,7 @@ bool IntelSklVc1Decoder::surface(IntelSklGt& gt, int slot, uint64_t* address) {
 void IntelSklVc1Decoder::grey(int slot) {
   if (slot < 0 || static_cast<uint32_t>(slot) >= kSurfaces) return;
   Surface& s = surfaces_[slot];
-  s.type = kTypeNone;
+  s.forget();
   if (!s.buffer.valid()) return;
   s.buffer.view().fill(kGrey);
   s.buffer.clean();
@@ -239,7 +297,12 @@ bool IntelSklVc1Decoder::skipped_picture(IntelSklGt& gt, const vc1::OffloadPictu
     return false;
   }
   dst.clean();
-  surfaces_[picture.slot].type = kTypeSkipped;
+  // Not a P picture for the B pictures after it (no direct motion vectors), and no reference compensation of its own yet.
+  Surface& here = surfaces_[picture.slot];
+  const bool interlaced = surfaces_[source].interlaced;
+  here.forget();
+  here.type = here.field[0].type = here.field[1].type = kTypeSkipped;
+  here.interlaced = interlaced;
   return true;
 }
 
@@ -248,24 +311,34 @@ bool IntelSklVc1Decoder::skipped_picture(IntelSklGt& gt, const vc1::OffloadPictu
 bool IntelSklVc1Decoder::build_units(const vc1::OffloadPicture& picture, uint64_t* count) {
   const uint64_t n = picture.units.size();
   if (n == 0 || n > kMaxUnits || picture.unit_info.size() != n) [[unlikely]] return false;
-  const bool advanced = picture.seq->profile == vc1::kAdvanced;
-  bits_.clear();
-  jobs_.clear();
-  uint64_t base = 0;
+  units_.clear();
   for (uint64_t k = 0; k < n; ++k) {
     ConstByteView unit = picture.units[k];
     if (starts_with_start_code(unit)) unit = unit.subview(4);
-    if (unit.empty() || unit.size() > SklVideoSession::kMaxBitstreamBytes - base) [[unlikely]] return false;
+    UnitRef u;
+    u.stored = unit;
+    u.start_row = picture.unit_info[k].start_row;
+    u.mb_bits = picture.unit_info[k].mb_bit_offset;
+    if (!units_.push_back(u)) [[unlikely]] return false;
+  }
+  return build_jobs(units_.view(), 0, height_mbs_, picture.seq->profile == vc1::kAdvanced, count);
+}
+
+bool IntelSklVc1Decoder::build_jobs(ArrayView<const UnitRef> units, uint32_t part, uint32_t rows, bool advanced, uint64_t* count) {
+  bits_.clear();
+  jobs_.clear();
+  uint64_t base = 0;
+  for (const UnitRef& u : units) {
+    if (u.part != part) continue;
+    const ConstByteView unit = u.stored;
+    if (unit.empty() || unit.size() > SklVideoSession::kMaxBitstreamBytes - base || jobs_.count() >= kMaxUnits) [[unlikely]] return false;
     if (!bits_.append(unit)) [[unlikely]] return false;
-    const vc1::UnitInfo& info = picture.unit_info[k];
-    uint32_t bits = info.mb_bit_offset;
-    if (advanced && !vc1_stored_bit_offset(bits_.writable_view().subview(base, unit.size()), info.mb_bit_offset, &bits)) [[unlikely]] {
-      return false;
-    }
+    uint32_t bits = u.mb_bits;
+    if (advanced && !vc1_stored_bit_offset(bits_.writable_view().subview(base, unit.size()), u.mb_bits, &bits)) [[unlikely]] return false;
     const uint64_t skip = bits >> 3;
-    const uint32_t row = static_cast<uint32_t>(info.start_row);
+    const uint32_t row = static_cast<uint32_t>(u.start_row);
     const bool rising = jobs_.empty() || row > jobs_[jobs_.count() - 1].first_row;
-    if (skip >= unit.size() || info.start_row < 0 || row >= height_mbs_ || !rising) [[unlikely]] return false;
+    if (skip >= unit.size() || u.start_row < 0 || row >= rows || !rising) [[unlikely]] return false;
     intel_mfx::Vc1BsdJob j;
     j.data_offset = static_cast<uint32_t>(base + skip);
     j.data_size = static_cast<uint32_t>(unit.size() - skip);
@@ -274,7 +347,9 @@ bool IntelSklVc1Decoder::build_units(const vc1::OffloadPicture& picture, uint64_
     if (!jobs_.push_back(j)) [[unlikely]] return false;
     base += unit.size();
   }
-  for (uint64_t k = 0; k < n; ++k) jobs_[k].next_row = k + 1 < n ? jobs_[k + 1].first_row : height_mbs_;
+  const uint64_t n = jobs_.count();
+  if (n == 0) [[unlikely]] return false;
+  for (uint64_t k = 0; k < n; ++k) jobs_[k].next_row = k + 1 < n ? jobs_[k + 1].first_row : rows;
   *count = n;
   return true;
 }
@@ -364,9 +439,408 @@ bool IntelSklVc1Decoder::read_back(int slot, const vc1::OffloadPicture& picture)
                                           picture.plane[2], static_cast<uint32_t>(picture.stride[2]), 0, 1);
 }
 
+// ---- interlaced sequences ----------------------------------------------------------------------------------------------------------
+
+// The units of an interlaced frame (or field pair) as this class reads them: the frame unit with the frame's (or first field's) header,
+// each slice with its address and, when it repeats it, the picture header, and the field unit with the second field's header. A field
+// pair's slices belong to the second field when their address is past the first field's rows (SLICE_ADDR counts on from them); they
+// must follow its field unit. False for a damaged header, units out of order, a frame whose header disagrees with what the CPU decoder
+// read up to UVSAMP, and a field pair without its second field (the CPU decoder decodes no first field alone).
+bool IntelSklVc1Decoder::read_interlaced_units(const vc1::OffloadPicture& picture, uint32_t* parts) {
+  const vc1::SequenceHeader& seq = *picture.seq;
+  const vc1::PictureHeader& pic = *picture.pic;
+  const uint64_t n = picture.units.size();
+  if (n == 0 || n > kMaxUnits) [[unlikely]] return false;
+  units_.clear();
+  ConstByteView frame = picture.units[0];
+  if (starts_with_start_code(frame)) {
+    if (frame[3] != kCodeFrame) [[unlikely]] return false;
+    frame = frame.subview(4);
+  }
+  uint32_t mb_bits = 0;
+  if (!reader_.read_frame(seq, frame, last_refdist_, &headers_[0], &planes_[0], &mb_bits)) [[unlikely]] return false;
+  const vc1::PictureHeader& h = headers_[0];
+  const bool field = h.fcm == vc1::kFcmFieldInterlace;
+  const bool agrees = h.fcm == pic.fcm && !h.skipped && h.tff == pic.tff && h.rnd == pic.rnd && h.uvsamp == pic.uvsamp &&
+                      (field ? h.fptype == pic.fptype : h.type == pic.type);
+  if (!agrees) [[unlikely]] return false;
+  const uint32_t rows = field ? (height_mbs_ + 1) / 2 : height_mbs_;
+  UnitRef first;
+  first.stored = frame;
+  if (!units_.push_back(first)) [[unlikely]] return false;
+  units_[0].mb_bits = mb_bits;
+  bool second = false;
+  for (uint64_t k = 1; k < n; ++k) {
+    const ConstByteView unit = picture.units[k];
+    if (!starts_with_start_code(unit)) [[unlikely]] return false;
+    const uint8_t code = unit[3];
+    UnitRef u;
+    u.stored = unit.subview(4);
+    if (code == kCodeSlice) {
+      vc1::PictureHeader repeated;
+      uint32_t address = 0;
+      if (!reader_.read_slice(seq, u.stored, last_refdist_, &repeated, &slice_planes_, &address, &u.mb_bits)) [[unlikely]] return false;
+      const bool in_second = field && address >= rows;
+      if (in_second != second || address >= (field ? 2 * rows : rows)) [[unlikely]] return false;
+      u.part = second ? 1 : 0;
+      u.start_row = static_cast<int>(second ? address - rows : address);
+    } else if (code == kCodeField) {
+      if (!field || second) [[unlikely]] return false;
+      if (!reader_.read_second_field(seq, headers_[0], u.stored, &headers_[1], &planes_[1], &u.mb_bits)) [[unlikely]] return false;
+      second = true;
+      u.part = 1;
+      u.start_row = 0;
+    } else [[unlikely]] {
+      return false;
+    }
+    if (!units_.push_back(u)) [[unlikely]] return false;
+  }
+  if (field && !second) [[unlikely]] return false;
+  // REFDIST of a pair of I and P fields is what later B field pairs use (and 0 without REFDIST_FLAG).
+  if (field) last_refdist_ = h.refdist;
+  *parts = second ? 2 : 1;
+  return true;
+}
+
+// Intensity compensation of the reference fields (8.3.8 and its interlaced forms: LUMSCALE and LUMSHIFT), kept with the surfaces the way the reference
+// driver does: a progressive or interlaced frame P picture replaces what both fields of its forward reference had with one compensation;
+// a P field adds one to each reference field INTCOMPFIELD names and the field refers to (both with NUMREF, else the one of REFFIELD),
+// the top field's scale and shift first. A field can be compensated twice (by both fields of the next frame): the double form.
+void IntelSklVc1Decoder::apply_intensity_compensation(const Part& part, const SklVc1RefFields& refs, uint32_t parity) {
+  const vc1::PictureHeader& h = *part.h;
+  auto add = [&](int slot, uint32_t p, int scale, int shift) {
+    if (slot < 0 || static_cast<uint32_t>(slot) >= kSurfaces) return;
+    FieldState& f = surfaces_[slot].field[p];
+    const uint8_t s = static_cast<uint8_t>(scale & 63), t = static_cast<uint8_t>(shift & 63);
+    if (!part.field) {
+      f.ic_count = 1;
+      f.ic_scale[0] = s;
+      f.ic_shift[0] = t;
+      return;
+    }
+    if (f.ic_count >= 2) return;
+    f.ic_scale[f.ic_count] = s;
+    f.ic_shift[f.ic_count] = t;
+    ++f.ic_count;
+  };
+  if (!part.field) {
+    add(refs.slot[0], 0, h.lumscale, h.lumshift);
+    add(refs.slot[2], 1, h.lumscale, h.lumshift);
+    return;
+  }
+  const uint32_t polarity = h.reffield ? parity : parity ^ 1u;
+  for (uint32_t p = 0; p < 2; ++p) {
+    if (!((h.intcompfield >> p) & 1) || (!h.numref && polarity != p)) continue;
+    add(refs.slot[p == 0 ? 0 : 2], p, p ? h.lumscale2 : h.lumscale, p ? h.lumshift2 : h.lumshift);
+  }
+}
+
+// One job of an interlaced sequence (a frame, or field `index` of a field pair), as Media 2.2 frames it.
+IntelSklVc1Decoder::PartResult IntelSklVc1Decoder::run_part(IntelSklGt& gt, const vc1::OffloadPicture& picture, const Part& part, uint32_t index) {
+  using namespace intel_mfx;
+  using LongPic = packet::MfdVc1LongPicState;
+  using Pred = packet::MfxVc1PredPipeState;
+  const vc1::SequenceHeader& seq = *picture.seq;
+  const vc1::PictureHeader& h = *part.h;
+  const int slot = picture.slot;
+  const int type = h.type;
+  const bool intra = type == vc1::kPictureI || type == vc1::kPictureBI;
+  const bool interlaced_frame = h.fcm == vc1::kFcmFrameInterlace;
+  // The field's parity: the first field is the top one when TFF is set.
+  const uint32_t parity = part.field ? ((h.tff ? 0u : 1u) ^ (part.second ? 1u : 0u)) : 0u;
+  Surface& here = surfaces_[slot];
+  if (!part.second) {
+    // A new picture in the surface: what earlier pictures left with it (types, compensations, direct motion vectors) goes.
+    here.forget();
+    here.interlaced = h.fcm != vc1::kFcmProgressive;
+  }
+  if (part.field) {
+    here.field[parity].type = type;
+  } else {
+    here.field[0].type = here.field[1].type = type;
+  }
+
+  // The references: a P frame or first field its forward anchor; the second P field of an I/P frame the anchor before its frame (the
+  // CPU decoder names none for an intra frame); a B picture both anchors.
+  int forward = picture.forward_slot;
+  const bool second_p = part.second && type == vc1::kPictureP;
+  if (second_p && forward < 0) forward = picture.anchor_slot[1];
+  const int backward = type == vc1::kPictureB ? picture.backward_slot : -1;
+  if ((type == vc1::kPictureP && forward < 0 && !second_p) || (type == vc1::kPictureB && (forward < 0 || backward < 0))) [[unlikely]] {
+    return PartResult::Failed;
+  }
+  const SklVc1RefFields refs = vc1_reference_fields(slot, forward, backward, part.second, h.tff);
+  uint64_t current = 0, ref_address[4] = {0, 0, 0, 0};
+  if (!surface(gt, slot, &current)) [[unlikely]] return PartResult::Failed;
+  if (!intra) {
+    for (uint32_t i = 0; i < 4; ++i)
+      if (refs.slot[i] < 0 || !surface(gt, refs.slot[i], &ref_address[i])) [[unlikely]] return PartResult::Failed;
+  }
+  if (type == vc1::kPictureP && h.use_ic) apply_intensity_compensation(part, refs, parity);
+
+  // Direct motion vectors: a P picture (or field) writes its parity's buffer; a B picture reads the backward anchor's of its parity when a
+  // P picture of that parity wrote it.
+  uint64_t dmv_write = 0, dmv_read = 0;
+  bool dmv_valid = false;
+  if (type == vc1::kPictureP) {
+    IntelSklClientBuffer& buffer = parity ? here.direct_mv_bottom : here.direct_mv;
+    if (session_.ensure_buffer(gt, buffer, sizes_.direct_mv) != MemStatus::Ok) [[unlikely]] return PartResult::Failed;
+    dmv_write = buffer.address();
+    here.field[parity].dmv_written = true;
+  } else if (type == vc1::kPictureB) {
+    const Surface& back = surfaces_[backward];
+    const IntelSklClientBuffer& buffer = parity ? back.direct_mv_bottom : back.direct_mv;
+    dmv_valid = back.field[parity].type == vc1::kPictureP && back.field[parity].dmv_written && buffer.valid();
+    dmv_read = dmv_valid ? buffer.address() : 0;
+  }
+
+  AvcBuffers b;
+  b.mocs = mocs_field(kMocsIndexPageTable);   // 9.4/9.5: the page table's caching
+  b.deblocking_enabled = seq.loop_filter;
+  for (uint32_t i = 0; i < kMaxAvcReferenceFrames; ++i) b.reference_pictures[i] = intra ? 0 : ref_address[i % 4];
+  if (session_.ensure_buffer(gt, intra_row_, sizes_.intra_row_store) != MemStatus::Ok ||
+      session_.ensure_buffer(gt, deblocking_row_, sizes_.deblocking_row_store) != MemStatus::Ok ||
+      session_.ensure_buffer(gt, bsd_mpc_, sizes_.bsd_mpc_row_store) != MemStatus::Ok) [[unlikely]] {
+    return PartResult::Failed;
+  }
+  b.current_picture = current;
+  b.intra_row_store = intra_row_.address();
+  b.deblocking_row_store = deblocking_row_.address();
+  b.bsd_mpc_row_store = bsd_mpc_.address();
+  const bool bitplanes = !part.planes[0].empty() || !part.planes[1].empty() || !part.planes[2].empty();
+  if (bitplanes) {
+    if (session_.ensure_buffer(gt, bitplane_, sizes_.bitplane) != MemStatus::Ok) [[unlikely]] return PartResult::Failed;
+    if (!vc1_pack_planes(part.planes, width_mbs_, part.rows, sizes_.bitplane_pitch, bitplane_.view())) [[unlikely]] return PartResult::Failed;
+    bitplane_.clean();
+    b.bitplane_read = bitplane_.address();
+  }
+
+  uint64_t unit_count = 0;
+  if (!build_jobs(units_.view(), index, part.rows, true, &unit_count)) [[unlikely]] return PartResult::Failed;
+  const ConstByteView whole = bits_.view();
+  uint64_t bytes = 0;
+  if (session_.upload_bitstream(gt, ArrayView<const ConstByteView>(&whole, 1), &bytes) != MemStatus::Ok) [[unlikely]] return PartResult::Failed;
+  b.bitstream = session_.bitstream_address();
+
+  // MFD_VC1_LONG_PIC_STATE: everything the header says.
+  const int mode = h.mv_mode == vc1::kMvIntensityComp ? h.mv_mode2 : h.mv_mode;
+  const bool inter = type == vc1::kPictureP || type == vc1::kPictureB;
+  const bool unified = inter && !interlaced_frame;   // (an interlaced frame's vectors have no picture-level mode)
+  LocalPacket<LongPic> lp;
+  lp.set(LongPic::kPictureWidthInMbs, width_mbs_ - 1);
+  lp.set(LongPic::kPictureHeightInMbs, part.rows - 1);
+  lp.set(LongPic::kVc1Profile, LongPic::kVc1ProfileAdvancedProfile);
+  lp.set(LongPic::kSecondField, part.second);
+  lp.set(LongPic::kOverlapSmoothingEnable, advanced_overlap(seq, h));
+  lp.set(LongPic::kLoopFilterEnable, seq.loop_filter);
+  lp.set(LongPic::kMvMode, unified ? (mode == vc1::kMv1MvHpelBilin ? 8u : 0u) | (seq.fastuvmc ? 1u : 0u) : 0u);
+  lp.set(LongPic::kSyncMarker, seq.resync_marker);
+  lp.set(LongPic::kInterpolationRounderControl, static_cast<uint32_t>(h.rnd & 1));
+  lp.set(LongPic::kImplicitQuantizer, seq.quantizer_mode == vc1::kQuantFrameImplicit);
+  lp.set(LongPic::kDmvSurfaceValid, dmv_valid);
+  lp.set(LongPic::kBitplaneBufferPitch, sizes_.bitplane_pitch - 1);
+  if (type == vc1::kPictureB && h.bfraction_index >= 0 && h.bfraction_index < 21) lp.set(LongPic::kBScaleFactor, kBScaleFactor[h.bfraction_index]);
+  lp.set(LongPic::kPqValue, static_cast<uint32_t>(h.pq));
+  const uint32_t fcm = h.fcm == vc1::kFcmProgressive ? 0u : interlaced_frame ? 1u : (h.tff ? 2u : 3u);
+  lp.set(LongPic::kFrameCodingMode, fcm);
+  // A field's picture type is FPTYPE (the engine takes the field's own from it and the second field bit), a frame's its type.
+  lp.set(LongPic::kPictureType, part.field ? static_cast<uint32_t>(h.fptype & 7) : static_cast<uint32_t>(type));
+  lp.set(LongPic::kCondover, h.condover == vc1::kCondOverAll ? 2u : h.condover == vc1::kCondOverSelect ? 3u : 0u);
+  lp.set(LongPic::kPqUniform, h.pquantizer);
+  lp.set(LongPic::kHalfQp, h.halfpq);
+  uint32_t alt_pq = static_cast<uint32_t>(h.altpq), alt_config = 0, alt_mask = 0;
+  if (seq.dquant == 2) {
+    alt_config = 1;
+    alt_mask = 0xF;
+  } else if (seq.dquant == 1) {
+    if (!h.dquantfrm) {
+      alt_pq = 0;
+    } else if (h.dqprofile == vc1::kDqAllMbs) {
+      alt_config = h.dqbilevel ? 3 : 2;
+    } else {
+      alt_config = 1;
+      if (h.dqprofile == vc1::kDqFourEdges) alt_mask = 0xF;
+      else if (h.dqprofile == vc1::kDqDoubleEdges) alt_mask = h.dqsbedge == 3 ? 0x9u : (0x3u << h.dqsbedge);
+      else alt_mask = 0x1u << h.dqsbedge;
+    }
+  } else {
+    alt_pq = 0;
+  }
+  lp.set(LongPic::kAlternativePqValue, alt_pq & 31);
+  lp.set(LongPic::kAlternativePqConfiguration, alt_config);
+  lp.set(LongPic::kAlternativePqEdgeMask, alt_mask & 0xF);
+  lp.set(LongPic::kExtendedMvRange, static_cast<uint32_t>(h.mvrange & 3));
+  lp.set(LongPic::kExtendedDmvRange, static_cast<uint32_t>(h.dmvrange & 3));
+  if (part.field) {
+    // The reference distances of a field pair: REFDIST for I and P fields, FRFD and BRFD (from REFDIST and BFRACTION) for B fields.
+    const bool b_field = type == vc1::kPictureB || type == vc1::kPictureBI;
+    lp.set(LongPic::kForwardReferenceDistance, static_cast<uint32_t>((b_field ? h.frfd : h.refdist) & 15));
+    lp.set(LongPic::kBackwardReferenceDistance, b_field ? static_cast<uint32_t>(h.brfd & 15) : 0u);
+    lp.set(LongPic::kNumberOfReferences, type == vc1::kPictureB ? 1u : static_cast<uint32_t>(type == vc1::kPictureP && h.numref));
+    // One reference field: REFFIELD 0 is the field of the other parity (the temporally closest), 1 the one of the same parity.
+    if (type == vc1::kPictureP && !h.numref) lp.set(LongPic::kReferenceFieldPicturePolarity, h.reffield ? parity : parity ^ 1u);
+  }
+  lp.set(LongPic::kFastUvMotionCompensation, seq.fastuvmc);
+  lp.set(LongPic::kFourMvSwitch, interlaced_frame && type == vc1::kPictureP && h.fourmvswitch);
+  if (unified) lp.set(LongPic::kUnifiedMvMode, unified_mv_mode(mode));
+  const bool progressive = h.fcm == vc1::kFcmProgressive;
+  lp.set(LongPic::kCodedBlockPatternTable, static_cast<uint32_t>((progressive ? h.cbptab : h.icbptab) & 7));
+  lp.set(LongPic::kIntraTransformDcTable, static_cast<uint32_t>(h.dc_table_index & 1));
+  lp.set(LongPic::kPictureLevelTransformChromaAcCodingSetIndex, static_cast<uint32_t>(h.c_ac_table_index & 3));
+  lp.set(LongPic::kPictureLevelTransformLumaAcCodingSetIndex, static_cast<uint32_t>((intra ? h.y_ac_table_index : h.c_ac_table_index) & 3));
+  if (!progressive) {
+    lp.set(LongPic::kMbModeTable, static_cast<uint32_t>(h.mbmodetab & 7));
+    lp.set(LongPic::kN2MvBlockPatternTable, static_cast<uint32_t>(h.twomvbptab & 3));
+    lp.set(LongPic::kN4MvBlockPatternTable, static_cast<uint32_t>(h.fourmvbptab & 3));
+  }
+  lp.set(LongPic::kMvTable, static_cast<uint32_t>((progressive ? h.mv_table_index : h.imvtab) & 7));
+  if (!intra) {
+    // Without variable-sized transform coding every block uses the 8x8 transform; the engine is told so.
+    lp.set(LongPic::kMbTransformType, seq.vstransform ? h.ttmbf : true);
+    const int tt = seq.vstransform ? h.ttfrm : vc1::kTt8x8;
+    lp.set(LongPic::kPictureLevelTransformType, tt == vc1::kTt8x4 ? 1u : tt == vc1::kTt4x8 ? 2u : tt == vc1::kTt4x4 ? 3u : 0u);
+  }
+  lp.set(LongPic::kFieldtxRaw, h.fieldtx_raw);
+  lp.set(LongPic::kAcpredRaw, h.acpred_raw);
+  lp.set(LongPic::kOverflagsRaw, h.overflags_raw);
+  lp.set(LongPic::kDirectmbRaw, h.direct_raw);
+  lp.set(LongPic::kSkipmbRaw, h.skip_raw);
+  lp.set(LongPic::kMvtypembRaw, h.mv_type_raw);
+  lp.set(LongPic::kForwardmbRaw, h.forward_raw);
+  lp.set(LongPic::kBitplaneBufferPresent, bitplanes);
+
+  // MFX_VC1_PRED_PIPE_STATE: the compensations of the forward reference fields (single, and double for a field compensated twice) and
+  // of the backward ones (single), and which references are interlaced (their boundaries are replicated by field). The top fields are
+  // the first of each pair of fields, the bottom ones (interlaced pictures only) the second.
+  LocalPacket<Pred> pp;
+  if (inter) {
+    const bool both = h.fcm != vc1::kFcmProgressive;
+    uint32_t single_fwd = 0, double_fwd = 0, single_bwd = 0, replication = 0;
+    const FieldState& ft = surfaces_[refs.slot[0]].field[0];
+    single_fwd |= ft.ic_count > 0 ? 1u : 0u;
+    double_fwd |= ft.ic_count > 1 ? 1u : 0u;
+    pp.set(Pred::kLumscale1SingleFwd, ft.ic_scale[0]);
+    pp.set(Pred::kLumshift1SingleFwd, ft.ic_shift[0]);
+    pp.set(Pred::kLumscale1DoubleFwd, ft.ic_scale[1]);
+    pp.set(Pred::kLumshift1DoubleFwd, ft.ic_shift[1]);
+    replication |= surfaces_[refs.slot[0]].interlaced ? 1u : 0u;
+    if (both) {
+      const FieldState& fb = surfaces_[refs.slot[2]].field[1];
+      single_fwd |= fb.ic_count > 0 ? 2u : 0u;
+      double_fwd |= fb.ic_count > 1 ? 2u : 0u;
+      pp.set(Pred::kLumscale2SingleFwd, fb.ic_scale[0]);
+      pp.set(Pred::kLumshift2SingleFwd, fb.ic_shift[0]);
+      pp.set(Pred::kLumscale2DoubleFwd, fb.ic_scale[1]);
+      pp.set(Pred::kLumshift2DoubleFwd, fb.ic_shift[1]);
+      replication |= surfaces_[refs.slot[2]].interlaced ? 4u : 0u;
+    }
+    if (type == vc1::kPictureB) {
+      const FieldState& bt = surfaces_[refs.slot[1]].field[0];
+      single_bwd |= bt.ic_count > 0 ? 1u : 0u;
+      pp.set(Pred::kLumscale1SingleBwd, bt.ic_scale[0]);
+      pp.set(Pred::kLumshift1SingleBwd, bt.ic_shift[0]);
+      replication |= surfaces_[refs.slot[1]].interlaced ? 2u : 0u;
+      if (both) {
+        const FieldState& bb = surfaces_[refs.slot[3]].field[1];
+        single_bwd |= bb.ic_count > 0 ? 2u : 0u;
+        pp.set(Pred::kLumscale2SingleBwd, bb.ic_scale[0]);
+        pp.set(Pred::kLumshift2SingleBwd, bb.ic_shift[0]);
+        replication |= surfaces_[refs.slot[3]].interlaced ? 8u : 0u;
+      }
+    }
+    pp.set(Pred::kVinIntensitycompSingleFwden, single_fwd);
+    pp.set(Pred::kVinIntensitycompDoubleFwden, double_fwd);
+    pp.set(Pred::kVinIntensitycompSingleBwden, single_bwd);
+    pp.set(Pred::kReferenceFrameBoundaryReplicationMode, replication);
+  }
+  if (!lp.ok() || !pp.ok()) [[unlikely]] return PartResult::Failed;
+
+  ArrayView<uint32_t> space;
+  if (session_.begin_batch(gt, kFixedJobDwords + unit_count * kUnitDwords, &space) != MemStatus::Ok) [[unlikely]] return PartResult::Failed;
+  DwordWriter w(space);
+  emit_mi_flush(w);
+  emit_pipe_mode_select(w, kFormatVc1, /*post_deblocking_output=*/seq.loop_filter, /*pre_deblocking_output=*/!seq.loop_filter);
+  emit_surface_state(w, width_mbs_ * 16, height_mbs_ * 16, layout_);
+  emit_pipe_buf_addr_state(w, b);
+  emit_bsp_buf_base_addr_state(w, b);
+  lp.emit(w);
+  pp.emit(w);
+  emit_vc1_directmode_state(w, dmv_write, dmv_read, b.mocs);
+  emit_ind_obj_base_addr_state(w, b.bitstream, b.mocs);
+  for (uint64_t k = 0; k < unit_count; ++k) emit_vc1_bsd_object(w, jobs_[k]);
+  if (!w.ok()) [[unlikely]] return PartResult::Failed;
+
+  SklDecodeStatus status;
+  const MemStatus st = session_.run(gt, w.count(), &status);
+  if (st == MemStatus::Timeout) [[unlikely]] return PartResult::Timeout;   // the engine may still write the surfaces: left alone
+  if (st != MemStatus::Ok) [[unlikely]] return PartResult::Failed;
+  last_status_ = status;
+  if (status.error_flags != 0) ++flagged_;   // the engine concealed what it could not decode; the picture is kept
+  return PartResult::Ok;
+}
+
+bool IntelSklVc1Decoder::interlaced_picture(IntelSklGt& gt, const vc1::OffloadPicture& picture) {
+  // An earlier picture that timed out still owns the memory: nothing of it is touched (not even greyed) until the GT ended it.
+  if (session_.quiescent() != MemStatus::Ok) [[unlikely]] return false;
+  const vc1::SequenceHeader& seq = *picture.seq;
+  const vc1::PictureHeader& pic = *picture.pic;
+  if (!open_surfaces(static_cast<uint32_t>(seq.mb_width), static_cast<uint32_t>(seq.mb_height))) [[unlikely]] return false;
+  const int slot = picture.slot;
+  Part parts[2];
+  uint32_t count = 1;
+  if (pic.fcm == vc1::kFcmProgressive) {
+    // A progressive picture of an interlaced sequence: the CPU decoder read all of it, the bit planes included.
+    uint64_t n = 0;
+    if (!build_units(picture, &n)) [[unlikely]] {
+      grey(slot);
+      return false;
+    }
+    parts[0].h = &pic;
+    parts[0].rows = height_mbs_;
+    if (pic.type == vc1::kPictureP) {
+      parts[0].planes[1] = picture.skip_plane;
+      parts[0].planes[2] = picture.mv_type_plane;
+    } else if (pic.type == vc1::kPictureB) {
+      parts[0].planes[0] = picture.direct_plane;
+      parts[0].planes[1] = picture.skip_plane;
+    } else {
+      parts[0].planes[1] = picture.acpred_plane;
+      parts[0].planes[2] = picture.overflags_plane;
+    }
+  } else {
+    if (!read_interlaced_units(picture, &count)) [[unlikely]] {
+      grey(slot);
+      return false;
+    }
+    const bool field = headers_[0].fcm == vc1::kFcmFieldInterlace;
+    for (uint32_t i = 0; i < count; ++i) {
+      parts[i].h = &headers_[i];
+      parts[i].field = field;
+      parts[i].second = i == 1;
+      parts[i].rows = field ? (height_mbs_ + 1) / 2 : height_mbs_;
+      for (uint32_t k = 0; k < 3; ++k) parts[i].planes[k] = planes_[i].view(k);
+    }
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const PartResult r = run_part(gt, picture, parts[i], i);
+    if (r == PartResult::Timeout) [[unlikely]] return false;
+    if (r != PartResult::Ok) [[unlikely]] {
+      grey(slot);
+      return false;
+    }
+  }
+  surfaces_[slot].type = pic.type;
+  if (!read_back(slot, picture)) [[unlikely]] {
+    grey(slot);
+    return false;
+  }
+  return true;
+}
+
 bool IntelSklVc1Decoder::engine_picture(IntelSklGt& gt, const vc1::OffloadPicture& picture) {
   using namespace intel_mfx;
   if (!picture.seq || !picture.pic || picture.slot < 0 || static_cast<uint32_t>(picture.slot) >= kSurfaces) [[unlikely]] return false;
+  if (picture.seq->interlace) return interlaced_picture(gt, picture);
   // An earlier picture that timed out still owns the memory: nothing of it is touched (not even greyed) until the GT ended it.
   if (session_.quiescent() != MemStatus::Ok) [[unlikely]] return false;
   const vc1::SequenceHeader& seq = *picture.seq;

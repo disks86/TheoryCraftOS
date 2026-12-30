@@ -30,8 +30,10 @@
 //     read before the files, since it chooses the kicker RLC image (8.1);
 //   - the IH hooks: bus mastering through the PCI command register (14.2 step 6); the PSP register write of a VF is refused (this
 //     driver binds bare-metal functions only).
-// The PSP's load hooks: memory training is not asked on GFX9 (no GDDR6, PspLoadContext), PrepareMp1ForUnload is refused (no SMU
-// messages from here), a TA's own initialisation (RAS, XGMI) is refused so the loader unloads that TA (FirmwarePspSmu.md 7.2 step 13).
+// The PSP's load hooks: memory training is not asked on GFX9 (no GDDR6, PspLoadContext); PrepareMp1ForUnload goes to the running PMFW
+// of Vega 20 / Arcturus (AmdGfx9DgpuSmu); a TA's own initialisation is start_loader_ta's (AmdGfx9PspTas: RAP, secure display, HDCP and
+// DTM; RAS and XGMI are refused there). The RAS TA of a RAS chip with ECC (set_ras_config) is started after the loader with its init
+// flags and the GECC step through FirmwarePspSmu's AmdFwRasTa (D57), and terminated before the loader's suspend.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -44,11 +46,15 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9BringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9FwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Memory.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Nbio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9PreOs.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9PspLoad.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9PspTas.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Reset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Smu.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9UmcRas.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Video.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9VramAccess.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -84,7 +90,8 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
                                    public IGmcPlatform,
                                    public IAmdGfx9IhPlatform,
                                    public amd_fw::IPspLoadHooks,
-                                   public IResetFirmware {
+                                   public IResetFirmware,
+                                   public IAmdGfx9VideoPlatform {
  public:
   // `gc` gives the GFXOFF status poll of 15.5 to the APU SMU; `external_revision` (1.2) identifies the display for the VGA release.
   AmdGfx9DeviceEngines(allocators::IAllocator& allocator, driver::ITimeSource& time, AmdGfx9Gtt& gtt, AmdGfx9FwDevice& fw, AmdGfx9Gc& gc,
@@ -97,6 +104,7 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
   // --- IAmdGfx9BringUpPlatform
   [[nodiscard]] bool allocate(uint64_t bytes, uint64_t alignment, BringUpBuffer* out) override;
   void release(BringUpBuffer& buffer) override;
+  [[nodiscard]] bool place_cp_table(ArrayView<const uint32_t> table, uint64_t* mc_address) override;
   [[nodiscard]] bool load_microcode(bool resume, MicrocodeState* out) override;
   void unload_microcode(bool suspend) override;
   IGmcPlatform& gmc_platform() override { return *this; }
@@ -119,9 +127,49 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
   // unit was unloaded) and the APU SMU mode 2 (false on a discrete chip).
   [[nodiscard]] bool psp_mode1_reset() override;
   [[nodiscard]] bool smu_mode2_reset() override;
+
+  // --- IAmdGfx9VideoPlatform (13.2, 18 step 9): GTT buffers and the APU SMU's PowerUpVcn / PowerDownVcn.
+  [[nodiscard]] bool allocate_video(uint64_t bytes, GttBuffer* out) override;
+  void release_video(GttBuffer& buffer) override;
+  [[nodiscard]] bool vcn_power(bool up) override;
+  // What the video start needs from the last load: the address the PSP answered for the VCN image (0 when it was not loaded), its
+  // size, and whether the `_vcn` file was bad; the same for the UVD 7 image of each instance (UVD, UVD1) with its version word.
+  VideoInputs video_inputs(uint32_t gb_addr_config) const;
   // The next microcode loads belong to a reset's recovery (AmdgpuCore.md 15.4 step 6): the loader runs with `in_reset` and not as a
   // resume (FirmwarePspSmu.md 7.2: the reservation query is skipped, the RAS rule of the SMU load applies).
   void set_in_reset(bool in_reset) { in_reset_ = in_reset; }
+  // 8.4: the VRAM the CP table is copied into (`vram_mc_start`: the MC address of VRAM offset 0, McLayout::vram_start) and the HDP
+  // that the copy written through the BAR or MM_INDEX passes (10.4). Without it place_cp_table refuses. The three outlive this object.
+  void set_vram(AmdGfx9VramHeap* heap, AmdGfx9VramAccess* vram, uint64_t vram_mc_start, AmdGfx9Nbio* nbio) {
+    heap_ = heap;
+    vram_ = vram;
+    vram_mc_start_ = vram_mc_start;
+    nbio_ = nbio;
+  }
+  // The VRAM offset of the CP table copy, or empty before the first place_cp_table.
+  Optional<uint64_t> cp_table_offset() const { return cp_table_ ? Optional<uint64_t>(cp_table_offset_) : Optional<uint64_t>(); }
+  // The RAS decision of the device (gfx9_ras_config from the VBIOS), before the first load_microcode.
+  void set_ras_config(const Gfx9RasConfig& ras) { ras_ = ras; }
+  const Gfx9RasConfig& ras_config() const { return ras_; }
+
+  // What the last load did with the RAS TA (D57).
+  struct RasTaResult {
+    bool tried = false;                                   // RAS enabled: the TA was looked for
+    bool running = false;                                 // initialised and kept
+    amd_fw::PspStatus gecc_status = amd_fw::PspStatus::Ok;
+    amd_fw::GeccAction gecc = amd_fw::GeccAction::None;
+    amd_fw::RasOutcome outcome;                           // NotSupported: no RAS TA in the `_ta` file
+  };
+  const RasTaResult& ras_ta_result() const { return ras_result_; }
+  // The RAS TA for the RAS commands of Vega.Ras.md (feature enable, injection, address query); null when it is not running.
+  amd_fw::AmdFwRasTa* ras_ta() { return ras_ta_ && ras_ta_->initialized() ? ras_ta_.get() : nullptr; }
+  // ta_bit() of the TAs ta_started accepted in the last load, and what it saw for each.
+  uint8_t tas_started() const { return ta_started_; }
+  TaStart ta_result(amd_fw::TaImage ta) const {
+    const uint32_t i = static_cast<uint32_t>(ta);
+    return i < amd_fw::kTaImageCount ? ta_results_[i] : TaStart::kNotHere;
+  }
+  AmdGfx9DgpuSmu& dgpu_smu() { return dgpu_smu_; }
 
   // What keeps the bring-up from completing on this chip before it writes anything (a hook above that must refuse), or nullptr. The
   // device does not start a bring-up that would stop half-way with the pre-OS display still scanning out of VRAM.
@@ -142,11 +190,13 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
   uint32_t smu_firmware() const { return smu_firmware_; }
 
  private:
-  static constexpr uint32_t kFiles = 13;   // pfp me ce mec mec2 rlc sdma0 sdma1 smc cap sos asd ta
+  static constexpr uint32_t kFiles = 15;   // pfp me ce mec mec2 rlc sdma0 sdma1 smc cap sos asd ta vcn uvd
   [[nodiscard]] bool read_smu_version();
   [[nodiscard]] bool read_files();
   [[nodiscard]] bool prepare();
   void drop_psp();
+  void stop_tas();
+  void start_ras_ta();
   bool apu_smu_ready() { return apu_smu_status_ == ApuSmuStatus::kOk; }
 
   allocators::IAllocator& allocator_;
@@ -160,6 +210,13 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
   uint32_t external_revision_;
   AmdGfx9ApuSmu apu_smu_;
   ApuSmuStatus apu_smu_status_ = ApuSmuStatus::kNotApu;
+  AmdGfx9DgpuSmu dgpu_smu_;
+  ApuSmuStatus dgpu_smu_status_ = ApuSmuStatus::kNotSupported;
+  Gfx9RasConfig ras_;
+  RasTaResult ras_result_;
+  uint8_t ta_started_ = 0;
+  TaStart ta_results_[amd_fw::kTaImageCount] = {TaStart::kNotHere, TaStart::kNotHere, TaStart::kNotHere, TaStart::kNotHere,
+                                                TaStart::kNotHere, TaStart::kNotHere, TaStart::kNotHere, TaStart::kNotHere};
   AmdGfx9UmcRas umc_ras_;
   VgaReleaseStatus vga_status_ = VgaReleaseStatus::kNoDisplay;
   MicrocodeError error_ = MicrocodeError::kNone;
@@ -180,11 +237,19 @@ class AmdGfx9DeviceEngines final : public IAmdGfx9BringUpPlatform,
   amd_fw::PspUcode ucodes_[kMaxPspImages];
   UniquePointer<amd_fw::AmdFwPsp> psp_;
   UniquePointer<amd_fw::AmdFwPspLoader> loader_;
+  UniquePointer<amd_fw::AmdFwRasTa> ras_ta_;
   amd_fw::PspLoadReport report_;
   // The bring-up's buffers are carved from one GTT block (the bring-up takes some 60 buffers on Arcturus, more than the GTT's slots):
   // a bump allocator over kArenaBytes, given back to the GTT when its last piece is released. BringUpBuffer::handle counts the pieces.
   static constexpr uint64_t kArenaBytes = 4ull << 20;
   GttBuffer arena_;
+  AmdGfx9VramHeap* heap_ = nullptr;
+  AmdGfx9VramAccess* vram_ = nullptr;
+  AmdGfx9Nbio* nbio_ = nullptr;
+  uint64_t vram_mc_start_ = 0;
+  uint64_t cp_table_offset_ = 0;
+  uint64_t cp_table_bytes_ = 0;
+  bool cp_table_ = false;
   uint64_t arena_used_ = 0;
   uint32_t arena_pieces_ = 0;
   uint32_t next_handle_ = 0;

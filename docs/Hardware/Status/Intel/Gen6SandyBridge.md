@@ -49,9 +49,24 @@ by the 11.9 rules and copying the pixels of present's XY_SRC_COPY_BLT (G10b). Ro
 SIMD4x2 vertex and SIMD8 pixel kernels on the ExecutionUnitIsa EU model, setup, the rasteriser, a sampler that reads the bound surface
 and sampler state, the output merger and depth, and IntelGen6PixelTest compares the pixels with a reference computed from the API's
 rules. The same pass made present work on the pre-production parts without the blitter (section 16): a rectangle draw with a copy
-kernel on the render ring. The review after it found the 3D device's remaining features (G10e) still open.
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes: 39 sources compiled with the kernel
-flags, 0 warnings, 31 tests passed under ASan and UBSan (TSan: see the open gaps).
+kernel on the render ring. The review after it found the 3D device's remaining features (G10e) still open. Round 4, pass 2 added
+to the 3D device instancing, every vertex format, the occlusion, statistics and timestamp queries and several colour targets
+(G10e, first part). Round 4, pass 3 added the stencil test with the separate W-tiled stencil buffer, sampled depth images after a
+depth resolve and copy_image through the 3D pipeline (G10e, second part). Round 4, pass 4 (wave 2 pass 3) added 2D array, cube and
+3D textures (kFeatureTextureKinds) and X-tiled colour images with the CPU-side swizzle of 9.6 (G10e, third part). Round 4, pass 5
+(wave 2 pass 4) added 4x multisampling (kFeatureMultisample): interleaved colour and depth/stencil attachments, per-sample coverage,
+depth and stencil, alpha to coverage and resolve_image through the 3D pipeline; the pipeline model gained per-sample rasterisation,
+depth, stencil and render-target writes. Round 4, pass 6 (wave 2 pass 5) added sample copies (kFeature2SampleCopies: copy_samples of
+colour, depth and stencil planes through the 3D pipeline, the stencil through 11.11's Y-tiled view of W-tiled memory), depth resolves
+and every resolve mode (kFeatureDepthResolve, kFeatureResolveModes); the pipeline model
+gained 4x depth resolves, HiZ resolves that read the depth back from memory, unblended R32_FLOAT and R8_UNORM targets and the swizzle of
+W-tiled stencil. Wave 2 pass 6 added stream output of the vertex stage (kFeatureStreamOutput): the driver's stream-output geometry
+kernel of 11.8 (`IntelGen6SolKernel`, assembled by the unit with IntelEuAssembler), the device's SO bindings, fill counts, overflow and
+queries, and a geometry stage in the pipeline model that runs the kernel on a GS thread model (`tests/FakeIntelGen6Gs.hpp`).
+Depth comparisons and stencil-plane reads (the rest of kFeature2DepthTextures) stay open: they need integration request R4 in the
+shared shader back end; geometry shaders need R5.
+`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes: 40 sources compiled with the kernel
+flags, 0 warnings, 33 tests passed under ASan and UBSan (TSan: see the open gaps).
 
 ## Checklist
 
@@ -286,11 +301,181 @@ Derived from section 18 of the document and from every other section, in bring-u
       address not page aligned). The copy kernel is compiled and placed by `initialize()`. Checked by its batch
       (IntelGen6GraphicsDeviceTest) and by its pixels into linear and X-tiled surfaces larger than the image (IntelGen6PixelTest).
 - [ ] G10e The rest of the 3D device that the hardware can serve and the encoders of G5 to G8 already build (section 18 items 17 to
-      21): stencil test with the separate W-tiled stencil buffer; 4x multisampled images with 3DSTATE_MULTISAMPLE and the resolve;
-      cube, 3D and array textures and tiled colour images; more than one colour target; occlusion, timestamp and statistics queries
-      (G8's PIPE_CONTROLs and MI_STORE_REGISTER_MEM); copies and resolves; sampling a depth image after a HiZ resolve. Today each is
-      refused with `GdFailure::Unsupported` (see the open gap "3D device: what is not offered"). Instancing and the vertex formats
-      that need a shader fix-up also need the ExecutionUnitIsa back end to read per-instance data and to emit the fix-up code.
+      21). Done in round 4, pass 2 (wave 2 pass 1), each checked by its batches (IntelGen6GraphicsDeviceTest) and its pixels
+      (IntelGen6PixelTest over the pipeline model):
+      - [x] Instancing (11.6): per-instance attributes from VERTEX_BUFFER_STATE entries 8 to 23 (one per distinct slot and step
+            rate, INSTANCEDATA with the step rate, step 0 as 0xFFFFFFFF: constant), the start instance applied by rebasing those
+            buffers (`first_instance / step` elements) with 3DPRIMITIVE's StartInstanceLocation 0, the instance ID from STORE_IID
+            (first instance 0) or from a device-written R32G32_UINT buffer of (0, first + n) pairs at entry 32 (the interface's ID
+            counts from first_instance; see the open gap "Instance ID and the start instance"). `kFeatureInstancing`.
+      - [x] Every vertex format of the interface (`kFeatureVertexFormats`): the 3-component 8- and 16-bit integer formats by the
+            fetcher's R8G8B8/R16G16B16 forms through `EmulatedVertexFormat`, BGRX8 as B8G8R8A8 with W forced to 1_FP
+            (`VertexElement::w_one`); no shader fix-up is needed for any of them (the 10-10-10-2 SNORM/SCALED forms are not API
+            formats). Vertex buffers carry 16 zeroed bytes of slack so a fetch of the widest element at a buffer's last vertex stays
+            inside the allocation.
+      - [x] Occlusion, timestamp and statistics queries (11.10, G8; `kFeatureOcclusionQueries`, `kFeatureStatisticsQueries`,
+            `kFeatureTimestampQueries`): every `QueryKind` - occlusion and the predicate by PIPE_CONTROL depth-count writes with a
+            depth stall, IA vertices/primitives, VS/PS invocations, the pipeline statistics (IA, VS, GS, clipper, PS: the eight
+            counters of 11.10; HS/DS/CS 0: no such stages) by MI_STORE_REGISTER_MEM pairs of the 64-bit counters after a CS and
+            scoreboard stall, SO primitives written/needed (stream 0: SO_NUM_PRIMS_WRITTEN, SO_PRIM_STORAGE_NEEDED), timestamps by
+            PIPE_CONTROL timestamp writes (36 bits at 80 ns, extended in software across the wrap), the frequency (1 GHz: values
+            are in ns) and disjoint (0). Nested and overlapping queries, the most-recent-open end, slot misuse (`GdFailure::BadQuery`).
+            The device's own clears and HiZ operations inside an open query are bracketed by counter snapshots and subtracted,
+            even across batches (the exclusion records are read after each batch).
+      - [x] More than one colour target (`kFeatureMultipleTargets`, `kFeatureIndependentBlend`, up to 8): render target t at
+            binding table entry t, one BLEND_STATE entry per target (independent, or each as target 0), every target cleared, the
+            fragment kernel compiled again for the pipeline's target count (the message header the back end adds for several
+            targets); a pass with fewer images than the pipeline writes, or an image past `color_target_count`, is refused.
+      Done in round 4, pass 3 (wave 2 pass 2):
+      - [x] Stencil test with the separate W-tiled stencil buffer (3DSTATE_STENCIL_BUFFER, 11.7; `DeviceLimits::stencil`): a D32Float
+            image made with `ImageDesc::stencil` gets an R8 buffer in the gen6 stencil/HiZ layout, W-tiled (9.7, 9.8), zero-filled, bound
+            with the depth and HiZ buffers (separate stencil and HiZ enable together, the doubled pitch minus one); the pipeline's
+            `StencilState` into DEPTH_STENCIL_STATE (function, the three operations through a table to 3D_Stencil_Operation, masks; one
+            state for both faces: double-sided off, as `separate_back_stencil` is kFeature2RasterizerState's, not offered) and its
+            reference into COLOR_CALC_STATE; the buffer written only when an operation can change it and the write mask is not 0; the
+            pass's stencil clear as a rectangle with the pixel shader off, ALWAYS / REPLACE under a full mask with the value as the
+            reference (W-tiled memory cannot be a render target, 11.11), uncounted by queries; a stencil draw into a pass whose depth image
+            has no stencil plane is refused (BadDraw), a stencil plane on a colour image too. The pipeline model reads and writes the
+            stencil bytes in memory by its own W formula, tests before depth at the early or late point (a discarded fragment changes
+            nothing, a kept one that fails takes its fail or depth-fail operation), the back-face set when double-sided. IntelGen6PixelTest:
+            every comparison as a mask, every operation at the ends of its range (clamps, wraps, invert), the compare and write masks,
+            depth-fail operations, back faces, discard, the clear value, passes without the clear; IntelGen6GraphicsDeviceTest: the exact
+            fields of 3DSTATE_STENCIL_BUFFER, DEPTH_STENCIL_STATE and COLOR_CALC_STATE, the clear rectangle, the allocation failure.
+      - [x] Sampling a depth image after a HiZ resolve (`DeviceLimits::sampled_depth`): a D32Float image with kImageDepthAttachment |
+            kImageSampled bound as R32_FLOAT (red the depth, then 0, 0, 1); before the first draw that samples it, when HizTracker says the
+            depth buffer is behind HiZ (a fast clear or rendering with HiZ), the depth resolve of 11.7 runs on that image followed by a
+            texture-cache invalidate, and the tracker marks it resolved (no second resolve while nothing drew into it). The pipeline model
+            writes the depth buffer's Y-tiled memory only at a depth resolve, so a missing resolve reads stale memory (checked by
+            mutation: the test fails without the resolve). The stencil plane of a sampled depth image is refused (`SamplerDesc::stencil`:
+            Unsupported, W-tiled memory cannot be sampled, 11.11), and so are comparisons: the rest of `kFeature2DepthTextures` is the
+            open item below.
+      - [x] Copies (`copy_image`): through the 3D pipeline as 11.11 prescribes for Sandy Bridge (not the blitter): per copy a rectangle
+            over the destination area of the destination level (bound as render target 0 at its LOD) with the copy kernel sampling the
+            source level (a one-level view at its minimum LOD, nearest, clamped) texel for texel, then the render-target flush after the
+            preamble and a texture invalidate, so that later copies and draws read it; uncounted by queries. `copies_from()`: two colour
+            images of this device of the same format (both linear, one sample). Refused: inside a pass (BadPass), the same image, another
+            format, a depth image, a level or a region outside either level, a layer other than 0 (BadDraw). IntelGen6PixelTest copies
+            between levels of both formats, to the right edge, from a pass target its pass cleared, and checks every texel of both
+            destination levels; IntelGen6GraphicsDeviceTest the surfaces, the LODs and the flushes. present() on the pre-production parts
+            uses the same copy.
+      Still open (each refused with `GdFailure::Unsupported` or a null object: the open gap "3D device: what is not offered"):
+      Done in round 4, pass 6 (wave 2 pass 5):
+      - [x] `copy_samples` (kFeature2SampleCopies, 11.11): every sample of a region into another image of the same format, sample
+            count (1 or 4) and kind (2D), outside a pass, both rectangles inside their images, a depth image's depth and, when both
+            images have one, its stencil plane. Each plane is copied by rectangle draws over its memory bound as a single-sampled
+            render target, in pieces of at most 4096 x 4096 view elements from tile corners, each a unit the queries do not count:
+            colour through the X-tiled view of the interleaved samples (the image's format), depth through its Y-tiled memory as
+            R32_FLOAT, the stencil plane through the Y-tiled R8_UNORM view of W-tiled memory of 11.11 (twice as wide, half as tall:
+            `stencil_view_to_w` / `w_to_stencil_view`). Two kernels (TGSI, compiled and placed by `initialize()`; integer operations of
+            the back end) map the target position back to its pixel and sample (the 11.11 decode, or the identity for one sample),
+            kill the positions outside the region, shift the pixel and encode the same sample of the source pixel, which is sampled
+            nearest at its texel centre from a texture view of the source rectangle. Depth: depth resolves of both images first (the
+            source to be read, the destination for the pixels the copy leaves), a render-target and depth-cache flush with a texture
+            invalidate before, a render-target flush after, then a HiZ resolve of the destination (its memory was written without HiZ;
+            HizTracker marked so). Refused: inside a pass (BadPass); the same image, another format, sample count or kind, a region past
+            either image, a negative origin (BadDraw); an empty region is no work. IntelGen6PixelTest (`test_copy_samples`,
+            `test_copy_samples_wide`, `test_copy_samples_refused`): every sample of the destination against the source's sample of the
+            shifted pixel or the clear value, in both byte orders, with and without the swizzle, regions at odd and even offsets and at
+            the images' edges, 4x and one sample, depth with and without a stencil plane (depth as the depth test sees it after the HiZ
+            resolve, stencil bytes in memory), a 3000-pixel-wide copy over several pieces, every refusal; checked by mutation (without
+            the HiZ resolve, or with one bit of the stencil view's formula wrong, the test fails). IntelGen6LayoutTest checks that the
+            stencil view reaches the byte of the stencil pixel it stands for (with the swizzle too) and that the two formulas invert.
+            IntelGen6GraphicsDeviceTest: the feature bit, the kernels, every allocation of `initialize()` failing in turn.
+      - [x] Depth resolves and resolve modes (`kFeatureDepthResolve`, `kFeatureResolveModes`, 19 item 19): `resolve_image` in every
+            `ResolveMode` - the average, the per-channel minimum and maximum, sample 0 - of colour images and of depth images. The
+            resolve kernel computes all four combinations of a pixel's samples and weighs them by a constant row (one weight 1, the others
+            0, so the chosen one comes out exactly). Depth: a depth resolve of the source first (its memory holds the true depth, 11.7),
+            the render-target and depth-cache flush with a texture invalidate, the source's Y-tiled memory read as R32_FLOAT and the
+            destination's memory written as an R32_FLOAT target, the stencil plane's sample 0 when both images have one (the plane copy
+            of copy_samples with a 4x source and a single-sampled destination), then the render-target flush and a HiZ resolve of the
+            destination. Refused (BadDraw): a mode past Max, a colour source into a depth image or the reverse, everything refused before.
+            IntelGen6PixelTest (`test_resolve_modes`, `test_depth_resolve`, `test_multisample_images`): every channel of every pixel in
+            each mode and byte order against the combination of the source's samples read from memory (the average within one step of
+            rounding, the others exact), the depth of every pixel in each mode as the depth test sees it after the HiZ resolve, the
+            stencil's sample 0, a 3000-pixel-wide depth resolve, a destination without a stencil plane; checked by mutation (min and max
+            swapped, or the HiZ resolve left out, fails it).
+      Done in round 4, pass 5 (wave 2 pass 4):
+      - [x] 4x multisampling (`kFeatureMultisample`, `DeviceInfo::sample_counts` bits 1 and 4; 9.8: 4x is the only count). Images:
+            B8G8R8A8 or R8G8B8A8 colour attachments and D32 depth attachments (with or without the stencil plane) of 4 samples, 2D,
+            one level, usage exactly the attachment bit (never sampled, presented, read or written by pixels: those calls fail); the
+            colour X-tiled, the depth Y-tiled with its HiZ buffer, the stencil W-tiled, all laid out 2W x 2H (9.8) and interleaved as
+            11.11 gives it (sample S of pixel (X, Y) at X' = ((X & ~1) << 1) | ((S & 1) << 1) | (X & 1), Y' = ((Y & ~1) << 1) | (S & 2) |
+            (Y & 1); `interleaved_sample` now follows that formula, see the open gap "4x interleave"). A pass refuses attachments of
+            different counts (BadPass). Draws: 3DSTATE_MULTISAMPLE with the pass's count, the standard positions and the centre pixel
+            location, 3DSTATE_SAMPLE_MASK all samples; triangles of a `multisample` pipeline ON_PATTERN in SF and WM, everything else
+            (lines, points, triangles without `multisample`, the clears) OFF_PIXEL, all or nothing by the centre as the interface asks;
+            the kernel once per pixel (PERPIXEL); `alpha_to_coverage` with `multisample` on a 4x pass (BLEND_STATE's bit, the WM kill bit
+            so the late test sees the reduced coverage), ignored otherwise as the interface says. The render-target surface's
+            NumberOfMultisamples and its height quirk, the depth buffer at the logical size. `resolve_image` (ResolveMode::Average only;
+            other modes, depth sources, a different format or size, a single-sampled source, inside a pass: BadDraw or BadPass): a
+            rectangle draw into the destination with a resolve kernel (TGSI, compiled and placed by `initialize()`) that reads the four
+            samples of each pixel from the source's single-sampled X-tiled view by the interleave formula (FLR of the pixel position) and
+            averages them, in pieces of at most 8192 x 8192 view samples whose view starts at a tile boundary, then the render-cache flush
+            and texture invalidate. The pipeline model checks 3DSTATE_MULTISAMPLE (count, location, positions), SAMPLE_MASK, the SF/WM
+            raster and dispatch modes against the count, refuses ON_PATTERN lines and points and per-sample dispatch, rasterises per sample
+            with the top-left rule at the programmed positions, tests depth and stencil and writes the render target per sample at the
+            interleaved addresses, and counts PS_DEPTH_COUNT per sample. IntelGen6PixelTest: the images and their refusals, the exact
+            resolve of a clear in both byte orders, coverage at the sample positions against a reference (partly covered pixels give the
+            average), the centre rule without `multisample`, lines on a 4x pass, depth and stencil per sample (each sample's value read
+            back), alpha to coverage (0, 1, 2 and 4 kept samples, off without `multisample`, nothing on a single-sampled pass), the
+            occlusion query's sample count, a 6000-pixel-wide resolve in two pieces; IntelGen6LayoutTest the interleave as a bijection.
+      Done in round 4, pass 4 (wave 2 pass 3):
+      - [x] Cube, 3D and array textures (`kFeatureTextureKinds`): `ImageDesc::kind` Texture2DArray (1 to 256 layers), TextureCube (six
+            square faces, +X, -X, +Y, -Y, +Z, -Z as layers 0 to 5) and Texture3D (1 to 2048 slices, at most 2048 x 2048, section 1),
+            B8G8R8A8 or R8G8B8A8, sampled only and of one level (layered targets and mipmapped layers are kFeature2LayeredTargets and
+            kFeature2MipmappedLayers, not offered); arrays and cubes in the gen4 2D layout with the layers QPitch apart, volumes in the
+            gen4 3D layout (9.8); `layer_count()`, `write_layer_pixels` / `read_layer_pixels`. The fragment module's texture targets
+            from its TGSI (`DCL SVIEW`: 2D, 3D, 2D_ARRAY, CUBE; 1D, 1D_ARRAY and CUBE_ARRAY refused at creation) kept by the pipeline, an
+            image of another kind on a unit refused at the draw (TextureRefused); the surface state's type (2D with the layer count,
+            3D with the slice count, CUBE with its six face enables); SAMPLER_STATE with the D3 or Cube target: a volume's r clamped
+            (CLAMP, never CLAMP_BORDER, 11.4), a cube CLAMP on all three axes (no filtering across faces, as the interface asks: not
+            the seamless CUBE mode), an array's layer rounded and clamped by the sampler; `bind_texture_view` of the whole image of its
+            own kind, anything else Unsupported; `copies_from` false for layered images (the CPU copies them). The pipeline model
+            samples arrays (the layer from r, rounded and clamped, plus the minimum array element), cubes (the face of the longest axis
+            and the cube-map table, all six face enables required, CLAMP required) and volumes (slices filtered like the other axes)
+            from memory by its own reading of 9.8. IntelGen6PixelTest (`test_texture_kinds`): each kind in both byte orders, nearest and
+            linear, against a reference from the interface's rules (layers by rounding and clamping, slices at their centres, between
+            them and clamped, every face, directions that change face along a band, coordinates past the edges); IntelGen6GraphicsDeviceTest
+            (`test_texture_kinds_batch`): the surface and sampler fields, the layer access and its refusals, every image the kinds do not
+            take, the kind mismatch both ways, the refused targets, the views, a layered image as a pass target.
+      - [x] Tiled colour images: every colour image (2D with its levels, arrays, cubes, volumes) is X-tiled (9.7), the CPU reading and
+            writing its pixels through `element_offset` with the 9.6 swizzle that the GT set up (`IIntelGen6RenderEngine::swizzling()`,
+            read from the set-up report at attach); present() copies it with XY_SRC_COPY_BLT's tiled-source bit and the pitch in dwords.
+            X rather than Y: the blitter reads X with its tiled bit alone, while a Y source needs BCS_SWCTRL, a register load that is
+            replaced by MI_NOOP in an unprivileged batch when the per-process GTT is off (10.3); X is listed for colour render targets
+            and textures (9.7). Checked by IntelGen6GraphicsDeviceTest (`test_tiled_images`: the memory word of every pixel, with and
+            without the swizzle, across tile rows and levels, every write path; present's tiled bit, its pitch, no BCS_SWCTRL load), by
+            IntelGen6PixelTest (textures, kinds, copies and render targets drawn and read with the swizzle on and off: the model's GPU
+            side applies it as the memory controller does) and by IntelGen6InstanceTest (present on the streamer model, which now copies
+            X-tiled operands with the swizzle ARB_MODE says).
+      - [x] Stream output of the vertex stage (`kFeatureStreamOutput`; section 18 item 20, 11.8), wave 2 pass 6. The driver's
+            stream-output GS kernel (`IntelGen6SolKernel.hpp/.cpp`, written with IntelEuAssembler from 11.8 steps 1 to 5 and the
+            message formats of ExecutionUnitIsa.md 11.11.4 and 11.12.10): the room check of index 0 plus the vertex count against the
+            maximum index in the SVBI payload, the destination indices with the two TRISTRIP_REVERSE orders, one streamed vertex
+            buffer write (render cache, message type 13) per vertex and entry with the components moved to the front of the header
+            (the position's y negated, an output the shader does not write as zeros), the commit on the last write and the move that
+            waits for it, then FF_SYNC and the URB writes of the vertices with the start/end flags (polygon edge gating, vertices of
+            any length in parts of up to 14 registers). One kernel per primitive size (points, lines, triangles) at pipeline creation.
+            The device (IntelGen6GraphicsDevice): kBufferStreamOutput buffers, bind_stream_output with offsets, kStreamOutputAppend
+            and ends, the declaration checks of the interface, the GS binding table of one buffer surface per entry (3DSTATE_GS in
+            its stream-output form with GS statistics off, the URB split with the GS, four 3DSTATE_GS_SVB_INDEX), each draw started
+            at the buffers' unwritten parts so that what it writes is known when it is built (the fill counts kept in software,
+            11.8), the close of every used buffer at the first primitive that does not fit, rasterized_stream -1 by the clipper's
+            REJECT_ALL, a render cache flush and a VF invalidate after the draw, `IBuffer::stream_output_filled` at a rebind and at
+            the end of a submit. Checked by IntelGen6SolKernelTest (the kernel on the GS thread model: every record, the room edge,
+            both reversed orders, points, lines, pass-through, 40-slot vertices, polygons, the surface bounds check, 64 entries,
+            every refused request) and IntelGen6StreamOutputTest (the device over the pipeline model, whose geometry stage runs the
+            kernels: records against the interface's rules, two buffers, padding untouched, append, ends, overflow and closing,
+            instances, an unbound buffer, rebinding, the SO queries, rasterized_stream -1, captured vertices drawn again, every
+            refusal).
+      - [ ] Geometry shaders (`kFeatureGeometryShaders`; section 18 item 20). The encoders are done (G5 3DSTATE_GS in its user form),
+            but a pipeline's geometry module needs the Gen6 geometry stage in the shared ExecutionUnitIsa back end (integration
+            request R5: `IntelEuShaderBackend` compiles Vertex and Fragment only). The feature bit is clear and
+            `create_graphics_pipeline` refuses such pipelines (null, with a message).
+      - [ ] The rest of `kFeature2DepthTextures`: comparison lookups (SamplerDesc::compare) and the stencil plane. Comparisons need the
+            sample_c message from the ExecutionUnitIsa back end for TGSI SHADOW targets (integration request R4); the stencil plane needs a
+            retiling copy (11.11: the W-tiled plane read through the W-to-Y view) into an R8_UINT texture and an integer texel load (ld),
+            also R4.
 
 ### H. Blitter (13.3, Blitter companion)
 
@@ -475,7 +660,8 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 11.6, 11.8 vertex input, draws, stream output | `IntelGen6Vertex.hpp/.cpp` | IntelGen6VertexTest | complete |
 | 11.7 depth, stencil, HiZ | `IntelGen6Depth.hpp/.cpp` | IntelGen6DepthTest | complete |
 | 11.7 HiZ operations, 11.11 rectangle draws and transforms | `IntelGen6Blit3d.hpp/.cpp` | IntelGen6Blit3dTest | complete (no pixel shader kernels: ExecutionUnitIsa) |
-| 11 (the 3D device), 11.4 per draw, 11.7 HiZ use, 11.9 flushes, 13.3 present, 16 (present without the blitter) | `IntelGen6GraphicsDevice.hpp/.cpp`, `IntelGen6Shaders.hpp/.cpp`, `IntelGen6RenderEngine.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp` | IntelGen6GraphicsDeviceTest, IntelGen6PixelTest, IntelGen6InstanceTest | the device and the link checked by their batches, their draws and both present paths by their pixels (the 3D pipeline model), the engine path and the hand-out over the GT and streamer models |
+| 11.8 the driver's stream-output geometry kernel | `IntelGen6SolKernel.hpp/.cpp` | IntelGen6SolKernelTest (with `tests/FakeIntelGen6Gs.hpp`), IntelGen6StreamOutputTest | complete against the GS thread model; the device's stream output against the pipeline model |
+| 11 (the 3D device), 11.4 per draw, 11.7 HiZ use, stencil and the depth resolve before sampling, 11.9 flushes, 11.11 copies, 13.3 present, 16 (present without the blitter) | `IntelGen6GraphicsDevice.hpp/.cpp`, `IntelGen6Shaders.hpp/.cpp`, `IntelGen6RenderEngine.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp` | IntelGen6GraphicsDeviceTest, IntelGen6PixelTest, IntelGen6InstanceTest | the device and the link checked by their batches, their draws, stencil, sampled depth, copies and both present paths by their pixels (the 3D pipeline model, which keeps the stencil bytes in W-tiled memory and writes depth memory only at a resolve), the engine path and the hand-out over the GT and streamer models |
 | Video companion 3 (MFX commands, scratch sizes, frame stores, MPEG-2/AVC/VC-1 decode batches) | `IntelGen6Mfx.hpp/.cpp`, `IntelGen6Decode.hpp/.cpp` | IntelGen6DecodeTest | complete: exact dwords, every rule, every short writer |
 | Video companion 3.6 VC-1 session, VC-1 in the codec device | `IntelGen6Vc1Decode.hpp/.cpp` | IntelGen6VideoTest, IntelGen6InstanceTest | complete against the MFX engine model and the CPU decoder (progressive pictures; see the open gaps) |
 | Video companion 5 (AVC encode: PAK commands, records, batches, status, rate control, headers) | `generate_tables.py`, `IntelGen6VideoStatusTables.hpp`, `IntelGen6Encode.hpp/.cpp`, `IntelGen6EncodeSyntax.hpp/.cpp` | IntelGen6EncodeTest | the PAK half complete: exact dwords, every rule, every short writer |
@@ -561,7 +747,7 @@ forcewake acknowledge, the GT FIFO), the engines against `tests/FakeIntelGen6Eng
 rings, contexts and semaphores against `tests/FakeIntelGen6Streamer.hpp` (a command streamer executing MI_NOOP, MI_USER_INTERRUPT,
 MI_FLUSH_DW, MI_LOAD_REGISTER_IMM, MI_STORE_REGISTER_MEM, MI_SEMAPHORE_MBOX, MI_SET_CONTEXT with a saved model state,
 MI_BATCH_BUFFER_START and PIPE_CONTROL as 10.1 to 10.6 and 11.9 describe them, walking 3D batches by their lengths with the 11.9
-PIPE_CONTROL rules, copying the pixels of a linear XY_SRC_COPY_BLT on the blitter ring, and reporting every rule a ring breaks), the
+PIPE_CONTROL rules, copying the pixels of a linear or X-tiled XY_SRC_COPY_BLT on the blitter ring (with the swizzle ARB_MODE selects), and reporting every rule a ring breaks), the
 mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt banks against `tests/FakeIntelGen6Irq.hpp` (14), the layouts against values worked out by hand from 9.8, and the command encoders against the exact dwords that sections 10.3 to 10.5 and 11.9 spell out. The PCI side is checked against `tests/FakeIntelGen6Pci.hpp` (BARs that size, an MSI capability). The decode sessions are checked against `tests/FakeIntelGen6Mfx.hpp`, a model of the MFX engine that walks the batches and paints the pictures; no picture has been decoded by a real engine. The x86-64 kernel does not reach the unit yet: it is not in `Units.list` (request R2).
 
 ## Open gaps
@@ -585,7 +771,7 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Overclock ratio | A mailbox overclock ratio above 127 does not fit RPNSWREQ's 7 bits and is ignored (counted in `ignored_overclock`). |
 | Error interrupts | GTIER's error bits (3, 15, 25) are off by default as in 14.3; `InterruptOptions::error_interrupts` turns them on. |
 | A wedged reset | When GDRST never clears after three attempts `recover()` returns Timeout with `wedged`: engines, interrupts and power management stay off; the GT must be stopped and initialized again (no further recovery is described). |
-| TSan | `scripts/driver-unit-check.sh` has no switch for `-fsanitize=thread`. Every test is built by hand with the check script's flags and `-fsanitize=thread` in place of ASan/UBSan, into `build/hosttmp/IntelGen6/tsan` (`build/hosttmp/IntelGen6/tsan.sh`): the 13 tests of pass 4 in pass 4, the 4 of pass 5 and the 6 of pass 6 in pass 6; all passed with no report. The review after round 4, pass 1 ran IntelGen6InstanceTest (now with the render engine and the 3D device), IntelGen6RequestsTest, IntelGen6EncodeSessionTest and IntelGen6SetupTest again under TSan: no report. The script is not part of the repository. |
+| TSan | `scripts/driver-unit-check.sh` has no switch for `-fsanitize=thread`. Every test is built by hand with the check script's flags and `-fsanitize=thread` in place of ASan/UBSan, into `build/hosttmp/IntelGen6/tsan` (`build/hosttmp/IntelGen6/tsan.sh`): the 13 tests of pass 4 in pass 4, the 4 of pass 5 and the 6 of pass 6 in pass 6; all passed with no report. The review after round 4, pass 1 ran IntelGen6InstanceTest (now with the render engine and the 3D device), IntelGen6RequestsTest, IntelGen6EncodeSessionTest and IntelGen6SetupTest again under TSan: no report. The review after wave 2 pass 6 ran IntelGen6InstanceTest (with the stream-output device) under TSan again: no report. The script is not part of the repository; a TSan switch in the check script would make this reproducible. |
 | OA clock gating bit | 15.8 asks EU clock gating off while OA counts; the document names UCGCTL1 but not the bit. The unit sets bit 16 (the EU unit's gating disable as 7.3 step 1 lists the UCGCTL1 bits); a hardware run settles it. |
 | OA context filter | OACONTROL's context filter uses the context's GGTT address (bits 31:12); whether MMIO 0x2000 bit 16 must also be set for the filter is not clear from 15.8 and is not written. |
 | OABUFFER bit 2 | The document gives bit 2 of OABUFFER as a "report trigger edge" select without saying which value is level; the unit passes the caller's choice through. |
@@ -634,7 +820,18 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | AVC encode: PAK model limits | The PAK model of the tests codes CAVLC only (CABAC streams are checked by their commands and headers) and does not run the in-loop filter (its reconstruction is compared with decoded pictures with the filter off; with the filter on, decoded pictures are compared with the source). |
 | 3D device: VS URB entry size | The vertex stage's URB entry is sized from the larger of the fetched elements and the VUE slots the kernel writes (`entry_units`), since 11.5 sizes the entry from the VUE alone while the VS reads its inputs from the same entry. A hardware run settles whether the smaller size would do. |
 | 3D device: front face | SF's front winding is set from the API's front face as seen on the render target with row 0 at the top (Direct3D viewport mode, 11.4); the 11.4 text does not say which winding the counter-clockwise bit means after the viewport's y flip. The pipeline model gives the bit that meaning (FRONTWINDING_CCW: counter-clockwise in window coordinates, y down), the one the reference Vulkan driver relies on (Mesa anv writes 1 for VK_FRONT_FACE_COUNTER_CLOCKWISE, Vulkan's orientation being taken in framebuffer coordinates with y down); IntelGen6PixelTest checks the device against it in every cull mode. The meaning itself comes from the reference driver, not the document; a hardware run confirms it. |
-| 3D device: what is not offered | Multisampled, layered, cube, 3D and stencil images; depth textures; more than one colour target; stencil test; geometry, tessellation and compute stages and storage buffers; instancing (the EU back end reads no per-instance data); vertex formats that need a fetch fix-up (3-component 8- and 16-bit integers, the packed formats other than 10-10-10-2 and BGRA); queries, copies and resolves. Each is refused at creation or at submit (`GdFailure::Unsupported`) rather than drawn wrongly; the device's `DeviceInfo` offers none of their feature bits. This is not a hardware limit: the work is checklist item G10e (remaining), except instancing and the fix-up formats, which also need the ExecutionUnitIsa back end. |
+| 3D device: what is not offered | Target-independent rasterisation (`forced_samples`), centre sample patterns (`ImageDesc::centre_samples`); layered render targets and mipmapped arrays, cubes and volumes (kFeature2LayeredTargets, kFeature2MipmappedLayers); depth comparisons and stencil-plane reads; separate back-face stencil (kFeature2RasterizerState); geometry, tessellation and compute stages and storage buffers. Each is refused at creation or at submit (`GdFailure::Unsupported`) rather than drawn wrongly; the device's `DeviceInfo` offers none of their feature bits. None of them is a hardware limit. Depth comparisons and stencil-plane reads, and geometry shaders, are G10e's open sub-items (waiting for integration requests R4 and R5); layered targets, mipmapped layered images, separate back-face stencil, target-independent rasterisation, centre sample patterns, tessellation, compute and storage buffers are features of the interface beyond section 18's items 17 to 21 and are not in this checklist. Instancing, every vertex format, the queries and several colour targets are offered since round 4, pass 2; stencil, sampled depth images and copy_image since round 4, pass 3; 2D array, cube and 3D textures and tiled colour images since round 4, pass 4; 4x multisampling with resolve_image since round 4, pass 5. copy_samples, depth resolves and every resolve mode since round 4, pass 6. Stream output of the vertex stage since wave 2 pass 6. |
+| Stream output: what the hardware counts | 11.8 says SO_NUM_PRIMS_WRITTEN and SO_PRIM_STORAGE_NEEDED advance with "SO statistics enable" in 3DSTATE_GS, but not on what event when the GS is the driver's kernel, which writes no primitive count of its own (a programmable GS reports one in its final URB write). The unit assumes the GS unit counts one primitive needed per thread with the SVBI payload and one written when index 0 plus the post-increment value is within the maximum index (the kernel's own room test); the reference driver also reads SO_NUM_PRIMS_WRITTEN for its queries on this generation without the kernel writing it. The pipeline model counts that way. The device's fill counts do not depend on it (they are computed in software), only the SO queries do. A hardware run settles it. |
+| Stream output: facts the document leaves open | FF_SYNC's header DW0 is left as r0's DW0 (11.8 step 5 gives only DW1, the primitive count); the commit's response register is read by a MOV to wait for it (ExecutionUnitIsa.md 11.12.10); the GS dispatch GRF start is 2 for the driver's kernel (r1 the SVBI payload). The kernel writes one record of `count` components per entry from the front of the message header, the buffer surface's format (R32 to R32G32B32A32_FLOAT) deciding how many are written; the document says "the four components" (step 4), which with a narrower surface format is the same write. A single draw needs at most 2^26 records per buffer (a buffer surface has at most 2^27 entries); a draw that would write more while its buffers have room is refused (`GdFailure::Unsupported`) instead of being cut short. The fill counts are kept per submit: a submit that fails part way leaves `stream_output_filled` at the last rebind. Never run on hardware. |
+| W tiling and the swizzle | 9.6 gives the bit-6 swizzle modes of X (9/10) and Y (9) tiling and does not name W. The unit takes W-tiled stencil to be swizzled like Y (bit 6 ^= bit 9 of the offset in the object), which is what the reference driver's CPU mapping of a W-tiled stencil buffer applies on swizzled machines (Mesa i965 `brw_offset_S8`); it makes 11.11's Y-tiled view of a stencil buffer reach the same bytes as the stencil unit, which copy_samples relies on. `cpu_offset` (and so `element_offset`) and the pipeline model follow it; the device's CPU never reads stencil memory (it is zero-filled at creation). A machine with swizzling on (symmetric dual-channel memory) and a stencil copy checked against a CPU read settles it. |
+| 4x interleave | 9.8 describes each pixel's four samples as one 2 x 2 block (sample s at (2x + (s & 1), 2y + (s >> 1))); 11.11's formula, taken from the reference driver's blit code, interleaves the samples of a 2 x 2 block of pixels across a 4 x 4 block (X' = ((X & ~1) << 1) \| ((S & 1) << 1) \| (X & 1), the same for Y with S & 2). The two disagree; the unit follows 11.11 as the description of the hardware's layout and the device's resolve kernel and the pipeline model both use it. Only a resolve on the hardware of a draw with a known per-sample pattern settles it; if 9.8 is right, `interleaved_sample` and the resolve kernel's address arithmetic change (the kernel would then read one 2 x 2 block per pixel). |
+| Alpha to coverage pattern | The document does not say which samples the hardware keeps for an alpha. The pipeline model keeps the first round(alpha * 4) samples, the interface's rule (as the software device does); the hardware may use another order or truncate. The resolved colour of a wholly covered pixel is the same either way when the count matches; a hardware run settles the count (the interface notes a real GPU that truncated 0.7 of 4 to 2). Dithering is never turned on. |
+| OFF_PIXEL on a 4x target | 11.4 does not say what depth and coverage an OFF_PIXEL primitive gives the samples of a multisampled target. The unit and the model take every sample covered by the centre at the centre's depth, as the interface defines a draw without `multisample`. A hardware run settles it. |
+| 4x depth buffer size | 3DSTATE_DEPTH_BUFFER is programmed with the logical width and height of a 4x depth buffer (the hardware applies the interleave, as for render targets); the document does not state it for depth, and it is the reference driver's choice. The HiZ and stencil buffers are laid out 2W x 2H. A hardware run settles it. |
+| Texture kinds: facts the document leaves open | 9.8 calls a cube "a 6-layer array" without the order of its faces; the unit stores them +X, -X, +Y, -Y, +Z, -Z (the interface's order, the order Mesa's layer index uses). Which face a direction picks and where on the face it lands (the cube-map table, and which axis wins a tie) is not in the document; the pipeline model uses the OpenGL/Direct3D table with ties going to x, then y, and the tests keep away from ties. That the sampler rounds a 2D array's layer coordinate to the nearest and clamps it to the layers is not stated either (Mesa's i965 does nothing in the shader for it on this generation, which implies the hardware does it). The document puts no restriction on the tiling of 3D surfaces, so volumes are X-tiled like the other colour images. A hardware run settles all four. |
+| Instance ID and the start instance | The document does not say whether the fetcher's STORE_IID value and the INSTANCEDATA element index include 3DPRIMITIVE's StartInstanceLocation. The device therefore never programs it (0) and applies a start instance itself: per-instance buffers are rebased by `first_instance / step_rate` elements and, when the shader reads the instance ID with a start instance other than 0, the ID comes from a buffer the device writes. Checked only on the pipeline model, whose fetch follows the same reading; on hardware the ID buffer path is correct either way. |
+| Query timestamps | The timestamp is read by PIPE_CONTROL's post-sync write (36 bits, 80 ns per tick as 11.10 gives) and extended to 64 bits in software across wraps between reads; a query of more than one wrap (about 91 minutes) between two reads cannot be told apart. TimestampDisjoint is always 0: the document says nothing of what stops or resets the counter (RC6 entry is not said to). Unverified on hardware. |
+| Query exclusions | The device's own clears and HiZ operations inside an open query are bracketed by counter snapshots in a ring of 64 records per batch and subtracted from the query's result; the model counts them as hardware would. A batch that would hold more records is flushed first. |
 | 3D pipeline model: what it settles | The pixel model (`tests/FakeIntelGen6Pipeline.hpp`) is written from the same document as the unit, so a misreading shared by both would pass. Its line rule (a one-pixel parallelogram along the major axis, no last pixel) and point rule (a square of the point width) are only exercised where the coordinates put every pixel centre clearly inside or outside, and clipping against the planes is not modelled (a draw that needs it fails the model). A hardware run settles the rest. |
 | Innocent context at a hang | 15.5 resets the context that was current at the hang to the default image, even when the guilty request was on another engine; the unit does so (the context loses its state, its remaining requests still run). |
 
@@ -662,6 +859,26 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 - Why: the instance hands the device out (G10b), but nothing above the driver host asks for it.
 - Without it: the 3D device is reached only by the host tests; Sandy Bridge renders with the software device.
 
+### R4: depth comparisons and integer texel loads in the Gen6 shader back end
+- File: src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.cpp (`Compiler::emit_texture`, the pixel-shader path)
+- Change: TGSI SHADOW1D/SHADOW2D/SHADOWCUBE targets compiled to the sample_c message (the reference in the parameter after the
+  coordinates, the comparison from SAMPLER_STATE's shadow function), and TXF to the ld message (integer texel coordinates and LOD), for
+  Gen6 SIMD8 kernels; the metadata saying which sampler units compare.
+- Why: `kFeature2DepthTextures` asks for comparison lookups (SamplerDesc::compare) and reads of a depth image's stencil plane, which on
+  Sandy Bridge is W-tiled and must be retiled into an R8_UINT texture and loaded as integers (Gen6SandyBridge.md 11.11).
+- Without it: the device offers `DeviceLimits::sampled_depth` (the depth plane, red) and refuses comparisons (TextureRefused) and the
+  stencil plane (Unsupported); kFeature2DepthTextures stays clear.
+
+### R5: the Gen6 geometry stage in the shader back end
+- File: src/Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.cpp (the stage dispatch of the compiler)
+- Change: compile `ShaderBackendStage::Geometry` TGSI for Gen6: the GS thread payload and URB reads of the input vertices, EMIT and
+  ENDPRIM as URB writes of the output VUEs with the primitive-start and primitive-end flags, the SVB write message for stream output,
+  and the metadata (output vertex count, topology, URB entry size) the unit's 3DSTATE_GS encoder (G5) takes.
+- Why: Gen6SandyBridge.md 11.8 and section 18 item 20 (geometry shaders and stream output through SVBI); kFeatureGeometryShaders needs
+  a GS kernel compiled from the pipeline's geometry module.
+- Without it: the 3D device refuses pipelines with a geometry module (create_graphics_pipeline returns null) and does not offer
+  kFeatureGeometryShaders. (Stream output of the vertex stage does not need it: the unit's own kernel, G10e.)
+
 ## How to check
 
 ```
@@ -676,5 +893,6 @@ IntelGen6GtTest, IntelGen6ContextTest, IntelGen6RequestsTest (with the command-s
 IntelGen6OaTest, IntelGen6I915Test, IntelGen6InstanceTest (real threads: the deferred work and the heartbeat; the video and render
 engines and the 3D device on the streamer model), IntelGen6RenderTest,
 IntelGen6DrawTest, IntelGen6SurfaceTest, IntelGen6VertexTest, IntelGen6DepthTest, IntelGen6Blit3dTest, IntelGen6MediaTest,
-IntelGen6GraphicsDeviceTest (the batches of the 3D device, an engine model), IntelGen6PixelTest (the 3D device's pixels on the 3D pipeline model), IntelGen6DecodeTest, IntelGen6EncodeTest, IntelGen6EncodeSessionTest (the PAK model, against the CPU H.264 decoder; real threads), IntelGen6VideoTest (the MFX engine model, against the CPU decoders: H.264, MPEG-2, VC-1), IntelGen6DisplayTest (DisplayLegacy's
+IntelGen6GraphicsDeviceTest (the batches of the 3D device, an engine model), IntelGen6PixelTest (the 3D device's pixels on the 3D pipeline model),
+IntelGen6SolKernelTest (the stream-output kernel on the GS thread model), IntelGen6StreamOutputTest (the device's stream output on the 3D pipeline model), IntelGen6DecodeTest, IntelGen6EncodeTest, IntelGen6EncodeSessionTest (the PAK model, against the CPU H.264 decoder; real threads), IntelGen6VideoTest (the MFX engine model, against the CPU decoders: H.264, MPEG-2, VC-1), IntelGen6DisplayTest (DisplayLegacy's
 machine model). TSan: see the open gaps.

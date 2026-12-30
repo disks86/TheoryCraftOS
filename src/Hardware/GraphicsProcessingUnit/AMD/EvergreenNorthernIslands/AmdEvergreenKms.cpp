@@ -91,6 +91,7 @@ bool read_kms_config(const amd_atom::AmdAtomImage& image, const AmdEvergreenChip
   c.max_pixel_clock_khz = clocks.max_pixel_clock * 10;
   c.default_dispclk_10khz = clocks.default_display_clock;
   c.dp_external_clock = clocks.dp_external_clock;
+  c.dp_vco_10khz = dp_vco_of(chip, clocks.default_display_clock_raw);
   c.firmware_capability = info.capability;
   c.gpu_backlight = (info.capability & def::kAtomBiosInfoBlControlledByGpu) != 0;
   // The panel (AtomBios.md 12.12): a native mode below 320x240 is no panel (Platform 5).
@@ -118,6 +119,12 @@ bool read_kms_config(const amd_atom::AmdAtomImage& image, const AmdEvergreenChip
   }
   *out = c;
   return true;
+}
+
+uint32_t dp_vco_of(const AmdEvergreenChip& chip, uint32_t raw_default_dispclk) {
+  constexpr uint32_t kDce6MinDispclk = 53900, kDce6Dispclk = 60000;   // 10 kHz
+  if (!chip.radeon().dce6()) return 0;
+  return raw_default_dispclk < kDce6MinDispclk ? kDce6Dispclk : raw_default_dispclk;
 }
 
 uint32_t sink_bpc(const AmdEvergreenChip& chip, const SinkDepth& s, uint32_t mode_clock_khz, bool deep_colour) {
@@ -185,6 +192,13 @@ bool AmdEvergreenKms::Hooks::train_link(amd_radeon::IAmdRadeonDpTables& tables) 
   return trained;
 }
 
+bool AmdEvergreenKms::Hooks::select_router_port() {
+  const AmdEvergreenOutput& o = kms_.outputs_.outputs[output_];
+  if (!o.router_usable() || !o.ddc_router.cd_valid) return true;
+  II2cBus* bus = kms_.links_.router(output_);
+  return bus != nullptr && amd_radeon::ddc_router_select(*bus, o.ddc_router, true);
+}
+
 void AmdEvergreenKms::Hooks::program_fmt(const amd_radeon::AtomEncoderState& s) {
   // 12.2: truncation to the sink's depth (no dithering: the reference driver's default); the ATOM tables set panels up, and an analog
   // output has no FMT stage. A skipped output or an unknown depth leaves the block as it is by design.
@@ -213,6 +227,7 @@ void AmdEvergreenKms::Hooks::audio_mode_set() {
   m.sink_audio = sink.audio;
   m.clock_khz = state->pixel_clock_khz;
   m.dp_clock_khz = state->dp_rate_khz;
+  m.dp_vco_frequency = kms_.config_.dp_vco_10khz;
   m.bpc = state->bpc;
   if (kms_.audio_->detect(state->dig, sink.audio) != AudioStatus::Ok) [[unlikely]] ++kms_.audio_errors_;
   if (kms_.audio_->mode_set(m, sink.audio_info) != AudioStatus::Ok) [[unlikely]] ++kms_.audio_errors_;
@@ -250,16 +265,17 @@ void AmdEvergreenKms::initialize() {
       if (!hpd_init(hw_, o.hpd, o.panel())) [[unlikely]] last_atom_ = AtomCall::BadArgument;
       if (!o.panel()) (void)hpd_set_polarity(hw_, o.hpd);   // only a bad pin fails, and hpd_init refused it already
     }
-    // RadeonKmsCore 12.10 "Encoder init": the transmitter INIT of every DIG encoder (the others have no INIT action).
-    if (o.digital_encoder == 0 || !amd_radeon::atom_is_dig_encoder(o.digital_encoder)) continue;
-    amd_radeon::AtomEncoderState s;
-    s.encoder_object_id = o.digital_encoder;
-    s.connector_object_id = o.connector_object_id;
-    s.connector = o.connector;
-    s.devices = o.digital_device;
-    s.active_device = o.digital_device;
-    s.link_b = o.link_b;
-    s.hpd = o.hpd;
+    // RadeonKmsCore 12.10 "Encoder init": the transmitter INIT of every DIG encoder (the others have no INIT action) and the
+    // ENCODER_INIT of every external encoder (RadeonKmsCore runs it on DCE4.1 and DCE6.1, the IGPs these bridges sit on).
+    const bool dig = o.digital_encoder != 0 && amd_radeon::atom_is_dig_encoder(o.digital_encoder);
+    const bool external = o.bridge != OutputBridge::None && o.bridge_usable();
+    if (!dig && !external) continue;
+    amd_radeon::AtomEncoderState s = panel_state(i);
+    if (external) {
+      s.ext_encoder_enum = o.bridge_enum;
+      s.bridge_object_id = o.dp_bridge() ? o.bridge_encoder : 0;
+      s.encoder_mode = o.dp_bridge() ? static_cast<uint8_t>(def::kAtomEncoderModeDp) : s.encoder_mode;
+    }
     const AtomCall call = encoder_.init(s);
     if (!atom_ok(call)) [[unlikely]] last_atom_ = call;
   }
@@ -312,6 +328,83 @@ amd_radeon::AtomEncoderState AmdEvergreenKms::panel_state(uint32_t output) const
   return s;
 }
 
+amd_radeon::AtomEncoderState AmdEvergreenKms::bridge_state(uint32_t output, const Dpcd::Capabilities& caps) const {
+  const AmdEvergreenOutput& o = outputs_.outputs[output];
+  amd_radeon::AtomEncoderState s = panel_state(output);
+  s.ext_encoder_enum = o.bridge_enum;
+  if (!o.dp_bridge()) return s;
+  s.bridge_object_id = o.bridge_encoder;
+  s.encoder_mode = static_cast<uint8_t>(def::kAtomEncoderModeDp);
+  // The tables check the DP link of every action but INIT; DDC_SETUP and DACLOAD_DETECTION do not use it, so the bridge's widest link
+  // goes with them (a Nutmeg always runs at 2.7 Gbit/s; 5.4 Gbit/s only from a DP 1.2 source).
+  uint32_t rate = 162000, lanes = 1;
+  if (caps.valid) {
+    lanes = caps.max_lanes >= 4 ? 4u : caps.max_lanes >= 2 ? 2u : 1u;
+    const bool dp12 = amd_radeon::dp12_capable(radeon_, config_.default_dispclk_10khz, o.hbr2);
+    rate = caps.max_link_rate_code >= 0x14 && dp12 ? 540000u : caps.max_link_rate_code >= 0x0A ? 270000u : 162000u;
+  }
+  s.dp_rate_khz = o.bridge == OutputBridge::Nutmeg ? 270000u : rate;
+  s.dp_lanes = lanes;
+  return s;
+}
+
+bool AmdEvergreenKms::bridge_ddc_setup(uint32_t output, const Dpcd::Capabilities& caps) {
+  // AtomBios.md 12.10: DDC_SETUP is an action of ExternalEncoderControl 2.3; the earlier forms have no such action (and frev 1 takes no
+  // parameters at all), so nothing is run for them.
+  amd_radeon::AtomRevision rev;
+  if (amd_radeon::atom_revision(runner_, amd_radeon::atom::cmd::kExternalEncoderControl, &rev) != AtomCall::Ok || rev.frev != 2 ||
+      rev.crev != 3) {
+    return true;
+  }
+  const AtomCall call = encoder_.external_ddc_setup(bridge_state(output, caps));
+  if (!atom_ok(call)) [[unlikely]] {
+    ++bridge_errors_;
+    last_atom_ = call;
+    return false;
+  }
+  return true;
+}
+
+void AmdEvergreenKms::detect_bridge(uint32_t output, bool force, Sink& fresh) {
+  const AmdEvergreenOutput& o = outputs_.outputs[output];
+  // The bridge takes DisplayPort whatever is behind it; its DPCD gives the link and the panel mode.
+  fresh.dp = true;
+  IDpcdAux* aux = links_.aux(output);
+  if (aux != nullptr && Dpcd::read_capabilities(*aux, false, &fresh.caps) && fresh.caps.valid) {
+    uint8_t config = 0;
+    if (aux->dpcd_read(0x00D, ByteView(&config, 1))) fresh.edp_config = config;   // DP_EDP_CONFIGURATION_CAP
+  } else {
+    fresh.caps = Dpcd::Capabilities();   // no link: the mode checks refuse every mode (NoLink)
+  }
+  // Platform 5: the monitor's EDID over the bridge's AUX channel, after the bridge has been told to pass DDC through.
+  if (bridge_ddc_setup(output, fresh.caps)) (void)read_edid(links_.aux_i2c(output), fresh);
+  if (o.connector == AtomConnector::Lvds) {
+    // A panel behind a Travis: the BIOS panel, or the panel's EDID.
+    fresh.connected = config_.has_panel || fresh.edid_bytes != 0;
+    fresh.digital = true;
+    return;
+  }
+  fresh.connected = fresh.edid_bytes != 0;
+  // No EDID: on a forced probe, the bridge's own load detection on the VGA side (RadeonKmsCore 12.10 "Analog detection").
+  if (!fresh.connected && force && (o.devices & def::kAtomDeviceCrtSupport) != 0) {
+    fresh.connected = encoder_.bridge_detect(bridge_state(output, fresh.caps), o.devices) == amd_radeon::AtomDetect::Connected;
+    fresh.digital = false;
+  }
+}
+
+II2cBus* AmdEvergreenKms::routed_ddc(uint32_t output) {
+  const AmdEvergreenOutput& o = outputs_.outputs[output];
+  if (o.router_usable() && o.ddc_router.ddc_valid) {
+    // The router's DDC path for this connector first; a switch that fails would read another connector's monitor.
+    II2cBus* bus = links_.router(output);
+    if (bus == nullptr || !amd_radeon::ddc_router_select(*bus, o.ddc_router, false)) [[unlikely]] {
+      ++router_errors_;
+      return nullptr;
+    }
+  }
+  return links_.ddc(output);
+}
+
 bool AmdEvergreenKms::detect_locked(uint32_t output, bool force) {
   const AmdEvergreenOutput& o = outputs_.outputs[output];
   Sink& sink = sinks_[output];
@@ -321,11 +414,17 @@ bool AmdEvergreenKms::detect_locked(uint32_t output, bool force) {
   // Platform 5: a pin that agrees with the cached state of a probe that is not forced answers alone.
   if (!force && has_pin && !o.panel() && pin == was && o.connector != AtomConnector::DviI) return was;
   Sink fresh;
+  if (o.dp_bridge() && o.bridge_usable()) {
+    detect_bridge(output, force, fresh);
+    sink = fresh;
+    scratch_.set_connected(o.devices, sink.connected);
+    return sink.connected;
+  }
   switch (o.connector) {
     case AtomConnector::Lvds:
       fresh.connected = config_.has_panel;
       fresh.digital = true;
-      if (fresh.connected && o.has_ddc) (void)read_edid(links_.ddc(output), fresh);   // the panel's EDID, if it has one, for its depth
+      if (fresh.connected && o.has_ddc) (void)read_edid(routed_ddc(output), fresh);   // the panel's EDID, if it has one, for its depth
       fresh.digital = true;
       break;
     case AtomConnector::Edp: {
@@ -357,7 +456,7 @@ bool AmdEvergreenKms::detect_locked(uint32_t output, bool force) {
         fresh.digital = true;
         (void)read_edid(links_.aux_i2c(output), fresh);
         fresh.digital = true;
-      } else if (read_edid(links_.ddc(output), fresh)) {
+      } else if (read_edid(routed_ddc(output), fresh)) {
         // A passive DVI/HDMI adapter: TMDS through the DP connector, the EDID on the DDC line.
         fresh.connected = true;
         fresh.digital = true;
@@ -367,7 +466,7 @@ bool AmdEvergreenKms::detect_locked(uint32_t output, bool force) {
     default: {
       // VGA, DVI and HDMI. A digital connector with a pin that says nothing is there is left alone (DVI-I still tries its analog half).
       const bool skip_ddc = has_pin && !pin && digital_only(o.connector);
-      if (!skip_ddc && o.has_ddc && read_edid(links_.ddc(output), fresh)) {
+      if (!skip_ddc && o.has_ddc && read_edid(routed_ddc(output), fresh)) {
         fresh.connected = true;
         // A DDC line shared by an analog and a digital connector: each takes only its own kind of sink.
         if (o.shared_ddc && ((analog_only(o.connector) && fresh.digital) || (digital_only(o.connector) && !fresh.digital))) {
@@ -432,11 +531,13 @@ ModeCheck AmdEvergreenKms::check_locked(uint32_t output, const DisplayTiming& mo
   if (mode.hdisplay > limit || mode.vdisplay > limit) return ModeCheck::TooLarge;
   if (mode.clock_khz > config_.max_pixel_clock_khz) return ModeCheck::ClockHigh;
   if (o.panel() && config_.has_panel && o.connector == AtomConnector::Lvds) {
-    return mode.same(config_.panel_mode) ? ModeCheck::Ok : ModeCheck::NotPanelMode;
+    if (!mode.same(config_.panel_mode)) return ModeCheck::NotPanelMode;
+    if (!s.dp) return ModeCheck::Ok;   // a panel behind a Travis must also fit the bridge's link
   }
   if (s.dp) {
     const bool dp12 = amd_radeon::dp12_capable(radeon_, config_.default_dispclk_10khz, o.hbr2);
-    const amd_radeon::DpModeStatus st = amd_radeon::dp_mode_valid(s.caps, mode.clock_khz, bpc_locked(output, mode.clock_khz), false, dp12);
+    const amd_radeon::DpModeStatus st = amd_radeon::dp_mode_valid(s.caps, mode.clock_khz, bpc_locked(output, mode.clock_khz),
+                                                                  o.bridge == OutputBridge::Nutmeg, dp12);
     if (st == amd_radeon::DpModeStatus::ClockHigh) return ModeCheck::ClockHigh;
     if (st != amd_radeon::DpModeStatus::Ok) return ModeCheck::NoLink;
     return ModeCheck::Ok;
@@ -462,8 +563,8 @@ uint32_t AmdEvergreenKms::modes(uint32_t output, ArrayView<DisplayTiming> out) c
   if (!s.connected) return 0;
   DisplayTiming found[32];
   uint32_t n = 0;
-  if (o.connector == AtomConnector::Lvds) {
-    if (config_.has_panel) found[n++] = config_.panel_mode;
+  if (o.connector == AtomConnector::Lvds && config_.has_panel) {
+    found[n++] = config_.panel_mode;
   } else if (s.edid_bytes != 0) {
     n = edid_timings(ConstByteView(s.edid, s.edid_bytes), ArrayView<DisplayTiming>(found, 32));
   }
@@ -498,7 +599,9 @@ bool AmdEvergreenKms::build_encoder(uint32_t output, uint32_t crtc, const Displa
                                     amd_radeon::AtomEncoderState* out) const {
   const AmdEvergreenOutput& o = outputs_.outputs[output];
   const Sink& sink = sinks_[output];
-  const bool digital = o.digital_encoder != 0 && (o.analog_encoder == 0 || sink.digital);
+  // A DP bridge is driven by the digital encoder whatever sits behind it (a VGA monitor's EDID says analog).
+  const bool digital = o.digital_encoder != 0 && (o.analog_encoder == 0 || sink.digital || o.dp_bridge());
+  const bool external = digital && o.bridge != OutputBridge::None && o.bridge_usable();
   const uint8_t encoder = digital ? o.digital_encoder : o.analog_encoder;
   if (encoder == 0) [[unlikely]] return false;
   amd_radeon::AtomEncoderState s;
@@ -511,6 +614,7 @@ bool AmdEvergreenKms::build_encoder(uint32_t output, uint32_t crtc, const Displa
   in.connector = o.connector;
   in.encoder_object_id = encoder;
   in.digital = digital;
+  in.dp_bridge = external && o.dp_bridge();
   in.audio = audio_ != nullptr ? amd_radeon::AudioPolicy::Auto : amd_radeon::AudioPolicy::Off;
   in.hdmi_sink = sink.hdmi;
   in.sink_has_audio = sink.audio;
@@ -523,7 +627,10 @@ bool AmdEvergreenKms::build_encoder(uint32_t output, uint32_t crtc, const Displa
   s.encoder_mode = amd_radeon::atom_encoder_mode(radeon_, in);
   s.link_b = digital && o.link_b;
   s.coherent = true;
-  s.dual_link = digital && amd_radeon::atom_dual_link(o.connector, sink.dp, sink.hdmi, mode.clock_khz);
+  s.dual_link = digital && !amd_radeon::atom_mode_is_dp(s.encoder_mode) &&
+                amd_radeon::atom_dual_link(o.connector, sink.dp, sink.hdmi, mode.clock_khz);
+  s.ext_encoder_enum = external ? o.bridge_enum : 0;
+  s.bridge_object_id = external && o.dp_bridge() ? o.bridge_encoder : 0;
   s.pixel_clock_khz = mode.clock_khz;
   s.bpc = bpc_locked(output, mode.clock_khz);
   s.hpd = o.hpd;
@@ -538,12 +645,15 @@ bool AmdEvergreenKms::build_encoder(uint32_t output, uint32_t crtc, const Displa
     Dpcd::Capabilities caps = sink.caps;
     const bool dp12 = amd_radeon::dp12_capable(radeon_, config_.default_dispclk_10khz, o.hbr2);
     if (!dp12 && caps.max_link_rate_code > 0x0A) caps.max_link_rate_code = 0x0A;
-    const amd_radeon::RadeonDpLink link = amd_radeon::dp_link_config(caps, mode.clock_khz, s.bpc, false);
+    const bool nutmeg = s.bridge_object_id != 0 && o.bridge == OutputBridge::Nutmeg;
+    const amd_radeon::RadeonDpLink link = amd_radeon::dp_link_config(caps, mode.clock_khz, s.bpc, nutmeg);
     if (link.lanes == 0) [[unlikely]] return false;
     s.dp_lanes = link.lanes;
     s.dp_rate_khz = link.rate;
-    s.panel_mode = static_cast<uint8_t>(
-        amd_radeon::dp_panel_mode(radeon_, o.connector == AtomConnector::Edp, amd_radeon::DpBridge::None, sink.edp_config));
+    const amd_radeon::DpBridge bridge = s.bridge_object_id == 0          ? amd_radeon::DpBridge::None
+                                        : o.bridge == OutputBridge::Nutmeg ? amd_radeon::DpBridge::Nutmeg
+                                                                           : amd_radeon::DpBridge::Travis;
+    s.panel_mode = static_cast<uint8_t>(amd_radeon::dp_panel_mode(radeon_, o.connector == AtomConnector::Edp, bridge, sink.edp_config));
   }
   *out = s;
   return true;
@@ -637,6 +747,7 @@ KmsStatus AmdEvergreenKms::set_mode_locked(uint32_t output, uint32_t crtc, const
     r.mode_clock_khz = mode.clock_khz;
     r.encoder_mode = state.encoder_mode;
     r.encoder_object_id = state.encoder_object_id;
+    r.bridge_object_id = state.bridge_object_id;
     r.lcd = (state.active_device & def::kAtomDeviceLcdSupport) != 0;
     r.dfp = (state.active_device & def::kAtomDeviceDfpSupport) != 0;
     r.coherent = state.coherent;
@@ -803,6 +914,20 @@ uint32_t AmdEvergreenKms::active_crtcs() const {
   uint32_t mask = 0;
   for (uint32_t c = 0; c < crtcs_; ++c) mask |= crtc_state_[c].enabled ? 1u << c : 0;
   return mask;
+}
+
+uint32_t AmdEvergreenKms::min_vblank_us() const {
+  kernel::ScopedMutex guard(lock_);
+  uint32_t best = 0xFFFFFFFFu;
+  for (uint32_t c = 0; c < crtcs_; ++c) {
+    if (!crtc_state_[c].enabled) continue;
+    const DisplayTiming& t = crtc_state_[c].mode;
+    if (t.clock_khz == 0 || t.vtotal < t.vdisplay) [[unlikely]] continue;   // a running mode is sane(); nothing to measure otherwise
+    const uint64_t us = uint64_t{static_cast<uint32_t>(t.vtotal - t.vdisplay)} * t.htotal * 1000 / t.clock_khz;
+    const uint32_t v = us > 0xFFFFFFFEu ? 0xFFFFFFFEu : static_cast<uint32_t>(us);
+    best = v < best ? v : best;
+  }
+  return best;
 }
 
 void AmdEvergreenKms::watermark_modes_locked(ArrayView<WatermarkMode> out) const {

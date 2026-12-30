@@ -100,14 +100,18 @@ uint64_t pci_bar_bytes(const IPciBus& bus, PciAddress address, uint8_t bar) {
 }
 
 AmdNavi4xDevice::AmdNavi4xDevice(const driver::DriverBindContext& context, VideoClientFactory video)
-    : context_(context), video_factory_(video) {
+    : context_(context), pcie_config_(context_.services.pci, context_.pci_device.address), video_factory_(video) {
   (void)name_.assign("AMD Navi 4x GPU");
   (void)status_.assign("not started");
 }
 
 void AmdNavi4xDevice::release() {
   // The engines first (they use the register, doorbell and aperture windows), with the interrupt line detached inside their stop().
-  if (engines_) engines_->stop();
+  close_graphics();   // before the ring and the GART it runs on go
+  if (engines_) {
+    facts_.gpu_resets = engines_->gpu_resets();   // the ring recoveries of these engines stay counted
+    engines_->stop();
+  }
   detach_interrupt();
   engines_ = UniquePointer<AmdNavi4xEngines>();
   vbios_ = UniquePointer<AmdNavi4xVbios>();
@@ -148,9 +152,11 @@ bool AmdNavi4xDevice::start() {
   if (!services.allocator || !services.time || !services.pci || !context_.is_pci()) [[unlikely]] return fail(StartError::kServices);
   const PciDeviceInfo& pci = context_.pci_device;
   if (pci.vendor_id != amd_core::kAmdVendorId) [[unlikely]] return fail(StartError::kNotAmd);
-  const uint32_t vram_lost = facts_.vram_lost;   // the counter outlives a stop and a new start (user space compares it)
+  const uint32_t vram_lost = facts_.vram_lost;   // the counters outlive a stop and a new start (user space compares them)
+  const uint32_t gpu_resets = facts_.gpu_resets;
   facts_ = DeviceFacts();
   facts_.vram_lost = vram_lost;
+  facts_.gpu_resets = gpu_resets;
   error_ = StartError::kNone;
 
   amd_core::AmdCorePciFunction function(*services.pci, pci.address);
@@ -288,6 +294,8 @@ bool AmdNavi4xDevice::bring_up() {
   inputs.doorbell_bar_bytes = facts_.doorbell_bar_bytes;
   inputs.gc_info = facts_.gc_info;
   inputs.table = table_.get();
+  inputs.gpu_resets = facts_.gpu_resets;
+  inputs.pcie = &pcie_config_;
   {
     // 18 step 15: the VCN instances the harvest table turns off (every one when VCN and JPEG are both harvested).
     amd_core::PciIdentity identity;
@@ -339,9 +347,53 @@ bool AmdNavi4xDevice::bring_up() {
     return fail(StartError::kBringup, engine_step_name(step));
   }
   attach_interrupt();
+  open_graphics();
   (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
   return true;
 }
+
+void AmdNavi4xDevice::open_graphics() {
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+  close_graphics();
+  const driver::DriverServices& services = context_.services;
+  AmdNavi4xCpRing* ring = engines_ && engines_->running() ? engines_->gfx_ring() : nullptr;
+  if (!ring || !services.allocator || !services.time) [[unlikely]] {
+    graphics_status_ = GdDeviceStatus::kNoTarget;
+    return;
+  }
+  gd_queue_ = UniquePointer<AmdNavi4xGdRingQueue>::make(*services.allocator, *services.allocator, engines_->memory().gart(), *ring,
+                                                        *services.time);
+  if (!gd_queue_) [[unlikely]] {
+    graphics_status_ = GdDeviceStatus::kNoMemory;
+    return;
+  }
+  // 7.6: the engines and render backends the graphics bring-up read (the harvested ones left out of the backend mask).
+  GdDeviceConfig config;
+  config.gc_major = facts_.gc.major;
+  config.gc_minor = facts_.gc.minor;
+  config.gc_revision = facts_.gc.revision;
+  config.shader_engines = facts_.gc_info.num_se;
+  config.rb_mask = engines_->topology().rb_mask;
+  config.name = facts_.product;
+  graphics_ = UniquePointer<AmdNavi4xGraphicsDevice>::make(*services.allocator, *services.allocator, *gd_queue_, config);
+  graphics_status_ = graphics_ ? graphics_->initialize() : GdDeviceStatus::kNoMemory;
+  if (graphics_status_ != GdDeviceStatus::kOk) [[unlikely]] close_graphics();
+#endif
+}
+
+void AmdNavi4xDevice::close_graphics() {
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+  graphics_ = UniquePointer<AmdNavi4xGraphicsDevice>();
+  gd_queue_ = UniquePointer<AmdNavi4xGdRingQueue>();
+#endif
+}
+
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+graphics::IGraphicsDevice* AmdNavi4xDevice::graphics_device() {
+  kernel::ScopedMutex guard(lifecycle_);
+  return graphics_ && engines_ && engines_->running() ? graphics_.get() : nullptr;
+}
+#endif
 
 // 14.2: the IH raises one message. On x86-64 an MSI aimed at the boot core (PciMsi, the 0xFEE00000 | id << 12 address form); elsewhere the
 // message address depends on the interrupt controller, which the shared layer does not describe yet, so the IH is polled (status file).
@@ -512,6 +564,28 @@ bool AmdNavi4xDevice::read_facts() {
   return true;
 }
 
+bool AmdNavi4xDevice::reset_requested() const {
+  kernel::ScopedMutex guard(lifecycle_);
+  return started_ && engines_ && engines_->running() && engines_->events().reset_requested;
+}
+
+bool AmdNavi4xDevice::reset_gpu() {
+  kernel::ScopedMutex guard(lifecycle_);
+  if (!started_ || !engines_ || !engines_->running()) [[unlikely]] return false;
+  // The submissions end and every block stops (stop(): ENODEV for the jobs, the kernel queues removed, the PSP and IH off), so nothing
+  // touches the chip while the SMU resets it. The interrupt line goes with the engines and comes back with the new ones.
+  facts_.gpu_resets = engines_->gpu_resets() + 1;
+  close_graphics();
+  engines_->stop();
+  engines_ = UniquePointer<AmdNavi4xEngines>();
+  detach_interrupt();
+  facts_.reset_needed = true;
+  // reset_chip() and bring_up() release the device and name the step when they fail.
+  if (!reset_chip() || !bring_up()) [[unlikely]] return false;
+  ++facts_.vram_lost;   // mode 1 loses video memory (15.4)
+  return true;
+}
+
 void AmdNavi4xDevice::stop() {
   kernel::ScopedMutex guard(lifecycle_);
   release();
@@ -522,6 +596,7 @@ bool AmdNavi4xDevice::suspend() {
   kernel::ScopedMutex guard(lifecycle_);
   if (!started_) [[unlikely]] return false;
   if (!engines_ || !engines_->running()) return true;   // an identification-only probe enables nothing
+  close_graphics();   // its objects are gone with it: the engines and video memory are not kept across the sleep (15.5)
   if (engines_->suspend(&report_) != EngineStep::kNone) [[unlikely]] {
     (void)status_.assign("suspend failed");
     return false;
@@ -538,6 +613,7 @@ bool AmdNavi4xDevice::runtime_pm_available() const {
 bool AmdNavi4xDevice::runtime_suspend(bool audio) {
   kernel::ScopedMutex guard(lifecycle_);
   if (!started_ || !engines_ || !engines_->runtime_pm_available()) [[unlikely]] return false;
+  close_graphics();
   const EngineStep step = engines_->runtime_suspend(audio, &report_);
   if (step != EngineStep::kNone) [[unlikely]] {
     // The blocks may be down already (the SMU refused BACO): resume() brings them back as from S3.
@@ -557,6 +633,7 @@ bool AmdNavi4xDevice::runtime_resume() {
     return false;
   }
   ++facts_.vram_lost;   // the suspend path takes video memory as lost (BACO without MACO loses it)
+  open_graphics();
   (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
   return true;
 }
@@ -587,6 +664,7 @@ bool AmdNavi4xDevice::resume() {
       return false;
     }
     ++facts_.vram_lost;
+    open_graphics();
     (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
     return true;
   }
@@ -597,6 +675,7 @@ bool AmdNavi4xDevice::resume() {
       // The security OS kept running across the sleep (7.1): the engines are stopped; the chip is reset and brought up from the start
       // (15.4: after a reset every block is initialised again from 7.2; video memory is lost).
       facts_.reset_needed = true;
+      facts_.gpu_resets = engines_->gpu_resets();
       engines_ = UniquePointer<AmdNavi4xEngines>();
       detach_interrupt();
       if (!reset_chip() || !bring_up()) [[unlikely]] {
@@ -611,6 +690,7 @@ bool AmdNavi4xDevice::resume() {
       return false;
     }
     ++facts_.vram_lost;
+    open_graphics();
     (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
     return true;
   }

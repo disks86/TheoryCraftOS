@@ -30,6 +30,10 @@
 //      configuration saved and restored; then the whole sequence starts again, and a chip still initialised after it fails start();
 //   6. every firmware image the chip and its load path need (section 8), read and parsed before the device is touched further: a missing
 //      file fails start() with "no firmware: <name>" (ordinary before the system volume is mounted; the host retries);
+//   6b. 7.1 step 3 on a discrete chip (AmdNavi1xPost): the video BIOS (AtomBios.md 7.1.1: the VRAM copy only when the memory controller
+//      reports VRAM and no reset just ran, else the SMUIO ROM port), then the post test of AtomBios.md 7.4 (BIOS_SCRATCH_7 bit 9; always
+//      after a reset of this start) and ASIC_Init when it says so. A card that needs posting without a readable image, or whose ASIC_Init
+//      fails, fails start() ("not posted: ...", "post: ..."). A chip found running is posted already and is not tested;
 //   7. NBIO (7.2): hardware_init, then the doorbell aperture (late_init) at the doorbell BAR;
 //   8. the memory controller (9.1 to 9.3): the MC windows, the GART table, the scratch and dummy pages (AmdNavi1xMemory), both hubs and
 //      the HDP (AmdNavi1xGmc::enable); GART changes flush the VMID 0 TLB of both hubs from then on;
@@ -70,17 +74,25 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDiscovery.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDisplayEngine.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDisplayVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGdQueue.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGfx.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGmc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xInfo.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xInfoPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xNbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPost.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPspFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xReset.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xScreen.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xSdmaQueues.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
@@ -116,15 +128,24 @@ struct DeviceFacts {
   SdmaQueuesResult sdma;             // the SDMA bring-up's result
   bool clock_gating = false;         // 7.1 step 5 finished: every clock-gating feature of the chip's 15.3 flags enabled
   bool vbios_found = false;          // the video BIOS was read (AtomBios.md 7.1.1, AmdNavi1xVbios)
+  PostReport post;                   // 7.1 step 3: whether the card needed posting and whether ASIC_Init ran (AmdNavi1xPost)
   uint8_t vbios_source = 0;          // amd_atom::AtomSource it came from
   bool power_running = false;        // 7.1 step 7 / 15.6 finished: the SMU runs with its features (Cyan Skillfish: the version query)
   PowerReport power;                 // the bring-up's report (its failing step when start() failed there)
   bool gfxoff_allowed = false;       // 7.1 step 12: GFXOFF allowed through the SMU
   bool video_running = false;        // 13: VCN 2.0 and JPEG 2.0 started and their ring tests passed (AmdNavi1xVideo)
   VideoReport video;                 // the video bring-up's report (kNoFirmware, kAbsent or the failing step when it did not start)
+  bool display_running = false;      // 12: the DCN bring-up (DisplayCore 7.2) finished, HPD pins armed (AmdNavi1xDisplayEngine)
+  DisplayStart display;              // why the display did not start, or what its start found
+  bool screen_lit = false;           // DriverArchitecture.md 4.2: the screen lit a display (display() offered)
+  ScreenStatus screen = ScreenStatus::kDetached;   // why it did not, when it did not
+  bool graphics_device_ready = false;   // DriverArchitecture.md 4.3: the 3D device runs on the graphics ring (graphics_device() offered)
+  const char* graphics_device = "not built";   // why it does not, when it does not
 };
 
 // The status texts of start() after the PSP or IH step (tests compare against them).
+inline constexpr const char* kStatusAllRunning = "graphics, SDMA, SMU, video and display running";
+inline constexpr const char* kStatusGraphicsSmuDisplayRunning = "graphics, SDMA, SMU and display running; video not started";
 inline constexpr const char* kStatusGraphicsRunning = "graphics and SDMA running; SMU, display and video not started";
 inline constexpr const char* kStatusGraphicsAndSmuRunning = "graphics, SDMA and SMU running; display and video not started";
 inline constexpr const char* kStatusGraphicsSmuVideoRunning = "graphics, SDMA, SMU and video running; display not started";
@@ -146,6 +167,12 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
+  // The screen (DriverArchitecture.md 4.2) once a display was lit: the object stays over a suspend or a reset (detached while the engine
+  // is down, lit again when it runs), and goes with stop().
+  IGraphicsProcessingUnit* display() override { return started_ && screen_ ? screen_.get() : nullptr; }
+  // The 3D device (DriverArchitecture.md 4.3, AmdNavi1xGraphicsDevice) on the kernel graphics ring once graphics runs; dropped by every
+  // stop before the ring goes. None on AArch64 (the interface needs floating-point registers the kernel does not have there).
+  graphics::IGraphicsDevice* graphics_device() override;
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
@@ -163,13 +190,22 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   AmdNavi1xGfx* gfx() { return gfx_ ? gfx_.get() : nullptr; }
   AmdNavi1xSdmaQueues* sdma() { return sdma_ ? sdma_.get() : nullptr; }
   AmdNavi1xPower* power() { return power_ ? power_.get() : nullptr; }
+  // Section 17: the INFO answers of the render node (AmdgpuCore's amd_info_ioctl over it), built once the graphics core runs; null before
+  // start(), after stop() and while the graphics core is not started (Cyan Skillfish). No render node takes it yet (contract 4.3).
+  amd_core::IAmdInfoDevice* info() { return info_ ? info_.get() : nullptr; }
 
  private:
   bool flush_gart_tlb() override;
   // IAmdNavi1xInterruptSink: the THM, ROM_SMUIO and MP1 sources go to the power layer.
   void on_interrupt(const IhClassified& event, const amd_core::IvEntry& iv) override;
-  // AtomBios.md 7.1.1 after the memory controller maps BAR 0: the image the power-play table and the boot clocks come from.
-  void read_vbios();
+  // AtomBios.md 7.1.1: the image the post, the power-play table and the boot clocks come from. `posted`: the VRAM copy (BAR 0 mapped) is a
+  // candidate.
+  void read_vbios(bool posted);
+  // 7.1 step 3 (discrete chips): the video BIOS and the post. `after_reset`: this start() reset the chip; `running`: the chip was found
+  // initialised (posted, and reset later in this pass).
+  [[nodiscard]] bool read_vbios_and_post(bool after_reset, bool running);
+  // BAR 0 mapped over the CPU-visible part of `vram_bytes` of VRAM (kept when already mapped at that size).
+  [[nodiscard]] bool map_vram(uint64_t vram_bytes);
   // The SMU objects over the firmware device (created when missing). False for an unknown MP1 version, or for lack of memory (`no_memory`).
   [[nodiscard]] bool create_smu(bool* no_memory);
   // 7.1 step 7 (15.6). False (status set) when the SMU refused; true without a bring-up when there is no video BIOS (status says so).
@@ -192,6 +228,18 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   [[nodiscard]] bool enable_clock_gating();
   // 13 after SDMA (AmdNavi1xVideo). A video engine that does not come up leaves the rest running: the step is kept in facts().video.
   void bring_up_video();
+  // 12 after video (AmdNavi1xDisplayEngine). Like video, a display that does not come up leaves the rest running (facts().display).
+  void bring_up_display();
+  // 4.3: the 3D device over the graphics ring (not fatal: start() goes on without it, facts().graphics_device says why).
+  void bring_up_graphics_device();
+  // The screen attached to the running engine (created at the first start); no screen when nothing lights at the first start.
+  void bring_up_screen();
+  // The screen detached and its surface given back (before the engine stops).
+  void detach_screen();
+  // The display's identity and IH sources from the layout (before the interrupt handler starts); nothing when the chip has no display.
+  void prepare_display();
+  // Section 17: the INFO device over the state the bring-up reached. False (status set) when the GC configuration cannot be described.
+  [[nodiscard]] bool build_info();
   // The reverse of enable_clock_gating(), when it was run (stop_engines() calls it first).
   void disable_clock_gating();
   // One pass of the sequence. False with *reset_done when the chip was found running and has been reset: start() runs it once more.
@@ -234,6 +282,24 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   UniquePointer<AmdNavi1xGfx> gfx_;   // holds references to gc_, gmc_, memory_, writeback_ and the doorbells: destroyed before them
   UniquePointer<AmdNavi1xSdmaQueues> sdma_;   // the same references; destroyed before gfx_
   UniquePointer<AmdNavi1xVideo> video_;       // over the registers, doorbells, memory and power layer; destroyed before them
+  // The display (12): its identity and IH sources are fixed before the interrupt handler starts; the objects live until the interrupt
+  // ring is off (the interrupt thread reaches the engine), and are destroyed before the image, the MMIO window and the power layer.
+  bool display_present_ = false;
+  DisplayIdentity display_identity_;
+  DisplayIrqSources display_sources_;
+  UniquePointer<AmdNavi1xAtomHost> display_host_;
+  UniquePointer<AmdNavi1xDisplayVbios> display_vbios_;
+  DisplayLinks display_links_;
+  UniquePointer<AmdNavi1xDisplayEngine> display_;
+  // The screen outlives the engine (it is detached before the engine stops); its VRAM surface is given back with the memory manager.
+  UniquePointer<AmdNavi1xScreen> screen_;
+  amd_fw::GpuBuffer screen_buffer_;
+  UniquePointer<AmdNavi1xInfoPower> info_power_;   // over power_: destroyed before it
+  UniquePointer<AmdNavi1xInfoDevice> info_;        // over gc_, info_power_ and vbios_: destroyed first
+  UniquePointer<AmdNavi1xGdRingQueue> gd_queue_;   // over memory_, gfx_'s ring and writeback_: destroyed before them
+#if defined(AMD_NAVI1X_GRAPHICS_DEVICE)
+  UniquePointer<AmdNavi1xGraphicsDevice> graphics_device_;   // over gd_queue_ and screen_: destroyed first
+#endif
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_navi1x(const driver::DriverBindContext& context);

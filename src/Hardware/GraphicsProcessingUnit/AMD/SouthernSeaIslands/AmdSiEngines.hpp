@@ -161,6 +161,17 @@ struct EngineContext {
   AmdSiDisplay* display_engine = nullptr;          // the display sources of 14.2 (vertical blank / line, page flip, HPD) go here
 };
 
+// The video engines' half of 14.2 sources 124 (UVD) and 167 (VCE, source data = ring): AmdSiVideo. Called from process_interrupts(), in the
+// deferred work's thread or in a waiter; it must not block.
+class IAmdSiVideoInterrupts {
+ public:
+  virtual void video_interrupt(IhSource source, uint32_t source_data) = 0;
+
+ protected:
+  IAmdSiVideoInterrupts() = default;
+  ~IAmdSiVideoInterrupts() = default;
+};
+
 class AmdSiEngines {
  public:
   AmdSiEngines(allocators::IAllocator& allocator, const EngineContext& context);
@@ -185,6 +196,9 @@ class AmdSiEngines {
   bool interrupts_threaded() const { return work_.threaded(); }
   // Whether the device's line delivers interrupts (set by the device before start(); without it every wait polls).
   void set_line_attached(bool attached) { __atomic_store_n(&line_attached_, attached, __ATOMIC_RELEASE); }
+  // Where sources 124 and 167 go (nullptr: counted only). The sink must outlive the engines' interrupt processing: the device clears it only
+  // after stop().
+  void set_video_interrupts(IAmdSiVideoInterrupts* sink) { __atomic_store_n(&video_sink_, sink, __ATOMIC_RELEASE); }
 
   // --- fences (10.4)
   AmdSiFences& fences() { return fences_; }
@@ -219,6 +233,15 @@ class AmdSiEngines {
   uint64_t srbm_read_errors() const { return __atomic_load_n(&srbm_read_errors_, __ATOMIC_ACQUIRE); }
   uint64_t vm_faults() const { return __atomic_load_n(&vm_faults_, __ATOMIC_ACQUIRE); }
   uint64_t interrupt_entries() const { return __atomic_load_n(&entries_, __ATOMIC_ACQUIRE); }
+  // 14.2 sources 184 / 185 (privileged register access or instruction in an IB) and, on GFX7, 241 / 247 (SDMA privileged or illegal
+  // instruction): counted here, the offending engine kept. No kernel ring raises them; resetting the user context that did is the user
+  // submission path's (status file H4b2).
+  uint64_t privileged_faults() const { return __atomic_load_n(&privileged_faults_, __ATOMIC_ACQUIRE); }
+  uint64_t sdma_illegal_faults() const { return __atomic_load_n(&sdma_illegal_faults_, __ATOMIC_ACQUIRE); }
+  // 14.2 sources 230 / 231 (the thermal directions), counted; the response is the DPM's (status file J5f).
+  uint64_t thermal_events() const { return __atomic_load_n(&thermal_events_, __ATOMIC_ACQUIRE); }
+  // The last of those events decoded (source, engine, pipe, queue); valid when one of the three counters is above 0.
+  IhEvent last_error_event() const;
   // The last VM fault decoded (9.5); valid when vm_faults() > 0.
   VmFault last_vm_fault() const;
 
@@ -246,6 +269,7 @@ class AmdSiEngines {
   EngineStatus status_ = EngineStatus::NotStarted;
   EngineReport report_;
 
+  IAmdSiVideoInterrupts* video_sink_ = nullptr;
   AmdSiVram vram_;
   AmdSiVm vm_;
   AmdSiGart gart_;
@@ -283,8 +307,10 @@ class AmdSiEngines {
   bool live_ = false;              // the IH is enabled and the work may process it
   bool line_attached_ = false;
   uint64_t srbm_read_errors_ = 0, vm_faults_ = 0, entries_ = 0;
+  uint64_t privileged_faults_ = 0, sdma_illegal_faults_ = 0, thermal_events_ = 0;
   mutable kernel::Mutex fault_mutex_;
   VmFault last_fault_;
+  IhEvent last_error_event_;   // under fault_mutex_
 };
 
 }  // namespace hardware::amd_si

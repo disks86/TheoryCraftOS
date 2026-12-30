@@ -22,6 +22,7 @@
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoRegisters.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoTestIbs.hpp"
+#include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.hpp"
 
 namespace hardware::amd_navi2x {
 
@@ -231,6 +232,11 @@ bool AmdNavi2xVcnInstance::start_engines() {
   }
   // The encode rings start where their write pointers stand (a DPG start puts them at 0, read back below).
   for (uint32_t i = 0; i < encode_rings_; ++i) cfg_.encode[i].wptr = encode_[i].wptr();
+  if (halted_) {
+    // halt_engines() set the VCPU soft reset, which the start sequence does not clear (it clears the LMI resets only).
+    regs_.clear_bits(v30::kUvdSoftReset, v30::kUvdSoftReset_VcpuSoftReset.mask());
+    halted_ = false;
+  }
   b.memory_.hdp_flush();   // fw_shared written by the CPU through the BAR
   b.engine_status_ = dpg_ ? vcn_.start_dpg(cfg_, this) : vcn_.start(cfg_);
   if (b.engine_status_ != av::EngineStatus::Ok) [[unlikely]] return fail(VcnBlockStep::kStart);
@@ -289,6 +295,55 @@ bool AmdNavi2xVcnInstance::stop_engines() {
   return true;
 }
 
+bool AmdNavi2xVcnInstance::stop_or_halt() {
+  if (stop_engines()) return true;
+  halt_engines();
+  ++block_.forced_halts_;
+  return false;
+}
+
+void AmdNavi2xVcnInstance::halt_engines() {
+  AmdNavi2xVcnBlock& b = block_;
+  detach_rings();   // stop_engines() attached them again when it refused
+  regs_.clear_fault();
+  if (jpeg_started_) {
+    // The JPEG stop writes the JMI soft reset first, then gates the tile; a refused stop failed on the gating. The reset holds the
+    // decoder off its ring whatever the tile does.
+    regs_.set_bits(v30::kUvdJmiCntl, v30::kUvdJmiCntl_SoftReset.mask());
+    jpeg_started_ = false;
+  }
+  if (jpeg_powered_) {
+    if (!b.platform_.set_jpeg_power(false)) [[unlikely]] (void)fail(VcnBlockStep::kPower, kRingJpeg);
+    jpeg_powered_ = false;
+  }
+  if (vcn_started_) {
+    if (vcn_.dpg_active()) {
+      // 15.3 / 15.4 with DPG: the pause request withdrawn and the dynamic mode off, so that the register halt below is not undone by
+      // the firmware's own power-up.
+      regs_.clear_bits(v30::kUvdDpgPause, v30::kUvdDpgPause_NjPauseDpgReq.mask());
+      regs_.clear_bits(v30::kUvdPowerStatus, v30::kUvdPowerStatus_UvdPgMode.mask() | v30::kUvdPowerStatus_StallDpgPowerUp.mask());
+    }
+    // 15.4 steps 3 to 6 without the waits: no new UMC requests, the VCPU off the ring arbiter, held in reset with its clock off, the
+    // memory interfaces and the VCPU soft reset, the status cleared.
+    regs_.set_bits(v30::kUvdLmiCtrl2, v30::kUvdLmiCtrl2_StallArbUmc.mask());
+    regs_.set_bits(v30::kUvdRbArbCtrl, v30::kUvdRbArbCtrl_VcpuDis.mask());
+    regs_.set_bits(v30::kUvdVcpuCntl, v30::kUvdVcpuCntl_BlkRst.mask());
+    regs_.clear_bits(v30::kUvdVcpuCntl, v30::kUvdVcpuCntl_ClkEn.mask());
+    regs_.set_bits(v30::kUvdSoftReset, v30::kUvdSoftReset_LmiUmcSoftReset.mask());
+    regs_.set_bits(v30::kUvdSoftReset, v30::kUvdSoftReset_LmiSoftReset.mask());
+    regs_.set_bits(v30::kUvdSoftReset, v30::kUvdSoftReset_VcpuSoftReset.mask());
+    regs_.write(v30::kUvdStatus, 0);
+    halted_ = true;
+    // Step 7: the tiles gated as far as they go; a tile that does not gate only costs power now that the VCPU is held.
+    (void)av::vcn_gate_tiles(regs_, b.time_, av::VcnModel::Vcn30, cfg_.power_gating);
+    vcn_started_ = false;
+  }
+  if (vcn_powered_) {
+    if (!b.platform_.set_vcn_power(index_, false)) [[unlikely]] (void)fail(VcnBlockStep::kPower);
+    vcn_powered_ = false;
+  }
+}
+
 bool AmdNavi2xVcnInstance::set_dpg_pause(bool pause) {
   block_.engine_status_ = vcn_.pause_dpg(cfg_, pause);
   if (block_.engine_status_ != av::EngineStatus::Ok) [[unlikely]] return false;
@@ -324,16 +379,30 @@ bool AmdNavi2xVcnInstance::make_power_manager() {
   return true;
 }
 
+// One ring test inside the power manager's use, as every submission is (VideoCodecs.md 15.3): with DPG the encode rings are programmed
+// only by the pause that an encode use takes (a DPG start leaves them alone), and a decode use after encode work lets the pause go.
+av::RingStatus AmdNavi2xVcnInstance::ring_test_in_use(av::AmdVideoRing& ring) {
+  AmdNavi2xVcnBlock& b = block_;
+  if (!power_) [[unlikely]] return av::RingStatus::NotReady;
+  if (!power_->begin_use(ring.kind())) [[unlikely]] {
+    power_->end_use(ring.kind());
+    return av::RingStatus::PowerFailed;
+  }
+  const av::RingStatus status = ring.ring_test(regs_, b.time_);
+  power_->end_use(ring.kind());
+  return status;
+}
+
 bool AmdNavi2xVcnInstance::ring_tests() {
   AmdNavi2xVcnBlock& b = block_;
-  b.ring_status_ = decode_.ring_test(regs_, b.time_);
+  b.ring_status_ = ring_test_in_use(decode_);
   if (b.ring_status_ != av::RingStatus::Ok) [[unlikely]] return fail(VcnBlockStep::kRingTest, kRingDecode);
   for (uint32_t i = 0; i < encode_rings_; ++i) {
-    b.ring_status_ = encode_[i].ring_test(regs_, b.time_);
+    b.ring_status_ = ring_test_in_use(encode_[i]);
     if (b.ring_status_ != av::RingStatus::Ok) [[unlikely]] return fail(VcnBlockStep::kRingTest, 1 + i);
   }
   if (with_jpeg_) {
-    b.ring_status_ = jpeg_ring_.ring_test(regs_, b.time_);
+    b.ring_status_ = ring_test_in_use(jpeg_ring_);
     if (b.ring_status_ != av::RingStatus::Ok) [[unlikely]] return fail(VcnBlockStep::kRingTest, kRingJpeg);
   }
   return true;
@@ -470,7 +539,8 @@ void AmdNavi2xVcnBlock::stop_all() {
     if (!p) continue;
     AmdNavi2xVcnInstance& in = *p;
     // Under the power manager the engine may already be down: its state says.
-    if (in.vcn_started_ || in.jpeg_started_ || in.vcn_powered_ || in.jpeg_powered_) (void)in.stop_engines();
+    // An engine that refuses its stop is halted by force: the software teardown that follows gives its memory back.
+    if (in.vcn_started_ || in.jpeg_started_ || in.vcn_powered_ || in.jpeg_powered_) (void)in.stop_or_halt();
     in.power_.reset();
   }
 }

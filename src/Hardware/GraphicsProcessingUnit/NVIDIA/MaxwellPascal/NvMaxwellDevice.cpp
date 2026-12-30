@@ -613,6 +613,54 @@ void NvMaxwellDevice::thermal() {
     // A board whose strap names no known crystal keeps its tachometer off (BadArgument): the fan is still the VBIOS's.
     (void)nvmaxwell_fan_tach_init(chip_, bar0_, bar0_.read32(kNvMaxwellStrap), line.has_value() ? &value : nullptr);
   }
+  perf_start();
+}
+
+void NvMaxwellDevice::perf_skip(const char* why, const char* what) { copy_text(perf_missing_, sizeof(perf_missing_), why, what); }
+
+void NvMaxwellDevice::perf_start() {
+  perf_.reset();
+  volt_.reset();
+  perf_missing_[0] = 0;
+  if (chip_.clocks != NvMaxwellClocks::Gk104) return perf_skip("boot clocks kept: no open clock control on this chip (15)");
+  if (!vbios_.loaded()) [[unlikely]] return perf_skip("boot clocks kept: no VBIOS image");
+  nv_vbios::NvVbiosPciIds ids;
+  ids.vendor = 0x10de;
+  ids.device = config_.pci_device;
+  ids.subsystem_vendor = config_.subsystem_vendor;
+  ids.subsystem_device = config_.subsystem_device;
+  NvMaxwellVoltConfig volt;
+  const NvMaxwellStatus vs = nvmaxwell_volt_config(vbios_.rom(), vbios_.perf_pointers().voltage, vbios_.dcb() ? &vbios_.dcb()->header() : nullptr,
+                                                   vbios_.gpio_table(), ids, &volt);
+  if (vs != NvMaxwellStatus::Ok && vs != NvMaxwellStatus::NoFirmware) [[unlikely]]
+    return perf_skip("boot clocks kept: voltage table: ", nvmaxwell_status_name(vs));
+  volt_.emplace(bar0_, chip_.chipset, volt);
+  NvMaxwellPerfInputs in;
+  in.rom = &vbios_.rom();
+  in.pointers = vbios_.perf_pointers();
+  in.chipset = chip_.chipset;
+  in.crystal_khz = nvmaxwell_crystal_khz(bar0_.read32(kNvMaxwellStrap));
+  nvmaxwell_clk_pll_limits(vbios_.rom(), vbios_.pll_limits_pointer(), vbios_.pll_context(), &in.limits);
+  NvMaxwellStatus s = nvmaxwell_read_speedo(bar0_, &in.speedo);
+  if (s != NvMaxwellStatus::Ok) [[unlikely]] {
+    volt_.reset();
+    return perf_skip("boot clocks kept: speedo fuse: ", nvmaxwell_status_name(s));
+  }
+  perf_.emplace(bar0_, time_, volt_.value());
+  s = perf_.value().init(in);
+  if (s != NvMaxwellStatus::Ok) {
+    perf_.reset();
+    volt_.reset();
+    return perf_skip("boot clocks kept: performance table: ", nvmaxwell_status_name(s));
+  }
+  if (!perf_.value().voltage_scaling()) perf_skip("boot clocks kept: no voltage scaling (speedo or regulator)");
+}
+
+NvMaxwellStatus NvMaxwellDevice::set_performance_level(uint32_t level, int32_t cstate) {
+  if (stage_ != NvMaxwellStage::Running || !perf_.has_value()) [[unlikely]] return NvMaxwellStatus::Unsupported;
+  NvMaxwellTemperature t;
+  const int32_t celsius = nvmaxwell_temperature(chip_, bar0_, &t) == NvMaxwellStatus::Ok ? t.millicelsius / 1000 : 0;
+  return perf_.value().set_level(level, cstate, celsius);
 }
 
 void NvMaxwellDevice::stop() {
@@ -635,6 +683,8 @@ void NvMaxwellDevice::stop() {
   vpr_ = NvMaxwellVprReport{};
   memory_.stop();
   therm_up_ = false;
+  perf_.reset();   // before the VBIOS image it reads goes
+  volt_.reset();
   if (pmc_saved_ && !nvmaxwell_is_dead(bar0_.read32(reg::kPmcBoot0))) bar0_.write32(reg::kPmcEnable, pmc_before_);
   pmc_saved_ = false;
   vbios_.clear();

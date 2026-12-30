@@ -466,10 +466,14 @@ void test_gfx_and_compute_rings() {
     CHECK(ring.submit(0, [](amd_core::AmdCorePm4Writer&) {}) == CpStatus::kBadConfig);
     uint64_t sequence = 0;
     CHECK(ring.emit_fence(false, &sequence) == CpStatus::kOk && sequence == before + 1 && ring.wait(sequence) == CpStatus::kOk);
-    // A refused packet in a fenced submission: the number is used by the fence alone, which lands; the next fence follows it.
-    uint64_t unused = 0;
-    CHECK(ring.submit_fenced(4, false, &unused, [](amd_core::AmdCorePm4Writer& w) { w.refuse(); }) == CpStatus::kBadConfig);
-    CHECK(unused == 0 && ring.fences()->last_emitted() == sequence + 1);
+    // A refused packet in a fenced submission: the number is used by the fence alone, which lands, and is reported; the next fence
+    // follows it. A refusal before anything is reserved (more than half the ring) reports nothing.
+    uint64_t taken = 0;
+    CHECK(ring.submit_fenced(4, false, &taken, [](amd_core::AmdCorePm4Writer& w) { w.refuse(); }) == CpStatus::kBadConfig);
+    CHECK(taken == sequence + 1 && ring.fences()->last_emitted() == sequence + 1);
+    uint64_t untouched = 0;
+    CHECK(ring.submit_fenced(ring.dwords(), false, &untouched, [](amd_core::AmdCorePm4Writer&) {}) == CpStatus::kBadConfig);
+    CHECK(untouched == 0 && ring.fences()->last_emitted() == sequence + 1);
     CHECK(ring.emit_fence(false, &sequence) == CpStatus::kOk && sequence == before + 3 && ring.wait(sequence) == CpStatus::kOk);
     CHECK(ring.fences()->last_signalled() == sequence);
 

@@ -17,8 +17,9 @@ section = None
 cores = []        # (b, v, n, c, name)
 columns = None    # BVNC order of the tables
 tables = {'quirks': [], 'enhancements': []}
-# Feature values the user-mode draw path reads (Mesa's core table): the VDM CAM size and whether the VDM culls degenerate primitives.
-wanted_features = {'vdm_cam_size': None, 'vdm_degenerate_culling': None}
+# Feature values the user-mode draw path reads (Mesa's core table): the VDM CAM size, whether the VDM culls degenerate primitives, and the most
+# samples per pixel a render pass may have.
+wanted_features = {'vdm_cam_size': None, 'vdm_degenerate_culling': None, 'max_multisample': None}
 bvnc_re = re.compile(r'^(\d+)\.(\d+)\.(\d+)\.(\d+)$')
 for line in md:
     if line.startswith('## '):
@@ -52,6 +53,7 @@ for name, row in wanted_features.items():
     assert row is not None and len(row) == len(cores), name
 assert all(c.isdigit() for c in wanted_features['vdm_cam_size']), 'every core has a vdm_cam_size'
 assert all(c in ('', 'Y') for c in wanted_features['vdm_degenerate_culling'])
+assert all(c in ('1', '2', '4', '8') for c in wanted_features['max_multisample']), 'every core has a max_multisample of 1, 2, 4 or 8'
 for kind in tables:
     numbers = [n for n, _ in tables[kind]]
     assert len(numbers) == len(set(numbers)) and len(numbers) <= 64, kind
@@ -70,6 +72,7 @@ out.append('  uint64_t quirks;         // bit i: kQuirkNumbers[i]')
 out.append('  uint64_t enhancements;   // bit i: kEnhancementNumbers[i]')
 out.append('  uint16_t vdm_cam_size;   // the Features table\'s vdm_cam_size')
 out.append('  bool vdm_degenerate_culling;')
+out.append('  uint8_t max_multisample;   // the Features table\'s max_multisample')
 out.append('};')
 out.append('inline constexpr CoreRow kCores[] = {')
 for col, core in enumerate(cores):
@@ -77,7 +80,8 @@ for col, core in enumerate(cores):
     e = sum(1 << i for i, (_, present) in enumerate(tables['enhancements']) if present[col])
     cam = int(wanted_features['vdm_cam_size'][col])
     cull = 'true' if wanted_features['vdm_degenerate_culling'][col] == 'Y' else 'false'
-    out.append(f'    {{{core[0]}, {core[1]}, {core[2]}, {core[3]}, 0x{q:X}ull, 0x{e:X}ull, {cam}, {cull}}},   // {core[4]}')
+    msaa = int(wanted_features['max_multisample'][col])
+    out.append(f'    {{{core[0]}, {core[1]}, {core[2]}, {core[3]}, 0x{q:X}ull, 0x{e:X}ull, {cam}, {cull}, {msaa}}},   // {core[4]}')
 out.append('};')
 out.append('')
 out.append('}  // namespace hardware::pvr_rogue::user_quirks')

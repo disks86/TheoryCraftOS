@@ -142,6 +142,21 @@ CpVersions Gfx9Firmware::versions() const {
   return v;
 }
 
+bool loads_vcn1(Chip chip) {
+  const Video video = chip_info(chip).video;
+  return video == Video::kVcn1_0 || video == Video::kVcn1_0_1;
+}
+
+bool loads_uvd7(Chip chip) {
+  const Video video = chip_info(chip).video;
+  return video == Video::kUvd7Vce4 || video == Video::kUvd7x2Vce4_1;
+}
+
+uint32_t uvd7_instances(Chip chip) {
+  if (!loads_uvd7(chip)) return 0;
+  return chip_info(chip).video == Video::kUvd7x2Vce4_1 ? 2u : 1u;
+}
+
 const PspImage* PspPlan::find(UcodeId id) const {
   for (uint32_t i = 0; i < count; ++i) {
     if (images[i].id == id) return &images[i];
@@ -185,6 +200,17 @@ PspPlanError parse_firmware(Chip chip, const Gfx9FirmwareFiles& files, bool srio
   }
   if (has_cap(chip) && sriov && !files.cap.empty()) {
     if (!common_payload(files.cap, 0, &f.cap, nullptr)) [[unlikely]] return p.fail(PspPlanError::kBadImage, Firmware::kCap);
+  }
+  // VideoCodecs.md 8.2: the common header, the image the ucode_size_bytes at the array offset. A bad file is recorded, not fatal (D59).
+  if (loads_vcn1(chip) && !files.vcn.empty() && !common_payload(files.vcn, 0, &f.vcn, &f.vcn_version)) [[unlikely]] {
+    f.vcn = ConstByteView();
+    f.vcn_version = 0;
+    f.vcn_bad = true;
+  }
+  if (loads_uvd7(chip) && !files.uvd.empty() && !common_payload(files.uvd, 0, &f.uvd, &f.uvd_version)) [[unlikely]] {
+    f.uvd = ConstByteView();
+    f.uvd_version = 0;
+    f.uvd_bad = true;
   }
   *out = f;
   return PspPlanError::kNone;
@@ -231,6 +257,13 @@ PspPlanError plan_psp_images(Chip chip, const Gfx9Firmware& fw, PspPlan* out) {
   }
   b.add(UcodeId::RlcG, rlc.ucode);
   if (!fw.smc.empty()) b.add(UcodeId::Smc, fw.smc);
+  if (!fw.vcn.empty() && loads_vcn1(chip)) b.add(UcodeId::Vcn, fw.vcn);
+  if (!fw.uvd.empty() && loads_uvd7(chip)) {
+    // One image for both instances of Vega 20 (8.1 names one `_uvd` file): UVD, then UVD1 from the same placement.
+    const uint8_t uvd = b.place(fw.uvd);
+    b.add(UcodeId::Uvd, fw.uvd, uvd);
+    if (uvd7_instances(chip) == 2) b.add(UcodeId::Uvd1, fw.uvd, uvd);
+  }
   if (b.overflow) [[unlikely]] return PspPlanError::kTooMany;
   return b.lay_out();
 }

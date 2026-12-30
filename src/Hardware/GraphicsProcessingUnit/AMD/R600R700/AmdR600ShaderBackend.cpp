@@ -195,11 +195,13 @@ AmdR600AluSrc Compiler::raw_operand(const gcn::TgsiSrc& s, uint32_t c) const {
     }
     case TgsiFile::Const: r = AmdR600AluSrc::constant(0, s.index, chan); break;
     case TgsiFile::Imm: {
-      uint32_t bits[4];
-      static_assert(sizeof(gcn::TgsiImmediate) == sizeof(bits), "an immediate is four 32-bit values");
+      struct ImmediateBits {
+        uint32_t v[4];
+      };
+      static_assert(sizeof(gcn::TgsiImmediate) == sizeof(ImmediateBits), "an immediate is four 32-bit values");
       // The immediate's bits, read as integers (nothing here computes in floating point).
-      __builtin_memcpy(bits, &program_.immediates[s.index], sizeof(bits));
-      r = literal_or_inline(bits[chan]);
+      const ImmediateBits bits = __builtin_bit_cast(ImmediateBits, program_.immediates[s.index]);
+      r = literal_or_inline(bits.v[chan]);
       break;
     }
     default: r = AmdR600AluSrc::inline_constant(kSelZero); break;

@@ -140,8 +140,9 @@ class XeHpgVideoFrame {
   static uint64_t huc_s2l_dwords(uint64_t slices);
 
   // Section 2 step 4: the codec's *_PIPE_MODE_SELECT (its header and length checked against the plan) between two MFX_WAIT (bit 8), for
-  // HCP and AVP after VD_CONTROL_STATE initialization (the first time only).
-  [[nodiscard]] XeHpgStatus pipe_mode_select(ArrayView<const uint32_t> command);
+  // HCP and AVP after VD_CONTROL_STATE initialization (the first time only, or again with `reinitialize`: AV1 re-runs the whole
+  // picture state, initialization included, for every tile, section 6; video_pipe_mode_dwords counts it).
+  [[nodiscard]] XeHpgStatus pipe_mode_select(ArrayView<const uint32_t> command, bool reinitialize = false);
   // VD_CONTROL_STATE with the scalable-mode pipe lock or unlock (HEVC, VP9, AV1 after the pipe-mode select; Unsupported for MFX).
   [[nodiscard]] XeHpgStatus scalable_pipe(bool lock);
   // Any other picture, slice or tile command, whole or not at all (after the pipe-mode select).

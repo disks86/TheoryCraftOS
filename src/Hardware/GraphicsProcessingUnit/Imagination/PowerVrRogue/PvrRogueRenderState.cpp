@@ -86,6 +86,7 @@ bool user_core_features(const Bvnc& bvnc, UserCoreFeatures* out) {
   if (!row) [[unlikely]] return false;
   out->vdm_cam_size = row->vdm_cam_size;
   out->vdm_degenerate_culling = row->vdm_degenerate_culling;
+  out->max_multisample = row->max_multisample;
   return true;
 }
 
@@ -134,6 +135,7 @@ bool pbe_target_words(const RenderCore& core, const ColourTargetDesc& t, uint64_
   ok = ok && csb::set(w0.view(), pbe::RegWord0::swiz_chan0, t.swizzle[0]) && csb::set(w0.view(), pbe::RegWord0::swiz_chan1, t.swizzle[1]);
   ok = ok && csb::set(w0.view(), pbe::RegWord0::swiz_chan2, t.swizzle[2]) && csb::set(w0.view(), pbe::RegWord0::swiz_chan3, t.swizzle[3]);
   ok = ok && csb::set(w0.view(), pbe::RegWord0::minclip_x, 0);
+  ok = ok && csb::set(w0.view(), pbe::RegWord0::downscale, t.downscale ? 1 : 0);
   ok = ok && csb::set(w1.view(), pbe::RegWord1::minclip_y, 0);
   ok = ok && csb::set(w1.view(), pbe::RegWord1::maxclip_x, t.width - 1) && csb::set(w1.view(), pbe::RegWord1::maxclip_y, t.height - 1);
   // size_x / size_y describe twiddled surfaces; a linear one leaves them 0, and REG_WORD2 (byte mask, surface height, paired tiles) stays 0.
@@ -222,10 +224,10 @@ GpuStatus write_fragment_stream(const RenderCore& core, const FragmentJobDesc& d
     bool b = csb::set_address(w[0].view(), cr::PdsBgrnd0Base::shader_addr, p.pixel_program);
     b = b && csb::set_address(w[0].view(), cr::PdsBgrnd0Base::texunicode_addr, p.upload_code);
     b = b && csb::set_address(w[1].view(), cr::PdsBgrnd1Base::texturedata_addr, p.upload_data);
-    b = b && csb::set_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::usc_sharedsize, p.shared_bytes);
-    b = b && csb::set_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::pds_texturestatesize, p.upload_data_bytes);
+    b = b && csb::set_register_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::usc_sharedsize, p.shared_bytes);
+    b = b && csb::set_register_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::pds_texturestatesize, p.upload_data_bytes);
     const uint32_t temps = p.upload_temp_bytes != 0 ? p.upload_temp_bytes : 1;
-    return b && csb::set_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::pds_tempsize, temps);
+    return b && csb::set_register_bytes(w[2].view(), cr::PdsBgrnd3Sizeinfo::pds_tempsize, temps);
   };
   ok = ok && background(d.background, bg) && background(d.partial_render_background, prbg);
 
@@ -242,9 +244,9 @@ GpuStatus write_fragment_stream(const RenderCore& core, const FragmentJobDesc& d
                     !user_mode_quirk(core.bvnc, 72168) && !user_mode_quirk(core.bvnc, 72463);
   ok = ok && (!skip || csb::set(isp_ctl.view(), cr::IspCtl::skip_init_hdrs, 1));
   ok = ok && csb::set_address(eop_data.view(), cr::EventPixelPdsData::addr, d.end_of_tile.data);
-  ok = ok && csb::set_bytes(eop_info.view(), cr::EventPixelPdsInfo::const_size, d.end_of_tile.data_bytes);
-  ok = ok && csb::set_bytes(eop_info.view(), cr::EventPixelPdsInfo::temp_stride, d.end_of_tile.temp_stride_bytes);
-  ok = ok && csb::set_bytes(eop_info.view(), cr::EventPixelPdsInfo::usc_sr_size, d.end_of_tile.shared_bytes);
+  ok = ok && csb::set_register_bytes(eop_info.view(), cr::EventPixelPdsInfo::const_size, d.end_of_tile.data_bytes);
+  ok = ok && csb::set_register_bytes(eop_info.view(), cr::EventPixelPdsInfo::temp_stride, d.end_of_tile.temp_stride_bytes);
+  ok = ok && csb::set_register_bytes(eop_info.view(), cr::EventPixelPdsInfo::usc_sr_size, d.end_of_tile.shared_bytes);
   if (!ok) [[unlikely]] return GpuStatus::Invalid;
 
   // The PBE register words of every colour target (u64 [8][3]), the unused targets 0.

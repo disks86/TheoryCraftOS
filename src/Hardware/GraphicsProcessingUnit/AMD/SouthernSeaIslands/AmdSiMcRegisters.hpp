@@ -148,4 +148,13 @@ struct CiMcLevelClocks {
 // After the memory-clock table changed through overdrive: only the sets of the memory levels.
 [[nodiscard]] McRegisterStatus ci_mc_update_sets(AmdSiSmc& smc, const McRegisterTable& table, const CiMcLevelClocks& levels);
 
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// The memory-arbiter register sets F0..F3 of both generations (Dpm.md 1.6 "copying the boot timings from set F0 to F1", 5.9)
+
+inline constexpr uint8_t kMcArbFreqF0 = 0x0A, kMcArbFreqF1 = 0x0B, kMcArbFreqF2 = 0x0C, kMcArbFreqF3 = 0x0D;   // MC_CG_ARB_FREQ_F0..F3
+// ni_copy_and_switch_arb_sets: the timing pair and the MC_ARB_BURST_TIME field of set `from` copied to set `to`, MC_CG_CONFIG bits 3:0 set,
+// then MC_ARB_CG.CG_ARB_REQ = `to`. False (nothing written) for a set outside F0..F3. The F1..F3 timing pairs, MC_CG_CONFIG and MC_ARB_CG
+// are not in the Registers companion: their addresses come from the reference drivers (status file, open-gap table).
+[[nodiscard]] bool mc_copy_and_switch_arbiter_set(AmdSiRegisterAccess& access, uint8_t from, uint8_t to);
+
 }  // namespace hardware::amd_si

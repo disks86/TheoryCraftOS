@@ -703,9 +703,11 @@ void AmdEvergreenDevice::test_vce() {
   const VceState status = vce_->test(*scheduler_, *ib_pool_);
   if (status != VceState::Ok) [[unlikely]] return disable_vce(status);
   vce_ready_ = true;
+  if (tn_pm_) tn_pm_->attach_vce(static_cast<IAmdEvergreenVceClockControl*>(this));
 }
 
 void AmdEvergreenDevice::halt_vce() {
+  if (tn_pm_) tn_pm_->attach_vce(nullptr);
   vce_ready_ = false;
   if (vce_) vce_->halt(scheduler_.get(), packets_.get());
 }
@@ -739,6 +741,8 @@ void AmdEvergreenDevice::halt_engines() {
   // 15.8 step 1: power-management suspend (DPM disabled; the profile method keeps no chip state), audio teardown (the pin disabled).
   if (cy_pm_) cy_pm_->disable();
   if (sumo_pm_) sumo_pm_->disable();
+  if (ni_pm_) ni_pm_->disable();
+  if (tn_pm_) tn_pm_->disable();
   if (audio_) (void)audio_->init();
   // 15.8 step 2 (the common UVD suspend saves nothing: the kernel holds no decode sessions).
   halt_uvd();
@@ -864,9 +868,23 @@ bool AmdEvergreenDevice::resume() {
       sumo_pm_.reset();
     }
   }
+  if (ni_pm_) {
+    ni_pm_status_ = ni_pm_->resume(firmware_);
+    if (ni_pm_status_ != NiPmStatus::Ok) [[unlikely]] {
+      if (const PowerStateTable* table = ni_pm_->table()) setup_profile(*table);
+      ni_pm_.reset();
+    }
+  }
+  if (tn_pm_) {
+    tn_pm_status_ = tn_pm_->resume();
+    if (tn_pm_status_ != TnPmStatus::Ok) [[unlikely]] {
+      if (const PowerStateTable* table = tn_pm_->table()) setup_profile(*table);
+      tn_pm_.reset();
+    }
+  }
   if (!startup()) [[unlikely]] return false;
   if (!ring_tests()) [[unlikely]] return false;
-  if (cy_pm_ || sumo_pm_) {
+  if (cy_pm_ || sumo_pm_ || ni_pm_ || tn_pm_) {
     pm_after_rings();
   } else if (pm_ && pm_->ready()) {
     if ((enabled_crtcs() & ~active_crtc_mask()) == 0) {
@@ -880,9 +898,9 @@ bool AmdEvergreenDevice::resume() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// 15.7 power management: the Cypress DPM on Cedar .. Hemlock and the Sumo DPM on Palm, Sumo and Sumo2 when it is selected and starts,
-// the profile method otherwise. The DPM of BTC, NI and Trinity is not wired yet (status file, K9, K10, K12): the profile method runs in
-// its place, as the reference driver does when DPM fails.
+// 15.7 power management: the Cypress DPM on Cedar .. Hemlock (with the BTC additions on Barts, Turks and Caicos), the Sumo DPM on Palm,
+// Sumo and Sumo2, the NI DPM on Cayman and the Trinity DPM on Aruba when it is selected and starts, the profile method otherwise (as the
+// reference driver does when DPM fails).
 
 void AmdEvergreenDevice::setup_pm() {
   pm_.reset();
@@ -892,6 +910,12 @@ void AmdEvergreenDevice::setup_pm() {
   sumo_pm_.reset();
   sumo_pm_status_ = SumoPmStatus::NotEnabled;
   sumo_last_ = SumoPmStatus::Unchanged;
+  ni_pm_.reset();
+  ni_pm_status_ = NiPmStatus::NotEnabled;
+  ni_last_ = NiPmStatus::Unchanged;
+  tn_pm_.reset();
+  tn_pm_status_ = TnPmStatus::NotEnabled;
+  tn_last_ = TnPmStatus::Unchanged;
   pm_deferred_ = false;
   pm_init_ = PmInitStatus::NoProfiles;
   amd_radeon::IAmdRadeonAtomRunner* runner = setup_.platform->atom_runner();
@@ -913,7 +937,8 @@ void AmdEvergreenDevice::setup_pm() {
   input.option = setup_.dpm_option;
   pm_selection_ = select_pm_method(chip_, input);
   power_source_ = read_power_states(image, chip_, defaults, table.get());
-  if (pm_selection_.dpm_selected && pm_selection_.dpm == DpmImplementation::Cypress) {
+  // The BTC DPM (15.7.1) is the Cypress DPM with the BTC additions (AmdEvergreenBtcDpm), run by the same controller.
+  if (pm_selection_.dpm_selected && (pm_selection_.dpm == DpmImplementation::Cypress || pm_selection_.dpm == DpmImplementation::Btc)) {
     cy_pm_ = UniquePointer<AmdEvergreenCypressPm>::make(*setup_.allocator, *setup_.allocator, *hw_, *runner,
                                                        static_cast<IAmdEvergreenCypressPmEnvironment&>(*this));
     cy_pm_status_ = cy_pm_ ? cy_pm_->init(image_bytes, *table, firmware_) : CyPmStatus::NoMemory;
@@ -932,6 +957,25 @@ void AmdEvergreenDevice::setup_pm() {
       sumo_pm_status_ = SumoPmStatus::SetupFailed;   // no engine PLL on this platform: no dividers for the levels
     }
   }
+  if (pm_selection_.dpm_selected && pm_selection_.dpm == DpmImplementation::Ni) {
+    ni_pm_ = UniquePointer<AmdEvergreenCaymanPm>::make(*setup_.allocator, *setup_.allocator, *hw_, *runner,
+                                                       static_cast<IAmdEvergreenCypressPmEnvironment&>(*this));
+    ni_pm_status_ = ni_pm_ ? ni_pm_->init(image_bytes, *table, firmware_) : NiPmStatus::NoMemory;
+    if (ni_pm_status_ == NiPmStatus::Ok) return;
+    ni_pm_.reset();
+  }
+  if (pm_selection_.dpm_selected && pm_selection_.dpm == DpmImplementation::Trinity) {
+    IAmdEvergreenEnginePll* pll = setup_.platform->engine_pll();
+    if (pll) {
+      tn_pm_ = UniquePointer<AmdEvergreenTrinityPm>::make(*setup_.allocator, *setup_.allocator, *hw_, *pll,
+                                                          static_cast<IAmdEvergreenCypressPmEnvironment&>(*this));
+      tn_pm_status_ = tn_pm_ ? tn_pm_->init(image_bytes, *table, clocks_.reference_10khz, setup_.subsystem_vendor) : TnPmStatus::NoMemory;
+      if (tn_pm_status_ == TnPmStatus::Ok) return;
+      tn_pm_.reset();
+    } else {
+      tn_pm_status_ = TnPmStatus::SetupFailed;   // no engine PLL on this platform: no dividers for the levels
+    }
+  }
   setup_profile(*table);
 }
 
@@ -947,6 +991,16 @@ void AmdEvergreenDevice::setup_profile(const PowerStateTable& table) {
 }
 
 void AmdEvergreenDevice::pm_after_rings() {
+  if (tn_pm_) {
+    tn_pm_status_ = tn_pm_->late_enable();
+    (void)trinity_apply();   // the gating and the thermal range are optional; the state choice runs either way
+    return;
+  }
+  if (ni_pm_) {
+    ni_pm_status_ = ni_pm_->late_enable();
+    (void)cayman_apply();   // the thermal interrupt is optional; the state choice runs either way
+    return;
+  }
   if (sumo_pm_) {
     sumo_pm_status_ = sumo_pm_->late_enable();
     (void)sumo_apply();
@@ -977,6 +1031,14 @@ amd_radeon::PmChangeStatus AmdEvergreenDevice::pm_apply() {
   }
   if (sumo_pm_) {
     (void)sumo_apply();
+    return amd_radeon::PmChangeStatus::Unchanged;
+  }
+  if (ni_pm_) {
+    (void)cayman_apply();
+    return amd_radeon::PmChangeStatus::Unchanged;
+  }
+  if (tn_pm_) {
+    (void)trinity_apply();
     return amd_radeon::PmChangeStatus::Unchanged;
   }
   if (!pm_ || suspended_) return amd_radeon::PmChangeStatus::Unchanged;
@@ -1016,6 +1078,45 @@ SumoPmStatus AmdEvergreenDevice::sumo_apply() {
   return sumo_last_;
 }
 
+NiPmStatus AmdEvergreenDevice::cayman_apply() {
+  if (!running_ && failed_ != StartStep::None) [[unlikely]] return NiPmStatus::NotEnabled;
+  if (!ni_pm_ || suspended_) return NiPmStatus::NotEnabled;
+  if ((enabled_crtcs() & ~active_crtc_mask()) != 0) {
+    pm_deferred_ = true;
+    return NiPmStatus::Unchanged;
+  }
+  pm_deferred_ = false;
+  ni_last_ = ni_pm_->apply();
+  return ni_last_;
+}
+
+TnPmStatus AmdEvergreenDevice::trinity_apply() {
+  if (!running_ && failed_ != StartStep::None) [[unlikely]] return TnPmStatus::NotEnabled;
+  if (!tn_pm_ || suspended_) return TnPmStatus::NotEnabled;
+  if ((enabled_crtcs() & ~active_crtc_mask()) != 0) {
+    pm_deferred_ = true;
+    return TnPmStatus::Unchanged;
+  }
+  pm_deferred_ = false;
+  tn_last_ = tn_pm_->apply();
+  return tn_last_;
+}
+
+TnPmStatus AmdEvergreenDevice::trinity_set_vce_active(bool active) {
+  if (!tn_pm_ || suspended_) return TnPmStatus::NotEnabled;
+  tn_last_ = tn_pm_->set_vce_active(active);
+  return tn_last_;
+}
+
+void AmdEvergreenDevice::vce_mgcg(bool enable) {
+  if (vce_) vce_->set_mgcg(enable);
+}
+
+bool AmdEvergreenDevice::vce_clocks(uint32_t evclk_10khz, uint32_t ecclk_10khz) {
+  IAmdEvergreenEnginePll* pll = setup_.platform->engine_pll();
+  return pll != nullptr && set_vce_clocks(*hw_, *pll, evclk_10khz, ecclk_10khz);
+}
+
 void AmdEvergreenDevice::dpm_bandwidth_update(const WatermarkClocks& high, const WatermarkClocks& low) {
   if (display_) {
     display_->set_clocks(high, low);
@@ -1050,6 +1151,14 @@ void AmdEvergreenDevice::display_clocks(WatermarkClocks* high, WatermarkClocks* 
     sumo_pm_->watermark_clocks(high, low);
     return;
   }
+  if (ni_pm_) {
+    ni_pm_->watermark_clocks(high, low);
+    return;
+  }
+  if (tn_pm_) {
+    tn_pm_->watermark_clocks(high, low);
+    return;
+  }
   WatermarkClocks now;
   now.sclk_khz = current_sclk_10khz() * 10;
   now.mclk_khz = current_mclk_10khz() * 10;
@@ -1076,6 +1185,12 @@ uint32_t AmdEvergreenDevice::current_sclk_10khz() {
     return sclk;
   }
   if (sumo_pm_) return sumo_pm_->current_sclk();
+  if (tn_pm_) return tn_pm_->current_sclk();
+  if (ni_pm_) {
+    uint32_t sclk = 0, mclk = 0;
+    ni_pm_->current_clocks(&sclk, &mclk);
+    return sclk;
+  }
   return pm_ ? pm_->current().engine : clocks_.default_sclk_10khz;
 }
 
@@ -1083,6 +1198,11 @@ uint32_t AmdEvergreenDevice::current_mclk_10khz() {
   if (cy_pm_) {
     uint32_t sclk = 0, mclk = 0;
     cy_pm_->current_clocks(&sclk, &mclk);
+    return mclk;
+  }
+  if (ni_pm_) {
+    uint32_t sclk = 0, mclk = 0;
+    ni_pm_->current_clocks(&sclk, &mclk);
     return mclk;
   }
   return pm_ ? pm_->current().memory : clocks_.default_mclk_10khz;

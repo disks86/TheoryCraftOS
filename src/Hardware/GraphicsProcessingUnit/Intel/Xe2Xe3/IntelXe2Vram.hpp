@@ -100,7 +100,7 @@ class IntelXe2Vram final : public IXe2VramReserver {
   void set_free(uint32_t k, uint64_t i);
   void clear_free(uint32_t k, uint64_t i);
   // The first free block of order k at or above the hint; false when none.
-  bool find_free(uint32_t k, uint64_t* index);
+  [[nodiscard]] bool find_free(uint32_t k, uint64_t* index);
   void release_locked(uint64_t offset, uint32_t k);
 
   kernel::Mutex mutex_;

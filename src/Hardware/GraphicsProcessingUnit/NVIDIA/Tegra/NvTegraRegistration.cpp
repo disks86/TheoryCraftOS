@@ -35,6 +35,8 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHost1x.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraIommu.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraRegistration.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraJpeg.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraNvenc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVic.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVideo.hpp"
 #include "Utility/ByteStream.hpp"
@@ -129,6 +131,8 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
     claim_engines();
     start_video();
     start_vic();
+    start_jpeg();
+    start_nvenc();
     NvTegraDisplay::Config display;
     display.services = services_;
     display.soc = host1x_.soc();
@@ -144,6 +148,9 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
     if (!host1x_.started()) return;
     video_.shutdown();   // (every decoding session gives its channel, syncpoint, buffers and engine power back first)
     vic_.shutdown();     // (and every composition session)
+    jpeg_.shutdown();    // (and every JPEG decoding session)
+    video_.set_encoder(nullptr);
+    nvenc_.shutdown();   // (and every encoding session)
     display_.stop();
     for (UniquePointer<EngineSlot>& slot : engines_) {
       if (slot) (void)drm_.remove_client(slot->engine.host1x_class());
@@ -185,9 +192,12 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
   }
 
   IGraphicsProcessingUnit* display() override { return display_.display(); }
-  IVideoCodecDevice* video_codec() override { return video_.running() ? &video_ : nullptr; }
+  // The NVDEC device (which hands encoding to the NVENC device), else the NVENC device alone.
+  IVideoCodecDevice* video_codec() override { return video_.running() ? static_cast<IVideoCodecDevice*>(&video_) : nvenc_.running() ? &nvenc_ : nullptr; }
   NvTegraVideoDevice& video() { return video_; }
   NvTegraVic& vic() { return vic_; }
+  NvTegraJpegDevice& jpeg() { return jpeg_; }
+  NvTegraNvencDevice& nvenc() { return nvenc_; }
 
   NvTegraHost1x& host1x() { return host1x_; }
   NvTegraDisplay& platform_display() { return display_; }
@@ -243,6 +253,14 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
       (void)status_.append("; VIC ");
       (void)status_.append(vic_version_name(vic_.version()));
       (void)status_.append(" composition");
+    }
+    if (jpeg_.running()) {
+      (void)status_.append("; ");
+      (void)status_.append(jpeg_.engine_summary());
+    }
+    if (nvenc_.running()) {
+      (void)status_.append("; ");
+      (void)status_.append(nvenc_.engine_summary());
     }
     if (display_.described()) {
       (void)status_.append(display_.running() ? "; display: " : "; ");
@@ -312,6 +330,35 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
     if (config.client.shared_domain && config.shared == nullptr) config.client.shared_domain = false;
     config.allocator = services_.allocator;
     (void)vic_.start(config);   // (out of memory: no compositor; host1x and the DRM run all the same)
+  }
+
+  // The NVJPG engine as the instance's JPEG decoding device (Tegra.VideoEngines.md 2.5, the E7D0 class, 6). Without one there is none.
+  void start_jpeg() {
+    NvTegraEngine* nvjpg = engine(host1x_class::kNvJpg);
+    if (nvjpg == nullptr || services_.allocator == nullptr) return;
+    NvTegraNvdecLink::Config config;
+    config.host1x = &host1x_;
+    config.client = nvjpg->client();
+    config.shared = config.client.shared_domain && shared_.ready() ? &shared_ : nullptr;
+    if (config.client.shared_domain && config.shared == nullptr) config.client.shared_domain = false;
+    config.allocator = services_.allocator;
+    (void)jpeg_.start(config);   // (out of memory: no JPEG device; host1x and the DRM run all the same)
+  }
+
+  // The first NVENC engine as the instance's H.264 encoding device (Tegra.VideoEngines.md 2.5, the C5B7 class, Tegra.Nvenc.md), handed to the NVDEC
+  // device's create_encoder(). Without one there is none.
+  void start_nvenc() {
+    NvTegraEngine* nvenc = engine(host1x_class::kNvEnc);
+    if (nvenc == nullptr) nvenc = engine(host1x_class::kNvEnc1);
+    if (nvenc == nullptr || services_.allocator == nullptr) return;
+    NvTegraNvdecLink::Config config;
+    config.host1x = &host1x_;
+    config.client = nvenc->client();
+    config.shared = config.client.shared_domain && shared_.ready() ? &shared_ : nullptr;
+    if (config.client.shared_domain && config.shared == nullptr) config.client.shared_domain = false;
+    config.allocator = services_.allocator;
+    if (!nvenc_.start(config)) return;   // (out of memory: no encoding device; host1x and the DRM run all the same)
+    video_.set_encoder(&nvenc_);
   }
 
   // The first NVDEC engine as the instance's video codec device (Tegra.VideoEngines.md 2.4). Without one there is none.
@@ -448,6 +495,8 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
   NvTegraDisplay display_;
   NvTegraVideoDevice video_;         // (after the engines and the shared domain: it is shut down before them)
   NvTegraVic vic_;                   // (likewise)
+  NvTegraJpegDevice jpeg_;           // (likewise)
+  NvTegraNvencDevice nvenc_;         // (likewise; video_ holds a pointer to it, which stop() clears first)
   FixedString<256> status_;
 };
 
@@ -792,6 +841,18 @@ NvTegraVic* nv_tegra_vic(driver::IDriverInstance& instance) {
   if (!StringView(instance.name()).equals(StringView(kInstanceName))) return nullptr;
   NvTegraVic& vic = static_cast<NvTegraHost1xDriver&>(instance).vic();
   return vic.running() ? &vic : nullptr;
+}
+
+NvTegraJpegDevice* nv_tegra_jpeg_device(driver::IDriverInstance& instance) {
+  if (!StringView(instance.name()).equals(StringView(kInstanceName))) return nullptr;
+  NvTegraJpegDevice& jpeg = static_cast<NvTegraHost1xDriver&>(instance).jpeg();
+  return jpeg.running() ? &jpeg : nullptr;
+}
+
+NvTegraNvencDevice* nv_tegra_nvenc_device(driver::IDriverInstance& instance) {
+  if (!StringView(instance.name()).equals(StringView(kInstanceName))) return nullptr;
+  NvTegraNvencDevice& nvenc = static_cast<NvTegraHost1xDriver&>(instance).nvenc();
+  return nvenc.running() ? &nvenc : nullptr;
 }
 
 NvTegraGpuDevice* nv_tegra_gpu_device(driver::IDriverInstance& instance) {

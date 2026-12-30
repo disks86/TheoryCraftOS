@@ -78,7 +78,7 @@ class IntelXe2Flush {
   void set_rp0(uint32_t mhz) { __atomic_store_n(&rp0_mhz_, mhz, __ATOMIC_RELAXED); }
 
   // Discrete parts: the serialising write after CPU writes to local memory. Returns whether it wrote (false on integrated parts).
-  bool serialize_local_memory_writes();
+  [[nodiscard]] bool serialize_local_memory_writes();
   // Before the display reads a framebuffer that may sit in the transient display cache, and at suspend.
   [[nodiscard]] FlushStatus flush_for_display();
   // After the CPU wrote display page tables or a display state buffer: the L2 flush where 16023588340 applies, nothing otherwise.

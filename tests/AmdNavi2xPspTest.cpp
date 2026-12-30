@@ -589,6 +589,108 @@ void test_failures() {
 
 }  // namespace
 
+// FW_VERSION of the files (AmdNavi2xPsp::file_versions, Navi2x.md 17): the v2 descriptors give their version as version and feature,
+// the RLC parts their header fields, DMCUB and the plain-header files feature 0, the standalone v1 files the word after the header,
+// a v1 sOS container its feature word; nothing for an image the chip's files do not carry, and nothing after release().
+static bool entry_is(const PspFileVersions& f, hardware::amd_core::InfoFirmware which, uint32_t version, uint32_t feature) {
+  const hardware::amd_core::AmdInfoFirmware* e = f.find(which);
+  return e != nullptr && e->version == version && e->feature == feature;
+}
+
+static void test_file_versions() {
+  using hardware::amd_core::InfoFirmware;
+  {
+    Gpu gpu;
+    FakeDriverTime time;
+    HeapAllocator heap;
+    Hooks hooks;
+    Files files;
+    discrete_files(files, "sienna_cichlid");
+    auto source = files.source();
+    AmdNavi2xPsp psp(source, gpu, time, heap, hooks);
+    const PspFileVersions before = psp.file_versions();
+    for (bool r : before.read) CHECK(!r);
+    CHECK(psp.init(*chip_info(Chip::kNavi21), navi21_request()) == PspFwStatus::kOk);
+    const PspFileVersions f = psp.file_versions();
+    CHECK(entry_is(f, InfoFirmware::kSos, 0x00210001, 0x00210001));   // v2.0 container: descriptor type 1 = 0x00210000 + 1
+    CHECK(entry_is(f, InfoFirmware::kAsd, 0x00300001, 0x00300001));
+    CHECK(entry_is(f, InfoFirmware::kTaRas, 0x00300003, 0x00300003));
+    CHECK(entry_is(f, InfoFirmware::kTaHdcp, 0x00300004, 0x00300004));
+    CHECK(entry_is(f, InfoFirmware::kTaDtm, 0x00300005, 0x00300005));
+    CHECK(entry_is(f, InfoFirmware::kTaRap, 0x00300006, 0x00300006));
+    CHECK(!f.find(InfoFirmware::kTaXgmi) && !f.find(InfoFirmware::kTaSecureDisplay));   // not in this TA container
+    CHECK(entry_is(f, InfoFirmware::kRlc, 0x80, 0x2A));
+    CHECK(entry_is(f, InfoFirmware::kRlcSrlc, 0x100, 0x10));
+    CHECK(entry_is(f, InfoFirmware::kRlcSrlg, 0x101, 0x11));
+    CHECK(entry_is(f, InfoFirmware::kRlcSrls, 0x102, 0x12));
+    CHECK(!f.find(InfoFirmware::kRlcp) && !f.find(InfoFirmware::kRlcv));   // RLC v2.2 has no RLCP / RLCV
+    CHECK(entry_is(f, InfoFirmware::kPfp, 0x62, 0x20));
+    CHECK(entry_is(f, InfoFirmware::kMe, 0x40, 0x21));
+    CHECK(entry_is(f, InfoFirmware::kCe, 0x25, 0x22));
+    CHECK(entry_is(f, InfoFirmware::kMec1, 0x6B, 0x23) && entry_is(f, InfoFirmware::kMec2, 0x6B, 0x23));
+    CHECK(entry_is(f, InfoFirmware::kSdma, 0x4C, 0x46));
+    CHECK(entry_is(f, InfoFirmware::kSmc, 0x003A4900, 0));
+    CHECK(entry_is(f, InfoFirmware::kVcn, 0x0110101B, 0));
+    CHECK(entry_is(f, InfoFirmware::kDmcub, 0x01020300, 0));
+    CHECK(!f.find(InfoFirmware::kToc) && !f.find(InfoFirmware::kCap) && !f.find(InfoFirmware::kMes) && !f.find(InfoFirmware::kUvd));
+    CHECK_EQ(f.cp.me, 0x40);
+    CHECK_EQ(f.cp.me_feature, 0x21);
+    CHECK_EQ(f.sdma_version, 0x4C);
+    psp.release();
+    const PspFileVersions after = psp.file_versions();
+    for (bool r : after.read) CHECK(!r);
+    CHECK_EQ(heap.live, 0);
+  }
+  {
+    // A v1.0 sOS container: the header version and the word after the header.
+    Gpu gpu;
+    FakeDriverTime time;
+    HeapAllocator heap;
+    Hooks hooks;
+    Files files;
+    discrete_files(files, "sienna_cichlid");
+    files.remove("sienna_cichlid_sos.bin");
+    Bytes payload = kSysImage;
+    payload.insert(payload.end(), kSosImage.begin(), kSosImage.end());
+    files.add("sienna_cichlid_sos.bin", make_file(1, 0, 0x00220000, {0x0000ABCD, 0x00220005, static_cast<uint32_t>(kSysImage.size()),
+                                                                   static_cast<uint32_t>(kSosImage.size())}, payload));
+    auto source = files.source();
+    AmdNavi2xPsp psp(source, gpu, time, heap, hooks);
+    CHECK(psp.init(*chip_info(Chip::kNavi21), navi21_request()) == PspFwStatus::kOk);
+    CHECK(entry_is(psp.file_versions(), InfoFirmware::kSos, 0x00220000, 0x0000ABCD));
+  }
+  {
+    // Van Gogh: TOC and ASD as standalone v1 files, RLC v2.1 with its lists, no sOS, no TA container, no SMC.
+    Gpu gpu;
+    FakeDriverTime time;
+    HeapAllocator heap;
+    Hooks hooks;
+    Files files;
+    files.add("vangogh_toc.bin", make_file(1, 0, 0x00110000, {0x77}, kTocPayload));
+    files.add("vangogh_asd.bin", make_file(1, 0, 0x21, {0x5A}, kAsdImage));
+    for (const char* image : {"pfp", "me", "ce", "mec", "mec2"}) files.add(std::string("vangogh_") + image + ".bin", make_cp(0x50, 0x20, 0xB1));
+    files.add("vangogh_rlc.bin", make_rlc(3));
+    files.add("vangogh_sdma.bin", make_file(1, 0, 0x30, {0x10, 0, 0, 0}, kSdmaPayload));
+    files.add("vangogh_vcn.bin", make_file(1, 0, 0x1, {}, kVcnPayload));
+    files.add("vangogh_dmcub.bin", make_dmcub());
+    auto source = files.source();
+    AmdNavi2xPsp psp(source, gpu, time, heap, hooks);
+    PspFirmwareRequest request;
+    request.mp0 = v(11, 5, 0);
+    request.gc = v(10, 3, 1);
+    request.vcn = v(3, 0, 2);
+    request.dcn = v(3, 0, 1);
+    request.vcn_instances = 1;
+    CHECK(psp.init(*chip_info(Chip::kVanGogh), request) == PspFwStatus::kOk);
+    const PspFileVersions f = psp.file_versions();
+    CHECK(entry_is(f, InfoFirmware::kToc, 0x00110000, 0x77));
+    CHECK(entry_is(f, InfoFirmware::kAsd, 0x21, 0x5A));
+    CHECK(!f.find(InfoFirmware::kSos) && !f.find(InfoFirmware::kSmc) && !f.find(InfoFirmware::kTaRas));
+    CHECK(entry_is(f, InfoFirmware::kRlcp, 0x300, 0x30) && entry_is(f, InfoFirmware::kRlcv, 0x301, 0x31));   // RLC v2.3
+    CHECK(entry_is(f, InfoFirmware::kSdma, 0x30, 0x10));
+  }
+}
+
 int main() {
   test_navi21_bare_metal();
   test_navi21_vf();
@@ -597,6 +699,7 @@ int main() {
   test_bad_input();
   test_rlc_and_dmcub_parsers();
   test_failures();
+  test_file_versions();
   if (g_failed) {
     printf("AmdNavi2xPspTest: %d failed\n", g_failed);
     return 1;

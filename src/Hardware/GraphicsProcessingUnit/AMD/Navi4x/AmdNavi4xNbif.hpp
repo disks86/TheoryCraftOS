@@ -24,6 +24,7 @@
 // layout; its place is taken from the NBIO 6.3.2 table of Navi4x.Gc121Registers.md (see kDoorbellAperEn below and the status file).
 #pragma once
 #include <stdint.h>
+#include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMmio.hpp"
 
 namespace hardware::amd_navi4x {
@@ -81,10 +82,54 @@ void set_selfring_aperture(AmdNavi4xMmio& mmio, bool enable, uint64_t doorbell_b
 // 6.5: HDP memory power. Shut-down mode for both memories when `gate`, nothing enabled otherwise.
 void set_hdp_memory_power(AmdNavi4xMmio& mmio, bool gate);
 
-// 15.3: PCIe ASPM. Every step read-modify-write, skipped when unchanged. The configuration-space steps 5 and 9 (Device Control 2 and the
-// LTR capability) are the caller's: `ltr_supported` says whether the root complex and every switch above support LTR (step 9).
-// False when the PCIE block is absent from the discovery table (ASPM is then left as firmware set it).
-[[nodiscard]] bool program_aspm(AmdNavi4xMmio& mmio, bool ltr_supported);
+// 15.3 steps 5 and 9: the configuration-space half of ASPM, on the GPU's PCI function.
+class IAmdNavi4xPcieConfig {
+ public:
+  // Step 5: clear "LTR mechanism enable" in Device Control 2; with the LTR extended capability write kLtrMaxLatency to its maximum
+  // snoop latency dword.
+  virtual void disable_ltr() = 0;
+  // Step 9's condition: the root complex and every switch above the device support LTR.
+  [[nodiscard]] virtual bool ltr_path_supported() const = 0;
+  // Step 9's last part: set "LTR mechanism enable" in Device Control 2.
+  virtual void enable_ltr() = 0;
+
+ protected:
+  constexpr IAmdNavi4xPcieConfig() = default;
+  ~IAmdNavi4xPcieConfig() = default;
+};
+
+// IAmdNavi4xPcieConfig on a function of a PCI bus (PCI Express capability 0x10 version 2 or later; LTR extended capability 0x18). The
+// path check walks the bridges whose secondary bus is the child's up to the root port: each needs a version 2 PCI Express capability with
+// DEVCAP2 "LTR mechanism supported" (bit 11), and so does the device. Without a bus, a PCI Express capability or a version 2 one, nothing
+// is written and the path counts as not supporting LTR.
+class AmdNavi4xPcieConfig final : public IAmdNavi4xPcieConfig {
+ public:
+  AmdNavi4xPcieConfig(const IPciBus* bus, PciAddress address) : bus_(bus), address_(address) {}
+  void disable_ltr() override;
+  [[nodiscard]] bool ltr_path_supported() const override;
+  void enable_ltr() override;
+
+ private:
+  // The offset of a version 2+ PCI Express capability of `at`, 0 without one; `type` gets the device/port type.
+  uint16_t pcie_v2(PciAddress at, uint8_t* type) const;
+  // The offset of the LTR extended capability, 0 when absent.
+  uint16_t ltr_capability() const;
+  void set_ltr_enable(bool enable);
+
+  const IPciBus* bus_;
+  PciAddress address_;
+};
+inline constexpr uint8_t kPciCapPcie = 0x10;
+inline constexpr uint16_t kPciExtCapLtr = 0x0018;
+inline constexpr uint16_t kPcieDevCap2Offset = 0x24, kPcieDevCtl2Offset = 0x28;
+inline constexpr uint32_t kDevCap2LtrSupported = 1u << 11, kDevCtl2LtrEnable = 1u << 10;
+inline constexpr uint32_t kLtrMaxLatency = 0x10011001;   // step 5: both the snoop and the no-snoop latency
+inline constexpr uint8_t kPciePortRoot = 4;
+
+// 15.3: PCIe ASPM. Every register step read-modify-write, skipped when unchanged. The configuration-space steps 5 and 9 go through
+// `config` (null: skipped, and step 9 is not done). False when the PCIE block is absent from the discovery table (ASPM is then left as
+// firmware set it); nothing is written then.
+[[nodiscard]] bool program_aspm(AmdNavi4xMmio& mmio, IAmdNavi4xPcieConfig* config);
 inline constexpr uint32_t kLtrControlValue = 0x35EB;
 
 // 14.2 step 2: BIF_BX0_INTERRUPT_CNTL2 = dummy page >> 8; IH_DUMMY_RD_OVERRIDE and IH_REQ_NONSNOOP_EN cleared. False for an address that

@@ -414,12 +414,14 @@ void test_device() {
   Rig rig(NvTegraSoc::Tegra210);
   CHECK(rig.started && rig.device.running() && rig.device.initialize());
   const VideoCodecInfo& info = rig.device.info();
-  CHECK(info.hardware_engine && info.accelerated && info.decode_codecs == codec_mask(VideoCodec::Mpeg2) && info.encode_codecs == 0);
-  CHECK(info.accelerated_decode_codecs == codec_mask(VideoCodec::Mpeg2) && info.max_width == 4096 && info.max_height == 4096);
-  CHECK(rig.device.can_decode(VideoCodec::Mpeg2) && !rig.device.can_decode(VideoCodec::H264));
-  CHECK(!strcmp(rig.device.engine_summary(), "NVDEC on tegra210: MPEG-1/2 decode"));
+  const uint32_t offered = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Vp9) | codec_mask(VideoCodec::Hevc);
+  CHECK(info.hardware_engine && info.accelerated && info.decode_codecs == offered && info.encode_codecs == 0);
+  CHECK(info.accelerated_decode_codecs == offered && info.max_width == 4096 && info.max_height == 4096);
+  CHECK(rig.device.can_decode(VideoCodec::Mpeg2) && rig.device.can_decode(VideoCodec::Vp9) && rig.device.can_decode(VideoCodec::Vc1) &&
+        rig.device.can_decode(VideoCodec::Hevc) && !rig.device.can_decode(VideoCodec::H264));
+  CHECK(!strcmp(rig.device.engine_summary(), "NVDEC on tegra210: MPEG-1/2, VC-1, VP9, HEVC decode"));
   // Codecs not offered, and encoders.
-  for (VideoCodec c : {VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Vp9, VideoCodec::Vp8, VideoCodec::Vc1, VideoCodec::Mpeg4, VideoCodec::Av1}) {
+  for (VideoCodec c : {VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Mpeg4, VideoCodec::Av1}) {
     DecoderConfig config;
     config.codec = c;
     CHECK(rig.device.create_decoder(config).get() == nullptr && !strcmp(rig.device.last_error(), "codec not offered"));

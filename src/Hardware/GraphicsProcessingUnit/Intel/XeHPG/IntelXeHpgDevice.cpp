@@ -24,6 +24,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgGtt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgMocs.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgSriov.hpp"
 #include "Kernel/Thread.hpp"
 
 namespace hardware::intel_xehpg {
@@ -154,6 +155,13 @@ XeHpgStatus IntelXeHpgDevice::bring_up() {
   // 2: identification (GMD_ID on Meteor Lake / Arrow Lake, without forcewake).
   st = identify(device_id, revision, bar0_, &identity_);
   if (st != XeHpgStatus::Ok) [[unlikely]] return fail(DeviceStep::Identify, st);
+  // 13.4: an ATS-M virtual function is driven through the GuC relay (G4b), never as a physical function.
+  if (facts(identity_.family()).sriov) {
+    bool is_vf = false;
+    st = detect_virtual_function(*bar0_, &is_vf);
+    if (st != XeHpgStatus::Ok) [[unlikely]] return fail(DeviceStep::Identify, st);
+    if (is_vf) [[unlikely]] return fail(DeviceStep::Identify, XeHpgStatus::Unsupported);
+  }
   pcode_ = UniquePointer<intel_mem::IntelMemPcode>::make(*services_.allocator, *bar0_, time, identity_.mem());
   if (!pcode_) [[unlikely]] return fail(DeviceStep::Identify, XeHpgStatus::OutOfMemory);
 

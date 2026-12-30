@@ -56,7 +56,11 @@
 //      suspend: 15), so a resume reloads the ZBC tables and keeps the image. PGRAPH is skipped, and the device runs without it, where it
 //      cannot run: no ACR (its files missing), a missing GR file, or no VBIOS image on GM107..GM206 (7.9 steps 6 and 11 read it);
 //      gr_missing() says why. Any other failure fails the start. GR's PTOP interrupt bit joins the stall tree and service() runs 14.2.
-//  12. The thermal sensor and the GM107 fan tachometer (15).
+//  12. The thermal sensor and the GM107 fan tachometer (15); on GM107 / GM108 the performance levels (15, the Kepler clock and voltage code:
+//      NvMaxwellPerf over NvMaxwellClock and NvMaxwellVolt), read from the VBIOS with the boot clocks and voltage. Nothing is reclocked at
+//      start: the owner picks a level with set_performance_level(). The device runs without them, and perf_missing() says why, on the
+//      other chips (no open clock control, 15), without a VBIOS or its performance table, or when the speedo or regulator gives no
+//      voltage scaling.
 //  13. Interrupts: PRIVRING, LTC, THERM and PFIFO allowed in the stall tree and armed (7.1 steps 3-4, 7.7 step 7), the copy engines' bits,
 //      and the RTOS falcon's bit (SEC2: its PTOP bit, 5.1 bit 15) while the SEC2 RTOS runs; service() passes it to
 //      NvMaxwellSecureBoot::service().
@@ -83,12 +87,14 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellLtc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellMc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellMemory.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellPerf.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellPgraph.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellPrivring.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellSecureBoot.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellStatus.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellSubmission.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellVbios.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellVolt.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal/NvMaxwellVpr.hpp"
 #include "Utility/Optional.hpp"
 
@@ -219,6 +225,12 @@ class NvMaxwellDevice {
     NvMaxwellMmuFault fault;
   };
   const LastFault& last_fault() const { return last_fault_; }
+  // The performance levels (stage Thermal on, GM107 / GM108): null when they are not offered, perf_missing() then says why ("" when they
+  // are). A level is set by set_performance_level() (NvMaxwellPerf::set_level with the present temperature; 0 degrees C when the chip has
+  // no usable sensor): Unsupported unless running and perf() offers voltage scaling.
+  const NvMaxwellPerf* perf() const { return perf_.has_value() ? &perf_.value() : nullptr; }
+  const char* perf_missing() const { return perf_missing_; }
+  [[nodiscard]] NvMaxwellStatus set_performance_level(uint32_t level, int32_t cstate = -1);
   NvMaxwellPostDecision post_decision() const { return post_; }
   const NvMaxwellDevinitReport& devinit_report() const { return devinit_; }
   const NvMaxwellPrivringReport& last_privring() const { return privring_; }
@@ -246,6 +258,8 @@ class NvMaxwellDevice {
   void channels_skip(const char* why, const char* what = nullptr);
   bool reset_engine(const NvMaxwellEngine& engine);
   void thermal();
+  void perf_start();
+  void perf_skip(const char* why, const char* what = nullptr);
   void set_status(const char* text);
 
   // What the PFIFO pass hands over (no channel exists at this stage: see the stage list).
@@ -331,6 +345,10 @@ class NvMaxwellDevice {
   RecoveryHooks recovery_hooks_{*this};
   bool channels_up_ = false;
   char channels_missing_[96] = "";
+  // The clocks and voltage of GM107 / GM108 (15): over vbios_'s image, declared after it and stopped before it is cleared.
+  Optional<NvMaxwellVolt> volt_;
+  Optional<NvMaxwellPerf> perf_;   // over volt_
+  char perf_missing_[96] = "";
   // One serviced copy engine: its instance (the register stride of 13.1) and its PMC_INTR bit.
   struct CeLine {
     uint8_t instance = 0;

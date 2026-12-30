@@ -69,6 +69,9 @@ struct Navi2xIdentity {
   uint32_t vcn_bases[2][2] = {};
   uint32_t vcn_codec_disable[2] = {};
   uint32_t display_pipes = 0;       // 0: no display block listed (a headless part)
+  // The display IP's segment bases 0-2 from the table (DisplayCore.md 4: DCE_HWIP instance 0), `dcn_base_count` of them listed.
+  uint32_t dcn_bases[3] = {};
+  uint32_t dcn_base_count = 0;
   uint32_t clock_upper_word = 0, clock_lower_word = 0;
 };
 

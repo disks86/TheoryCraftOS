@@ -174,7 +174,20 @@ void IntelXe2Instance::detach_interrupt() {
   msi_.reset();   // MSI off, the legacy pin back
 }
 
+graphics::IGraphicsDevice* IntelXe2Instance::graphics_device() {
+#if !defined(__aarch64__)
+  return graphics_.device();
+#else
+  return nullptr;   // request R11: no floating point for IGraphicsDevice in the AArch64 kernel
+#endif
+}
+
 void IntelXe2Instance::release() {
+#if !defined(__aarch64__)
+  graphics_.detach();   // before the stack: it uses the stack's xe backend
+#endif
+  graphics_status_ = Xe2RenderStatus::NotReady;
+  shaders_.detach();
   detach_interrupt();
   if (stack_) stack_->stop();
   stack_.reset();
@@ -251,6 +264,18 @@ bool IntelXe2Instance::start() {
     set_status("survivability mode");
     return true;
   }
+  // 11.6: the compiler of the generation that was read. A part without one (no render engine) runs without it.
+  if (!shaders_.attach(*services.allocator, stack_->device().identity())) shaders_.detach();
+#if !defined(__aarch64__)
+  // 11: the 3D device over the kernel's xe backend. A part without a render engine, or a device whose queue cannot be made (the
+  // backend is out of memory), runs without it; the reason is in graphics_status().
+  graphics_status_ = Xe2RenderStatus::NotReady;
+  if (IntelXe2XeBackend* xe = stack_->xe_backend()) {
+    Xe2GraphicsOptions go;
+    go.poll_backend = false;   // the stack's backend runs its own worker (Xe2StackOptions::worker)
+    graphics_status_ = graphics_.attach(*services.allocator, *xe, *services.time, stack_->device().identity(), go);
+  }
+#endif
   set_status(line_attached_ ? "running" : "running (polled)");
   return true;
 }
@@ -264,6 +289,11 @@ void IntelXe2Instance::stop() {
 bool IntelXe2Instance::suspend() {
   if (!stack_ || stack_->device().state() != DeviceState::Running) return true;   // survivability: nothing runs that could be saved
   const bool ok = stack_->suspend();
+  if (stack_->device().state() == DeviceState::Running) [[unlikely]] {
+    // Local memory could not be moved out (15.3 step 4): the device keeps running and the sleep is refused.
+    set_status("running (suspend refused: local memory not evicted)");
+    return false;
+  }
   // A GT that did not stop cleanly is suspended all the same: everything that could be switched off is off (15.3).
   set_status(ok ? "suspended" : "suspended (with errors)");
   return true;
@@ -273,8 +303,9 @@ bool IntelXe2Instance::resume() {
   if (!stack_) return false;
   const DeviceState now = stack_->device().state();
   if (now != DeviceState::Suspended) return now == DeviceState::Running || now == DeviceState::Survivability;
-  // The host does not say whether power was lost; the GGTT tells (IntelXe2Stack::state_lost). After a loss the device refuses the
-  // resume (K3), the instance gives everything back and fails, and the host offers the function again: the re-probe of 15.3.
+  // The host does not say whether power was lost; the GGTT tells (IntelXe2Stack::state_lost). After a loss the device writes the GGTT
+  // again from its copies (15.3 resume steps 1 to 3); a resume it refuses gives everything back and fails, and the host offers the
+  // function again: the re-probe of 15.3.
   if (!stack_->resume(stack_->state_lost())) [[unlikely]] {
     const DeviceStep step = stack_->device().failed_step();
     release();

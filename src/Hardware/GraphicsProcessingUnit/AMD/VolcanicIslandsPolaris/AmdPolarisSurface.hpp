@@ -157,4 +157,77 @@ inline constexpr uint32_t kTiledBaseAlignment = 256;
 // when (x, y) is outside the aligned surface or the micro-tile type has no thin index.
 [[nodiscard]] Optional<uint64_t> tiled_1d_thin_offset(const Tiled1dLayout& layout, MicroTileMode mode, uint32_t x, uint32_t y);
 
+// ---------------------------------------------------------------------------------------------------------------- 2D thin (9.8)
+
+// One level and one slice of a 2D macro-tiled thin surface (SouthernSeaIslands.md 9.8, the GFX7 tile parameters): the macro-tile entry
+// is the one macro_tile_mode_index() names (the hardware computes the same index from the tile mode, the element size and the samples,
+// so the layout must use it), the pitch and height are aligned to the macro tile, the base to pipes * bank width * banks * bank height *
+// tile bytes, and the surface holds pitch * height * bits * samples / 8 bytes (a tile split only reorders the samples inside it).
+//
+// 9.8 lets the address library raise the bank height (to 256 / (tile bytes * bank width)) and, for single-sample surfaces, the macro
+// aspect (to 256 / (tile bytes * pipes * bank width)), and halve the bank width and then the bank height while tile bytes * bank width *
+// bank height exceeds the memory row (depth of 64 or more bits skipping the bank-height step). The GPU reads the parameters from
+// GB_MACROTILE_MODE and nowhere else, so a layout that one of those steps would change cannot be described to it: such a surface is
+// refused (empty) rather than laid out differently from how the hardware addresses it.
+struct Tiled2dInput {
+  uint32_t width = 0, height = 0;   // pixels, 1 to 16384
+  uint32_t bits_per_element = 0;    // 8 to 128, a power of two (an FMASK: its bits per pixel)
+  uint32_t samples = 1;             // 1, 2, 4, 8 or 16 (an FMASK: 1)
+  bool fmask = false;               // the macro index without the sample factor (9.8)
+  uint32_t macro_bits = 0;          // FMASK: the GFX7 selection value the macro index is computed from (0: bits_per_element)
+  bool depth = false;               // a depth surface (the bank-height reduction is skipped at 64 or more bits)
+  uint32_t row_size_bytes = 0;      // GB_ADDR_CONFIG ROW_SIZE: 1024, 2048 or 4096
+};
+struct Tiled2dLayout {
+  uint32_t pitch = 0, height = 0;   // pixels, multiples of the macro tile
+  uint32_t macro_index = 0;         // GB_MACROTILE_MODE index
+  uint32_t tile_bytes = 0;          // min(tile split, 64 * bits * samples / 8), at least 64
+  uint32_t tile_split_bytes = 0;    // the split the entry gives this surface (clamped to the row)
+  uint32_t pipes = 0;
+  MacroTileMode macro{};
+  MacroTileSize macro_size{};
+  uint64_t base_alignment = 0;      // bytes
+  uint64_t bytes = 0;
+};
+[[nodiscard]] Optional<Tiled2dLayout> tiled_2d_thin_layout(const TileMode& mode, const uint32_t (&macro_modes)[16], uint16_t macro_written,
+                                                           const Tiled2dInput& input);
+
+// The FMASK element of a multisampled colour surface (SouthernSeaIslands.md 9.10 step 1, the GFX6 table GFX7 and GFX8 inherit): bits per
+// element and samples of the surface it is laid out as. Unresolved (what Mesa asks for) or resolved; samples 2, 4, 8 or 16, fragments 1,
+// 2, 4 or 8 (8 only with 16 samples), equal counts only for 2, 4 and 8. Empty for a pair outside the table.
+struct FmaskElement {
+  uint32_t bits_per_element = 0, samples = 0;
+  uint32_t bits_per_pixel() const { return bits_per_element * samples; }
+};
+[[nodiscard]] Optional<FmaskElement> fmask_element(uint32_t samples, uint32_t fragments, bool resolved);
+// The GFX7 value the FMASK's macro-tile index is chosen by: log2(fragments), plus 1 when samples > fragments, 3 becoming 4, then
+// max(8, bits * samples). Empty for a pair fmask_element refuses.
+[[nodiscard]] Optional<uint32_t> fmask_macro_bits(uint32_t samples, uint32_t fragments);
+// The FMASK surface (9.10 steps 2 and 3): the unresolved element laid out 2D thin with the FMASK tile mode (GFX7: index 14) at the colour
+// surface's width and height, the macro index from fmask_macro_bits. `slice_tile_max` = pitch * height / 64 - 1 (CB_COLORn_FMASK_SLICE),
+// `pitch_tile_max` = pitch / 8 - 1 (CB_COLORn_PITCH.FMASK_TILE_MAX).
+struct FmaskLayout {
+  Tiled2dLayout surface{};
+  FmaskElement element{};
+  uint32_t slice_tile_max = 0, pitch_tile_max = 0;
+};
+[[nodiscard]] Optional<FmaskLayout> fmask_layout(const TileMode& mode, const uint32_t (&macro_modes)[16], uint16_t macro_written,
+                                                 uint32_t width, uint32_t height, uint32_t samples, uint32_t fragments, uint32_t row_size_bytes);
+
+// CMASK of a colour surface (9.10): 4 bits per 8 x 8 tile; the surface's pitch and height aligned to 8 * cl_width and 8 * cl_height
+// ((32, 16) for 2 pipes, (32, 32) for 4, (64, 32) for 8, (64, 64) for 16, by the chip's tile pipes); slice bytes = pitch * height / 128
+// aligned to pipes * 256; base alignment max(256, pipes * 256); CB_COLORn_CMASK_SLICE.TILE_MAX = slice bytes / 128 - 1. Empty for another
+// pipe count, a zero size, or a slice whose TILE_MAX does not fit its 14 bits.
+struct CmaskLayout {
+  uint32_t pitch = 0, height = 0;   // the aligned surface the CMASK covers
+  uint64_t slice_bytes = 0;
+  uint64_t base_alignment = 0;
+  uint32_t slice_tile_max = 0;
+};
+[[nodiscard]] Optional<CmaskLayout> cmask_layout(uint32_t pitch, uint32_t height, uint32_t chip_pipes);
+
+// The register codes of a macro-tile parameter (log2: 1, 2, 4, 8 -> 0 .. 3; banks 2, 4, 8, 16 -> 0 .. 3), as DB_DEPTH_INFO takes them.
+uint32_t macro_field_code(uint32_t value);
+uint32_t bank_count_code(uint32_t banks);
+
 }  // namespace hardware::amd_polaris

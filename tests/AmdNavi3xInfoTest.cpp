@@ -93,6 +93,9 @@ void test_queue_modes() {
   CHECK(userq_ip_mask(QueueMode::kKernelOnly, true) == 0);
   CHECK(userq_ip_mask(QueueMode::kKernelAndUser, true) == 0x7 && userq_ip_mask(QueueMode::kUserOnly, true) == 0x7);
   CHECK(userq_ip_mask(QueueMode::kUserOnly, false) == 0);   // user queues are MES queues
+  // The kernel rings user space may submit to: none in the user-queues-only mode.
+  CHECK(submission_rings(QueueMode::kKernelOnly, 2) == 2 && submission_rings(QueueMode::kKernelAndUser, 4) == 4);
+  CHECK(submission_rings(QueueMode::kUserOnly, 1) == 0 && submission_rings(QueueMode::kKernelOnly, 0) == 0);
 }
 
 void test_work_areas() {

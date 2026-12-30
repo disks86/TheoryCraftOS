@@ -96,6 +96,9 @@ class FakeIntelXe2Engine {
   bool hold_mode_done = false, hold_dereg = false, drop_reset_notification = false, hold_cgp_sync = false;
   uint32_t wq_items = 0, cgp_syncs = 0, semaphore_waits = 0;
   std::function<void(uint32_t guc_class)> on_interrupt;
+  // Called (with the engine's mutex held) for every PPGTT batch started, before the hang check: the 3D model of the graphics-device
+  // test runs the batch here.
+  std::function<void(uint64_t address)> on_ppgtt_batch;
 
   explicit FakeIntelXe2Engine(FakeIntelUcGgtt& memory) : ggtt(memory) {}
 
@@ -366,6 +369,7 @@ class FakeIntelXe2Engine {
             const uint64_t address = (d[1] | uint64_t{d[2]} << 32) & 0xFFFFFFFFFFFCull;
             if ((dw0 >> 8) & 1) {
               ppgtt_batches.push_back(address);
+              if (on_ppgtt_batch) on_ppgtt_batch(address);
               if (hang_batch && address == hang_batch) {
                 c.at = start;
                 return Ran::Hung;

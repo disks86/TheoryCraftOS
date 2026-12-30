@@ -58,8 +58,8 @@ class PvrRogueFreeListRegistry {
   void write_objects();
 
   // The FWCCB commands; false when the command named no list (grow) or the reply could not be sent.
-  bool on_grow(const FwCommand& command, IKccbSender& kccb);
-  bool on_reconstruct(const FwCommand& command, IKccbSender& kccb);
+  [[nodiscard]] bool on_grow(const FwCommand& command, IKccbSender& kccb);
+  [[nodiscard]] bool on_reconstruct(const FwCommand& command, IKccbSender& kccb);
 
  private:
   kernel::Mutex mutex_;

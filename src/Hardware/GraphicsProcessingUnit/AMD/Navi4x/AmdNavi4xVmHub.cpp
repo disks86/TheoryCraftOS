@@ -165,6 +165,8 @@ const char* hub_status_name(HubStatus status) {
     case HubStatus::kDeviceLost: return "device lost";
     case HubStatus::kPoweredOff: return "graphics core powered off";
     case HubStatus::kBadVmid: return "bad VMID";
+    case HubStatus::kFirmware: return "the MES refused the flush";
+    case HubStatus::kGfxOffBusy: return "GFXOFF could not be disallowed";
   }
   return "unknown";
 }
@@ -353,33 +355,52 @@ uint32_t invalidate_request(uint32_t vmid, FlushType type) {
          reg::kGcvmInvalidateEng0Req_InvalidateL2Pde2.place(1) | reg::kGcvmInvalidateEng0Req_InvalidateL1Ptes.place(1);
 }
 
+HubStatus AmdNavi4xTlb::request_locked(AmdNavi4xMmio& m, const HubRegisters& h, Hub hub, uint32_t vmid, FlushType type) {
+  const bool mmhub = hub == Hub::kMm;
+  const reg::Reg req = engine_register(h, h.inv_req0, kCpuFlushEngine);
+  const reg::Reg ack = engine_register(h, h.inv_ack0, kCpuFlushEngine);
+  const uint32_t request = invalidate_request(vmid, mmhub ? FlushType::kLegacy : type);
+  const uint32_t bit = 1u << vmid;
+  if (misc_) {
+    // 6.7: REQ written and the ACK bit awaited by the firmware, ordered with the queues it runs.
+    amd_core::RingVmFlush flush;
+    flush.req_reg = m.word(req);
+    flush.ack_reg = m.word(ack);
+    flush.request = request;
+    flush.vmid = vmid;
+    flush.engine = kCpuFlushEngine;
+    __atomic_fetch_add(&firmware_flushes_, 1, __ATOMIC_RELAXED);
+    if (misc_->flush_vmid(flush) != amd_core::MesStatus::kOk) [[unlikely]] return HubStatus::kFirmware;
+    return HubStatus::kOk;
+  }
+  // 2, 3.
+  m.write(req, request);
+  uint32_t last = 0;
+  if (!m.poll(ack, bit, bit, kDeviceTimeoutUs, &last)) [[unlikely]] return HubStatus::kAckTimeout;
+  if (last == 0xFFFFFFFFu) [[unlikely]] return HubStatus::kDeviceLost;
+  return HubStatus::kOk;
+}
+
 HubStatus AmdNavi4xTlb::flush_locked(Hub hub, uint32_t vmid, FlushType type) {
   if (vmid >= kHubVmids) [[unlikely]] return HubStatus::kBadVmid;
   AmdNavi4xVmHub& target = hub == Hub::kGfx ? gfx_ : mm_;
   AmdNavi4xMmio& m = target.mmio();
   hdp_flush(m, hdp_);
   if (hub == Hub::kGfx && !gfx_powered()) return HubStatus::kPoweredOff;
+  // 15.2: a direct access to the graphics core's hub keeps the core on (the firmware route needs no hold: the MES runs the access).
+  GfxOffHold hold(hub == Hub::kGfx && !misc_ ? __atomic_load_n(&gfxoff_, __ATOMIC_ACQUIRE) : nullptr);
+  if (!hold.ok()) [[unlikely]] return HubStatus::kGfxOffBusy;
   const HubRegisters& h = target.registers();
   const reg::Reg sem = engine_register(h, h.inv_sem0, kCpuFlushEngine);
-  const reg::Reg req = engine_register(h, h.inv_req0, kCpuFlushEngine);
-  const reg::Reg ack = engine_register(h, h.inv_ack0, kCpuFlushEngine);
   const bool mmhub = hub == Hub::kMm;
   const bool semaphore = mmhub && !virtual_function_;
-  uint32_t last = 0;
   // 1. A device that fell off the bus reads all-ones, which looks like an acquired semaphore and a set acknowledge bit.
   if (semaphore) {
+    uint32_t last = 0;
     if (!m.poll(sem, 1, 1, kDeviceTimeoutUs, &last)) [[unlikely]] return HubStatus::kSemaphoreTimeout;
     if (last == 0xFFFFFFFFu) [[unlikely]] return HubStatus::kDeviceLost;
   }
-  // 2, 3.
-  m.write(req, invalidate_request(vmid, mmhub ? FlushType::kLegacy : type));
-  HubStatus result = HubStatus::kOk;
-  const uint32_t bit = 1u << vmid;
-  if (!m.poll(ack, bit, bit, kDeviceTimeoutUs, &last)) [[unlikely]] {
-    result = HubStatus::kAckTimeout;
-  } else if (last == 0xFFFFFFFFu) [[unlikely]] {
-    result = HubStatus::kDeviceLost;
-  }
+  const HubStatus result = request_locked(m, h, hub, vmid, type);
   // 4. MMHUB: release the semaphore, then the private cache invalidation (read back so that it has taken effect).
   if (semaphore) m.write(sem, 0);
   if (mmhub && !virtual_function_ && h.has_cid2 && result == HubStatus::kOk) {
@@ -407,6 +428,67 @@ HubStatus AmdNavi4xTlb::bind(Hub hub, uint32_t vmid, uint64_t page_directory) {
   AmdNavi4xVmHub& target = hub == Hub::kGfx ? gfx_ : mm_;
   if (!target.set_page_directory(vmid, page_directory)) [[unlikely]] return vmid >= kHubVmids ? HubStatus::kBadVmid : HubStatus::kBadConfig;
   return flush_locked(hub, vmid, FlushType::kLegacy);
+}
+
+void AmdNavi4xTlb::set_firmware(amd_core::AmdCoreMes* misc, amd_core::AmdCoreMes* pasid) {
+  kernel::ScopedMutex guard(lock_);
+  misc_ = misc;
+  pasid_ = pasid;
+}
+
+bool AmdNavi4xTlb::firmware_route() const {
+  kernel::ScopedMutex guard(lock_);
+  return misc_ != nullptr;
+}
+
+bool AmdNavi4xTlb::map_pasid(Hub hub, uint32_t vmid, uint16_t pasid) {
+  kernel::ScopedMutex guard(lock_);
+  AmdNavi4xMmio& m = (hub == Hub::kGfx ? gfx_ : mm_).mmio();
+  if (!set_vmid_pasid(m, hub, vmid, pasid)) [[unlikely]] return false;
+  pasids_[hub == Hub::kGfx ? 0 : 1][vmid] = pasid;
+  return true;
+}
+
+void AmdNavi4xTlb::record_pasid(Hub hub, uint32_t vmid, uint16_t pasid) {
+  kernel::ScopedMutex guard(lock_);
+  if (vmid < kHubVmids) pasids_[hub == Hub::kGfx ? 0 : 1][vmid] = pasid;
+}
+
+uint16_t AmdNavi4xTlb::pasid_of(Hub hub, uint32_t vmid) const {
+  kernel::ScopedMutex guard(lock_);
+  return vmid < kHubVmids ? pasids_[hub == Hub::kGfx ? 0 : 1][vmid] : 0;
+}
+
+HubStatus AmdNavi4xTlb::flush_pasid(uint16_t pasid, bool all_hubs, FlushType type) {
+  if (pasid == 0) [[unlikely]] return HubStatus::kBadVmid;
+  kernel::ScopedMutex guard(lock_);
+  if (pasid_) {
+    // INV_TLBS: MES hub_id 0 GFXHUB, 1 MMHUB; inv_sel 0 with the PASID in inv_sel_id (amd_core).
+    hdp_flush(gfx_.mmio(), hdp_);
+    __atomic_fetch_add(&firmware_flushes_, 1, __ATOMIC_RELAXED);
+    if (pasid_->invalidate_tlbs(pasid, static_cast<uint32_t>(type), amd_core::MesHub::kGfx) != amd_core::MesStatus::kOk) [[unlikely]] {
+      return HubStatus::kFirmware;
+    }
+    if (!all_hubs) return HubStatus::kOk;
+    __atomic_fetch_add(&firmware_flushes_, 1, __ATOMIC_RELAXED);
+    if (pasid_->invalidate_tlbs(pasid, static_cast<uint32_t>(FlushType::kLegacy), amd_core::MesHub::kMm) != amd_core::MesStatus::kOk)
+        [[unlikely]] {
+      return HubStatus::kFirmware;
+    }
+    return HubStatus::kOk;
+  }
+  // The VMIDs that hold the PASID now: a VMID that does not hold it has no entries of that address space cached.
+  HubStatus first = HubStatus::kOk;
+  for (uint32_t hub_index = 0; hub_index < (all_hubs ? kHubCount : 1u); ++hub_index) {
+    const Hub hub = hub_index == 0 ? Hub::kGfx : Hub::kMm;
+    for (uint32_t vmid = 1; vmid < kHubVmids; ++vmid) {
+      if (pasids_[hub_index][vmid] != pasid) continue;
+      HubStatus status = flush_locked(hub, vmid, type);
+      if (status == HubStatus::kPoweredOff) status = HubStatus::kOk;   // nothing cached while the core is off
+      if (status != HubStatus::kOk && first == HubStatus::kOk) [[unlikely]] first = status;
+    }
+  }
+  return first;
 }
 
 // --- clock gating, PASID ----------------------------------------------------------------------------------------------------------------------

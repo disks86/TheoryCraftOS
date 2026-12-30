@@ -647,7 +647,7 @@ void test_threads() {
   r.primary.engine.on_interrupt = [&r](uint32_t guc_class) {
     r.sub->engine_interrupt(guc_class == 3 ? EngineId::Bcs0 : guc_class == 4 ? EngineId::Ccs0 : EngineId::Rcs0, kIrqUser);
   };
-  r.sub->start_worker();
+  CHECK(r.sub->start_worker());
   constexpr int kThreads = 4, kJobs = 60;
   std::atomic<int> done{0};
   std::vector<std::thread> threads;
@@ -1110,7 +1110,7 @@ void test_group_threads() {
   Rig r(nullptr, kXe2JobTimeoutUs, part);
   r.primary.engine.on_interrupt = [&r](uint32_t) { r.sub->engine_interrupt(EngineId::Ccs0, kIrqUser); };
   r.media.engine.on_interrupt = [&r](uint32_t) { r.sub->engine_interrupt(EngineId::Vcs0, kIrqUser); };
-  r.sub->start_worker();
+  CHECK(r.sub->start_worker());
   uint64_t p = 0;
   CHECK(r.sub->create_queue(group_desc(Xe2GroupRole::Primary, 0, 1), &p) == Xe2SubmitStatus::Ok);
   constexpr int kThreads = 4, kJobs = 40;

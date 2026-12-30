@@ -85,6 +85,7 @@ struct FakeQueue final : IAmdPolarisGdQueue {
   std::vector<Draw> draws;
   std::vector<uint32_t> ops;
   std::vector<uint32_t> coher;   // CP_COHER_CNTL of each ACQUIRE_MEM / SURFACE_SYNC
+  std::vector<uint32_t> events;  // EVENT_TYPE of each EVENT_WRITE
 
   bool allocate(uint64_t bytes, GdMemory* out) override {
     if (fail_allocate_over && bytes > fail_allocate_over) return false;
@@ -130,6 +131,7 @@ struct FakeQueue final : IAmdPolarisGdQueue {
     draws.clear();
     ops.clear();
     coher.clear();
+    events.clear();
     copies = synced_copies = 0;   // per run (fills count over the queue's life)
     if (fail_run) return false;
     const uint8_t* p = at(address, uint64_t{dwords} * 4);
@@ -159,6 +161,7 @@ struct FakeQueue final : IAmdPolarisGdQueue {
         case pm4::kOpDrawIndex2: draws.push_back(Draw{op, body[3], body[1] | uint64_t{body[2]} << 32, regs}); break;
         case pm4::kOpAcquireMem:
         case pm4::kOpSurfaceSync: coher.push_back(body[0]); break;
+        case pm4::kOpEventWrite: events.push_back(body[0] & 0x3F); break;
         case pm4::kOpDmaData: {
           const uint32_t src_sel = body[0] >> 29 & 3, dst_sel = body[0] >> 20 & 3;
           const uint64_t dst = body[3] | uint64_t{body[4]} << 32;
@@ -1426,6 +1429,352 @@ void test_arena_growth() {
 
 }  // namespace
 
+
+// Multisampling (kFeatureMultisample): offered with the memory row known; 2D colour images with FMASK, CMASK and a resolve surface, 2D
+// depth images; the registers of a multisampled pass and its draws; clears of the metadata; the CB_RESOLVE draw and the copy after it;
+// sample copies; the refusals.
+uint32_t log2_of(uint32_t v) { return 31u - static_cast<uint32_t>(__builtin_clz(v)); }
+
+void test_multisample() {
+  // Without the memory row: no multisampling.
+  {
+    FakeQueue q;
+    AmdPolarisGraphicsDevice dev(g_alloc, chip_of(Chip::Polaris10), q);
+    CHECK(dev.initialize());
+    CHECK(dev.sample_counts() == 0 && (dev.info().features & g::kFeatureMultisample) == 0 && dev.msaa_tile_index() == kGdNoTileIndex);
+    g::ImageDesc desc;
+    desc.extent = {16, 16};
+    desc.usage = g::kImageColorAttachment;
+    desc.samples = 4;
+    CHECK(dev.create_image(desc) == nullptr);
+  }
+  // Every chip lays out 2, 4 and 8 samples with 2 and 4 KiB rows. With 1 KiB rows the dGPU tables (whose entry 14 macro tiles do not fit
+  // a 1 KiB row without the adjustments of 9.8, which the hardware would not make: it reads GB_MACROTILE_MODE as programmed) offer none;
+  // the APU tables and Polaris11 / 12 all three.
+  for (Chip c : {Chip::Topaz, Chip::Tonga, Chip::Fiji, Chip::Carrizo, Chip::Stoney, Chip::Polaris10, Chip::Polaris11, Chip::Polaris12, Chip::VegaM}) {
+    for (uint32_t row : {1u, 2u, 4u}) {
+      FakeQueue q;
+      GdChip chip = chip_of(c);
+      chip.row_size_kib = row;
+      AmdPolarisGraphicsDevice dev(g_alloc, chip, q);
+      CHECK(dev.initialize());
+      const g::DeviceInfo info = dev.info();
+      const bool none = row == 1 && (c == Chip::Topaz || c == Chip::Tonga || c == Chip::Fiji || c == Chip::Polaris10 || c == Chip::VegaM);
+      if (none) {
+        CHECK(info.sample_counts == 0 && (info.features & g::kFeatureMultisample) == 0 && dev.msaa_tile_index() == kGdNoTileIndex);
+        continue;
+      }
+      if (info.sample_counts != (1u << 2 | 1u << 4 | 1u << 8)) printf("  chip %u row %u: sample counts 0x%x\n", static_cast<uint32_t>(c), row, info.sample_counts);
+      CHECK(info.sample_counts == (1u << 2 | 1u << 4 | 1u << 8));
+      CHECK((info.features & g::kFeatureMultisample) != 0 && dev.msaa_tile_index() == kGdMsaaTileIndex);
+      for (uint32_t samples : {2u, 4u, 8u}) {
+        const uint32_t index = dev.msaa_depth_tile_index(samples);
+        CHECK(index < 8);
+        if (index < 8) {
+          const TileMode mode = decode_tile_mode(chip_info(c).tile_table->tile[index]);
+          CHECK(mode.array_mode == ArrayMode::Tiled2dThin1 && mode.micro_tile_mode == MicroTileMode::Depth);
+        }
+      }
+    }
+  }
+  Setup s;   // (single-sample images and shaders; its device has no multisampling)
+  FakeQueue q;
+  GdChip chip = chip_of(Chip::Polaris10);
+  chip.row_size_kib = 2;
+  AmdPolarisGraphicsDevice dev(g_alloc, chip, q);
+  CHECK(dev.initialize());
+  g::ShaderModuleDesc sd;
+  sd.stage = g::ShaderStage::Vertex;
+  sd.tgsi = kVs;
+  g::IShaderModule* vs = dev.create_shader_module(sd);
+  sd.stage = g::ShaderStage::Fragment;
+  sd.tgsi = kFs;
+  g::IShaderModule* fs = dev.create_shader_module(sd);
+  g::GraphicsPipelineDesc pd = pipeline_desc(vs, fs);
+  pd.cull_mode = g::CullMode::None;
+  pd.multisample = true;
+  pd.alpha_to_coverage = true;
+  g::IPipeline* msaa_pipeline = dev.create_graphics_pipeline(pd);
+  pd.multisample = false;
+  pd.alpha_to_coverage = false;
+  g::IPipeline* plain_pipeline = dev.create_graphics_pipeline(pd);
+  g::IBuffer* vertices = dev.create_buffer(16 * 8, g::kBufferVertex);
+  CHECK(vs && fs && msaa_pipeline && plain_pipeline && vertices);
+
+  // A 4x colour image: 2D with tile index 14 (the surface test's Polaris10 case: pitch 256, 128 rows, 256 KiB alignment), its FMASK, its
+  // CMASK in the compressed state, its resolve surface.
+  g::ImageDesc desc;
+  desc.extent = {100, 50};
+  desc.format = g::Format::B8G8R8A8Unorm;
+  desc.usage = g::kImageColorAttachment;
+  desc.samples = 4;
+  g::IImage* colour = dev.create_image(desc);
+  g::IImage* colour2 = dev.create_image(desc);
+  CHECK(colour != nullptr && colour2 != nullptr);
+  if (colour == nullptr || colour2 == nullptr) return;
+  const tables::TileTable& table = *chip_info(Chip::Polaris10).tile_table;
+  const TileMode mode14 = decode_tile_mode(table.tile[kGdMsaaTileIndex]);
+  Tiled2dInput in;
+  in.width = 100;
+  in.height = 50;
+  in.bits_per_element = 32;
+  in.samples = 4;
+  in.row_size_bytes = 2048;
+  const Optional<Tiled2dLayout> want = tiled_2d_thin_layout(mode14, table.macro, table.macro_written, in);
+  const Optional<FmaskLayout> want_fmask = fmask_layout(mode14, table.macro, table.macro_written, 100, 50, 4, 4, 2048);
+  CHECK(want.has_value() && want_fmask.has_value());
+  if (!want.has_value() || !want_fmask.has_value()) return;
+  const Optional<CmaskLayout> want_cmask = cmask_layout(want->pitch, want->height, chip.gfx.tile_pipes);
+  CHECK(want_cmask.has_value());
+  if (!want_cmask.has_value()) return;
+  const uint64_t base = dev.gpu_address(colour), fmask = dev.gpu_address_fmask(colour), cmask = dev.gpu_address_cmask(colour);
+  const uint64_t resolve = dev.gpu_address_resolve(colour);
+  CHECK(dev.image_pitch(colour) == want->pitch && want->pitch == 256);
+  CHECK(base % want->base_alignment == 0 && fmask % want_fmask->surface.base_alignment == 0 && cmask % want_cmask->base_alignment == 0);
+  CHECK(fmask >= base + want->bytes && cmask >= fmask + want_fmask->surface.bytes && resolve >= cmask + want_cmask->slice_bytes);
+  CHECK(q.read32(cmask) == 0xCCCCCCCCu && q.read32(cmask + want_cmask->slice_bytes - 4) == 0xCCCCCCCCu);
+  CHECK(dev.gpu_address_fmask(s.target) == 0 && dev.gpu_address_resolve(s.target) == 0);
+  // What a multisampled image does not do.
+  std::vector<uint32_t> px(100 * 50);
+  CHECK(!colour->read_pixels(ArrayView<uint32_t>(px.data(), px.size())));
+  CHECK(!colour->write_pixels(ArrayView<const uint32_t>(px.data(), px.size())));
+  CHECK(!colour->copies_from(*colour2) && !colour2->copies_from(*colour));
+  // The refusals of create_image.
+  for (uint32_t samples : {3u, 16u, 32u}) {
+    g::ImageDesc bad = desc;
+    bad.samples = samples;
+    CHECK(dev.create_image(bad) == nullptr);
+  }
+  {
+    g::ImageDesc bad = desc;
+    bad.usage = g::kImageColorAttachment | g::kImageSampled;
+    CHECK(dev.create_image(bad) == nullptr);
+    bad.usage = g::kImageColorAttachment | g::kImagePresent;
+    CHECK(dev.create_image(bad) == nullptr);
+    bad = desc;
+    bad.mip_levels = 2;
+    CHECK(dev.create_image(bad) == nullptr);
+    bad = desc;
+    bad.centre_samples = true;
+    CHECK(dev.create_image(bad) == nullptr);
+    bad = desc;
+    bad.format = g::Format::D32Float;
+    bad.usage = g::kImageDepthAttachment | g::kImageSampled;
+    CHECK(dev.create_image(bad) == nullptr);
+  }
+  // A 4x depth image: 2D with the depth entry of 4 samples.
+  g::ImageDesc ddesc = desc;
+  ddesc.format = g::Format::D32Float;
+  ddesc.usage = g::kImageDepthAttachment;
+  g::IImage* depth = dev.create_image(ddesc);
+  ddesc.samples = 2;
+  g::IImage* depth2 = dev.create_image(ddesc);
+  desc.samples = 1;
+  g::IImage* single = dev.create_image(desc);   // the resolve's destination
+  desc.extent = {64, 50};
+  g::IImage* narrow = dev.create_image(desc);
+  CHECK(depth && depth2 && single && narrow);
+  if (!depth || !depth2 || !single || !narrow) return;
+  std::vector<float> zs(100 * 50);
+  CHECK(!depth->read_depth_subresource(0, 0, ArrayView<float>(zs.data(), zs.size()), {}));
+  CHECK(!depth->write_depth_subresource(0, 0, ArrayView<const float>(zs.data(), zs.size()), {}));
+  const uint32_t depth_index = dev.msaa_depth_tile_index(4);
+  CHECK(depth_index < 8);
+  if (depth_index >= 8) return;
+  const TileMode depth_mode = decode_tile_mode(table.tile[depth_index]);
+  in.depth = true;
+  const Optional<Tiled2dLayout> want_depth = tiled_2d_thin_layout(depth_mode, table.macro, table.macro_written, in);
+  CHECK(want_depth.has_value() && dev.gpu_address(depth) % want_depth->base_alignment == 0);
+  if (!want_depth.has_value()) return;
+
+  // A pass of the 4x colour and depth images, both cleared, drawn with a multisample pipeline (alpha to coverage) and a plain one. The
+  // metadata is dirtied first so that the clear's fills show.
+  memset(q.at(fmask, 4), 0x55, 4);
+  memset(q.at(cmask, 4), 0x00, 4);
+  g::ICommandBuffer* cb = dev.create_command_buffer();
+  g::RenderPassBegin p = pass_of(colour, true);
+  p.depth = depth;
+  p.clear_depth = true;
+  p.clear_depth_value = 1.0f;
+  cb->begin();
+  cb->begin_render_pass(p);
+  cb->bind_vertex_buffer(vertices);
+  cb->bind_pipeline(msaa_pipeline);
+  cb->draw(3);
+  cb->bind_pipeline(plain_pipeline);
+  cb->draw(3);
+  cb->set_primitive_topology(g::PrimitiveTopology::LineList);
+  cb->bind_pipeline(msaa_pipeline);
+  cb->draw(2);
+  cb->end_render_pass();
+  cb->end();
+  const uint32_t fills_before = q.fills;
+  const bool submitted = dev.submit(cb);
+  if (!submitted) printf("  msaa pass: %s at line %u\n", gd_failure_name(dev.failure()), dev.last_submit_failure());
+  CHECK(submitted);
+  CHECK(q.fills - fills_before == 4);   // the colour, its FMASK, its CMASK, the depth
+  CHECK(q.read32(fmask) == 0 && q.read32(cmask) == 0xCCCCCCCCu && q.read32(base) == 0xFF00FF00u && q.read32(base + want->bytes - 4) == 0xFF00FF00u);
+  CHECK(q.draws.size() == 3);
+  if (q.draws.size() == 3) {
+    const auto& r = q.draws[0].regs;
+    const uint32_t attrib = r.at(gfx3d::CB_COLOR0_ATTRIB.kIndex);
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.TILE_MODE_INDEX.get(attrib) == kGdMsaaTileIndex);
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.FMASK_TILE_MODE_INDEX.get(attrib) == kGdMsaaTileIndex);
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.NUM_SAMPLES.get(attrib) == 2 && gfx3d::CB_COLOR0_ATTRIB.NUM_FRAGMENTS.get(attrib) == 2);
+    CHECK(gfx3d::CB_COLOR0_INFO.COMPRESSION.get(r.at(gfx3d::CB_COLOR0_INFO.kIndex)) == 1);
+    CHECK(r.at(gfx3d::CB_COLOR0_BASE.kIndex) == static_cast<uint32_t>(base >> 8));
+    CHECK(gfx3d::CB_COLOR0_PITCH.TILE_MAX.get(r.at(gfx3d::CB_COLOR0_PITCH.kIndex)) == 256 / 8 - 1);
+    CHECK(gfx3d::CB_COLOR0_PITCH.FMASK_TILE_MAX.get(r.at(gfx3d::CB_COLOR0_PITCH.kIndex)) == want_fmask->pitch_tile_max);
+    CHECK(gfx3d::CB_COLOR0_SLICE.TILE_MAX.get(r.at(gfx3d::CB_COLOR0_SLICE.kIndex)) == 256 * want->height / 64 - 1);
+    CHECK(r.at(gfx3d::CB_COLOR0_FMASK.kIndex) == static_cast<uint32_t>(fmask >> 8));
+    CHECK(gfx3d::CB_COLOR0_FMASK_SLICE.TILE_MAX.get(r.at(gfx3d::CB_COLOR0_FMASK_SLICE.kIndex)) == want_fmask->slice_tile_max);
+    CHECK(r.at(gfx3d::CB_COLOR0_CMASK.kIndex) == static_cast<uint32_t>(cmask >> 8));
+    CHECK(gfx3d::CB_COLOR0_CMASK_SLICE.TILE_MAX.get(r.at(gfx3d::CB_COLOR0_CMASK_SLICE.kIndex)) == want_cmask->slice_tile_max);
+    // The rasteriser: 4 samples, MAX_SAMPLE_DIST 6 (the standard 4x pattern reaches 6 sixteenths), MSAA on, alpha to coverage.
+    const uint32_t aa = r.at(gfx3d::PA_SC_AA_CONFIG.kIndex);
+    CHECK(gfx3d::PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES.get(aa) == 2 && gfx3d::PA_SC_AA_CONFIG.MAX_SAMPLE_DIST.get(aa) == 6);
+    CHECK(gfx3d::PA_SC_AA_CONFIG.MSAA_EXPOSED_SAMPLES.get(aa) == 2);
+    CHECK(r.at(gfx3d::PA_SC_AA_MASK_X0Y0_X1Y0.kIndex) == 0xFFFFFFFFu && r.at(gfx3d::PA_SC_AA_MASK_X0Y1_X1Y1.kIndex) == 0xFFFFFFFFu);
+    CHECK(gfx3d::PA_SC_MODE_CNTL_0.MSAA_ENABLE.get(r.at(gfx3d::PA_SC_MODE_CNTL_0.kIndex)) == 1);
+    CHECK(gfx3d::DB_EQAA.MAX_ANCHOR_SAMPLES.get(r.at(gfx3d::DB_EQAA.kIndex)) == 2);
+    CHECK(gfx3d::DB_EQAA.MASK_EXPORT_NUM_SAMPLES.get(r.at(gfx3d::DB_EQAA.kIndex)) == 2);
+    CHECK(gfx3d::DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE.get(r.at(gfx3d::DB_ALPHA_TO_MASK.kIndex)) == 1);
+    // The sample locations: the standard 4x pattern, (-2, -6) (6, -2) (-6, 2) (2, 6), in every pixel of the quad.
+    const g::SamplePosition* pos = g::standard_sample_positions(4);
+    uint32_t locs = 0;
+    for (uint32_t i = 0; i < 4; ++i) locs |= (static_cast<uint32_t>(pos[i].x) & 0xF) << (8 * i) | (static_cast<uint32_t>(pos[i].y) & 0xF) << (8 * i + 4);
+    CHECK(r.at(gfx3d::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0.kIndex) == locs);
+    CHECK(r.at(gfx3d::PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0.kIndex) == locs);
+    // The centroid priority: all four samples are as far from the centre, so in their order, repeated.
+    CHECK(r.at(gfx3d::PA_SC_CENTROID_PRIORITY_0.kIndex) == 0x32103210u && r.at(gfx3d::PA_SC_CENTROID_PRIORITY_1.kIndex) == 0x32103210u);
+    // The depth target: 2D, its bank fields, 4 samples, the entry.
+    const uint32_t z = r.at(gfx3d::DB_Z_INFO.kIndex), di = r.at(gfx3d::DB_DEPTH_INFO.kIndex);
+    CHECK(gfx3d::DB_Z_INFO.NUM_SAMPLES.get(z) == 2 && gfx3d::DB_Z_INFO.TILE_MODE_INDEX.get(z) == depth_index);
+    CHECK(64u << gfx3d::DB_Z_INFO.TILE_SPLIT.get(z) == depth_mode.tile_split_bytes);
+    CHECK(gfx3d::DB_DEPTH_INFO.ARRAY_MODE.get(di) == static_cast<uint32_t>(ArrayMode::Tiled2dThin1));
+    CHECK(gfx3d::DB_DEPTH_INFO.NUM_BANKS.get(di) == bank_count_code(want_depth->macro.banks));
+    CHECK(gfx3d::DB_DEPTH_INFO.BANK_WIDTH.get(di) == macro_field_code(want_depth->macro.bank_width));
+    CHECK(gfx3d::DB_DEPTH_INFO.BANK_HEIGHT.get(di) == macro_field_code(want_depth->macro.bank_height));
+    CHECK(gfx3d::DB_DEPTH_INFO.MACRO_TILE_ASPECT.get(di) == macro_field_code(want_depth->macro.macro_aspect));
+    CHECK(r.at(gfx3d::DB_Z_READ_BASE.kIndex) == static_cast<uint32_t>(dev.gpu_address(depth) >> 8));
+    // A pipeline without multisample: one sample at the centre; lines too.
+    for (uint32_t k : {1u, 2u}) {
+      const auto& r2 = q.draws[k].regs;
+      CHECK(r2.at(gfx3d::PA_SC_AA_CONFIG.kIndex) == 0 && gfx3d::PA_SC_MODE_CNTL_0.MSAA_ENABLE.get(r2.at(gfx3d::PA_SC_MODE_CNTL_0.kIndex)) == 0);
+      CHECK(r2.at(gfx3d::DB_ALPHA_TO_MASK.kIndex) == 0 && r2.at(gfx3d::DB_EQAA.kIndex) == 0);
+      CHECK(gfx3d::PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE.get(r2.at(gfx3d::PA_SC_MODE_CNTL_0.kIndex)) == 1);
+    }
+  }
+  // The end of the pass flushes the CB metadata.
+  bool meta = false;
+  for (uint32_t e : q.events) meta = meta || e == kEventFlushAndInvCbMeta;
+  CHECK(meta);
+  // Attachments of different sample counts in one pass: refused.
+  p.depth = depth2;
+  cb->begin();
+  cb->begin_render_pass(p);
+  cb->end_render_pass();
+  cb->end();
+  CHECK(!dev.submit(cb) && dev.failure() == GdFailure::BadPass);
+  {
+    g::RenderPassBegin two = pass_of(colour, false);
+    two.extra_colors[0] = single;
+    cb->begin();
+    cb->begin_render_pass(two);
+    cb->end_render_pass();
+    cb->end();
+    CHECK(!dev.submit(cb) && dev.failure() == GdFailure::BadPass);
+  }
+  // A single-sample pass names the colour surface as its FMASK and CMASK, with no samples.
+  cb->begin();
+  cb->begin_render_pass(pass_of(single, false));
+  cb->bind_vertex_buffer(vertices);
+  cb->bind_pipeline(msaa_pipeline);
+  cb->draw(3);
+  cb->end_render_pass();
+  cb->end();
+  CHECK(dev.submit(cb));
+  if (q.draws.size() == 1) {
+    const auto& r = q.draws[0].regs;
+    const uint32_t base1 = static_cast<uint32_t>(dev.gpu_address(single) >> 8);
+    CHECK(r.at(gfx3d::CB_COLOR0_FMASK.kIndex) == base1 && r.at(gfx3d::CB_COLOR0_CMASK.kIndex) == base1);
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.FMASK_TILE_MODE_INDEX.get(r.at(gfx3d::CB_COLOR0_ATTRIB.kIndex)) == dev.linear_tile_index());
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.NUM_SAMPLES.get(r.at(gfx3d::CB_COLOR0_ATTRIB.kIndex)) == 0);
+    CHECK(r.at(gfx3d::PA_SC_AA_CONFIG.kIndex) == 0);   // a multisample pipeline in a single-sample pass
+  }
+
+  // The resolve: a CB_RESOLVE draw from the 4x image into its resolve surface, then a draw sampling that surface into the destination.
+  cb->begin();
+  cb->resolve_image(single, colour);
+  cb->begin_render_pass(pass_of(single, false));
+  cb->bind_vertex_buffer(vertices);
+  cb->bind_pipeline(plain_pipeline);
+  cb->draw(3);
+  cb->end_render_pass();
+  cb->end();
+  const bool resolved = dev.submit(cb);
+  if (!resolved) printf("  resolve: %s at line %u\n", gd_failure_name(dev.failure()), dev.last_submit_failure());
+  CHECK(resolved && dev.last_job().resolves == 1);
+  CHECK(q.draws.size() == 3);
+  if (q.draws.size() == 3) {
+    const auto& r = q.draws[0].regs;
+    CHECK(gfx3d::CB_COLOR_CONTROL.MODE.get(r.at(gfx3d::CB_COLOR_CONTROL.kIndex)) == gfx3d::CBMode::CB_RESOLVE);
+    CHECK(r.at(gfx3d::CB_COLOR0_BASE.kIndex) == static_cast<uint32_t>(base >> 8));
+    CHECK(gfx3d::CB_COLOR0_ATTRIB.NUM_SAMPLES.get(r.at(gfx3d::CB_COLOR0_ATTRIB.kIndex)) == 2);
+    CHECK(r.at(gfx3d::CB_COLOR1_BASE.kIndex) == static_cast<uint32_t>(resolve >> 8));
+    const uint32_t attrib1 = r.at(gfx3d::CB_COLOR1_ATTRIB.kIndex);
+    CHECK(gfx3d::CB_COLOR1_ATTRIB.TILE_MODE_INDEX.get(attrib1) == kGdMsaaTileIndex && gfx3d::CB_COLOR1_ATTRIB.NUM_SAMPLES.get(attrib1) == 0);
+    CHECK(gfx3d::CB_COLOR1_INFO.FORMAT.get(r.at(gfx3d::CB_COLOR1_INFO.kIndex)) != 0);
+    CHECK(r.at(gfx3d::PA_SC_AA_CONFIG.kIndex) == 0);   // (the CB resolves every sample of each pixel the triangle covers)
+    CHECK(r.at(gfx3d::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0.kIndex) != 0);
+    CHECK(r.at(gfx3d::PA_SC_WINDOW_SCISSOR_BR.kIndex) == (100u | 50u << 16));
+    CHECK(q.draws[0].count == 3);
+    CHECK(r.at(gfx3d::CB_TARGET_MASK.kIndex) == 0xF);   // target 0 exported; the CB writes target 1 itself
+    const auto& r2 = q.draws[1].regs;
+    CHECK(gfx3d::CB_COLOR_CONTROL.MODE.get(r2.at(gfx3d::CB_COLOR_CONTROL.kIndex)) == gfx3d::CBMode::CB_NORMAL);
+    CHECK(r2.at(gfx3d::CB_COLOR0_BASE.kIndex) == static_cast<uint32_t>(dev.gpu_address(single) >> 8));
+    CHECK(r2.at(gfx3d::CB_COLOR1_INFO.kIndex) == 0 && r2.at(gfx3d::PA_SC_AA_CONFIG.kIndex) == 0);
+    const uint64_t table_address = r2.at(0x2C4E) | uint64_t{r2.at(0x2C4F)} << 32;
+    CHECK(q.read32(table_address + 256) == static_cast<uint32_t>(resolve >> 8));
+    // The user's draw after it: its own pipeline registers again, CB_NORMAL.
+    const auto& r3 = q.draws[2].regs;
+    CHECK(gfx3d::CB_COLOR_CONTROL.MODE.get(r3.at(gfx3d::CB_COLOR_CONTROL.kIndex)) == gfx3d::CBMode::CB_NORMAL);
+    CHECK(r3.at(gfx3d::CB_COLOR0_BASE.kIndex) == static_cast<uint32_t>(dev.gpu_address(single) >> 8));
+  }
+  // The refusals of resolve_image.
+  auto resolve_fails = [&](g::IImage* dst, g::IImage* src, g::ResolveMode m, bool in_pass, GdFailure why) {
+    cb->begin();
+    if (in_pass) cb->begin_render_pass(pass_of(single, false));
+    cb->resolve_image(dst, src, m);
+    if (in_pass) cb->end_render_pass();
+    cb->end();
+    const bool ok = dev.submit(cb);
+    if (ok || dev.failure() != why) printf("  resolve refusal: %s\n", gd_failure_name(dev.failure()));
+    CHECK(!ok && dev.failure() == why);
+  };
+  resolve_fails(single, colour, g::ResolveMode::Average, true, GdFailure::BadPass);
+  resolve_fails(single, colour, g::ResolveMode::Sample0, false, GdFailure::Unsupported);
+  resolve_fails(single, colour, g::ResolveMode::Max, false, GdFailure::Unsupported);
+  resolve_fails(narrow, colour, g::ResolveMode::Average, false, GdFailure::BadDraw);
+  resolve_fails(single, single, g::ResolveMode::Average, false, GdFailure::BadDraw);
+  resolve_fails(colour2, colour, g::ResolveMode::Average, false, GdFailure::BadDraw);
+  resolve_fails(single, depth, g::ResolveMode::Average, false, GdFailure::Unsupported);
+  resolve_fails(s.target, colour, g::ResolveMode::Average, false, GdFailure::BadDraw);   // another device's image
+  // Sample copies of the same layout (kFeature2DepthCopies): the colour with its FMASK and CMASK, the depth.
+  memset(q.at(base, 16), 0x5A, 16);
+  memset(q.at(fmask, 4), 0x21, 4);
+  CHECK(colour2->copy_subresource(*colour, 0, 0, 0, 0, 1));
+  const uint64_t base2 = dev.gpu_address(colour2);
+  CHECK(q.read32(base2) == 0x5A5A5A5Au && q.read32(dev.gpu_address_fmask(colour2)) == 0x21212121u);
+  CHECK(q.read32(dev.gpu_address_cmask(colour2)) == 0xCCCCCCCCu);
+  CHECK(!single->copy_subresource(*colour, 0, 0, 0, 0, 1) && !colour->copy_subresource(*single, 0, 0, 0, 0, 1));
+  CHECK(!colour2->copy_subresource(*colour, 0, 0, 0, 0, 2) && !colour2->copy_subresource(*colour2, 0, 0, 0, 0, 1));
+  ddesc.samples = 4;
+  g::IImage* depth4 = dev.create_image(ddesc);
+  CHECK(depth4 && depth4->copy_subresource(*depth, 0, 0, 0, 0, 1) && !depth4->copy_subresource(*depth2, 0, 0, 0, 0, 1));
+  CHECK(!depth4->copy_subresource(*colour, 0, 0, 0, 0, 1));
+}
+
 int main() {
   test_init_and_info();
   test_resources();
@@ -1441,6 +1790,7 @@ int main() {
   test_multiple_targets();
   test_depth_copy();
   test_arena_growth();
+  test_multisample();
   if (g_failed) {
     printf("AmdPolarisGraphicsDeviceTest: %d FAILED\n", g_failed);
     return 1;

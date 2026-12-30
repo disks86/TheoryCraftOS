@@ -128,6 +128,7 @@ bool IntelXe2Device::init_ggtt() {
   config.write_back_pat = pat_indices(identity_.graphics_version()).write_back;
   config.has_media_gt = gt_count_ > 1;
   config.flush_wa = ggtt_flush_workaround(identity_);
+  config.shadow_allocator = parts_.allocator;   // 15.3: the copies a resume after D3cold writes back
   ggtt_.emplace(mmio, config);
   if (ggtt_->init() != GgttStatus::Ok) [[unlikely]] {
     ggtt_.reset();
@@ -316,10 +317,19 @@ bool IntelXe2Device::suspend() {
 
 bool IntelXe2Device::resume(bool lost_state) {
   if (state() != DeviceState::Suspended) [[unlikely]] return fail(DeviceStep::WrongState);
-  // 15.3 resume after a power loss (D3cold): the GGTT entries were lost with the device's memory, and this unit keeps no copy of
-  // them (the memory backend owns the objects behind them). Restarting the GTs on an empty GGTT would start the GuC on scratch
-  // pages, so the device stays suspended and the owner re-probes it (fini, then probe). See the status file, K3.
-  if (lost_state) [[unlikely]] return fail(DeviceStep::Ggtt);
+  if (lost_state) {
+    // 15.3 resume after a power loss (D3cold). Step 1: a discrete part's power controller must be ready again (6.5), and its
+    // local memory trained (7.1 step 6) before anything in it is used.
+    if (discrete()) {
+      if (pcode_->wait_discrete_ready(options_.ready_timeout_us) != PcodeStatus::Ok) [[unlikely]] return fail(DeviceStep::Survivability);
+      if (!local_memory_initialised(*mmio_)) [[unlikely]] return fail(DeviceStep::LocalMemory);
+    }
+    // Step 3: the GGTT from its copies. The GuCs are not running yet, so the invalidation goes by MMIO (9.2). The frequency caps of
+    // workaround 22019338487 belong to a restore while SLPC runs; here no GuC sets a frequency yet (see the status file).
+    if (ggtt_->restore() != GgttStatus::Ok) [[unlikely]] return fail(DeviceStep::Ggtt);
+    ggtt_->invalidate(nullptr, false);
+    __atomic_fetch_add(&ggtt_restores_, 1u, __ATOMIC_RELAXED);
+  }
   interrupts_->reset();
   bool ok = true;
   for (uint32_t i = 0; i < gt_count_; ++i) {

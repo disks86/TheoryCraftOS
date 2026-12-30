@@ -105,6 +105,9 @@ class AmdR600Device final : public driver::IDriverInstance, public IGpuProbe {
   AmdR600DisplayStack& display_stack() { return display_; }
   AmdR600DisplayStatus display_status() const { return display_status_; }
   bool interrupt_attached() const { return line_attached_; }
+  // The local APIC id the MSI message goes to, in place of core 0's (the host tests: their kernel has no core with an APIC id). Set
+  // before start().
+  void set_message_destination(uint64_t apic_id) { destination_ = Optional<uint64_t>(apic_id); }
 
   // The thread half (DeferredWork, or a caller's own loop): fences, deferred events, the UVD idle check.
   void poll();
@@ -123,6 +126,23 @@ class AmdR600Device final : public driver::IDriverInstance, public IGpuProbe {
   void stop_interrupts();
   static bool on_interrupt(void* context);
   static void on_work(void* context);
+  // The mode setter that takes the hot-plug events (12.1), set while the screen is lit; cleared before the screen goes.
+  void attach_hotplug();
+  void detach_hotplug();
+
+  // The deferred events of the sequence driver (RadeonKmsCore 14) for the display: hot plug and DP short pulse go to the mode setter.
+  class DisplayEvents final : public amd_radeon::IAmdRadeonIrqEvents {
+   public:
+    void hotplug(uint32_t pins) override;
+    void dp_short_pulse(uint32_t pins) override { hotplug(pins); }
+    void audio_format(uint32_t) override {}   // the sequence driver gives it to the HDMI blocks itself
+    void thermal() override {}
+    void set(AmdR600Kms* kms);
+
+   private:
+    kernel::Mutex lock_;   // held across an event, so set(nullptr) waits for the one running
+    AmdR600Kms* kms_ = nullptr;
+  };
 
   driver::DriverBindContext context_;
   const char* status_ = "not started";
@@ -139,6 +159,7 @@ class AmdR600Device final : public driver::IDriverInstance, public IGpuProbe {
   uint64_t firmware_mc_ = 0;                    // the MC address of VRAM offset 0 as the firmware set MC_VM_FB_LOCATION up
   AmdR600DisplayStack display_;
   AmdR600DisplayStatus display_status_ = AmdR600DisplayStatus::BadInputs;
+  DisplayEvents display_events_;
   AmdR600Runtime runtime_;
 #if defined(AMD_R600_GRAPHICS_DEVICE)
   // (the device before the backend: the device gives its blocks back through it)
@@ -150,6 +171,7 @@ class AmdR600Device final : public driver::IDriverInstance, public IGpuProbe {
   UniquePointer<PciMsi> msi_;
 #endif
   Optional<driver::IInterruptLines::MessageLine> message_;
+  Optional<uint64_t> destination_;
   bool line_attached_ = false;
   bool dma_claimed_ = false;
 };

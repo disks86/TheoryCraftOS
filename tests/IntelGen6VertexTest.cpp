@@ -175,6 +175,40 @@ void test_vertex_elements() {
   Buffer d;
   CHECK(emit_vertex_elements(d.writer, ArrayView<const VertexElement>(&vid, 1)) == MemStatus::Ok &&
         d.space[2] == controls(kVid, k0, k0, k0));
+  // w forced to 1 on a four-component format (B8G8R8X8 fetched as B8G8R8A8), and on an integer one.
+  VertexElement x8;
+  x8.buffer = 4;
+  x8.offset = 8;
+  x8.format = format::kB8g8r8a8Unorm;
+  x8.w_one = true;
+  Buffer x;
+  CHECK(emit_vertex_elements(x.writer, ArrayView<const VertexElement>(&x8, 1)) == MemStatus::Ok &&
+        same(x.written(), {0x78090001, element(4, format::kB8g8r8a8Unorm, 8), controls(kSrc, kSrc, kSrc, k1f)}));
+  x8.format = format::kR16g16b16a16Uint;
+  Buffer xi;
+  CHECK(emit_vertex_elements(xi.writer, ArrayView<const VertexElement>(&x8, 1)) == MemStatus::Ok && xi.space[2] == controls(kSrc, kSrc, kSrc, k1i));
+  x8.format = format::kR32g32Float;   // (a format without w is not changed)
+  Buffer x2;
+  CHECK(emit_vertex_elements(x2.writer, ArrayView<const VertexElement>(&x8, 1)) == MemStatus::Ok && x2.space[2] == controls(kSrc, kSrc, k0, k1f));
+  // The instance ID from a buffer: component y of an R32G32_UINT element of buffer 32, x still the vertex ID.
+  VertexElement idb;
+  idb.kind = VertexElement::Kind::SystemValues;
+  idb.vertex_id = true;
+  idb.instance_id = true;
+  idb.instance_id_from_buffer = true;
+  idb.buffer = 32;
+  Buffer ib;
+  CHECK(emit_vertex_elements(ib.writer, ArrayView<const VertexElement>(&idb, 1)) == MemStatus::Ok &&
+        same(ib.written(), {0x78090001, element(32, format::kR32g32Uint, 0), controls(kVid, kSrc, k0, k0)}));
+  idb.vertex_id = false;
+  Buffer ib2;
+  CHECK(emit_vertex_elements(ib2.writer, ArrayView<const VertexElement>(&idb, 1)) == MemStatus::Ok && ib2.space[2] == controls(k0, kSrc, k0, k0));
+  idb.buffer = 33;   // (out of range)
+  Buffer ib3;
+  CHECK(emit_vertex_elements(ib3.writer, ArrayView<const VertexElement>(&idb, 1)) == MemStatus::BadArgument && ib3.untouched());
+  idb.buffer = 32;
+  idb.offset = 2048;
+  CHECK(emit_vertex_elements(ib3.writer, ArrayView<const VertexElement>(&idb, 1)) == MemStatus::BadArgument && ib3.untouched());
   // Refusals.
   VertexFetch untouched[6];
   untouched[0].format = 0x1234;

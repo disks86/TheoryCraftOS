@@ -3,7 +3,7 @@
 The unit `src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra` (manifest `Driver.unit`, name `NvTegra`, registered as `nv-tegra-host1x`, `nv-tegra-gpu` and `nv-tegra-display`,
 namespace `hardware::nv_tegra`, built into the AArch64 kernel only: every Tegra SoC this unit covers is an Arm SoC and is described by a
 devicetree) is written from [docs/Hardware/Nvidia/Tegra.md](../../Nvidia/Tegra.md) and its companions. **It has never run on hardware.**
-It is in progress (wave 2, second series, implementation pass 6 of at most 6 and the review after it; the first series had 6 passes): what exists today is the host1x core (identification, bring-up, syncpoints and
+It is in progress (wave 2, third series, implementation pass 6 of at most 6; the first and second series had 6 passes each): what exists today is the host1x core (identification, bring-up, syncpoints and
 their interrupts, channels, push buffer, CDMA, both submit sequences, job tracking with timeout recovery, relocations and both software
 firewalls, MLOCKs and hang dumps), the Tegra DRM user interface on top of it (GEM objects, the legacy and the new channel and syncpoint
 ioctls, format modifiers), and the engines on host1x as its clients (gr2d, gr3d, VIC, NVDEC, NVJPG, NVENC, OFA and NVJPG1: power, the
@@ -38,8 +38,26 @@ from Tegra.VideoEngines.md, the program on host1x, a session's channel, syncpoin
 MPEG-2 parser's offload hook and the video codec device the host1x instance offers through `IDriverInstance::video_codec()`). The second series'
 pass 6 added VIC composition (E10d, `NvTegraVic`: the VIC 3.0-5.x configuration structures and the CEB6 methods generated from
 Tegra.VideoEngines.md, clears, copies, scaled blits, RGB conversion, flips and up to eight layers on every VIC version the document describes,
-found with `nv_tegra_vic(instance)`). The other codecs, NVJPG and NVENC (E10b, E10c, E10e, E10f) and the Tegra194/234/264 GPUs (G8) are not
-written yet (checklist below). The DRM device (`NvTegraDrmDevice`, found with `nv_tegra_drm_device(instance)`) is
+found with `nv_tegra_vic(instance)`). The third series' pass 1 added VP9 decoding on NVDEC (the VP9 part of E10c, `NvTegraVp9`,
+`NvTegraVp9Probs`: the picture setup, the probability table and counter buffer with the host's own compressed-header reading and backward
+adaptation, the tile, segmentation-map, motion-vector and filter buffers, on the software VP9 parser's offload hook), and the third series'
+pass 2 VC-1 decoding on NVDEC (the VC-1 part of E10c, `NvTegraVc1`: `nvdec_vc1_pic_s` from the software VC-1 parser's sequence and picture
+headers, the picture's units with the end-of-sequence code, the history and scratch buffers, skipped pictures, on its offload hook), and the
+third series' pass 3 HEVC decoding on NVDEC (the HEVC part of E10c, `NvTegraHevc`: `nvdec_hevc_pic_s` from the software H.265 decoder's
+parameter sets, first slice header and reference picture sets, a pool of 16 engine picture indices with grey stand-ins for references the
+engine did not decode, the slice NAL units behind start codes, the scaling factors, the tile sizes, the filter buffer partitions and the
+co-located motion regions, on the software decoder's `h265::IOffload`), and the third series' pass 4 JPEG decoding on NVJPG (E10f, `NvTegraJpeg`:
+the unit's own JPEG marker parser, `nvjpg_drv_pic_param_s` with the per-component Huffman tables as MINCODE/VALPTR and symbols, the quantisers
+and the block controls, three pitch-linear output planes, a Motion JPEG `IVideoDecoder` with the CPU decoder behind it, `NvTegraJpegDevice`
+found with `nv_tegra_jpeg_device(instance)`; NVJPG encoding is a gap: the document has no encoder structure), and the third series' pass 5
+H.264 encoding on NVENC (the H.264 part of E10e, `NvTegraNvenc`: the C5B7 methods, the 14 interface magic values and all 103 `nvenc_drv.h`
+structures generated from Tegra.Nvenc.md and Tegra.VideoEngines.md, the unit's own SPS/PPS writer, `nvenc_h264_drv_pic_setup_s` with its
+slice, motion-search and mode-decision controls, the interface revision found by probing, constant-QP IDR and P pictures with the CPU encoder
+behind them, `NvTegraNvencDevice` found with `nv_tegra_nvenc_device(instance)` and reached through the NVDEC device's `create_encoder`), and the third series' pass 6 HEVC encoding on
+NVENC (the HEVC part of E10e, `NvTegraNvencHevc`: `nvenc_h265_drv_pic_setup_s` with its slice, motion, mode-decision and quantiser controls,
+the VPS/SPS/PPS through `H265PictureEncoder::write_parameter_sets`, IDR and P pictures with the CPU encoder `H265PictureEncoder` behind them,
+on the same device, sessions and interface revision as H.264). AV1 (the rest of E10c, and AV1 encoding: gaps), the other codecs (E10b, VP8 and VP9 encoding on NVENC) and
+the Tegra194/234/264 GPUs (G8) are not written yet (checklist below). The DRM device (`NvTegraDrmDevice`, found with `nv_tegra_drm_device(instance)`) is
 not yet reachable from a process: wiring it to the render node is an integration request below.
 
 ## Checklist
@@ -120,9 +138,55 @@ recorded under "Open gaps" with its cause.
 - [ ] E10b NVDEC H.264, VP8 and MPEG-4 (`nvdec_h264_pic_s` with the MB history and co-located buffers, `nvdec_vp8_pic_s`, `nvdec_mpeg4_pic_s`):
       the software H.264, VP8 and MPEG-4 decoders have no offload hook to hang them on (integration request R21); the picture structures
       are generated, the per-codec buffers and the glue are not written.
-- [ ] E10c NVDEC HEVC, VP9, VC-1 and AV1: the software decoders do have offload hooks (`h265::IOffload`, `vp9::IOffload`, `vc1::IOffload`,
-      `av1::IOffload`, as the Intel and AMD units use them) and the picture structures are generated; the per-codec buffers and the glue are
-      not written. Implementable in the unit: not a gap.
+- [ ] E10c NVDEC HEVC, VP9, VC-1 and AV1.
+  - [x] VP9 (Tegra.VideoEngines.md 2.4, the C5B0 VP9 methods, `nvdec_vp9_pic_s`, `nvdec_vp9EntropyProbs_t`, `nvdec_vp9EntropyCounts_t`):
+        `NvTegraVp9Decoder` on the software `Vp9Decoder`'s `vp9::IOffload` (its superframes, frame headers, reference slots, show-existing
+        frames and output order; the pictures from NVDEC). Per frame: the unit's own uncompressed-header parse for what `OffloadFrame` does
+        not carry (the coded `frame_context_idx`, `reset_frame_context`, the loop filter delta updates), the frame contexts kept and reset as
+        `setup_past_independence` does (key, error-resilient or reset 3: all four; reset 2: the coded one), the compressed header read on the
+        host (transform mode, probability deltas, reference mode and compound references), the probability table written, the tile size table
+        from the tile markers, `nvdec_vp9_pic_s` field by field (sizes and strides of the frame and its three references, the previous-frame
+        flags, quantizers, lossless, segmentation, loop filter deltas, tiles, `Vp9FltAboveOffset`, the v1 bit depth), pitch-linear NV12
+        surfaces kept per reference slot (missing references counted and replaced by the frame's own surface), the segmentation-map and
+        motion-vector buffers in read/write pairs, the filter buffer, then the counts read back and the backward adaptation (coefficients;
+        modes and motion vectors on inter frames) when neither error-resilient nor frame-parallel, and the context saved when refreshed.
+        Profile 0 (8-bit 4:2:0) up to 4096x4096 goes to NVDEC; other profiles and larger frames are decoded on the CPU and counted. The video
+        device offers VP9 (`info().decode_codecs`). The layouts and conventions the document leaves open are gaps ("NVDEC VP9 details").
+  - [x] VC-1 (Tegra.VideoEngines.md 2.4, the C5B0 methods, `nvdec_vc1_pic_s`, the vc1_* enumerations): `NvTegraVc1Decoder` on the software
+        `Vc1Decoder`'s `vc1::IOffload` (its sequence, entry point and picture headers, anchors, intensity compensation chain and output
+        order; the pictures from NVDEC). Per picture: `nvdec_vc1_pic_s` field by field (the sequence and entry point flags, PTYPE with
+        PTYPE_SKIPPED, PQINDEX/HALFQP/PQUANTIZER, the VOPDQUANT syntax with PQDIFF/ABSPQ and DQSBEDGE/DQDBEDGE told apart by the profile,
+        MVMODE/MVMODE2 in `vc1_mvmode_e`, the forward reference's LUMSCALE/LUMSHIFT, the VLC table selectors, TTMBF/TTFRM as coded, BFRACTION,
+        CONDOVER, POSTPROC, the sizes and pitches; every interlaced field 0), the units as they are in the stream (an Advanced profile frame given
+        without its start code gets one) with one offset per unit and one for the end, the end-of-sequence code twice behind an Advanced
+        profile picture (also in `eos`), the history and scratch buffers kept for the session, the surfaces as for MPEG-2 (an I or BI picture
+        names its own throughout). A skipped picture is no job: the repeated anchor's surface is copied. Simple, Main and Advanced profile
+        progressive streams up to 4096x4096 go to NVDEC (range mapping too: the CPU decoder maps the output from the engine's reconstruction);
+        interlaced and range-reduced streams are decoded on the CPU and counted. The video device offers VC-1. The conventions the document
+        leaves open are gaps ("NVDEC VC-1 details").
+  - [x] HEVC (Tegra.VideoEngines.md 2.4, the C5B0 HEVC methods, `nvdec_hevc_pic_s` with `nvdec_hevc_main10_444_ext_s`, v1 and v3):
+        `NvTegraHevcDecoder` on the software `H265Decoder`'s `h265::IOffload` (its parameter sets, slice headers, picture order counts,
+        reference picture sets, decoded picture buffer, output order and decoded picture hash check; the pictures from NVDEC), one job per
+        picture in frame kick mode. Per picture: `nvdec_hevc_pic_s` field by field (every SPS and PPS field of the structure, `pps_beta_offset`
+        and `pps_tc_offset` as the offsets (div2 x 2), the tile counts, `num_ref_frames`, `longtermflag` (bit 15 - index), `RefDiffPicOrderCnts`
+        by engine index (a difference beyond 16 bits refuses the picture), `initreflistidxl0/l1` as RefPicListTemp0/1 of H.265 8.3.4 repeated
+        to 16 entries, `IDR_picture_flag`, `RAP_picture_flag`, `curr_pic_idx`, the DXVA fields (`log2_max_pic_order_cnt_lsb_minus4`,
+        `num_short_term_ref_pic_sets`, `num_long_term_ref_pics_sps`, `long_term_ref_pics_present_flag`, `num_delta_pocs_of_rps_idx`,
+        `num_bits_short_term_ref_pics_in_slice`), `framestride`, `colMvBuffersize`, the filter partitions `HevcSaoBufferOffset`,
+        `HevcBsdCtrlOffset`, `HevcFltAboveOffset`, `HevcSaoAboveOffset`, `HevcSliceEdgeOffset`, `sw_start_code_e` 1, the range extension
+        fields at their no-tool values); 16 engine picture indices (a reference keeps the index the engine decoded it into, the current
+        picture takes a free one; a reference the engine did not decode gets its own index with a mid-grey surface and zero motion, counted;
+        more than 15 references refuse the picture); the slice NAL units behind `00 00 01` with one offset per unit and one for the end; the
+        scaling factors (SPS or PPS list) and the tile table; one co-located motion buffer of 16 regions (SET_COLOC_DATA_OFFSET); the filter
+        buffer and HEVC_SET_SAO_BUFFER_OFFSET at its SAO partition; SET_PICTURE_LUMA/CHROMA_OFFSET0-15 by index (an index holding no
+        picture names the current one). 8-bit 4:2:0 sequences without range extension tools, 48 to 4096 samples wide and up to 4096 high,
+        go to NVDEC; Main 10, the range extension profiles and other sizes are decoded on the CPU and counted once per run of such pictures.
+        The video device offers HEVC. Test: NvTegraHevcTest (24 stream runs on the engine, every decoded picture hash SEI matching; long-term
+        references from `tests/data/NvTegra/hevc_longterm.h265`; no test stream has tiles, so the tile table is checked by unit tests and by
+        the stand-in on untiled pictures only). The conventions the document leaves open are gaps ("NVDEC HEVC details").
+  - [ ] AV1: `nvdec_av1_pic_s` and its film-grain and tile structures are in the document, but the C5B0 table gives no AV1 application id, no
+        AV1 codec type and no AV1 buffer methods, so the engine cannot be told it is decoding AV1 from the document alone (gap "NVDEC AV1"); AV1
+        stays with the software decoder.
 - [x] E10d VIC composition (Tegra.VideoEngines.md 2.3, the CEB6 table, 4): `generate_vic_tables.py` writes `NvTegraVicTables.hpp` (48 CEB6
       methods with their fields, 17 enumerations, the 84 structures of VIC 3.0, 4.0, 4.1, 4.2 and 5.x); `NvTegraVic` picks the version by SoC
       (Tegra124/132 3.0, Tegra210 4.0, Tegra186 4.1, Tegra194/234 4.2, Tegra264 5.x), shapes images (stride rounded to 256 pixels, block-linear
@@ -135,8 +199,80 @@ recorded under "Open gaps" with its cause.
       block linear (16Bx2, h 0-5), opaque layers in slot order (1 on 3.0/4.0, 8 on 4.1/4.2, none on 5.x: Unsupported), clears, copies, scaled
       blits, RGB order conversion, both flips. The host1x instance starts it for its VIC engine (`nv_tegra_vic(instance)`, the status names
       the version). Colour matrices, alpha blending, YUV surfaces, de-interlacing and the filter structure are open gaps ("VIC composition").
-- [ ] E10f NVJPG decode and encode (Tegra.VideoEngines.md 2.5, the E7D0 table and section 6).
-- [ ] E10e NVENC H.264/HEVC/AV1 encoding (Tegra.Nvenc.md) behind `IVideoCodecDevice::create_encoder`.
+- [x] E10f NVJPG decode (Tegra.VideoEngines.md 2.5, the E7D0 table and section 6): `generate_jpeg_tables.py` writes `NvTegraJpegTables.hpp`
+      (18 E7D0 methods with their fields, 22 error codes, the 12 structures of section 6). `nvjpg_parse` follows the markers of one file (DQT
+      8- and 16-bit, DHT with the code space checked, DRI, SOF, SOS, fill bytes, a missing EOI) and gives the engine sequential Huffman 8-bit
+      pictures of one component, or three in one interleaved scan sampled 4:2:0, 4:2:2, 4:2:2 vertical or 4:4:4, up to 16384x16384, with
+      8-bit quantisers and tables of at most 12 DC and 162 AC symbols; a file without DHT takes the T.81 K.3 tables; progressive, arithmetic,
+      12-bit, multi-scan, DNL, other samplings and 16-bit quantisers go to the CPU; broken headers are Invalid. `nvjpg_picture_setup` fills
+      `nvjpg_drv_pic_param_s` (PDMA picture and packet info, strides, the entropy-coded data's offset and size, the frame size and parameters,
+      a block control per component, MINCODE/VALPTR per code length and the symbols per component slot, the output info, the quantisers of the
+      four slots); the job is SET_APPLICATION_ID 1, SET_CONTROL_PARAMS GPTIMER_ON, SET_IN_DRV_PIC_SETUP, SET_BITSTREAM (the whole file),
+      SET_CUR_PIC and the two chroma planes (colour only), SET_PICTURE_INDEX, SET_OUT_STATUS, EXECUTE with AWAKEN, on the NVDEC session layer
+      (setup 2880 bytes, status `nvjpg_dec_status`). `NvTegraJpegDecoder` reads the planes back and averages the chroma to 4:2:0; a file the
+      engine is not given, a failed job (memory, timeout) or an error status goes to the CPU `JpegDecoder` (a damaged picture the CPU cannot
+      decode either keeps the engine's concealed one). `NvTegraJpegDevice` (Motion JPEG decode) is started for the instance's NVJPG engine.
+      Test: NvTegraJpegTest (8 files from `make_jpeg_test_data.py`, every truncation and header bit flip, every refusal, the setup at literal
+      offsets, decoding on Tegra210 and Tegra234 through the stand-in compared with the CPU decoder, every failure path) and
+      NvTegraEngineRegistrationTest. The conventions the document leaves open are gaps ("NVJPG decode details").
+  - [gap] NVJPG encode: the document's `nvjpg_drv_pic_param_s` has no encoder part (gap "NVJPG encode"); `create_encoder` refuses.
+- [ ] E10e NVENC encoding (Tegra.Nvenc.md) behind `IVideoCodecDevice::create_encoder`: H.264 and HEVC done; VP8 and VP9 not written
+      (see the VP8/VP9 item below); AV1 a gap.
+  - [x] H.264 (third series, pass 5): `generate_nvenc_tables.py` writes `NvTegraNvencTables.hpp` (the 84 C5B7 methods and 22 class codes of
+        Tegra.VideoEngines.md, the 30 driver error codes, the 14 magic values and the 103 structures of Tegra.Nvenc.md with every bit field,
+        array stride and nested structure). `NvTegraNvenc`: the SPS (High, level from Table A-1 by frame size, rate and macroblock rate, frame
+        cropping, VUI with the signal range, timing and bitstream restriction) and PPS (CABAC, 8x8 transform) written by the unit itself with
+        emulation prevention; `nvenc_h264_drv_pic_setup_s` (magic, the three surface configurations, SPS/PPS data, constant-QP rate control,
+        the picture control with its reference list, the slice, ME, MD and quant controls behind it in the setup buffer); the program
+        (SET_APPLICATION_ID H264, SET_CONTROL_PARAMS, the current picture, the reference and reconstruction surfaces, the bitstream, history and
+        persistent rate-control buffers, the status) on the NVDEC session layer; the status (`nvenc_h264_stats_s`) checked for error codes, a
+        magic mismatch and an output that is not inside the buffer. `NvTegraNvencRevision` finds which of the 14 interface revisions the
+        firmware takes by encoding one grey IDR picture with each magic, once per device and safe from several threads at once.
+        `NvTegraNvencH264Encoder` (`IVideoEncoder`): BGRA, I420 and NV12 input of even size up to 4096x4096, IDR every key-frame interval
+        (or on request), P pictures with one reference, the quality setting mapped to a QP, headers in front of every IDR picture; a picture
+        the engine fails or refuses is coded by `H264PictureEncoder` with the same parameters into the same reference, so the stream stays
+        whole. `NvTegraNvencDevice` is started by the host1x instance on its NVENC (or NVENC1) engine, named in the status, found with
+        `nv_tegra_nvenc_device(instance)`, and set as the NVDEC device's encoder, so `video_codec()->create_encoder()` reaches it.
+        Test: NvTegraNvencTest against `tests/FakeNvTegraNvenc.hpp` (tables at literal offsets; levels; the headers parsed bit by bit, emulation
+        prevention, every too-small buffer; the setup at literal offsets for IDR and P; streams of Tegra210 and Tegra234 decoded by the
+        software H.264 decoder and matched with the engine's reconstruction; the revision probe for every outcome, a hung probe and six
+        threads; refusals, power, channels and the session limit, every allocation failing, engine hangs and every error status falling back
+        to the CPU) and NvTegraEngineRegistrationTest. The conventions the document leaves open are gaps ("NVENC H.264 details").
+  - [x] HEVC (third series, pass 6): `NvTegraNvencHevc`. The sequence (`nvenc_h265_sequence`): even visible sizes up to 4096x4096, the coded
+        size rounded to 8 and at least 16x16, 32x32 coding tree blocks, the Main-tier level of H.265 Table A.8 from MaxLumaPs, the side limit
+        sqrt(8 x MaxLumaPs) and MaxLumaSr; the VPS/SPS/PPS from `H265PictureEncoder::write_parameter_sets` (Main, 8-bit 4:2:0, CU 8-32, TU 4-32
+        with one level of hierarchy, no AMP/SAO/PCM/temporal MVP, POC LSB 8 bits, conformance window to the visible size).
+        `nvenc_h265_picture_setup` fills `nvenc_h265_drv_pic_setup_s` field by field (magic, the three surface configurations, `sps_data` and
+        `pps_data` saying what those parameter sets say, CONSTQP rate control, the picture control: l0 / `temp_dist_l0` / `poc_entry_l0`,
+        `pic_output_flag`, `pic_order_cnt_lsb`, the control offsets, the buffer sizes and `bitstream_start_pos`, `pic_type`, `ref_pic_flag`,
+        `ceil_log2_pic_size_in_ctbs`, the explicit short-term set of the slice header (`nvenc_h265_strps_s`: one negative picture at delta 1,
+        used), `NumPocTotalCurr`, four-byte start codes, `nal_unit_type` IDR_W_RADL or TRAIL_R, `nuh_temporal_id_plus1` 1), then the slice
+        control (all CTBs, the QP, `slice_type` in H.265 order, intra forced on IDR, the reference count override on P), a zero motion control,
+        the mode-decision control (every intra mode and TU size, symmetric partitions only, P skip on P pictures) and a zero quantiser control
+        in one 1424-byte setup buffer (the device's link now allocates that). The program: SET_APPLICATION_ID NVENC_H265, SET_CONTROL_PARAMS
+        CODEC_TYPE 7 with CONSTQP, the surfaces and buffers as for H.264; `nvenc_h265_read_status` reads `nvenc_h265_pic_stat_s` (the coding
+        unit counts of every size summed). `NvTegraNvencHevcEncoder` (`IVideoEncoder`): BGRA, I420 and NV12 input, the surface padded to whole
+        CTBs, IDR every key-frame interval, P pictures referring to the picture before, the quality's QP (P two above I), parameter sets in front
+        of every IDR picture; a picture the engine fails, refuses or describes wrongly is coded by `H265PictureEncoder` from the same surfaces
+        (16-bit planes) with the same POC, reference and QP into the same reconstruction surface. It probes the interface revision with HEVC
+        pictures when it is the device's first encoder and shares the result with the H.264 encoders. The device offers H.264 and HEVC
+        (`info().encode_codecs`, the status names "H.264 and HEVC encode"). Test: NvTegraNvencHevcTest against the HEVC part of
+        `tests/FakeNvTegraNvenc.hpp` (the structures at offsets typed from the document; the levels; the sequence and its parameter sets; the
+        setup of IDR and P pictures at literal offsets and every refusal; the status; streams of five sizes and three input formats on Tegra210
+        and Tegra234 decoded by the CPU H.265 decoder, every picture equal to the engine's reconstruction; the probe and its sharing with H.264;
+        hung jobs, engine errors, a status describing too much and a full buffer, each coded by the CPU with the next engine picture still
+        matching; every allocation failing; the device shut down under an encoder; power and the session limit across both codecs), and
+        NvTegraNvencTest and NvTegraEngineRegistrationTest. The conventions the document leaves open are gaps ("NVENC HEVC details").
+  - [ ] VP8 and VP9 (independent review after the third series' pass 6): not written. C5B7's SET_APPLICATION_ID has NVENC_VP8 (2) and
+        NVENC_VP9 (4), and Tegra.Nvenc.md gives `nvenc_vp8_drv_pic_setup_s` (512 bytes) with its surface, sequence, picture, mode-decision,
+        motion, quant, picture-control and rate-control structures, `nvenc_vp8_stat_data_s`, `nvenc_vp8_token_data_s` and
+        `nvenc_vp8_prob_state_s`, and for VP9 `nvenc_vp9_pic_control_s`, `nvenc_vp9_tile_control_s`, `nvenc_vp9_rc_s`, the filter/quant/mode
+        DMA configurations and `nvenc_vp9_pic_stat_s` (no VP9 `drv_pic_setup` wrapper: how the VP9 pieces are laid out in the setup buffer is a
+        convention to choose and record, as for HEVC). These are implementable to the same level as H.264 and HEVC (structures generated already,
+        a CPU fallback encoder needed for engine failures) and the unit is incomplete until they exist or are recorded with a real cause.
+  - [gap] AV1: C5B7's SET_APPLICATION_ID names H264 (1), VP8 (2), H265 (3), VP9 (4), RC (5) and OFS (6) and SET_CONTROL_PARAMS' CODEC_TYPE
+        only H264, so the class gives no way to select AV1, although Tegra.Nvenc.md does give the AV1 structures (`nvenc_av1_drv_pic_setup_s`,
+        768 bytes, and its parts). Without an application id there is nothing to start an AV1 job with (gap "NVENC AV1").
 
 ### Display (sections 4.2, 5.4-5.7, 6.1-6.3, 6.6, 7.2, 7.3, 7.6, 9.2, 9.3, 12, 14.2, 15.6)
 
@@ -298,9 +434,15 @@ recorded under "Open gaps" with its cause.
 | 5.1-5.7, 6.1, 6.3 the DCE: HSP mailboxes, boot, admin channel, RM RPCs, events | `NvTegraDce.hpp/.cpp` | NvTegraDceTest, NvTegraDceThreadsTest | complete against the DCE firmware model; firmware load and DCE SC7 are open gaps |
 | 3, 6.2, 7, 8.4, 8.5, 9, 12 the Tegra234/264 display instance | `NvTegraDceDisplay.hpp/.cpp` | NvTegraDceDisplayTest | complete against the DCE and nvdisplay models; no frame buffer (open gap) |
 | Tegra.VideoEngines.md 3, 5 NVDEC methods, structures, error codes | `generate_video_tables.py` -> `NvTegraVideoTables.hpp` (generated, not edited; `python3 -I generate_video_tables.py` rewrites it) | NvTegraVideoTest (literal offsets, bit fields) | complete |
-| Tegra.VideoEngines.md 2.1, 2.4 NVDEC program, MPEG-2 picture setup, sessions (the session is also VIC's: setup size and status method per engine) | `NvTegraNvdec.hpp/.cpp` | NvTegraVideoTest, NvTegraVideoThreadsTest, NvTegraVicTest | MPEG-1/2 complete against the NVDEC model; other codecs E10b/E10c |
+| Tegra.VideoEngines.md 2.1, 2.4 NVDEC program, MPEG-2 picture setup, sessions (the session is also VIC's: setup size and status method per engine; buffers a decoder keeps in the session so a shutdown frees them) | `NvTegraNvdec.hpp/.cpp` | NvTegraVideoTest, NvTegraVideoThreadsTest, NvTegraVicTest, NvTegraVp9Test | MPEG-1/2 complete against the NVDEC model; other codecs E10b/E10c |
+| Tegra.VideoEngines.md 2.4, 5 VP9 on NVDEC: uncompressed-header fields, frame contexts, compressed header, adaptation, probability and counter layouts, tiles (`NvTegraVp9Probs`); picture setup, buffer sizes, the decoder on `vp9::IOffload` (`NvTegraVp9`) | `NvTegraVp9Probs.hpp/.cpp`, `NvTegraVp9.hpp/.cpp` | NvTegraVp9Test | complete against the NVDEC VP9 model; layouts are gaps ("NVDEC VP9 details") |
+| Tegra.VideoEngines.md 2.4 HEVC on NVDEC: the scaling list and tile tables, buffer sizes and partitions, `nvdec_hevc_pic_s`, picture indices and stand-ins, the decoder on `h265::IOffload` | `NvTegraHevc.hpp/.cpp` | NvTegraHevcTest (24 stream runs, long-term references, sixteen references, scaling lists, slices, WPP; every failure path) | complete against the NVDEC HEVC model for 8-bit 4:2:0; conventions are gaps ("NVDEC HEVC details"), Main 10 and range extensions on the CPU (same gap) |
+| Tegra.VideoEngines.md 2.4, 5 VC-1 on NVDEC: the value mappings, buffer sizes, `nvdec_vc1_pic_s`, the decoder on `vc1::IOffload` | `NvTegraVc1.hpp/.cpp` | NvTegraVc1Test (32 stream runs, Simple/Main/Advanced, skipped, B/BI, intensity compensation; every failure path) | complete against the NVDEC VC-1 model for progressive streams; conventions are gaps ("NVDEC VC-1 details"), interlaced pictures a gap ("NVDEC VC-1 interlaced") |
 | NVDEC MPEG-1/2 decoder and the video codec device | `NvTegraVideo.hpp/.cpp` | NvTegraVideoTest, NvTegraVideoThreadsTest, NvTegraEngineRegistrationTest | complete against the NVDEC model |
 | Tegra.VideoEngines.md 3, 4 VIC CEB6 methods, enumerations, VIC 3.0-5.x structures | `generate_vic_tables.py` -> `NvTegraVicTables.hpp` (generated, not edited) | NvTegraVicTest (literal offsets, bit fields across words) | complete |
+| Tegra.VideoEngines.md 2.5, C5B7; Tegra.Nvenc.md: NVENC H.264 encoding (E10e) | `generate_nvenc_tables.py` -> `NvTegraNvencTables.hpp` (generated), `NvTegraNvenc.hpp/.cpp`, `tests/FakeNvTegraNvenc.hpp` | NvTegraNvencTest, NvTegraEngineRegistrationTest | H.264 complete against the NVENC model; gaps "NVENC H.264 details", "NVENC AV1" |
+| Tegra.Nvenc.md nvenc_h265_*: NVENC HEVC encoding (E10e) | `NvTegraNvencHevc.hpp/.cpp`, `NvTegraNvencFields.hpp` (the field writer and input surface shared with H.264), `tests/FakeNvTegraNvenc.hpp` (its HEVC part) | NvTegraNvencHevcTest, NvTegraNvencTest, NvTegraEngineRegistrationTest | complete against the NVENC model; gap "NVENC HEVC details" |
+| Tegra.VideoEngines.md 2.5, E7D0, 6 NVJPG decoding (E10f) | `generate_jpeg_tables.py` -> `NvTegraJpegTables.hpp` (generated), `NvTegraJpeg.hpp/.cpp`, `make_jpeg_test_data.py` -> `tests/data/NvTegra/jpeg_*.jpg` | NvTegraJpegTest, NvTegraEngineRegistrationTest | complete against the NVJPG model for decoding; gaps "NVJPG decode details", "NVJPG encode" |
 | Tegra.VideoEngines.md 2.3 VIC composition | `NvTegraVic.hpp/.cpp` | NvTegraVicTest, NvTegraVicThreadsTest, NvTegraEngineRegistrationTest | complete against the VIC model for what the document describes; gaps "VIC composition" |
 | the DCE firmware model | `tests/FakeNvTegraDce.hpp` | NvTegraDceTest, NvTegraDceThreadsTest, NvTegraDceDisplayTest | - |
 | 5.1, 5.2 MLOCK, MLOCK_OWNER, MLOCK timeout, CF_SETUP/CBREAD/CBSTAT/CFPEEK, HW06 CMDP registers, hang dumps | `NvTegraHost1xRegisters.hpp`, `NvTegraChannel.hpp/.cpp` (dump, last_hang, MLOCK release on recovery), `NvTegraHost1x.hpp/.cpp` (CPU MLOCKs, MLOCK_TIMEOUT) | NvTegraDebugTest | complete against the host1x model |
@@ -399,21 +541,49 @@ RM answered a DCE_RM_INIT, and the RM objects, the build string and the LOW_POWE
 NVDEC decoding (E10a) was run only against `tests/FakeNvTegraNvdec.hpp`, a firmware stand-in on the host1x model that checks each picture
 setup, slice buffer and reference surface against the software decoder's view of the same stream and then writes that decoder's picture
 (NV12) into the output surface: it proves the methods, the structure and the buffers the driver hands NVDEC, not NVDEC's own decoding, and
-the facts of "NVDEC MPEG-2 details" below were never checked against NVIDIA's firmware. No NVDEC ever decoded a picture for this unit.
+the facts of "NVDEC MPEG-2 details" below were never checked against NVIDIA's firmware. VP9 (E10c) was run only against
+`tests/FakeNvTegraVp9.hpp`, which checks each frame's picture setup, probability table (byte for byte), tile data and tile table, buffer
+pairs and reference surfaces against the software VP9 decoder driven step by step, and writes that decoder's picture and symbol counts: it
+proves that the unit's own compressed-header reading, context handling and adaptation agree with the software decoder frame after frame,
+and the layouts of "NVDEC VP9 details" below as this unit chose them, not as NVIDIA's firmware reads them. HEVC (E10c) was run only
+against `tests/FakeNvTegraHevc.hpp`, which checks each picture setup field by field, the slice data and offsets, the scaling list and tile
+tables, the buffer partitions and the content of every reference's surface against the software H.265 decoder's view of the same picture
+(recorded through its offload hook), and writes that decoder's output picture: it proves the setup as "NVDEC HEVC details" below chooses it,
+not NVIDIA's firmware; the decoded picture hashes it matched were computed over pictures the stand-in copied. VC-1 (E10c) was run only
+against `tests/FakeNvTegraVc1.hpp`, which checks each picture setup field by field, the units, offsets and termination, the history and
+scratch buffers and the content of the reference surfaces against the software VC-1 decoder's view of the same picture, and writes that
+decoder's picture: it proves the setup as "NVDEC VC-1 details" below chooses it, not NVIDIA's firmware. No NVDEC ever decoded a picture
+for this unit.
 VIC composition (E10d) was run only against `tests/FakeNvTegraVic.hpp`, a compositor stand-in on the host1x model written from
 Tegra.VideoEngines.md by the same agent as the driver: it reads the configuration through the same generated tables (whose offsets the test
 checks against literal values of the document), draws with nearest-neighbour sampling and converts the RGB orders by the convention named in
 "VIC composition" below. It proves the configuration, the methods and the buffers, not VIC's own output. No VIC ever ran a job for this unit.
+NVENC H.264 encoding (E10e) was run only against `tests/FakeNvTegraNvenc.hpp`, an encoder stand-in on the host1x model written from
+Tegra.Nvenc.md and Tegra.VideoEngines.md by the same agent as the driver: it checks the methods, the magic, each setup field the driver sets
+and the buffers, then codes the picture with the software H.264 encoder at the setup's QP. The streams it writes were decoded by the software
+H.264 decoder; they prove the setup as "NVENC H.264 details" chooses it, not NVIDIA's firmware or its rate control. No NVENC ever encoded a
+picture for this unit. NVENC HEVC encoding was likewise run only against the HEVC part of that stand-in (it codes the
+pictures with the CPU `H265PictureEncoder` from the set-up as "NVENC HEVC details" reads it, and the CPU H.265 decoder checks the stream).
 
 ## Open gaps
 
 | Gap | Cause |
 |---|---|
 | NVDEC MPEG-2 details | Tegra.VideoEngines.md names the methods and the structure fields, not how MPEG-2 fills them. Taken from the read-only reference trees (cyndis vaapi-tegra-driver and uapi-test) and never tried on hardware: the slice buffer ends with `00 00 01 B7 00 00 00 00` twice and `stream_len` includes it; SET_SLICE_OFFSETS_BUF holds `slice_count + 1` 32-bit offsets, the last one that of the termination, and `slice_count` is the real number of slices (uapi-test wrote 2 for one slice); surfaces are pitch-linear NV12 with the pitch aligned to 256 and the height to 16 MBs' lines, chroma at pitch times the padded height, `output_memory_layout` 0 and the plane offsets 0; surface 0 is the output, 1 the forward reference (else the backward, else the output itself), 2 the backward reference (else the output); CONTROL_PARAMS is the codec with GPTIMER_ON and ERR_CONCEAL_ON (0x51 for MPEG-2); the quantiser matrices are given in raster order (vaapi passes VA's zigzag order for loaded matrices, a conflict). The engine's MPEG-2 size limit is not documented: 4096x4096 is offered and larger sequences go to the CPU. A wrong guess shows as `damaged` pictures (the status word) or wrong pictures; `NvTegraMpeg2Decoder::last_status()` keeps the last status. |
+| NVDEC VP9 details | Tegra.VideoEngines.md gives the VP9 methods and the field names of `nvdec_vp9_pic_s` and the entropy structures, not their conventions. Chosen by this unit, checked by the stand-in of `tests/FakeNvTegraVp9.hpp` only, never tried on hardware: the host reads the compressed header and gives the engine the frame's probabilities in `nvdec_vp9EntropyProbs_t` (the engine does not read the compressed header; `transform_mode`, `comp_pred_mode` and the compound references are in the picture setup for that reason), the engine writes the frame's symbol counts in `nvdec_vp9EntropyCounts_t` to CTX_COUNTER and the host adapts; the nine-probability lists are split as `[N][8]` plus the `...B` array holding the ninth; three-probability rows are padded to four bytes (`partition_prob[2][16][4]`, the coefficient rows); `partition_prob[0]` holds the key-frame partition probabilities and `[1]` the frame's; `inter_mode_counts[7][3][2]` holds the branch counts of the inter-mode tree (ZERO against the rest, NEAREST against NEAR and NEW, NEAR against NEW); `countEobs` holds the `eob_branch` counts per band and context; the tile size buffer holds an `{offset, size}` pair of 32-bit words per tile in raster order, offsets into the tile data given to the engine, which is the frame behind both headers (`sw_hdr_skip_length` 0); the segmentation map is one byte per 8x8 block of the frame rounded to 64x64 and the co-located motion vectors 16 bytes per 8x8 block; the filter buffer is 32 KiB per 64-pixel column with `Vp9FltAboveOffset` its second half; `mcomp_filter_type` uses the bitstream's numbering after the literal-to-type map (EIGHTTAP 0, SMOOTH 1, SHARP 2, BILINEAR 3, SWITCHABLE 4); the surfaces are LAST, GOLDEN, ALTREF on SET_PICTURE_LUMA/CHROMA_OFFSET0-2 and the frame on 3, and an intra frame names its own surface for all three; `refFrameSignBias[0]` (intra) is 0. The engine's VP9 size limit and which SoCs decode VP9 (Tegra210 and later are given it) are not documented: 4096x4096 profile 0 is offered on every SoC with NVDEC. A wrong guess shows as `damaged` pictures (the status word) or wrong pictures; `NvTegraVp9Decoder::last_status()` keeps the last status. |
+| NVDEC VC-1 details | Tegra.VideoEngines.md gives the VC-1 methods, the field names of `nvdec_vc1_pic_s` and its enumerations, and no Tegra or open program has driven VC-1 on NVDEC. Chosen by this unit, checked by the stand-in of `tests/FakeNvTegraVc1.hpp` only, never tried on hardware: the engine is given the picture's units as they are in the stream (picture header, bit planes and macroblocks: no method takes bit planes, so the engine reads them) with `bitstream_offset` 0 and `prefixStartCode` 0; SET_SLICE_OFFSETS_BUF holds one 32-bit offset per unit (the frame unit, then each slice unit) and one for the end, `slice_count` the number of units; an Advanced profile picture ends with `00 00 01 0A 00 00 00 00` twice, copied into `eos`, with `explicitEOSPresentFlag` 1 and `stream_len` including it; a Simple/Main frame has no termination and `eos` 0; `profile` is the bitstream's PROFILE (Simple 0, Main 1, Advanced 3); `pulldown` is the sequence's PULLDOWN; FrameWidth/Height the display size and CodedWidth/Height the macroblock size; `bfraction` is the BFRACTION code index (0-22), `ttfrm` the 2-bit TTFRM code, `transacfrm`/`transacfrm2`/`transdctab` the coded table selectors, `pqdiff`/`abspq` the VOPDQUANT values (re-derived from the alternative quantizer), `dqsbedge`/`dqdbedge` each set only under its profile, `mvmode2` the mode in force when MVMODE is not intensity compensation; `intcomp`/`lumscale`/`lumshift` are the forward reference's compensation as the software decoder chains it (a P picture's own, and the anchor's for the B pictures before it; 0 when none); `tfcntr` is 0 (the software decoder skips TFCNTR; it is a display counter); the history buffer is 256 bytes and the scratch buffer (`scratch_pic_buffer_size`, SET_PIC_SCRATCH_BUF_OFFSET, assumed to keep the anchor's vectors for direct mode) 64 bytes per macroblock, both kept for the session; SET_COLOC_DATA_OFFSET is not sent; the surfaces are pitch-linear NV12 as for MPEG-2 (0 the picture, 1 forward, 2 backward), the six field/frame offsets 0, `output_memory_layout` and `ref_memory_layout` 0, no display output (`displayPara` 0). A wrong guess shows as `damaged` pictures or wrong pictures; `NvTegraVc1Decoder::last_status()` keeps the last status. |
+| NVDEC VC-1 interlaced | Interlaced sequences (field and frame pictures) are decoded on the CPU. The software decoder's offload hook reads an offloaded interlaced picture's header only as far as UVSAMP (the rest is the engine's), so the picture-layer fields `nvdec_vc1_pic_s` takes (PQINDEX, MVMODE, the field tables, REFDIST, the field intensity compensation) are not known to the host; and the document does not say how a field pair is given to the engine (one job per field or per frame, which of `ptype`/`fptype`, how `luma_top_offset`/`luma_bot_offset` relate to `FrameStride`). Offloading them needs the software decoder to read the whole interlaced header for an offload (a change to `src/Hardware/VideoCodec/Software/Vc1Syntax.cpp`, outside this unit) and the field convention from NVIDIA's firmware. Range-reduced streams (RANGERED) the software decoder never offloads. |
+| NVDEC HEVC details | Tegra.VideoEngines.md gives the HEVC methods and the field names of `nvdec_hevc_pic_s`, not their conventions, and no Tegra or open program has driven HEVC on NVDEC. Facts taken from the comments of the read-only `nvidia-open-gpu-doc` `nvdec_drv.h` (consulted, not copied): `colMvBuffersize` and the filter-buffer offsets (`HevcSaoBufferOffset`, `HevcBsdCtrlOffset`, `HevcFltAboveOffset`, `HevcSaoAboveOffset`, `HevcSliceEdgeOffset`) are in 256-byte units, the last four relative to the filter buffer; `sw_start_code_e` 1 says the data holds start codes; `longtermflag` bit 15 is picture index 0; `initreflistidx` entries and `curr_pic_idx` are picture indices 0-15; the smallest width is 48; `tileformat` 0 is what the cyndis vaapi-tegra-driver leaves with its pitch-linear surfaces (the header calls 0 "TBL"); `slice_decoding_enable` 0 is frame kick mode. Chosen by this unit, checked by the stand-in of `tests/FakeNvTegraHevc.hpp` only, never tried on hardware: the engine reads the slice segment headers itself (`bBitParsingDisable` 0) and skips the slice's own short-term reference picture set by `num_bits_short_term_ref_pics_in_slice` (the DXVA convention; `sw_hdr_skip_length` 0); `initreflistidxl0/l1` are RefPicListTemp0/1 (the engine applies `ref_pic_lists_modification`); `RefDiffPicOrderCnts` is current minus reference by index (the header's comment says -128..127; larger 16-bit differences are written, wider ones refuse the picture); `num_tile_columns`/`num_tile_rows` are the counts (1 without tiles); the co-located motion buffer holds one region per index (16 bytes per 16x16 block of the picture rounded to 64x64) behind SET_COLOC_DATA_OFFSET; the filter buffer has six partitions of 16 KiB per 64-sample column (deblocking, SAO, BSD control, filter above, SAO above, slice edge) and HEVC_SET_SAO_BUFFER_OFFSET names its SAO partition; the scaling list buffer holds the base matrices in raster order (4x4 x6, 8x8 x6, 16x16 x6, 32x32 luma intra and inter, then the six 16x16 and two 32x32 DC values: 1000 bytes); the tile buffer holds a `{width, height}` pair of 16-bit CTB counts per tile in raster order; SET_SLICE_OFFSETS_BUF holds one 32-bit offset per NAL unit and one for the end; no slice info buffer (HEVC_SET_SLICE_INFO_BUFFER_OFFSET and SLICE_GROUP_INDEX are for slice-level decoding, not used); surfaces are pitch-linear NV12 with rows rounded to 64. Not offered: Main 10 (the document gives no 10-bit surface layout or `disp_output_mode` use for a 16-bit output) and the range extension profiles (`nvdec_hevc_main10_444_ext_s` names the tools but no 4:2:2/4:4:4 surface layout): those streams are decoded on the CPU. A wrong guess shows as `damaged` pictures (the status word) or wrong pictures (the decoded picture hash check counts them: `NvTegraHevcDecoder::hash_statistics()`); `NvTegraHevcDecoder::last_status()` keeps the last status. |
+| NVDEC AV1 | The document's C5B0 table (from `clc5b0.h`) lists the application ids MPEG-1/2, VC-1, H.264, MPEG-4, VP8, HEVC, VP9 and the HEVC parser, and the codec types to VP9; it has no AV1 value and none of the AV1 buffer methods (film grain, CDEF, loop restoration, tile info) that `nvdec_av1_pic_s`'s offsets point into. Guessing them would program the engine with values the document does not support, so AV1 is not offered; Tegra234 NVDEC decodes AV1 on hardware, so this needs a newer class header in the document. |
 | NVDEC firmware load path | The video device opens sessions through `INvTegraEngine::get()`, which boots NVDEC's Falcon firmware (`nvidia/<soc>/nvdec.bin`); on AArch64 that needs R9. The Tegra234 boot-ROM path needs the carveout of R6. |
+| NVJPG decode details | Tegra.VideoEngines.md gives the E7D0 methods and the field names and positions of `nvjpg_drv_pic_param_s`, and says no open program drives NVJPG; it gives no field values. Taken from the comments of the read-only open-gpu-doc `nvjpg_drv.h` (consulted for this, not in the document): DEC_FRAME_PARAM `component` and `stream_chroma_mode` 0 grey, 1 4:2:0, 2 4:2:2 (2x1), 3 4:2:2 vertical (1x2), 4 4:4:4; `motion_jpeg_type` 0 type A; `output_type` 0 YUV; `power2_downscale` 0 none; `chroma_subsample` 0 off. Chosen by this unit, checked by the stand-in of `tests/FakeNvTegraJpeg.hpp` only, never tried on hardware: PDMA `input_type` 0 and `chroma_mode` the same code as `component`; PDMA_PIC_INFO1 all 0 (pitch linear, no padding); `width_in_8x8`/`height_in_8x8` the luma plane in blocks padded to whole MCUs; `luma_8x1_height` the MCU's luma rows minus 1 (16 rows do not fit 4 bits), `chroma_8x1_height` 7, `luma_block_num` the luma blocks per MCU, `chroma_block_num` 2 (0 for grey); SET_BITSTREAM names the buffer holding the whole file and `bitstream_offset`/`bitstream_size` the entropy-coded data in it (from behind the SOS header to the EOI marker, restart markers included); component c's DC and AC tables are in table slot c (`dc_idx` = `ac_idx` = c), `dec_huff_mincode[2c + ac][L - 1]` holds the T.81 MINCODE of length L (also for lengths without codes: the value the first code would take, so the engine can bound each length by the next) in `val` and VALPTR in `idx`, and each entry names its own position in `ac`, `comp` and `off`; `dec_huff_symbol[c]` holds the DC symbols at 0-11 and the AC symbols at 12-173 (`off` the index inside its part); the 17-bit width of `val` is not explained by this reading (no MINCODE exceeds 16 bits); `dec_quant[i][t]` is quantiser i of slot t in zig-zag order as DQT codes it; `hblock`/`vblock` the component's blocks per MCU (1x1 for a grey picture); DEC_OUTPUT_INFO blocks 8x8, the luma blocks per MCU minus 1, alpha 0xff; `dec_yuv2rgb_param` 0; the output is three pitch-linear planes at the coded sampling with pitches and starts multiples of 256 bytes, the chroma methods not sent for grey; SET_CONTROL_PARAMS GPTIMER_ON; the status is clean when `error_status` is 0. The engine's size limit is not documented: 16384x16384 is offered. The Tegra NVJPG firmware's class revision is not stated anywhere (Tegra.md section 19). A wrong guess shows as `damaged` pictures (then decoded on the CPU) or wrong pictures; `NvTegraJpegDecoder::last_status()` keeps the last status. Settle with the hardware test Tegra.md section 19 proposes (one baseline JPEG through E7D0 on Tegra210 and Tegra234). |
+| NVENC H.264 details | Tegra.Nvenc.md gives the structures' fields and positions and Tegra.VideoEngines.md the C5B7 methods; neither gives the values or how the engine reads them. Chosen by this unit, checked by the stand-in of `tests/FakeNvTegraNvenc.hpp` only (written by the same agent), never tried on hardware: `pic_type` P 0, B 1, I 2, IDR 3; the rate-control `QP[3]` in P, B, I order (as `rhopbi` names them); the slice, ME, MD and quant control offsets count from the start of the setup buffer (512, 640, 832, 960; the setup is 1152 bytes); surface `memory_mode` 0 pitch linear, pitches and plane starts multiples of 256 bytes, chroma interleaved (NV12) at `chroma_top_frm_offset`; `codec` in the surface configuration 0; GPTIMER not sent and `gpTimer_timeout_val` 0; SET_IN_RCDATA not sent, SET_IO_RC_PROCESS a 256-byte `nvenc_persistent_state_s` kept per session; history 256 bytes a macroblock, bitstream 512 bytes a macroblock plus 4096; the output is `[bitstream_start_pos, + total_bit_count / 8)` and must end at `last_valid_byte_offset`; a magic mismatch is reported in `ucode_error_status` (E_MAGIC_NUMBER_MISMATCH or ENC_ERROR_H264_BAD_MAGIC); the ME shapes and search limits other than the vector range, and the quant control, left zero; `l0` entries index SET_IN_REF_PICn, 0xFF unused; slices are written with four-byte start codes. Which of the 14 magic values a Tegra NVENC firmware takes is not stated (Tegra.md section 19): the driver probes them newest first, so a firmware that does not check the magic takes the first (NVENC 8.2). The engine's size limit is not documented: 4096x4096 is offered (odd sizes are refused: 4:2:0 cropping is in units of 2). A wrong guess shows as `refused` pictures (then coded on the CPU, `statistics().cpu_pictures`) or as a stream that does not decode; `last_status()` keeps the last status. Settle with one IDR and one P picture through C5B7 on Tegra210 and Tegra234. |
+| NVENC HEVC details | Tegra.Nvenc.md gives the H.265 structures' fields and positions, without the comments of the header, and Tegra.VideoEngines.md's C5B7 table gives CODEC_TYPE H264 = 3 only. Chosen by this unit, checked only by the stand-in of `tests/FakeNvTegraNvenc.hpp` (same agent), never tried on hardware: SET_CONTROL_PARAMS CODEC_TYPE 7 for HEVC (the value C5B0, the NVDEC class, gives HEVC, whose H264 = 3 agrees with C5B7's); `pic_type` P 0, B 1, I 2, IDR 3 as for H.264, while the slice control's `slice_type` follows H.265 (B 0, P 1, I 2); `sps_data` size codes `min_cu_size`/`max_cu_size` = log2 - 3 and `min_tu_size`/`max_tu_size` = log2 - 2; the motion control is an `nvenc_h264_me_control_s` (192 bytes) — the header's comment on the H.265 picture control's `me_control_offset` says so (read in the read-only `nvenc_drv.h` of nvidia-open-gpu-doc, not in the document's tables) — left zero (no vector limit); the controls follow the 1024-byte setup at 1024, 1088, 1280 and 1408 (1424 bytes in all); `temp_dist_l0[0]` 1 and `poc_entry_l0[0]` the reference's POC low byte; the 35-mode intra masks all ones (32 bits per size plus `h265_intra_luma_mode_enable_leftbits`, whose split per size is not stated); `codec` 0; history 1024 and bitstream 2048 bytes a CTB plus 4096; the status's `intra_*`/`inter_*` CU counts summed; 32x32 CTBs and 4096x4096 as the limit (the Tegra NVENC's HEVC limits are not documented). Range: the parameter sets carry no VUI, so the colour range is not signalled. Settle with one IDR and one P picture through C5B7 on Tegra210 and Tegra234. |
+| NVENC AV1 | C5B7 (Tegra.VideoEngines.md) has no AV1 application id or codec type (Tegra.Nvenc.md does give the AV1 structures, but no job can select them); `create_encoder` refuses AV1 ("codec not offered") and `info().encode_codecs` names H.264 and HEVC only. Needs the AV1 interface of a later NVENC class, which the documents do not describe. |
+| NVJPG encode | The document's `nvjpg_drv_pic_param_s` (2880 bytes) is the decoder's: the class allows NVJPG_ENCODER (2) and gives `nvjpg_enc_status`, but no encoder configuration (quantiser factors, Huffman code tables, rate control) is in Tegra.VideoEngines.md, and nothing says whether the Tegra firmware's structure has one in front of the decoder part. Encoding needs that layout from a source that states it, then a hardware test; `NvTegraJpegDevice::create_encoder` refuses ("encoding not offered") and `info().encode_codecs` is 0. |
 | VIC composition | What Tegra.VideoEngines.md gives is the structures and the clear, blit and flip programs of 2.3; these facts were taken where it is silent and never tried on hardware: image strides are in pixels (`LumaWidth = stride - 1`, libdrm's VIC images: stride = width rounded to 256 pixels); the 32-bit RGB format names list the components from bit 31 down of a little-endian word (A8R8G8B8 is B, G, R, A in memory) and X is written as 0xff by the model only (the engine's value is not documented); on VIC 3.0 the flips are in Blending0Struct (SurfaceList0Struct and FetchControl0Struct have flip bits too) and a layer needs the identity matrix (c00 = c11 = c22 = 1023), the clamp 0-1023 and opaque blending (AlphaK1 1023, source factors K1, destination factors NEG_K1_TIMES_SRC) — from the read-only libdrm `vic30.c`, not the document; layers are drawn in slot order with the later slot on top (the document says only that VIC "blends them"); the 5.x clear takes no input slots and the document gives no 5.x input-surface methods, so layers on 5.x are refused (Unsupported); the background of an 8-bit output is its R component. Not offered because the document gives the fields but not their meaning: the colour matrices (YUV to RGB and the gamut matrices: coefficient format and r_shift), alpha blending other than opaque (the factor semantics), YUV and semi-planar surfaces (the chroma plane sizes and methods), de-interlacing, the filter structure (FilterStruct coefficients) and the histogram; the sampling filter the engine uses when scaling is not modelled (the model's nearest-neighbour output is what the tests compare); the inner layout of a block-linear GOB is not in the document, so block-linear images are described and sized (rows to 8 << h) but their pixels are not compared. |
 | NVDEC: the video device and the system's codec list | The instance offers its `NvTegraVideoDevice` through `IDriverInstance::video_codec()`; whether the integrator adds it to the system's codec list (`SystemVideoCodecs`) is R19. |
-| Everything under "Checklist" that is not ticked (E10b, E10c, E10e, E10f, G8) | not written yet: wave 2 pass 1 wrote D13, wave 2c pass 1 D14, wave 2 pass 2 D15, wave 2 pass 4 G1-G3, wave 2 pass 5 G5, wave 2 pass 6 G4, the second series' pass 1 G6, its pass 2 H23, its pass 3 G7, its pass 4 D16. These are implementable parts of the document, not hardware gaps: the unit is incomplete until they exist |
+| Everything under "Checklist" that is not ticked (E10b, the VP8 and VP9 parts of E10e, G8) | not written yet: wave 2 pass 1 wrote D13, wave 2c pass 1 D14, wave 2 pass 2 D15, wave 2 pass 4 G1-G3, wave 2 pass 5 G5, wave 2 pass 6 G4, the second series' pass 1 G6, its pass 2 H23, its pass 3 G7, its pass 4 D16, its pass 5 E10a, its pass 6 E10d, the third series' pass 1 the VP9 part of E10c, its pass 2 the VC-1 part, its pass 3 the HEVC part, its pass 4 E10f, its pass 5 the H.264 part of E10e, its pass 6 the HEVC part of E10e. These are implementable parts of the document, not hardware gaps: the unit is incomplete until they exist |
 | SOR clock parents | `IResourceControl` has no parent selection (R7). The SOR takes an `INvTegraClockParents` (sor <- safe/pad, out <- parent); without one the parent switches are skipped and the clocks stay as the firmware left them. NvTegraSorTest checks every switch through a fake. |
 | SOR I/O pad names | The PMC pad is powered through `power_on`/`power_off` of the SOR's device with the domain name `hdmi-dp<index>` (Tegra186/194), `hdmi` (Tegra210 SOR1) or `lvds` (Tegra124/132, Tegra210 SOR); the document names the pads, not how the platform exposes them. |
 | SCDC offsets | TMDS_CONFIG 0x20 (bit 1 clock ratio 1/40, bit 0 scrambling enable), SCRAMBLER_STATUS 0x21 bit 0, DDC address 0x54: from the HDMI 2.0 specification (12.11 names the steps, not the offsets). A mode from 340 MHz on a sink without SCDC, or with no DDC bus, is refused (EINVAL). |
@@ -692,12 +862,16 @@ checks against literal values of the document), draws with nearest-neighbour sam
   (the x86 build does this for PCI devices in `SystemVideoCodecs`), and `cmake/aarch64.cmake` (owned elsewhere)
 - Change: register `IDriverInstance::video_codec()` of a running `nv-tegra-host1x` instance (null when the board has no NVDEC node or its
   memory ran out) with the system's codec list, so that the media layer picks it for MPEG-2 before the software decoder; and add the software
-  MPEG-2 sources (`src/Hardware/VideoCodec/Software/Mpeg2Syntax.cpp`, `Mpeg2Slice.cpp`, `Mpeg2Recon.cpp`, `src/Hardware/VideoCodec/VideoTypes.cpp`,
-  `VideoFrameBuffer.cpp`, `ColorConvert.cpp`) to the AArch64 kernel's source list next to this unit's.
-- Why: NVDEC MPEG-1/2 decoding (E10a) is offered only through the instance; the decoder runs on the software MPEG-2 parser's offload hook.
-- Without it: no program on Tegra decodes on NVDEC, and the AArch64 link of `NvTegraVideo.cpp` fails on the MPEG-2 symbols once the unit is
-  listed; the unit's tests build those sources with every test line of `Driver.unit` (NvTegraVideoTest, NvTegraVideoThreadsTest,
-  NvTegraEngineRegistrationTest).
+  MPEG-2, VP9, VC-1 and H.265 sources (`src/Hardware/VideoCodec/Software/Mpeg2Syntax.cpp`, `Mpeg2Slice.cpp`, `Mpeg2Recon.cpp`, `Vp9.cpp`, `Vp9Syntax.cpp`,
+  `Vp9Recon.cpp`, `Vp9LoopFilter.cpp`, `Vc1Syntax.cpp`, `Vc1Recon.cpp`, `Vc1Block.cpp`, `H264Syntax.cpp`, `H264Parser.cpp`, `H264Dpb.cpp`, `H264Macroblock.cpp`,
+  `H264Cabac.cpp`, `H264Predict.cpp`, `H264Deblock.cpp` (the H.265 decoder uses their bit reader and helpers), `H265.cpp`, `H265Syntax.cpp`, `H265Picture.cpp`,
+  `H265Slice.cpp`, `H265Predict.cpp`, `H265Filter.cpp`, `src/Hardware/VideoCodec/VideoTypes.cpp`, `VideoFrameBuffer.cpp`, `ColorConvert.cpp`) to the AArch64
+  kernel's source list next to this unit's.
+- Why: NVDEC MPEG-1/2 (E10a), VP9, VC-1 and HEVC (E10c) decoding are offered only through the instance; the decoders run on the software MPEG-2,
+  VP9, VC-1 and H.265 parsers' offload hooks.
+- Without it: no program on Tegra decodes on NVDEC, and the AArch64 link of `NvTegraVideo.cpp` fails on the MPEG-2, VP9, VC-1 and H.265 symbols once
+  the unit is listed; the unit's tests build those sources with every test line of `Driver.unit` (NvTegraVideoTest, NvTegraVideoThreadsTest,
+  NvTegraEngineRegistrationTest, NvTegraVp9Test, NvTegraVc1Test, NvTegraHevcTest).
 
 ### R20: A consumer of the Tegra VIC compositor
 - File: the media layer or the desktop compositor (owned elsewhere), e.g. `src/Hardware/VideoCodec/VideoProcess.cpp`'s caller on AArch64
@@ -715,6 +889,35 @@ checks against literal values of the document), draws with nearest-neighbour sam
   slices; the unit has no parser of its own for these codecs and must not copy one.
 - Without it: NVDEC offers MPEG-1/2 only (`info().decode_codecs`); H.264, VP8 and MPEG-4 stay with the software decoders.
 
+### R22: The whole header of an offloaded interlaced VC-1 picture
+- File: `src/Hardware/VideoCodec/Software/Vc1Syntax.cpp` and `Vc1Core.hpp` (owned elsewhere)
+- Change: when the pixel work is offloaded, still read an interlaced picture's header after UVSAMP (field picture: REFDIST, both fields'
+  PQINDEX, MVMODE, NUMREF/REFFIELD, the table selectors, INTCOMPFIELD and both LUMSCALE/LUMSHIFT pairs; frame picture: 4MVSWITCH, INTCOMP,
+  MBMODETAB, IMVTAB, ICBPTAB, 2MVBPTAB, 4MVBPTAB) and give it in `OffloadPicture` (with the second field's header, as the CPU path does), with
+  the byte position where each field's data starts.
+- Why: "NVDEC VC-1 interlaced": `nvdec_vc1_pic_s` takes those values from the host; today an offloaded interlaced picture carries only the frame
+  part of its header.
+- Without it: interlaced VC-1 stays on the CPU (`accepts()` refuses interlaced sequences); progressive VC-1 is not affected.
+
+### R23: The Tegra JPEG device in the system's codec list
+- File: the AArch64 driver bring-up (`arch::driver_units_bringup`) or whatever collects video codec devices there, `src/Hardware/Driver/` if
+  `IDriverInstance` is to offer more than one codec device, and `cmake/aarch64.cmake` (owned elsewhere)
+- Change: register `nv_tegra_jpeg_device(instance)` of a running `nv-tegra-host1x` instance (null when the board has no NVJPG node) with the
+  system's codec list for Motion JPEG next to the NVDEC device of R19 (or let `IDriverInstance` name a second codec device), and add
+  `src/Hardware/VideoCodec/Software/JpegDecoder.cpp` to the AArch64 kernel's source list next to this unit's.
+- Why: E10f: NVJPG decoding is offered only through `nv_tegra_jpeg_device()`, since `video_codec()` names one device (the NVDEC one).
+- Without it: no program on Tegra decodes JPEG on NVJPG; the AArch64 link of `NvTegraJpeg.cpp` fails on the `JpegDecoder` symbols once the
+  unit is listed (the unit's tests build that source with every test line of `Driver.unit`).
+
+### R24: The H.264 and H.265 encoder sources in the AArch64 kernel
+- File: `cmake/aarch64.cmake` (owned elsewhere), or whichever list the AArch64 kernel's video sources come from
+- Change: build `src/Hardware/VideoCodec/Software/H264PictureEncoder.cpp`, `H264PictureEncoderSyntax.cpp`, `H265PictureEncoder.cpp` and `MotionEstimator.cpp` into
+  the AArch64 kernel next to this unit's sources (they are in the x86 kernel's list already).
+- Why: E10e: `NvTegraNvenc.cpp` and `NvTegraNvencHevc.cpp` code the pictures the engine fails on the CPU with `H264PictureEncoder` and
+  `H265PictureEncoder`, so the stream stays whole.
+- Without it: the AArch64 link of `NvTegraNvenc.cpp` fails on the `H264PictureEncoder` and `H265PictureEncoder` symbols once the unit is listed (the unit's tests
+  build those sources with every test line of `Driver.unit`).
+
 ## How to check
 
 ```
@@ -724,7 +927,65 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraDceTest --test NvTegraDceDisplayTest
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVideoTest --test NvTegraVideoThreadsTest
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVicTest --test NvTegraVicThreadsTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVp9Test
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraVc1Test
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraHevcTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraJpegTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraNvencTest
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra --test NvTegraNvencHevcTest
 ```
+
+Tests of the HEVC part of E10c: NvTegraHevcTest (the generated HEVC methods and `nvdec_hevc_pic_s` against literal offsets of
+Tegra.VideoEngines.md; the scaling list and tile table layouts, the buffer sizes and partitions, the surface layout and the support rule at its
+limits; the setup writer read back at literal bit positions, and its refusals (short buffer, a reference index out of range, a POC difference
+beyond 16 bits); the 8-bit H.265 streams of `tests/data` (intra, deblocking and SAO, P and B pictures, CRA, sixteen references, weighted
+prediction, scaling lists, slices, WPP, CTB 64, QCIF, odd sizes, the coding tools, constrained intra, a still picture, low rate, cutree off)
+on Tegra210 and three on Tegra186/194/234, and `tests/data/NvTegra/hevc_longterm.h265` (long-term references, list modifications, a wrapping
+4-bit POC LSB, temporal layers, three slices; made by `make_hevc_longterm.sh` from the software encoder test) on Tegra210 and Tegra186: every
+frame equal to the software decoder's, every decoded picture hash the streams of `tests/data` carry matching (the long-term stream has none), and every engine input, including the content of each reference
+surface by its POC difference, equal to that decoder's own view; Main 10 and range extension streams decoded on the CPU; BGRA output; a refused
+hvcC, engine power, no channel; memory running out at every allocation of opening and of the first pictures with nothing leaked and the stream
+decoding again after a reset; a hung engine and the decoder going on; an error status; references lost to failed jobs, replaced by grey
+stand-ins and counted; a switch to a sequence the engine does not take and back; bit-flipped and truncated streams staying inside their
+buffers; the device shut down under a live decoder). No test stream has tiles: the tile table is checked only by the unit tests of its builder
+and on untiled pictures. A check that the test can fail: building RefPicListTemp1 in the order of RefPicListTemp0 (before, after) makes it
+fail in the writer test and at the first B picture of every stream with B pictures.
+
+Tests of the VC-1 part of E10c: NvTegraVc1Test (the generated VC-1 methods and `nvdec_vc1_pic_s` against literal offsets of
+Tegra.VideoEngines.md; the MVMODE, TTFRM, PTYPE and PQDIFF/ABSPQ mappings with out-of-range input; the buffer sizes and their limits; the setup
+writer read back at the document's offsets and its refusals (short buffer, interlaced and skipped pictures, no headers, a value too wide for its
+field); the VC-1 streams of `tests/data`: two Simple and nine Simple/Main profile streams (intra, loop filter, non-uniform and varying
+quantizers, P and B pictures, intensity compensation) and ten Advanced profile streams (intra, loop filter, odd sizes, P, B and BI pictures,
+skipped pictures, intensity compensation, range mapping switched on by the entry point) on Tegra210, and one each on Tegra186/194/234, every
+frame equal to the software decoder's and every engine input, including the content of each reference surface, equal to that decoder's own view
+of the picture; interlaced (field, frame, mixed) and range-reduced streams decoded on the CPU; BGRA output; a refused STRUCT_C and a missing size,
+engine power, no channel, memory running out at every allocation of opening and of the first pictures with nothing leaked and the stream
+decoding again after a reset; a hung engine and the decoder going on; an error status; a reference lost to a failed job, counted; bit-flipped
+and truncated streams staying inside their buffers; the device shut down under a live decoder; no threads). A check that the test can fail:
+swapping the TTFRM codes of 8x4 and 4x8 makes it fail in the mapping test, the writer test and at the first P picture of `sm_ipp_q`.
+
+Tests of the VP9 part of E10c: NvTegraVp9Test (the generated VP9 methods and structures against literal offsets of Tegra.VideoEngines.md;
+the header parser on every frame of a stream, truncated and bit-flipped; the loop filter deltas; the compressed-header reader on empty,
+marker-set, truncated and lossless input; the tile parser on one and two columns, truncated, oversized and empty tiles and the limits; the
+probability writer against a layout typed in the test, the counts reader round trip, the picture setup and its refusals, buffer sizes;
+seven VP9 streams of `tests/data` (intra, inter, alt-ref, segmentation with error resilience, tiles, lossless, resizing) and two of
+`tests/data/NvTegra` made by `make_vp9_adaptive.py` with libvpx (backward adaptation on every frame: hidden alt-ref frames, compound
+prediction, a key frame in the middle; two tile columns with segmentation) on Tegra210 and one each on Tegra186/194/234, every frame equal to
+the software decoder's and every engine input equal to that decoder's own view of the frame; 10-bit and 4:4:4 streams decoded on the CPU;
+BGRA output; engine power, no channel, memory running out at every allocation of opening and of the first frame with nothing leaked and the
+stream decoding again after a reset; a hung engine and the decoder going on; an error status; bit-flipped and truncated streams staying inside
+their buffers; the device shut down under a live decoder; no threads). A check that the test can fail: making the coefficient update factor
+112 after key frames makes it fail at the second frame of the adaptive stream.
+
+Tests of E10f: NvTegraJpegTest (the generated NVJPG tables against literal offsets of Tegra.VideoEngines.md; the parser on the eight files
+of `tests/data/NvTegra/jpeg_*.jpg` (4:2:0, 4:2:2, 4:4:4, grey, restart markers, optimised tables, Motion JPEG without DHT, progressive) and
+on headers changed to each refusal and each case left to the CPU; every truncation of four files and every bit of their headers flipped,
+under ASan/UBSan; the canonical codes of the K.3 DC table and their refusals; the surface; the setup structure read back at the document's
+offsets; whole pictures on Tegra210 and Tegra234 through the NVJPG stand-in, which decodes from nothing but the setup structure, compared
+with the CPU decoder (luma above 34 dB; subsampled chroma after the CPU decoder's [1 6 1] / 8 filter); BGRA output; engine power, no channel,
+too many sessions, memory running out at every allocation (the CPU decodes the picture), a hung engine, an engine error status, a scan cut
+short, the device shut down under a decoder and started again; no threads: the session layer's threads are NvTegraVideoThreadsTest's), and
+NvTegraEngineRegistrationTest (the Tegra234 instance's NVJPG device, its status line and its session powering the engine). A check that the test can fail: writing a component's vertical block count into `hblock` makes 23 checks fail.
 
 Tests of E10d: NvTegraVicTest (the generated VIC tables against literal offsets of Tegra.VideoEngines.md; versions by SoC, image shapes and
 their refusals; every outcome of the job check; configuration words read back at the document's offsets on 3.0, 4.0, 4.1, 4.2 and 5.x; the

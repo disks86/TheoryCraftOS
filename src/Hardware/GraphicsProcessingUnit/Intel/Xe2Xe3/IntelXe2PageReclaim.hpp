@@ -91,7 +91,7 @@ class Xe2ReclaimPool {
   void shutdown();
 
   // A free slot; empty when every slot is in use (an ordinary outcome: the unbind then flushes the normal way).
-  Optional<uint32_t> allocate();
+  [[nodiscard]] Optional<uint32_t> allocate();
   void release(uint32_t slot);
   uint32_t in_use() const;
 

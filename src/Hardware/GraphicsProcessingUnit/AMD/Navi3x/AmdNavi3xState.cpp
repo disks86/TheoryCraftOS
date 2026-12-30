@@ -61,6 +61,11 @@ void RegList::add(RegisterSpace space, uint32_t index, uint32_t value) {
   ++count_;
 }
 
+namespace {
+constexpr uint8_t kSetUconfigReg = 0x79;
+constexpr uint32_t kUconfigDwords = 0x4000;   // 0x30000-0x3FFFF
+}  // namespace
+
 bool emit_register_writes(amd_core::AmdCorePm4Writer& writer, ArrayView<const RegWrite> writes) {
   uint32_t run[64];
   uint64_t i = 0;
@@ -71,7 +76,20 @@ bool emit_register_writes(amd_core::AmdCorePm4Writer& writer, ArrayView<const Re
       run[n] = writes[i + n].value;
       ++n;
     }
-    writer.set_registers(first.space, amd_core::pm4::register_range(first.space).start + first.index, ArrayView<const uint32_t>(run, n));
+    if (first.space == RegisterSpace::kUconfig) {
+      // The user-config space of GFX11 is 0x30000-0x3FFFF (Navi3x.Registers.md): REG_OFFSET reaches 0x3FFF dwords past 0xC000, beyond
+      // the 0xC000-0xC3FF that the shared packet table allows (status file, integration request I-UCONFIG). The attribute ring's
+      // SPI_GS_THROTTLE_CNTL1 (0x31110) is one of those registers, so the packet is written here.
+      if (first.index > kUconfigDwords || n > kUconfigDwords - first.index) [[unlikely]] {
+        writer.refuse();
+        return false;
+      }
+      writer.word(amd_core::pm4::type3_header(kSetUconfigReg, n));
+      writer.word(first.index);
+      for (uint32_t k = 0; k < n; ++k) writer.word(run[k]);
+    } else {
+      writer.set_registers(first.space, amd_core::pm4::register_range(first.space).start + first.index, ArrayView<const uint32_t>(run, n));
+    }
     i += n;
   }
   return writer.ok();

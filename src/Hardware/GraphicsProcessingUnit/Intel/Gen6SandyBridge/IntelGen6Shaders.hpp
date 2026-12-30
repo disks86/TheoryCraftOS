@@ -41,8 +41,11 @@ namespace hardware::intel_gen6 {
 // The width the device compiles pixel kernels for (ExecutionUnitIsa.md 18: Gen6 dispatches 8 or 16).
 inline constexpr uint8_t kGen6FragmentSimd = 8;
 
-// Compiles `source` (vertex or fragment TGSI) to a Gen6 kernel. Fragment kernels are 8 wide.
-[[nodiscard]] gpu::ShaderError compile_gen6_shader(allocators::IAllocator& allocator, const gpu::ShaderSource& source, gpu::ShaderBinary& out);
+// Compiles `source` (vertex or fragment TGSI) to a Gen6 kernel. Fragment kernels are 8 wide and write `color_targets` render targets
+// (1 to 8: COLOR[n] to binding table entry n, with the message header that several targets need; COLOR[0] to each with
+// FS_COLOR0_WRITES_ALL_CBUFS).
+[[nodiscard]] gpu::ShaderError compile_gen6_shader(allocators::IAllocator& allocator, const gpu::ShaderSource& source, gpu::ShaderBinary& out,
+                                                   uint32_t color_targets = 1);
 
 // What the vertex kernel needs from the pipeline.
 struct Gen6VertexKernel {

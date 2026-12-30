@@ -76,6 +76,7 @@ void add_encoder(AmdEvergreenOutput& o, const amd_atom::AtomPathEncoder& encoder
     o.bridge = id.id == at::kEncoderObjectIdNutmeg ? OutputBridge::Nutmeg
                : id.id == at::kEncoderObjectIdTravis ? OutputBridge::Travis : OutputBridge::Other;
     o.bridge_encoder = id.id;
+    o.bridge_enum = id.enum_id;
     return;
   }
   if (encoder_is_analog(id.id)) {
@@ -91,6 +92,20 @@ void add_encoder(AmdEvergreenOutput& o, const amd_atom::AtomPathEncoder& encoder
 }
 
 }  // namespace
+
+amd_radeon::DdcRouter ddc_router_of(const amd_atom::AtomPathRouter& r) {
+  amd_radeon::DdcRouter d;
+  if (!r.found || r.position == 0xFF || !r.has_i2c) return d;
+  d.valid = true;
+  d.address = r.i2c_address;
+  d.ddc_valid = r.has_ddc_mux;
+  d.ddc_mux_pins = r.ddc_mux_pin;
+  d.ddc_mux_state = r.ddc_mux_state;
+  d.cd_valid = r.has_cd_mux;
+  d.cd_mux_pins = r.cd_mux_pin;
+  d.cd_mux_state = r.cd_mux_state;
+  return d;
+}
 
 bool encoder_is_analog(uint8_t id) {
   return id == at::kEncoderObjectIdInternalDac1 || id == at::kEncoderObjectIdInternalDac2 || id == at::kEncoderObjectIdInternalKldscpDac1 ||
@@ -175,7 +190,17 @@ OutputsStatus read_outputs(const amd_atom::AmdAtomImage& image, const AmdEvergre
     }
     o->devices |= path.device_tag;
     for (uint32_t k = 0; k < path.encoder_count; ++k) add_encoder(*o, path.encoders[k], path.device_tag);
-    if (path.router_count != 0) o->router = true;
+    for (uint32_t k = 0; k < path.router_count && k < amd_atom::kMaxPathObjects; ++k) {
+      o->router = true;
+      if (o->router_usable()) continue;
+      const amd_radeon::DdcRouter router = ddc_router_of(path.routers[k]);
+      amd_atom::AtomI2cLine line;
+      if (!router.valid || amd_atom::find_i2c_line(image, path.routers[k].i2c_line, fixup, &line) != amd_atom::AtomError::None) continue;
+      const amd_radeon::RadeonI2cLines lines = i2c_lines_of(line);
+      if (!lines.valid) continue;
+      o->ddc_router = router;
+      o->router_lines = lines;
+    }
     if (path.has_ddc && !o->has_ddc) {
       amd_atom::AtomI2cLine line;
       if (amd_atom::find_i2c_line(image, path.ddc_line, fixup, &line) == amd_atom::AtomError::None) {

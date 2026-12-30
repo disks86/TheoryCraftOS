@@ -92,6 +92,12 @@ struct VertexElement {
   EmulatedVertexFormat emulated = EmulatedVertexFormat::None;
   bool edge_flag = false;      // must be the last element; only its first component is used
   bool vertex_id = false, instance_id = false;   // SystemValues
+  // Attribute: w is the constant 1 (STORE_1_FP, STORE_1_INT for an integer format) even where the format has a fourth component
+  // (a B8G8R8X8 attribute fetched as B8G8R8A8).
+  bool w_one = false;
+  // SystemValues: the instance ID is not STORE_IID but component y of an R32G32_UINT element read from `buffer` at `offset` (a
+  // per-instance buffer of (0, n) pairs, so that the ID can start at a value of the caller's choosing).
+  bool instance_id_from_buffer = false;
 };
 uint32_t vertex_elements_dwords(uint32_t count);
 // 0 to 34 elements (none: one valid element storing 0, 0, 0, 1.0). `fixups` (optional, one per element) receives each element's plan.

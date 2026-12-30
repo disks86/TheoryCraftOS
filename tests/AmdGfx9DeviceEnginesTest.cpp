@@ -286,6 +286,25 @@ void test_microcode_and_hooks() {
     Rig rig(Chip::kArcturus);
     CHECK(rig.engines.blocker() == nullptr);            // no display, RAS through the UMC init
   }
+  for (Chip chip : {Chip::kVega20, Chip::kArcturus}) {
+    // FirmwarePspSmu.md 7.2 step 10: PrepareMp1ForUnload to the running PMFW (MP1 C2PMSG_66 / 90 / 82 of segment 0x16000), answered.
+    Rig rig(chip);
+    constexpr uint64_t kMessage = 4 * (0x16000ull + 0x282), kResponse = 4 * (0x16000ull + 0x29A);
+    std::vector<uint32_t> messages;
+    rig.gpu.bar.define(kResponse).reset_value(1);
+    rig.gpu.bar.define(kMessage).on_write([&](uint64_t v) {
+      messages.push_back(static_cast<uint32_t>(v));
+      rig.gpu.bar.poke(kResponse, 1);
+    });
+    CHECK(rig.engines.prepare_mp1_for_unload());
+    CHECK(messages.size() == 1 && messages[0] == (chip == Chip::kVega20 ? 0x40u : 0x2Cu));
+    // The TA hook without a started PSP: refused, nothing sent.
+    CHECK(!rig.engines.ta_started(amd_fw::TaImage::Rap, 1, amd_fw::GpuBuffer()));
+    CHECK(rig.engines.ta_result(amd_fw::TaImage::Rap) == TaStart::kNotHere);
+    CHECK(rig.engines.tas_started() == 0);
+    CHECK(rig.engines.ras_ta() == nullptr);
+    CHECK(!rig.engines.ras_ta_result().tried);
+  }
   {
     Rig rig(Chip::kAldebaran);
     CHECK(rig.engines.blocker() != nullptr);

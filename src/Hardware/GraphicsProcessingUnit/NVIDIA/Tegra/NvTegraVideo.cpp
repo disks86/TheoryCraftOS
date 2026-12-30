@@ -18,6 +18,9 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraSoc.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHevc.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVc1.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraVp9.hpp"
 #include "Hardware/VideoCodec/ColorConvert.hpp"
 #include "Utility/ByteStream.hpp"
 
@@ -268,15 +271,16 @@ bool NvTegraVideoDevice::start(const NvTegraNvdecLink::Config& config) {
   info_ = VideoCodecInfo();
   info_.hardware_engine = true;
   info_.accelerated = true;
-  info_.decode_codecs = codec_mask(VideoCodec::Mpeg2);
-  info_.accelerated_decode_codecs = codec_mask(VideoCodec::Mpeg2);
+  info_.decode_codecs = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Vp9) | codec_mask(VideoCodec::Hevc);
+  info_.accelerated_decode_codecs = info_.decode_codecs;
   info_.max_width = kNvdecMaxMbWidth * 16;
   info_.max_height = kNvdecMaxMbHeight * 16;
+  set_encoder(encoder_);
   summary_.clear();
   (void)summary_.append(cls == host1x_class::kNvDec ? "NVDEC" : "NVDEC1");
   (void)summary_.append(" on ");
   (void)summary_.append(config.host1x->soc()->name);
-  (void)summary_.append(": MPEG-1/2 decode");
+  (void)summary_.append(": MPEG-1/2, VC-1, VP9, HEVC decode");
   last_error_ = "";
   return true;
 }
@@ -291,11 +295,16 @@ UniquePointer<IVideoDecoder> NvTegraVideoDevice::create_decoder(const DecoderCon
     last_error_ = "not running";
     return UniquePointer<IVideoDecoder>();
   }
-  if (config.codec != VideoCodec::Mpeg2) {
-    last_error_ = "codec not offered";
-    return UniquePointer<IVideoDecoder>();
-  }
-  UniquePointer<NvTegraMpeg2Decoder> decoder = UniquePointer<NvTegraMpeg2Decoder>::make(*allocator_, *allocator_, link_, config);
+  if (config.codec == VideoCodec::Mpeg2) return made(UniquePointer<NvTegraMpeg2Decoder>::make(*allocator_, *allocator_, link_, config));
+  if (config.codec == VideoCodec::Vc1) return made(UniquePointer<NvTegraVc1Decoder>::make(*allocator_, *allocator_, link_, config));
+  if (config.codec == VideoCodec::Vp9) return made(UniquePointer<NvTegraVp9Decoder>::make(*allocator_, *allocator_, link_, config));
+  if (config.codec == VideoCodec::Hevc) return made(UniquePointer<NvTegraHevcDecoder>::make(*allocator_, *allocator_, link_, config));
+  last_error_ = "codec not offered";
+  return UniquePointer<IVideoDecoder>();
+}
+
+template <typename Decoder>
+UniquePointer<IVideoDecoder> NvTegraVideoDevice::made(UniquePointer<Decoder> decoder) {
   if (!decoder) [[unlikely]] {
     last_error_ = "out of memory";
     return UniquePointer<IVideoDecoder>();
@@ -308,10 +317,20 @@ UniquePointer<IVideoDecoder> NvTegraVideoDevice::create_decoder(const DecoderCon
   return UniquePointer<IVideoDecoder>(util::move(decoder));
 }
 
+void NvTegraVideoDevice::set_encoder(IVideoCodecDevice* encoder) {
+  encoder_ = encoder;
+  info_.encode_codecs = encoder ? encoder->info().encode_codecs : 0;
+  info_.accelerated_encode_codecs = encoder ? encoder->info().accelerated_encode_codecs : 0;
+}
+
 UniquePointer<IVideoEncoder> NvTegraVideoDevice::create_encoder(const EncoderConfig& config) {
-  (void)config;
-  last_error_ = "encoding not offered";      // NVENC is not offered: info_ lists no encode codecs (status file E10e)
-  return UniquePointer<IVideoEncoder>();
+  if (!running() || encoder_ == nullptr || !encoder_->can_encode(config.codec)) [[unlikely]] {
+    last_error_ = !running() ? "not running" : "encoding not offered";
+    return UniquePointer<IVideoEncoder>();
+  }
+  UniquePointer<IVideoEncoder> encoder = encoder_->create_encoder(config);
+  last_error_ = encoder ? "" : "the encoding device refused";
+  return encoder;
 }
 
 }  // namespace hardware::nv_tegra

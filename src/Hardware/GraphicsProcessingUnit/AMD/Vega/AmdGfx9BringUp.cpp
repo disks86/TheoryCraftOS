@@ -95,9 +95,17 @@ const char* bring_up_stage_name(BringUpStage stage) {
   return "unknown";
 }
 
+namespace {
+FaultsConfig faults_config(Chip chip) {
+  FaultsConfig c;
+  c.ih_doorbell_index = doorbell_indices(chip).ih;
+  return c;
+}
+}  // namespace
+
 AmdGfx9BringUp::AmdGfx9BringUp(allocators::IAllocator& allocator, amd_core::AmdCoreMmio& mmio, AmdGfx9Gc& gc, AmdGfx9Nbio& nbio,
                                AmdGfx9Gmc& gmc, driver::IRegisterSpace* doorbells, IAmdGfx9BringUpPlatform& platform,
-                               ISdmaPowerControl* sdma_power)
+                               ISdmaPowerControl* sdma_power, IAmdGfx9VmOwner* vm_owner)
     : allocator_(allocator),
       mmio_(mmio),
       gc_(gc),
@@ -110,7 +118,9 @@ AmdGfx9BringUp::AmdGfx9BringUp(allocators::IAllocator& allocator, amd_core::AmdC
       power_(gc),
       rlc_(gc, power_),
       sdma_(mmio, gc.chip(), bases(gc.chip()), sdma_power),
-      gfx_fini_(gc, cp_) {}
+      gfx_fini_(gc, cp_),
+      ras_(gc),
+      faults_(gc.chip(), gmc, doorbells, faults_config(gc.chip()), vm_owner) {}
 
 AmdGfx9BringUp::~AmdGfx9BringUp() {
   if (running_) (void)fini(GfxFiniReason::kUnload);
@@ -192,6 +202,7 @@ void AmdGfx9BringUp::drop_rings() {
   // The KIQ and its fences use the KIQ ring; every ring and the IH hold write-back slots: those go first.
   kiq_ = UniquePointer<amd_core::AmdCoreKiq>();
   kiq_fences_ = UniquePointer<amd_core::AmdCoreFences>();
+  faults_.attach_ih(nullptr);
   ih_ = UniquePointer<AmdGfx9Ih>();
   kiq_ring_ = UniquePointer<AmdCoreRing>();
   gfx_ring_ = UniquePointer<AmdCoreRing>();
@@ -352,6 +363,11 @@ bool AmdGfx9BringUp::run_bring_up(BringUpReport* report) {
   if (selfring != NbioStatus::kOk && selfring != NbioStatus::kAbsent) [[unlikely]] {
     return fail(report, BringUpStage::kLateInit, static_cast<uint32_t>(selfring));
   }
+  // 9.7: the VM fault interrupts of every hub (the fault path takes their entries); the GART disable of the fini turns them off.
+  const GmcStatus vm_faults = gmc_.set_fault_interrupts(true);
+  if (vm_faults != GmcStatus::kOk) [[unlikely]] return fail(report, BringUpStage::kLateInit, 0x600 + static_cast<uint32_t>(vm_faults));
+  // Step 11 (the GFX RAS chips).
+  if (!step_ras_late_init(report)) [[unlikely]] return false;
   // Step 10 (clock gating).
   if (params_.clock_gating) {
     step_clock_gating(report);
@@ -359,6 +375,8 @@ bool AmdGfx9BringUp::run_bring_up(BringUpReport* report) {
   }
   // Step 10 (power gating, GFXOFF allowed on the APUs).
   if (params_.power_gating && gating_used() && !step_power_gating(report)) [[unlikely]] return false;
+  // 9.6: from here on the TLB flushes go through the KIQ (on a VF this is run time, after its init).
+  gmc_.attach_kiq(kiq_.get(), mec_write_wait_supported(chip_, microcode_.versions));
   mqd_saved_ = true;
   running_ = true;
   return true;
@@ -367,6 +385,7 @@ bool AmdGfx9BringUp::run_bring_up(BringUpReport* report) {
 bool AmdGfx9BringUp::step_ih(BringUpReport* report) {
   ih_ = UniquePointer<AmdGfx9Ih>::make(allocator_, mmio_, chip_, bases(chip_), nbio_, *writeback_, doorbells_);
   if (!ih_) [[unlikely]] return fail(report, BringUpStage::kMemory, 2);
+  faults_.attach_ih(ih_.get());   // 9.7: the VM fault entries go to the fault path
   IhRingMemory rings[kIhRingCount];
   for (uint32_t r = 0; r < kIhRingCount; ++r) {
     if (!ih_ring_present(chip_, r)) continue;
@@ -436,7 +455,10 @@ bool AmdGfx9BringUp::step_rlc(BringUpReport* report) {
   p.firmware = microcode_.rlc;
   p.psp_loaded = microcode_.psp_loaded;
   p.pg_flags = pg_flags;
-  p.cp_table_address = buffers_.cp_table.valid() ? buffers_.cp_table.gpu_address : 0;
+  p.cp_table_address = 0;
+  if ((pg_flags & kGfxoffPgSet) != 0 && !platform_.place_cp_table(buffers_.cp_table.words, &p.cp_table_address)) [[unlikely]] {
+    return fail(report, BringUpStage::kRlc, static_cast<uint32_t>(RlcStatus::kBadArgument));
+  }
   p.lbpw = params_.lbpw;
   p.cus = &cus_;
   p.debug_rlc = params_.debug_rlc;
@@ -641,6 +663,31 @@ bool AmdGfx9BringUp::gating_used() const {
   return (pg_flags_ & kGfxoffPgSet) != 0;
 }
 
+bool AmdGfx9BringUp::step_ras_late_init(BringUpReport* report) {
+  // 15.8: only on a cold boot (the CP firmware of several boards does not move the read pointer when the GDS clear runs during a
+  // resume; a reset's re-init is a resume here), and only where RAS covers the GFX block.
+  if (!params_.gfx_ras || !AmdGfx9Ras::supported(chip_) || resuming_) return true;
+  AmdCoreRing* ring = compute_ring_[0].get();
+  if (ring != nullptr && ring->ready()) {
+    const GcStatus gds = ras_.clear_gds(*ring);
+    if (gds != GcStatus::kOk) [[unlikely]] return fail(report, BringUpStage::kLateInit, 0x500 + static_cast<uint32_t>(gds));
+    report->ras_gds_cleared = gds_info(chip_).gds_bytes != 0;
+  } else {
+    report->ras_gds_skipped = true;   // the dispatch needs a ready compute ring 0
+  }
+  // The counters start from zero (Vega.Ras.md: the query's walk without the values); Aldebaran also its MMHUB 1.7 counters and the
+  // error-status registers, which the query clears.
+  GcStatus reset = ras_.reset();
+  if (reset == GcStatus::kOk && chip_ == Chip::kAldebaran) {
+    reset = ras_.reset_mmhub();
+    RasErrorStatus status;
+    if (reset == GcStatus::kOk) reset = ras_.query_error_status(&status);
+  }
+  if (reset != GcStatus::kOk) [[unlikely]] return fail(report, BringUpStage::kLateInit, 0x580 + static_cast<uint32_t>(reset));
+  report->ras_counters_reset = true;
+  return true;
+}
+
 bool AmdGfx9BringUp::step_power_gating(BringUpReport* report) {
   // A gate that fails half-way has still re-allowed GFXOFF (decision D29), so the unwinding must ungate: mark it first.
   on_.power_gating = true;
@@ -659,6 +706,7 @@ GcStatus AmdGfx9BringUp::ungate() {
 
 void AmdGfx9BringUp::undo() {
   // The steps that ran, in the order of 7.12 after the ungate. A first bring-up also gives its buffers back.
+  gmc_.attach_kiq(nullptr, false);
   (void)ungate();
   if (on_.gfx) {
     GfxFiniParams p;
@@ -681,6 +729,8 @@ void AmdGfx9BringUp::undo() {
 
 bool AmdGfx9BringUp::fini(GfxFiniReason reason, GfxFiniResult* gfx_result) {
   if (!running_) [[unlikely]] return false;
+  // The flushes go back to MMIO before the KIQ is stopped (and before its ring and fences are dropped).
+  gmc_.attach_kiq(nullptr, false);
   bool ok = true;
   // Power gating off and GFXOFF left (15.3 runtime step 1) before any register of the graphics core is touched.
   ok &= ungate() == GcStatus::kOk;

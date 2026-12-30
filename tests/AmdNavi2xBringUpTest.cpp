@@ -34,10 +34,12 @@
 #include "DmaArena.hpp"
 #include "FakeAmdCorePci.hpp"
 #include "FakeAmdNavi2xCp.hpp"
+#include "FakeAmdNavi2xDisplay.hpp"
 #include "FakeAmdNavi2xGpu.hpp"
 #include "FakeAmdNavi2xNbio.hpp"
 #include "FakeAmdNavi2xPspSide.hpp"
 #include "FakeAmdNavi2xSmu.hpp"
+#include "FakeAmdNavi2xVcn.hpp"
 #include "FakeDriverTime.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xBringUp.hpp"
@@ -751,6 +753,108 @@ struct GcEngines {
   bool smu_was_up = false;
 };
 
+// The display block (12, 7.1 step 4) in the Navi 21 bring-up with the PSP and PMFW models: the engine drives the DCN 3.0 board of
+// FakeAmdNavi2xDisplay.hpp (its own register model), its buffers come from the bring-up's GPU memory, its DMCUB file and PSP version
+// from the PSP block.
+struct DisplayEngines {
+  explicit DisplayEngines(Rig& rig) : block(engine, rig.up->memory(), rig.up->display_platform(), config()) {}
+  DisplayBlockConfig config() const {
+    DisplayBlockConfig c;
+    c.crystal_khz = 100'000;
+    c.dentist_vco_khz = 3'600'000;
+    c.links = board.links;
+    c.vbios = ConstByteView(board.vbios_image.data(), board.vbios_image.size());
+    return c;
+  }
+  navi2xdisplaytest::Rig board;
+  AmdNavi2xDisplayEngine engine{board.mmio, board.time, board.identity, board.vbios};
+  AmdNavi2xDisplayBlock block;
+};
+
+void test_display_block() {
+  {
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    DisplayEngines display(rig);
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.display = &display.block;
+    // Step 14 of the display's start talks to the PMFW: the SMU block's bring-up must have run (7.1 step 4: SMU, then display).
+    bool smu_up_at_watermarks = true;
+    uint32_t transfers = 0;
+    auto answer = display.board.smu.answer;
+    display.board.smu.answer = [&, answer](const FakeAmdDisplaySmu::Message& m) {
+      if (m.id == 0x08) {
+        ++transfers;
+        smu_up_at_watermarks = smu_up_at_watermarks && rig.up->smu_started();
+      }
+      return answer(m);
+    };
+    CHECK(rig.up->init(c));
+    CHECK(rig.up->error() == BringUpError::kNone);
+    if (rig.up->error() != BringUpError::kNone) {
+      printf("  bring-up: %s at stage %u block %d, display %s / %s\n", bring_up_error_name(rig.up->error()),
+             unsigned(rig.up->sequencer_result().stage), rig.up->sequencer_result().block, display_block_step_name(display.block.step()),
+             display_step_name(display.block.engine_report().failed));
+    }
+    CHECK(display.block.running() && transfers == 1 && smu_up_at_watermarks);
+    // The PSP's DMCUB file and its sOS version (DMCUB_SCRATCH15, 8.1 step 7).
+    CHECK(!fw.psp->block().dmcub_file().empty());
+    const uint32_t version = fw.psp->block().psp_version();
+    CHECK(version != 0);
+    CHECK_EQ(display.board.mmio.peek(display.board.at(navi2xdisplaytest::R::DmcubScratch, 15)), version & 0x001100FF);
+    // The DMCUB buffer and the watermark table are VRAM of the bring-up's GPU memory (MC addresses inside the VRAM window).
+    const hardware::amd_fw::GpuBuffer& dmub = display.block.dmub_buffer();
+    const hardware::amd_fw::GpuBuffer& table = display.block.watermark_table();
+    CHECK(dmub.in_vram && dmub.gpu_address >= rig.up->windows().vram_start && dmub.gpu_address <= rig.up->windows().vram_end);
+    CHECK(table.in_vram && table.gpu_address >= rig.up->windows().vram_start && table.gpu_address <= rig.up->windows().vram_end);
+    if (display.board.smu.seen.size() == 4) {
+      CHECK_EQ(display.board.smu.seen[2].args[0], uint32_t(table.gpu_address));
+      CHECK_EQ(display.board.smu.seen[1].args[0], uint32_t(table.gpu_address >> 32));
+    }
+    CHECK(rig.up->late_init());
+    // S3: the display goes down (quiet board); resume starts it again once the SMU runs.
+    CHECK(rig.up->suspend());
+    CHECK(!display.block.running() && display.board.quiet());
+    CHECK(rig.up->resume(false, false));
+    CHECK(display.block.running() && transfers == 2 && smu_up_at_watermarks);
+    // S0ix suspends and resumes the display too (15.7 step 3).
+    CHECK(rig.up->suspend(true));
+    CHECK(!display.block.running() && display.board.quiet());
+    CHECK(rig.up->resume(true, false));
+    CHECK(display.block.running() && transfers == 3);
+    // Teardown: the display stops, its VRAM goes back with the rest.
+    rig.up->fini();
+    CHECK(!display.block.running() && display.board.quiet() && !display.block.dmub_buffer().valid());
+    check_clean(rig, __LINE__);
+  }
+  {
+    // The DMCUB never boots: the bring-up stops at the display block (index 5: COMMON, GMC, IH, PSP, SMU, display), the PSP is
+    // suspended again and nothing stays allocated.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    DisplayEngines display(rig);
+    display.board.dmub.boot = false;
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.display = &display.block;
+    CHECK(!rig.up->init(c));
+    CHECK(rig.up->error() == BringUpError::kDisplay && rig.up->sequencer_result().block == 5);
+    CHECK(display.block.step() == DisplayBlockStep::kStart && display.board.quiet());
+    CHECK(!rig.up->psp_loaded() && !rig.up->smu_started());
+    check_clean(rig, __LINE__);
+  }
+  {
+    // A display block without the firmware blocks is refused before anything is written.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    DisplayEngines display(rig);
+    BringUpConfig c = rig.config();
+    c.display = &display.block;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kBadArgument);
+    CHECK(!wrote(rig.nbio.bar, kDoorbellAperEn));
+  }
+}
+
 void test_gc_block() {
   {
     Rig rig(navi2xtest::Kind::kNavi21);
@@ -894,6 +998,177 @@ void test_bus_window() {
   }
 }
 
+// The VCN / JPEG block (13, 18 item 10) in a whole Navi 21 bring-up with the PSP and PMFW models: the PSP places both VCN images
+// (LOAD_IP_FW VCN and VCN1, the TMR address in its response) and, for the DPG start with indirect SRAM, the SRAM records; the SMU powers
+// each instance and JPEG once its own bring-up ran; the rings live in the arena's DMA memory below the GMC's bus window; the ring and IB
+// tests run against the VCN 3.0 model of FakeAmdNavi2xVcn.hpp on the rig's register BAR at the bases the discovery table gave.
+constexpr uint64_t kGbAddrConfigByte = 0x098F8;   // GC segment 0 + 0x13DE
+
+struct VcnEngines {
+  explicit VcnEngines(Rig& rig)
+      : hw(rig.nbio.bar, rig.id.vcn_bases),
+        block(rig.id, rig.nbio.bar, rig.time, rig.up->memory(), rig.arena, rig.up->vcn_platform(), config(rig)) {
+    hw.lazy = &block;
+    rig.nbio.bar.poke(kGbAddrConfigByte, 0x00000242);
+  }
+  static VcnBlockConfig config(const Rig& rig) {
+    VcnBlockConfig c;
+    c.cg_flags = effective_cg_flags(rig.id, false);
+    c.pg_flags = effective_pg_flags(rig.id, false);
+    c.gb_addr_config_from_register = true;
+    c.indirect_sram = vcn_indirect_sram(rig.id.chip, rig.id.vcn, StringView());
+    return c;
+  }
+  navi2xvcn::VcnHardware hw;
+  AmdNavi2xVcnBlock block;
+};
+
+// The PMFW reports MM_DPM_PG enabled (with GFXCLK and UCLK DPM, as primed): the VCN and JPEG power messages go out (the discrete back end
+// sends nothing without it). With it the SMU's bring-up also reads the VCLK and DCLK levels (MM_DPM_PG is their DPM feature): two each.
+void enable_mm_dpm_pg(FirmwareRig& fw) {
+  std::function<uint32_t(uint32_t)> levels = fw.smu.fake->outputs[fw.smu.number(sw::Message::GetDpmFreqByIndex)];
+  const uint32_t vclk = fw.smu.clock_id(sw::Clock::Vclk), dclk = fw.smu.clock_id(sw::Clock::Dclk);
+  fw.smu.output(sw::Message::GetDpmFreqByIndex, [levels, vclk, dclk](uint32_t a) -> uint32_t {
+    const uint32_t clock = a >> 16, level = a & 0xFF;
+    if (clock == vclk || clock == dclk) return level == 0xFF ? 2 : level == 0 ? 400 : level == 1 ? 1100 : 0;
+    return levels ? levels(a) : 0;
+  });
+  uint64_t enabled = 0;
+  for (sw::Feature f : {sw::Feature::MmDpmPg, sw::Feature::DpmGfxclk, sw::Feature::DpmUclk}) enabled |= 1ull << (fw.smu.feature_bit(f) & 63);
+  fw.smu.output(sw::Message::GetEnabledSmuFeaturesLow, [enabled](uint32_t) { return static_cast<uint32_t>(enabled); });
+  fw.smu.output(sw::Message::GetEnabledSmuFeaturesHigh, [enabled](uint32_t) { return static_cast<uint32_t>(enabled >> 32); });
+  fw.smu.output(sw::Message::GetEnabledSmuFeatures, [enabled](uint32_t a) { return static_cast<uint32_t>(a ? enabled >> 32 : enabled); });
+}
+
+void test_vcn_block() {
+  namespace v30 = hardware::amd_video::reg::vcn30;
+  using navi2xpspside::kFwTypeVcn;
+  using navi2xpspside::kFwTypeVcn1;
+  {
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    enable_mm_dpm_pg(fw);
+    VcnEngines vcn(rig);
+    CHECK_EQ(rig.id.vcn_present_mask, 0b11);
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.vcn = &vcn.block;
+    c.bus_window = true;
+    // 18: the VCN block starts after the SMU: the first PowerUpVcn comes after EnableAllSmuFeatures.
+    CHECK(rig.up->init(c));
+    CHECK(rig.up->error() == BringUpError::kNone && rig.up->sequencer_result().ok);
+    CHECK(vcn.block.running() && vcn.block.step() == VcnBlockStep::kNone);
+    CHECK_EQ(vcn.block.instances(), 2);
+    size_t enable_at = ~size_t{0}, power_at = ~size_t{0};
+    for (size_t k = 0; k < fw.smu.fake->sent.size(); ++k) {
+      const uint32_t n = fw.smu.fake->sent[k].number;
+      if (n == fw.smu.number(sw::Message::EnableAllSmuFeatures) && enable_at == ~size_t{0}) enable_at = k;
+      if (n == fw.smu.number(sw::Message::PowerUpVcn) && power_at == ~size_t{0}) power_at = k;
+    }
+    CHECK(enable_at < power_at && power_at != ~size_t{0});
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), 2);
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpJpeg), 1);
+    CHECK(fw.smu.sent_in_order({fw.smu.msg(sw::Message::PowerUpVcn, 0), fw.smu.msg(sw::Message::PowerUpJpeg, 0),
+                                fw.smu.msg(sw::Message::PowerUpVcn, 0x10000)}));
+    // The PSP loaded both VCN images and the VCPU's window 0 is the TMR address it reported.
+    CHECK_EQ(fw.psp->ip_fw_loads_of_type(kFwTypeVcn), 1);
+    CHECK_EQ(fw.psp->ip_fw_loads_of_type(kFwTypeVcn1), 1);
+    const uint64_t window_end = rig.up->vcn_platform().bus_window_end();
+    CHECK(window_end != 0);
+    for (uint32_t i = 0; i < 2; ++i) {
+      AmdNavi2xVcnInstance* in = vcn.block.instance(i);
+      CHECK(in != nullptr);
+      if (in == nullptr) continue;
+      // (With DPG the window registers go into the SRAM records the PSP loads, so the start's configuration is checked.)
+      CHECK(in->vcn_config().psp_load);
+      CHECK_EQ(in->vcn_config().psp_tmr, navi2xpspside::kVcnTmr + i * navi2xpspside::kVcnTmrStride);
+      // The VCPU buffer in the bring-up's VRAM, the rings in DMA memory below the bus window.
+      const uint64_t vcpu = in->vcn_config().vcpu_buffer;
+      CHECK(vcpu >= rig.up->windows().vram_start && vcpu <= rig.up->windows().vram_end);
+      CHECK(in->decode().bus() + in->decode().bytes() <= window_end);
+      CHECK_EQ(in->vcn_config().gb_addr_config, 0x242);
+      // Ring and IB tests: the decode ring test seeded UVD_SCRATCH9, the decode create / destroy messages ran.
+      CHECK(rig.nbio.bar.writes_to(vcn.hw.s1(i, v30::kUvdScratch9.dword)).size() >= 1);
+      CHECK(vcn.hw.decode[i] != nullptr && vcn.hw.decode[i]->ibs >= 2 && vcn.hw.decode[i]->unknown == 0);
+      for (uint32_t r = 0; r < in->encode_rings(); ++r) CHECK(vcn.hw.encode[i][r] != nullptr && vcn.hw.encode[i][r]->unknown == 0);
+    }
+    CHECK(vcn.block.instance(0)->has_jpeg() && !vcn.block.instance(1)->has_jpeg());
+    CHECK_EQ(rig.nbio.bar.peek(vcn.hw.s0(0, v30::kUvdJpegPitch.dword)), hardware::amd_video::kJpegIbTestValue);
+    // A DPG start with indirect SRAM hands each instance's records to the PSP (VCN0_RAM / VCN1_RAM).
+    const bool dpg = vcn.block.instance(0)->dpg();
+    CHECK_EQ(dpg, (effective_pg_flags(rig.id, false) & kPgVcnDpg) != 0);
+    if (dpg) {
+      CHECK_EQ(fw.psp->ip_fw_loads_of_type(navi2xpspside::kFwTypeVcn0Ram), 1);
+      CHECK_EQ(fw.psp->ip_fw_loads_of_type(navi2xpspside::kFwTypeVcn1Ram), 1);
+    }
+    CHECK(rig.up->late_init());
+
+    // S3: the engines stopped and powered down; resume loads the images again through the PSP and tests every ring again.
+    const size_t seeds = rig.nbio.bar.writes_to(vcn.hw.s1(0, v30::kUvdScratch9.dword)).size();
+    CHECK(rig.up->suspend());
+    CHECK(!vcn.block.running() && vcn.hw.engines_stopped(vcn.block));
+    CHECK_EQ(fw.smu.count(sw::Message::PowerDownVcn), 2);
+    CHECK_EQ(fw.smu.count(sw::Message::PowerDownJpeg), 1);
+    CHECK(rig.up->resume(false, false));
+    CHECK(vcn.block.running());
+    CHECK_EQ(fw.psp->ip_fw_loads_of_type(kFwTypeVcn), 2);
+    CHECK(rig.nbio.bar.writes_to(vcn.hw.s1(0, v30::kUvdScratch9.dword)).size() > seeds);
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), 4);
+    // S0ix (15.7 step 3): VCN is suspended as for S3 (the PSP is left alone, so no image is loaded again).
+    CHECK(rig.up->suspend(true));
+    CHECK(!vcn.block.running() && vcn.hw.engines_stopped(vcn.block));
+    CHECK(rig.up->resume(true, false));
+    CHECK(vcn.block.running());
+    CHECK_EQ(fw.psp->ip_fw_loads_of_type(kFwTypeVcn), 2);
+    // The teardown stops the engines, gives every power-up back and the VCN memory back before the GPU memory closes.
+    rig.up->fini();
+    CHECK(!vcn.block.running() && vcn.hw.engines_stopped(vcn.block));
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), fw.smu.count(sw::Message::PowerDownVcn));
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpJpeg), fw.smu.count(sw::Message::PowerDownJpeg));
+    check_clean(rig, __LINE__);
+    CHECK_EQ(rig.arena.live_device_allocations(), 0);
+  }
+  {
+    // Instance 0's JPEG IB never writes JPEG_PITCH: its IB test fails, the bring-up stops at the VCN block with kVcn before instance 1
+    // starts, instance 0 is stopped again, every power-up given back, the PSP suspended again and nothing allocated.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw;
+    enable_mm_dpm_pg(fw);
+    VcnEngines vcn(rig);
+    vcn.hw.jpeg_ib_silent = true;
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.vcn = &vcn.block;
+    c.bus_window = true;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kVcn);
+    CHECK(rig.up->sequencer_result().stage == amd_core::BringUpStage::kHwInitPhase2);
+    CHECK(vcn.block.step() == VcnBlockStep::kIbTest && vcn.block.failed_instance() == 0 && vcn.block.failed_ring() == 3);
+    CHECK(!vcn.block.running() && vcn.hw.engines_stopped(vcn.block));
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), 1);
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), fw.smu.count(sw::Message::PowerDownVcn));
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpJpeg), fw.smu.count(sw::Message::PowerDownJpeg));
+    CHECK(!rig.up->psp_loaded() && !rig.up->smu_started() && !fw.psp->psp_ready());
+    check_clean(rig, __LINE__);
+    CHECK_EQ(rig.arena.live_device_allocations(), 0);
+  }
+  {
+    // The PSP reports no address for the images: the VCN start is refused before any engine runs.
+    Rig rig(navi2xtest::Kind::kNavi21);
+    FirmwareRig fw(navi2xpspside::Fault::kNoVcnAddress);
+    enable_mm_dpm_pg(fw);
+    VcnEngines vcn(rig);
+    BringUpConfig c = rig.config();
+    c.firmware = fw.blocks();
+    c.vcn = &vcn.block;
+    c.bus_window = true;
+    CHECK(!rig.up->init(c) && rig.up->error() == BringUpError::kVcn);
+    CHECK(!vcn.block.running() && vcn.hw.engines_stopped(vcn.block));
+    CHECK(vcn.hw.decode[0] == nullptr || vcn.hw.decode[0]->ibs == 0);
+    CHECK_EQ(fw.smu.count(sw::Message::PowerUpVcn), fw.smu.count(sw::Message::PowerDownVcn));
+    check_clean(rig, __LINE__);
+  }
+}
+
 void test_flags() {
   Navi2xIdentity id;
   CHECK_EQ(effective_cg_flags(id, false), 0);   // no chip
@@ -909,6 +1184,7 @@ void test_flags() {
   CHECK_EQ(effective_pg_flags(id, true), id.info->pg_flags);
   CHECK(bring_up_error_name(BringUpError::kGmc)[0] != '?' && bring_up_error_name(static_cast<BringUpError>(200))[0] == '?');
   CHECK(bring_up_error_name(BringUpError::kSmu)[0] != '?' && bring_up_error_name(BringUpError::kPsp)[0] != '?' && bring_up_error_name(BringUpError::kSmuImage)[0] != '?');
+  CHECK(bring_up_error_name(BringUpError::kDisplay)[0] != '?');
 }
 
 }  // namespace
@@ -922,6 +1198,8 @@ int main() {
   test_firmware_failures();
   test_sdma_block();
   test_gc_block();
+  test_display_block();
+  test_vcn_block();
   test_flags();
   if (g_failed) {
     printf("AmdNavi2xBringUpTest: %d failed\n", g_failed);

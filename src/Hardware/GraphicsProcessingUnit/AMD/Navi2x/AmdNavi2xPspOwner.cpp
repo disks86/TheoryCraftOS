@@ -118,7 +118,7 @@ class Block final : public IAmdNavi2xPspBlock {
   amd_core::BlockGroup group() const override { return inner_.group(); }
   [[nodiscard]] bool sw_init() override {
     if (!inner_.sw_init()) [[unlikely]] return false;
-    if (sink_) sink_->firmware_read(inner_.psp().cp_versions(), inner_.psp().version(FwFile::kSdma).version);
+    if (sink_) sink_->firmware_read(inner_.psp().file_versions());
     return true;
   }
   [[nodiscard]] bool hw_init() override {
@@ -146,6 +146,8 @@ class Block final : public IAmdNavi2xPspBlock {
   [[nodiscard]] bool load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) override {
     return inner_.load_vcn_sram(instance, address, bytes);
   }
+  ConstByteView dmcub_file() const override { return inner_.dmcub_file(); }
+  uint32_t psp_version() const override { return inner_.psp_version(); }
 
   const AmdNavi2xPspBlock& inner() const { return inner_; }
 

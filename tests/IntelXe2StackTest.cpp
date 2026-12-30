@@ -24,10 +24,12 @@
 // Checks: the backend is built during probe() and told each GT's engines; golden images of every class of both GTs; the primary GT's
 // migration VM and queue (the media GT has no copy engine, so neither); a user job runs and completes; request_gt_reset runs the GT's
 // full reset on its worker (15.4, K4) and the queue keeps working after it; suspend and resume; state_lost() after the GGTT entries
-// were lost, and the refused resume; stop gives everything back; a GuC load that fails undoes the backend and the VMs, and a second
+// were lost, and the refused resume; the kernel's xe backend (made at start, the local-memory client, batch slots in the migration VM)
+// with a render queue over it whose batches run before and after a power loss; stop gives everything back; a GuC load that fails undoes the backend and the VMs, and a second
 // start works.
 #include <stdint.h>
 #include <stdio.h>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <set>
@@ -39,11 +41,18 @@
 #include "FakeIntelUcCtGuc.hpp"
 #include "FakeIntelUcGgtt.hpp"
 #include "FakeIntelUcGuc.hpp"
+#include "FakeIntelMemSync.hpp"
+#include "FakeIntelMemUser.hpp"
+#include "FakeIntelMemXe.hpp"
 #include "FakeIntelUcImages.hpp"
 #include "FakeIntelXe2Device.hpp"
 #include "FakeIntelXe2Engine.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RenderQueue.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Stack.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Firmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2OaRunner.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2XeFacts.hpp"
 
 namespace hardware {
 void delay_us(uint64_t) {}   // DesignWareI2c's short polls (the stack's I2C master); no I2C controller is modelled here
@@ -180,6 +189,7 @@ struct Rig {
     primary.guc.gt.poke(kGmdId, FakeIntelXe2Device::gmd(20, 4, 0));
     media.guc.gt.poke(kGmdId, FakeIntelXe2Device::gmd(20, 0, 0));
     primary.guc.gt.poke(kXehpFuse4, 1u << 16);
+    primary.guc.gt.poke(0x913C, 0xFFu);   // eight Xe-cores (GT_GEOMETRY_DSS_ENABLE), for EU stall sampling (13.3)
     media.guc.gt.poke(kGtVeboxVdboxDisable, 3u | 1u << 16);
     primary.guc.gt.poke(kFuse2, 1u << 2);
     primary.guc.gt.poke(kFlatCcsLower, 1);
@@ -231,6 +241,13 @@ struct Rig {
     for (const std::string& v : dev.regs.violations()) printf("  bar: %s\n", v.c_str()), ok = false;
     return ok;
   }
+};
+
+struct CountingMemoryClient final : IXe2LocalMemoryClient {
+  int evictions = 0, restores = 0, queries = 0;
+  int32_t evict_local_memory() override { return ++evictions, 0; }
+  int32_t restore_local_memory() override { return ++restores, 0; }
+  uint64_t local_memory_in_use() override { return ++queries, 0; }
 };
 
 Xe2PciInfo lunar_lake_pci() {
@@ -287,6 +304,202 @@ FenceStatus run_job(IntelXe2Stack& stack, uint64_t queue, uint64_t batch) {
   return stack.submission()->wait(queue, fence, 1'000'000);
 }
 
+bool saw_lri(GucSide& side, uint32_t reg, uint32_t value) {
+  std::lock_guard<std::mutex> g(side.engine.mutex);
+  for (const auto& w : side.engine.lri)
+    if (w.first == reg && w.second == value) return true;
+  return false;
+}
+
+// 13.2.3 step 7 on the GPU: IntelXe2OaRunner's kernel queues on the engines the batches name, the batch in the GGTT carried out by
+// the engine models, the refusals, and an OAG stream of IntelXe2Oa opened and closed on the stack's registers with its configuration
+// batch run through the runner on rcs0.
+void check_oa_runner(Rig& rig, IntelXe2Stack& stack) {
+  IntelXe2Submission* sub = stack.submission();
+  IntelXe2Gt* primary = stack.device().gt(Gt::Primary);
+  IntelXe2Gt* media = stack.device().gt(Gt::Media);
+  if (!sub || !primary || !media) return;
+  Xe2OaRunnerParts parts;
+  parts.submission = sub;
+  parts.ggtt = stack.device().uc_ggtt();
+  parts.engines = primary->engine_mask() | media->engine_mask();
+  IntelXe2OaRunner runner(parts);
+  uint32_t logical = 9;
+  CHECK(runner.logical_instance(EngineId::Vcs1, &logical) && logical == 1);
+  CHECK(runner.logical_instance(EngineId::Bcs8, &logical) && logical == 1);
+  CHECK(!runner.logical_instance(EngineId::Ccs1, &logical) && !runner.logical_instance(EngineId::Gsccs0, &logical));
+  // One LRI and the batch end, on rcs0 and on vcs1.
+  const uint32_t batch[] = {0x11000001u, 0xE458u, 0x60000u, 0x05000000u};
+  CHECK(runner.run_batch(EngineId::Rcs0, 0, ArrayView<const uint32_t>(batch, 4)));
+  CHECK(saw_lri(rig.primary, 0xE458, 0x60000));
+  const uint32_t media_batch[] = {0x11000001u, 0x393200u, 0x11u, 0x05000000u};
+  CHECK(runner.run_batch(EngineId::Vcs1, 0, ArrayView<const uint32_t>(media_batch, 4)));
+  CHECK(saw_lri(rig.media, 0x393200, 0x11));
+  CHECK(runner.run_batch(EngineId::Rcs0, 0, ArrayView<const uint32_t>(batch, 4)));   // the same queue again
+  // A batch longer than one page grows the block: ten LRIs of 100 registers (MI_LOAD_REGISTER_IMM's length field is 8 bits).
+  std::vector<uint32_t> long_batch;
+  for (uint32_t l = 0; l < 10; ++l) {
+    long_batch.push_back(0x11000000u | (2 * 100 - 1));
+    for (uint32_t i = 0; i < 100; ++i) {
+      long_batch.push_back(0x13000u + 4 * (i % 64));
+      long_batch.push_back(l * 100 + i);
+    }
+  }
+  long_batch.push_back(0x05000000u);
+  CHECK(long_batch.size() * 4 > 4096);
+  CHECK(runner.run_batch(EngineId::Rcs0, 0, ArrayView<const uint32_t>(long_batch.data(), long_batch.size())));
+  CHECK(saw_lri(rig.primary, 0x13000u + 4 * (99 % 64), 999));
+  Xe2OaRunnerCounters c = runner.counters();
+  CHECK(c.batches == 4 && c.queues_made == 2 && c.failures == 0);
+  // Four threads share the runner: one batch at a time, each on its own engine's queue, every one carried out.
+  {
+    std::atomic<int> failed{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&runner, &failed, t] {
+        for (uint32_t i = 0; i < 5; ++i) {
+          const bool render = (t & 1) == 0;
+          const uint32_t b[] = {0x11000001u, render ? 0xE458u : 0x393200u, 0x1000u * uint32_t(t) + i, 0x05000000u};
+          if (!runner.run_batch(render ? EngineId::Rcs0 : EngineId::Vcs1, 0, ArrayView<const uint32_t>(b, 4))) ++failed;
+        }
+      });
+    }
+    for (std::thread& th : threads) th.join();
+    CHECK(failed == 0 && runner.counters().batches == 4 + 20 && runner.counters().queues_made == 2);
+    CHECK(saw_lri(rig.primary, 0xE458, 0x2004) && saw_lri(rig.media, 0x393200, 0x3004));
+  }
+  // Refusals: a user queue, an empty batch, an engine that is not fused, the GSC engine.
+  CHECK(!runner.run_batch(EngineId::Rcs0, 5, ArrayView<const uint32_t>(batch, 4)));
+  CHECK(!runner.run_batch(EngineId::Rcs0, 0, ArrayView<const uint32_t>()));
+  CHECK(!runner.run_batch(EngineId::Ccs2, 0, ArrayView<const uint32_t>(batch, 4)));
+  CHECK(!runner.run_batch(EngineId::Gsccs0, 0, ArrayView<const uint32_t>(batch, 4)));
+  c = runner.counters();
+  CHECK(c.refused_user_queue == 1 && c.failures == 3 && c.batches == 24);
+  // After release() (the kernel queues killed, the blocks given back) the next batch makes a new queue and block.
+  {
+    runner.release();
+    CHECK(runner.run_batch(EngineId::Rcs0, 0, ArrayView<const uint32_t>(batch, 4)));
+    CHECK(runner.counters().queues_made == 3);
+  }
+
+  // IntelXe2Oa on the stack: an OAG stream with a small configuration; its batch runs on rcs0's kernel queue.
+  IntelXe2Mmio* mmio = stack.device().mmio();
+  IntelXe2Forcewake* fw = stack.device().forcewake();
+  if (!mmio || !fw) return;
+  IntelXe2Oa oa(*mmio, *fw, rig.time, rig.arena, runner, stack.device().identity(), parts.engines, primary->clock().reference_hz);
+  std::vector<uint8_t> buffer(128 * 1024, 0);
+  const uint32_t config[] = {0x13000, 0x1801, 0x13004, 0, 0xE458, 0x70000};
+  Xe2OaStreamParams p;
+  p.unit = 0;
+  p.format = OaFormat::Pec64u64;
+  p.ggtt_address = 0x00400000;
+  p.buffer = ByteView(buffer.data(), buffer.size());
+  p.buffer_bytes = buffer.size();
+  p.config = ArrayView<const uint32_t>(config);
+  const uint64_t before = runner.counters().batches;
+  const OaStatus opened = oa.open(p);
+  if (opened != OaStatus::Ok) printf("  oa open: %s\n", oa_status_name(opened));
+  CHECK(opened == OaStatus::Ok && oa.is_open(0) && runner.counters().batches == before + 1);
+  CHECK(saw_lri(rig.primary, 0xE458, 0x70000) && saw_lri(rig.primary, 0x13000, 0x1801));
+  CHECK(oa.close(0) == OaStatus::Ok && !oa.is_open(0));
+  // A stream bound to a user queue needs its per-context batch on that queue: refused (BatchFailed), and nothing stays open.
+  p.unit = 0;
+  p.queue = 77;
+  p.queue_engine = EngineId::Rcs0;
+  CHECK(oa.open(p) == OaStatus::BatchFailed && !oa.is_open(0));
+  runner.release();
+}
+
+// 17: the xe user interface's facts from the running stack, and IntelMem's real ioctls over the stack's backend with them: the
+// engines and GTs the device query reports, then a buffer, a VM and an exec queue on the second video decode engine of the media GT
+// (instance 1 of class 2 on GT 1, which IntelXe2Submission must place on vcs1), whose batch runs on the media GT.
+void check_xe_interface(Rig& rig, IntelXe2Stack& stack, IntelXe2XeBackend& xe) {
+  namespace im = hardware::intel_mem;
+  namespace ux = hardware::intel_mem::uapi_xe;
+  Xe2XeFactsInputs in;
+  CHECK(!stack.xe_facts_inputs(8ull << 30, true, nullptr));
+  CHECK(stack.xe_facts_inputs(8ull << 30, true, &in));
+  CHECK(in.primary.topology == &stack.device().gt(Gt::Primary)->topology() && in.media.topology != nullptr && in.local == nullptr);
+  CHECK(in.guc_submission && in.guc_major == 1);
+  im::XeDeviceFacts facts;
+  CHECK(make_xe_facts(in, &facts) == Xe2XeFactsStatus::Ok);
+  // rcs0, bcs0, bcs8 and ccs0 on GT 0; vcs0, vcs1 and vecs0 on GT 1 (the rig's fuses); no gsccs0 (no GSC firmware).
+  CHECK(facts.engine_count == 7 && facts.gt_count == 2);
+  CHECK(facts.class_instances(2, 1) == 2 && facts.class_instances(4, 0) == 1 && facts.class_instances(1, 0) == 2);
+  CHECK(facts.gts[0].ip_ver_major == 20 && facts.gts[0].ip_ver_minor == 4 && facts.gts[1].type == ux::kDrmXeQueryGtTypeMedia);
+  CHECK(facts.eu_stall.supported && facts.oa_unit_count == 3);
+  const im::XeDeviceConfig config = make_xe_config(stack.device().identity(), stack.device().flat_ccs(), true);
+  CHECK(!config.page_faults && !config.multi_queue && config.has_uc);
+
+  FakeIntelMemXeWaiter waiter;
+  FakeIntelMemSyncFiles files(rig.arena);
+  im::IntelMemSyncObjects sync(waiter, files, rig.arena);
+  im::IntelMemSyncObjFile syncfile(sync, rig.arena);
+  FakeIntelMemUser user;
+  im::IntelMemXeDevice device(facts, config, xe, sync, rig.arena);
+  xe.set_events(&device.user_fence_events());
+  {
+    im::IntelMemXeFile file(device, syncfile, rig.arena);
+    // DEVICE_QUERY over the facts: the size of the engine list.
+    im::XeQueryRuntime rt;
+    ux::XeDeviceQuery q{};
+    q.query = ux::kDrmXeDeviceQueryEngines;
+    CHECK(im::xe_device_query(facts, rt, im::IntelMemCaller{}, &q, user) == 0 && q.size == 8 + 7 * sizeof(ux::XeEngine));
+    user.map(0x100000, 0x10000);
+    ux::XeGemCreate gc{};
+    gc.size = 0x10000;
+    gc.placement = 1;
+    gc.cpu_caching = ux::kDrmXeGemCpuCachingWb;
+    CHECK(file.gem_create(&gc, user) == 0 && gc.handle != 0);
+    ux::XeVmCreate vc{};
+    vc.flags = ux::kDrmXeVmCreateFlagScratchPage;
+    CHECK(file.vm_create(&vc) == 0);
+    // A fault-mode VM is refused: the part has no page-fault handling yet (F9).
+    ux::XeVmCreate fault{};
+    fault.flags = ux::kDrmXeVmCreateFlagLrMode | ux::kDrmXeVmCreateFlagFaultMode;
+    CHECK(file.vm_create(&fault) == -im::err::kInval);
+    ux::XeVmBind vb{};
+    vb.vm_id = vc.vm_id;
+    vb.num_binds = 1;
+    vb.bind.obj = gc.handle;
+    vb.bind.addr = 0x2000000;
+    vb.bind.range = 0x10000;
+    vb.bind.op = ux::kDrmXeVmBindOpMap;
+    vb.bind.pat_index = static_cast<uint16_t>(pat_indices(2004).write_back);
+    CHECK(file.vm_bind(vb, user) == 0);
+    ux::XeEngineClassInstance eci{2, 1, 1, 0};
+    CHECK(user.poke(0x108000, &eci, sizeof(eci)));
+    ux::XeExecQueueCreate qc{};
+    qc.width = 1;
+    qc.num_placements = 1;
+    qc.vm_id = vc.vm_id;
+    qc.instances = 0x108000;
+    CHECK(file.exec_queue_create(&qc, im::IntelMemCaller{}, user) == 0);
+    // An instance the facts do not report (a third video decode engine) is refused.
+    ux::XeEngineClassInstance missing{2, 2, 1, 0};
+    CHECK(user.poke(0x108000, &missing, sizeof(missing)));
+    ux::XeExecQueueCreate bad = qc;
+    bad.exec_queue_id = 0;
+    CHECK(file.exec_queue_create(&bad, im::IntelMemCaller{}, user) == -im::err::kInval);
+    ux::XeExec ex{};
+    ex.exec_queue_id = qc.exec_queue_id;
+    ex.address = 0x2000000;
+    ex.num_batch_buffer = 1;
+    CHECK(file.exec(ex, user) == 0);
+    for (int i = 0; i < 2000 && !ran_batch(rig.media, 0x2000000); ++i) {
+      stack.poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(ran_batch(rig.media, 0x2000000) && !ran_batch(rig.primary, 0x2000000));
+    for (int i = 0; i < 20; ++i) stack.poll();
+  }
+  for (int i = 0; i < 200 && xe.live_vms() != 1; ++i) {
+    stack.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  xe.set_events(nullptr);
+}
+
 void test_bring_up() {
   Rig rig;
   rig.add_files(lunar_lake());
@@ -299,6 +512,17 @@ void test_bring_up() {
   IntelXe2Services* services = stack.services();
   CHECK(services != nullptr && services->started());
   if (services) CHECK(!services->remapper() && !services->mert() && !services->nvm() && !services->i2c() && !services->pmt());
+  // 13.3: EU stall sampling of the primary GT's Xe-cores; the sample buffer is the opener's.
+  IntelXe2EuStall* eu = stack.eu_stall();
+  CHECK(eu != nullptr && eu->supported() && !eu->is_open());
+  std::vector<uint8_t> eu_buffer;
+  Xe2EuStallConfig eu_config;
+  if (eu) {
+    eu_buffer.assign(size_t(eu_stall_buffer_bytes(stack.device().gt(Gt::Primary)->topology())), 0);
+    eu_config.ggtt_address = 0x2000'0000;
+    eu_config.buffer = ConstByteView(eu_buffer.data(), eu_buffer.size());
+    eu_config.rate_multiplier = 2;
+  }
   // An integrated part has no local memory to manage (7.1 step 16).
   CHECK(stack.vram() == nullptr && stack.vram_status() == VramStatus::NotReady);
   IntelXe2Submission* sub = stack.submission();
@@ -334,6 +558,28 @@ void test_bring_up() {
   uint64_t v = 0;
   CHECK(sub->create_queue(video, &v) == Xe2SubmitStatus::Ok);
   CHECK(run_job(stack, v, 0x7100'0000) == FenceStatus::Done && ran_batch(rig.media, 0x7100'0000));
+
+  // The kernel's xe backend: made at start over the submission backend, the stack's local-memory client, and the primary GT's
+  // migration VM carries the batch slots of its kernel jobs (9.8).
+  IntelXe2XeBackend* xe = stack.xe_backend();
+  CHECK(xe != nullptr && stack.xe_status() == 0 && stack.visible_vram() == nullptr);
+  CHECK(stack.local_memory_client() == static_cast<IXe2LocalMemoryClient*>(xe));
+  CHECK(stack.migrate(Gt::Primary)->batch_slots() == rig.options.migrate_batch_slots);
+  Optional<IntelXe2RenderQueue> render;
+  if (xe) {
+    Xe2RenderQueueConfig rc;
+    rc.pat_index = pat_indices(2004).write_back;
+    rc.poll_backend = true;   // the rig has no worker threads
+    render.emplace(rig.arena, *xe, rig.time, rc);
+    CHECK(render->initialize() == Xe2RenderStatus::Ok);
+    const uint32_t noop[] = {0, 0};
+    CHECK(render->run(ArrayView<const uint32_t>(noop, 2)) == Xe2RenderStatus::Ok && ran_batch(rig.primary, render->batch_address()));
+    IntelXe2XeBackend::VmInfo vm;
+    CHECK(xe->vm_info(render->vm_token(), &vm) && vm.mappings >= 1 && vm.asid != 0);
+    check_xe_interface(rig, stack, *xe);
+    check_oa_runner(rig, stack);
+    CHECK(xe->live_vms() == 1);   // the file's VM went with the file; the render queue's stays
+  }
   // No copy engine on the media GT: such a queue is refused.
   Xe2QueueDesc copy = video;
   copy.engine_class = EngineClass::Copy;
@@ -354,7 +600,12 @@ void test_bring_up() {
   CHECK(run_job(stack, q, 0x7000'1000) == FenceStatus::Done && ran_batch(rig.primary, 0x7000'1000));
   CHECK(registrations(rig.primary) > before);
 
-  // 15.3 without a power loss.
+  // 15.3 without a power loss. An EU stall stream open at the suspend is closed there; one can be opened again after the resume.
+  if (eu) {
+    const EuStallStatus opened = eu->open(eu_config);
+    if (opened != EuStallStatus::Ok) printf("  eu stall open: %s\n", eu_stall_status_name(opened));
+    CHECK(opened == EuStallStatus::Ok && eu->is_open());
+  }
   CHECK(!stack.state_lost());
   CHECK(stack.suspend() && stack.device().state() == DeviceState::Suspended);
   CHECK(!stack.state_lost());
@@ -362,16 +613,67 @@ void test_bring_up() {
   guc_reloaded(rig.primary);
   guc_reloaded(rig.media);
   CHECK(run_job(stack, q, 0x7000'2000) == FenceStatus::Done);
-  // A power loss: the GGTT entries read 0, the resume is refused and the device stays suspended for a re-probe.
+  CHECK(stack.counters().eu_stall_streams_closed == (eu ? 1u : 0u));
+  if (eu) {
+    CHECK(!eu->is_open() && eu->poll().status == EuStallStatus::NotOpen);
+    CHECK(eu->open(eu_config) == EuStallStatus::Ok);   // left open: the power-loss suspend below closes it again
+    CHECK(stack.eu_stall() == eu);
+  }
+  // A power loss (D3cold, 15.3): every GGTT entry reads 0. The resume writes the GGTT again from its copies, invalidates it by
+  // MMIO (the GuCs are down), takes C6 back (RC_CONTROL = RC_STATE = 0 on both GTs) and restarts the GTs; work runs again.
+  IntelXe2Ggtt* ggtt = stack.device().ggtt();
   CHECK(stack.suspend());
-  rig.dev.regs.poke(kGgttBase, 0);
+  std::vector<uint64_t> before_loss;
+  for (uint64_t a = 0; a < (16u << 20); a += 4096) before_loss.push_back(ggtt->read_entry(a));
+  for (uint64_t i = 0; i < (16u << 20 >> 12); ++i) rig.dev.regs.poke(kGgttBase + 8 * i, 0);
   CHECK(stack.state_lost());
-  CHECK(!stack.resume(stack.state_lost()) && stack.device().failed_step() == DeviceStep::Ggtt);
+  rig.dev.regs.clear_log();
+  rig.primary.guc.gt.clear_log();
+  rig.media.guc.gt.clear_log();
+  const bool back = stack.resume(stack.state_lost());
+  if (!back) printf("  resume after loss: %s\n", device_step_name(stack.device().failed_step()));
+  CHECK(back && stack.running() && stack.device().ggtt_restores() == 1);
+  bool same = true;
+  uint64_t index = 0;
+  for (uint64_t a = 0; a < (16u << 20); a += 4096) same = same && ggtt->read_entry(a) == before_loss[index++];
+  CHECK(same);
+  CHECK(rig.primary.guc.gt.writes_to(0xCF7C).size() >= 1);   // PVC_GUC_TLB_INV_DESC0: the MMIO invalidation
+  CHECK(rig.primary.guc.gt.writes_to(0xA090).size() >= 1 && rig.primary.guc.gt.writes_to(0xA094).size() >= 1);
+  CHECK(rig.media.guc.gt.writes_to(0xA090).size() >= 1);
+  CHECK(!stack.state_lost());
+  guc_reloaded(rig.primary);
+  guc_reloaded(rig.media);
+  CHECK(run_job(stack, q, 0x7000'3000) == FenceStatus::Done && ran_batch(rig.primary, 0x7000'3000));
+  // The xe backend's objects and page tables are system memory: its queue was registered again and its batches run.
+  if (render) {
+    const uint64_t replaced = render->queues_replaced();
+    const uint32_t noop[] = {0, 0};
+    CHECK(render->run(ArrayView<const uint32_t>(noop, 2)) == Xe2RenderStatus::Ok && render->queues_replaced() == replaced);
+  }
+  // An integrated part keeps no buffers in local memory: the client is never asked to move anything.
+  CountingMemoryClient memory;
+  stack.set_local_memory_client(&memory);
+  // Runtime suspend without D3cold permission: the light path, and back.
+  CHECK(stack.runtime_suspend() == Xe2RuntimePath::Light && stack.device().state() == DeviceState::Suspended);
+  CHECK(stack.runtime_suspend() == Xe2RuntimePath::Refused);
+  CHECK(stack.runtime_resume(stack.state_lost()) && stack.running());
+  guc_reloaded(rig.primary);
+  guc_reloaded(rig.media);
+  CHECK(run_job(stack, q, 0x7000'4000) == FenceStatus::Done);
+  CHECK(stack.counters().runtime_light == 1 && stack.counters().runtime_d3cold == 0);
+  CHECK(stack.counters().eu_stall_streams_closed == 2);   // the second stream went with the power-loss suspend
+  CHECK(stack.suspend() && stack.resume(stack.state_lost()));
+  guc_reloaded(rig.primary);
+  guc_reloaded(rig.media);
+  CHECK(memory.evictions == 0 && memory.restores == 0);
+  stack.set_local_memory_client(nullptr);
   CHECK(rig.clean());
+  render.reset();   // kernel clients go before the stack stops
 
   stack.stop();
   CHECK(stack.submission() == nullptr && stack.migrate(Gt::Primary) == nullptr && stack.device().state() == DeviceState::Off);
-  CHECK(stack.services() == nullptr);
+  CHECK(stack.services() == nullptr && stack.xe_backend() == nullptr && stack.local_memory_client() == nullptr);
+  CHECK(stack.eu_stall() == nullptr);
   CHECK(rig.arena.live_device_allocations() == 0 && rig.uc_ggtt.live() == 0);
   CHECK(stack.counters().unknown == 0 && stack.counters().client_calls_without_backend == 0);
 }
@@ -383,7 +685,32 @@ void test_failures() {
     IntelXe2Stack& stack = rig.make();
     CHECK(!stack.start(lunar_lake_pci()) && stack.device().failed_step() == DeviceStep::Gt);
     CHECK(stack.submission() == nullptr && stack.migrate(Gt::Primary) == nullptr && stack.services() == nullptr);
+    CHECK(stack.eu_stall() == nullptr);
+    CHECK(stack.xe_backend() == nullptr);
     CHECK(rig.arena.live_device_allocations() == 0 && rig.uc_ggtt.live() == 0);
+  }
+  {
+    // Without the xe backend: none is made, nothing is the local-memory client, the migration VM has no batch slots.
+    Rig rig;
+    rig.add_files(lunar_lake());
+    rig.options.xe_backend = false;
+    IntelXe2Stack& stack = rig.make();
+    CHECK(stack.start(lunar_lake_pci()) && stack.xe_backend() == nullptr && stack.local_memory_client() == nullptr);
+    CHECK(stack.migrate(Gt::Primary) != nullptr && stack.migrate(Gt::Primary)->batch_slots() == 0);
+    stack.stop();
+    CHECK(rig.arena.live_device_allocations() == 0 && rig.uc_ggtt.live() == 0);
+  }
+  {
+    // A client set before start keeps its place: the backend is made but does not take it over.
+    Rig rig;
+    rig.add_files(lunar_lake());
+    CountingMemoryClient memory;
+    IntelXe2Stack& stack = rig.make();
+    stack.set_local_memory_client(&memory);
+    CHECK(stack.start(lunar_lake_pci()) && stack.xe_backend() != nullptr);
+    CHECK(stack.local_memory_client() == &memory);
+    stack.stop();
+    CHECK(stack.local_memory_client() == &memory && rig.arena.live_device_allocations() == 0);
   }
   {
     // The context memory runs out at each allocation until start succeeds: every failure leaves nothing behind.
@@ -395,7 +722,7 @@ void test_failures() {
       rig.uc_ggtt.fail_after(n);
       succeeded = stack.start(lunar_lake_pci());
       if (!succeeded) {
-        CHECK(stack.submission() == nullptr && stack.device().state() == DeviceState::Failed);
+        CHECK(stack.submission() == nullptr && stack.xe_backend() == nullptr && stack.device().state() == DeviceState::Failed);
         CHECK(rig.arena.live_device_allocations() == 0 && rig.uc_ggtt.live() == 0);
       }
       stack.stop();

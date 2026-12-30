@@ -27,10 +27,12 @@
 //     (device, subsystem, revision read from the configuration space), maxUserVa, and bIsPrimary.
 //   - NvTuringGsp owns the device and its inputs. start() boots it and registers the GSP's stall vector (the RM interrupt table's
 //     MC_ENGINE_IDX_GSP entry) with the instance's interrupt path: the fast routine is NvGspDevice::service_interrupt() (registers only),
-//     the deferred work drains the message queue when the routine saw SWGEN0. Events are counted (the device's client has no event objects
-//     of its own yet: display and the 3D device are items H2 and M3).
+//     the deferred work drains the message queue when the routine saw SWGEN0. Events are counted, and those of the display's event
+//     objects (HOTPLUG, DP IRQ) are handed to the display (item H3).
 //   - Then the kernel channels (NvTuringGspHost, item E6) are started on the device's client: a failure there leaves GSP-RM running and
-//     is reported by host_result(). RC_TRIGGERED for one of them kills it there.
+//     is reported by host_result(). RC_TRIGGERED for one of them kills it there. On the host the video engine and the display through
+//     GSP-RM (NvTuringGspDisplay, item H3: its instance memory is the host's VRAM) are started after it and stopped before it, so a
+//     suspend takes the display down (its channels' PUTs kept) and the resume brings it back.
 //   - suspend()/resume() run 15.2/15.3 over INvGspPreservedMemory. The host's channels and VRAM objects are taken down before the suspend
 //     and built again after the resume (as on the non-GSP path, item K2), so the preserved list this unit adds is empty and there is
 //     nothing to copy: the non-WPR heap the GspRm unit preserves itself is all there is.
@@ -47,6 +49,7 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/GspRm/NvGspDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGspDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGspHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringPci.hpp"
@@ -154,6 +157,11 @@ class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::IN
   // the host and stopped before every stop of it (13.1; GspRm.md 15.1 and 15.2). Set before start().
   void set_video(NvTuringGspVideoEngine* engine) { video_ = engine; }
   NvTuringFifoStatus video_result() const { return video_result_; }
+  // The display (owned by the caller, outliving this object) started on the host after the video engine and stopped before it (H3). Set
+  // before start(), and only for a chip whose display is not fused off (5.6). `backlight` is the platform's ACPI backlight table (may be
+  // empty), kept by view.
+  void set_display(NvTuringGspDisplay* display, ConstByteView backlight = ConstByteView()) { display_ = display, backlight_ = backlight; }
+  nv_evo::NvEvoStatus display_result() const { return display_result_; }
 
   // What the events and the interrupt routine saw (read from any thread).
   uint64_t notifications() const { return __atomic_load_n(&notifications_, __ATOMIC_RELAXED); }
@@ -182,6 +190,7 @@ class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::IN
   [[nodiscard]] bool attach(NvTuringIrq& irq);
   void detach();
   void start_host();
+  void start_display();
   void stop_host();
   void abandon_host();
 
@@ -194,6 +203,10 @@ class NvTuringGsp final : private nv_gsp::INvGspDeviceEvents, private nv_gsp::IN
   NvTuringGspHostResult host_result_;
   NvTuringGspVideoEngine* video_ = nullptr;
   NvTuringFifoStatus video_result_ = NvTuringFifoStatus::Unsupported;
+  NvTuringGspDisplay* display_ = nullptr;
+  ConstByteView backlight_;
+  Optional<NvTuringGspHostDisplayMemory> display_memory_;
+  nv_evo::NvEvoStatus display_result_ = nv_evo::NvEvoStatus::Unsupported;
   NvTuringIrq* irq_ = nullptr;
   uint32_t vector_ = 0;
   // Written by the fast routine (interrupt context) and the work; kept off the line of the life-cycle fields above.

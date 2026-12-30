@@ -120,6 +120,10 @@ bool AmdPolarisDeviceQueue::run(uint64_t address, uint32_t dwords) {
 namespace {
 
 constexpr uint32_t kOne = 0x3F800000u, kHalf = 0x3F000000u, k255 = 0x437F0000u, k256 = 0x43800000u;
+// CMASK of a multisampled surface in the compressed state (4 bits a tile: 0xC; Mesa's initial value, status file gaps), and the FMASK of
+// every sample in fragment 0.
+constexpr uint8_t kGdCmaskCompressed = 0xCC;
+constexpr uint32_t kGdCmaskCompressedWord = 0xCCCCCCCCu, kGdFmaskFragment0 = 0;
 
 // The float's IEEE bits (the interface hands floats; nothing computes with them outside emulation::softfloat).
 uint32_t bits(float value) { return __builtin_bit_cast(uint32_t, value); }
@@ -401,11 +405,20 @@ class AmdPolarisGdBuffer final : public graphics::IBuffer {
   GdMemory memory_{};
 };
 
+// The surface a texture unit reads from an image: the image itself, or for a multisampled colour image (which the user cannot sample) its
+// single-sample resolve surface, which only the resolve's own copy draw binds.
+struct GdSampledSurface {
+  uint64_t address = 0;
+  uint32_t pitch = 0, tile_index = 0;
+};
+
 class AmdPolarisGdImage final : public graphics::IImage {
  public:
   AmdPolarisGdImage(AmdPolarisGraphicsDevice& device, const graphics::ImageDesc& desc) : device_(device), desc_(desc) {}
   ~AmdPolarisGdImage() { device_.queue_.release(memory_); }
   [[nodiscard]] bool init() {
+    samples_ = desc_.samples > 1 ? desc_.samples : 1;
+    if (samples_ > 1) return depth() ? init_msaa_depth() : init_msaa_colour();
     if (depth()) {
       // A depth image: 1D thin tiled with depth micro tiles (the DB reads no linear surfaces), SouthernSeaIslands.md 9.8.
       const Optional<Tiled1dLayout> layout = tiled_1d_thin_layout(desc_.extent.width, desc_.extent.height, 32);
@@ -414,6 +427,8 @@ class AmdPolarisGdImage final : public graphics::IImage {
       pitch_ = layout_.pitch;
       rows_ = layout_.height;
       bytes_ = layout_.slice_bytes;
+      span_ = bytes_;
+      tile_index_ = device_.depth_index_;
       return device_.queue_.allocate(bytes_, &memory_);
     }
     // Linear aligned: the pitch a multiple of 64 texels, the height of the allocation a multiple of 8 rows (whole 8 x 8 tiles for the CB's
@@ -421,14 +436,17 @@ class AmdPolarisGdImage final : public graphics::IImage {
     pitch_ = (desc_.extent.width + kGdLinearPitchAlign - 1) / kGdLinearPitchAlign * kGdLinearPitchAlign;
     rows_ = (desc_.extent.height + 7) / 8 * 8;
     bytes_ = uint64_t{pitch_} * rows_ * 4;
+    span_ = bytes_;
+    tile_index_ = device_.linear_index_;
     return device_.queue_.allocate(bytes_, &memory_);
   }
   bool depth() const { return desc_.format == graphics::Format::D32Float; }
+  uint32_t samples() const { return samples_; }
   graphics::Extent2D extent() const override { return desc_.extent; }
   graphics::Format format() const override { return desc_.format; }
   bool read_pixels(ArrayView<uint32_t> out) override {
     const uint64_t texels = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (depth() || out.size() < texels) [[unlikely]] return false;
+    if (depth() || samples_ > 1 || out.size() < texels) [[unlikely]] return false;
     device_.queue_.invalidate(memory_.cpu);
     const bool rgba = desc_.format == graphics::Format::R8G8B8A8Unorm;
     for (uint32_t y = 0; y < desc_.extent.height; ++y) {
@@ -441,7 +459,7 @@ class AmdPolarisGdImage final : public graphics::IImage {
   }
   bool write_pixels(ArrayView<const uint32_t> pixels) override {
     const uint64_t texels = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (depth() || pixels.size() < texels) [[unlikely]] return false;
+    if (depth() || samples_ > 1 || pixels.size() < texels) [[unlikely]] return false;
     const bool rgba = desc_.format == graphics::Format::R8G8B8A8Unorm;
     for (uint32_t y = 0; y < desc_.extent.height; ++y) {
       for (uint32_t x = 0; x < desc_.extent.width; ++x) {
@@ -452,17 +470,17 @@ class AmdPolarisGdImage final : public graphics::IImage {
     device_.queue_.clean(memory_.cpu);
     return true;
   }
-  // A CP DMA copy (11.5) moves the bytes: the images must keep texels the same way, which every colour image of this device of the same
-  // format does (linear aligned, one sample, four bytes a texel).
+  // A CP DMA copy (11.5) moves the bytes: the images must keep texels the same way, which every single-sample colour image of this device
+  // of the same format does (linear aligned, four bytes a texel).
   bool copies_from(const graphics::IImage& source) const override {
     const AmdPolarisGdImage* other = owned(device_.images_, &source);
-    return other != nullptr && other != this && other->desc_.format == desc_.format && !depth();
+    return other != nullptr && other != this && other->desc_.format == desc_.format && !depth() && samples_ == 1 && other->samples_ == 1;
   }
   // The depth plane through the CPU, detiled (SouthernSeaIslands.md 9.9: the depth micro-tile order of a 1D thin surface). Level 0,
-  // layer 0, no stencil plane (the device makes none).
+  // layer 0, no stencil plane (the device makes none); not of a multisampled image (the interface reads none by pixels).
   bool read_depth_subresource(uint32_t level, uint32_t layer, ArrayView<float> out, ArrayView<uint8_t> stencil) override {
     const uint64_t texels = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (!depth() || level != 0 || layer != 0 || !stencil.empty() || (!out.empty() && out.size() != texels)) [[unlikely]] return false;
+    if (!depth() || samples_ > 1 || level != 0 || layer != 0 || !stencil.empty() || (!out.empty() && out.size() != texels)) [[unlikely]] return false;
     if (out.empty()) return true;
     device_.queue_.invalidate(memory_.cpu);
     for (uint32_t y = 0; y < desc_.extent.height; ++y) {
@@ -476,7 +494,7 @@ class AmdPolarisGdImage final : public graphics::IImage {
   }
   bool write_depth_subresource(uint32_t level, uint32_t layer, ArrayView<const float> in, ArrayView<const uint8_t> stencil) override {
     const uint64_t texels = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (!depth() || level != 0 || layer != 0 || !stencil.empty() || (!in.empty() && in.size() != texels)) [[unlikely]] return false;
+    if (!depth() || samples_ > 1 || level != 0 || layer != 0 || !stencil.empty() || (!in.empty() && in.size() != texels)) [[unlikely]] return false;
     if (in.empty()) return true;
     for (uint32_t y = 0; y < desc_.extent.height; ++y) {
       for (uint32_t x = 0; x < desc_.extent.width; ++x) {
@@ -488,33 +506,130 @@ class AmdPolarisGdImage final : public graphics::IImage {
     device_.queue_.clean(memory_.cpu);
     return true;
   }
-  // kFeature2DepthCopies: the depth plane of another depth image of this device with the same extent, so the same 1D thin layout (pitch,
-  // rows and tile order follow from the extent and the chip's entry), copied byte for byte on the GPU. Level 0, layer 0, the depth plane
-  // only (the device makes no stencil, no multisampled images and no levels).
+  // kFeature2DepthCopies: the whole of another image of this device with the same layout - a depth image of the same extent and samples
+  // (the depth plane: the device makes no stencil), or a multisampled colour image of the same format, extent and samples (the colour of
+  // every sample, with its FMASK and CMASK, which say which sample holds which fragment) - copied byte for byte on the GPU. Level 0,
+  // layer 0 (the device makes no levels or layers).
   bool copy_subresource(graphics::IImage& source, uint32_t level, uint32_t layer, uint32_t source_level, uint32_t source_layer, uint32_t planes) override {
     const AmdPolarisGdImage* other = owned(device_.images_, &source);
-    if (other == nullptr || other == this || !depth() || !other->depth() || level != 0 || layer != 0 || source_level != 0 || source_layer != 0 ||
-        planes != 1 || other->desc_.extent.width != desc_.extent.width || other->desc_.extent.height != desc_.extent.height || other->bytes_ != bytes_)
-        [[unlikely]] {
+    const bool kind_ok = depth() || samples_ > 1;
+    if (other == nullptr || other == this || !kind_ok || other->depth() != depth() || other->samples_ != samples_ ||
+        other->desc_.format != desc_.format || level != 0 || layer != 0 || source_level != 0 || source_layer != 0 || planes != 1 ||
+        other->desc_.extent.width != desc_.extent.width || other->desc_.extent.height != desc_.extent.height || other->span_ != span_) [[unlikely]] {
       return false;
     }
-    return device_.copy_surface(memory_.gpu, other->memory_.gpu, bytes_);
+    return device_.copy_surface(address(), other->address(), span_);
   }
   const graphics::ImageDesc& desc() const { return desc_; }
-  uint64_t address() const { return memory_.gpu; }
+  uint64_t address() const { return memory_.gpu + offset_; }
   uint32_t pitch() const { return pitch_; }
   uint32_t rows() const { return rows_; }
   uint64_t bytes() const { return bytes_; }
+  uint32_t tile_index() const { return tile_index_; }
+  bool tiled_2d() const { return samples_ > 1; }
+  const Tiled2dLayout& layout_2d() const { return layout_2d_; }
+  // Multisampled colour images.
+  uint64_t fmask_address() const { return address() + fmask_offset_; }
+  uint64_t cmask_address() const { return address() + cmask_offset_; }
+  uint64_t resolve_address() const { return address() + resolve_offset_; }
+  const FmaskLayout& fmask() const { return fmask_; }
+  const CmaskLayout& cmask() const { return cmask_; }
+  const Tiled2dLayout& resolve_layout() const { return resolve_; }
+  GdSampledSurface sampled_surface() const {
+    if (samples_ > 1) return GdSampledSurface{resolve_address(), resolve_.pitch, device_.msaa_index_};
+    return GdSampledSurface{address(), pitch_, tile_index_};
+  }
   PolarisFormat polaris_format() const {
     return desc_.format == graphics::Format::R8G8B8A8Unorm ? PolarisFormat::R8G8B8A8Unorm : PolarisFormat::B8G8R8A8Unorm;
   }
 
  private:
+  // One allocation for the surfaces of a 2D image: `bytes` after a start aligned to `alignment` (a power of two: every base alignment of
+  // 9.8 and 9.10 is one), which the queue's 4096-byte alignment does not give.
+  [[nodiscard]] bool allocate_aligned(uint64_t bytes, uint64_t alignment) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > (uint64_t{1} << 32)) [[unlikely]] return false;
+    if (!device_.queue_.allocate(bytes + alignment, &memory_)) [[unlikely]] return false;
+    offset_ = ((memory_.gpu + alignment - 1) & ~(alignment - 1)) - memory_.gpu;
+    return true;
+  }
+  static uint64_t align_up(uint64_t value, uint64_t alignment) { return (value + alignment - 1) & ~(alignment - 1); }
+  // A multisampled colour image: the samples 2D tiled with tile index 14 (9.8), then its FMASK (9.10: unresolved, one fragment a sample),
+  // its CMASK (9.10) and the single-sample 2D surface resolves write, each at its own base alignment. The CMASK starts in the compressed
+  // state (0xC in every tile, as Mesa initialises it: status file, gaps) and the FMASK at zero (every sample in fragment 0), which with the
+  // zeroed colour is a consistent image.
+  [[nodiscard]] bool init_msaa_colour() {
+    const tables::TileTable& table = *device_.chip_.info->tile_table;
+    const TileMode mode = decode_tile_mode(table.tile[device_.msaa_index_]);
+    const uint32_t row = device_.chip_.row_size_kib * 1024;
+    Tiled2dInput in;
+    in.width = desc_.extent.width;
+    in.height = desc_.extent.height;
+    in.bits_per_element = 32;
+    in.samples = samples_;
+    in.row_size_bytes = row;
+    const Optional<Tiled2dLayout> colour = tiled_2d_thin_layout(mode, table.macro, table.macro_written, in);
+    in.samples = 1;
+    const Optional<Tiled2dLayout> resolve = tiled_2d_thin_layout(mode, table.macro, table.macro_written, in);
+    const Optional<FmaskLayout> fmask = fmask_layout(mode, table.macro, table.macro_written, in.width, in.height, samples_, samples_, row);
+    if (!colour.has_value() || !resolve.has_value() || !fmask.has_value()) [[unlikely]] return false;
+    const Optional<CmaskLayout> cmask = cmask_layout(colour->pitch, colour->height, device_.chip_.gfx.tile_pipes);
+    if (!cmask.has_value()) [[unlikely]] return false;
+    layout_2d_ = colour.value();
+    resolve_ = resolve.value();
+    fmask_ = fmask.value();
+    cmask_ = cmask.value();
+    pitch_ = layout_2d_.pitch;
+    rows_ = layout_2d_.height;
+    bytes_ = layout_2d_.bytes;
+    tile_index_ = device_.msaa_index_;
+    fmask_offset_ = align_up(bytes_, fmask_.surface.base_alignment);
+    cmask_offset_ = align_up(fmask_offset_ + fmask_.surface.bytes, cmask_.base_alignment);
+    span_ = cmask_offset_ + cmask_.slice_bytes;
+    resolve_offset_ = align_up(span_, resolve_.base_alignment);
+    uint64_t alignment = layout_2d_.base_alignment;
+    for (const uint64_t a : {fmask_.surface.base_alignment, cmask_.base_alignment, resolve_.base_alignment}) alignment = a > alignment ? a : alignment;
+    if (!allocate_aligned(resolve_offset_ + resolve_.bytes, alignment)) [[unlikely]] return false;
+    ByteView cmask_bytes = memory_.cpu.subview(offset_ + cmask_offset_, cmask_.slice_bytes);
+    cmask_bytes.fill(kGdCmaskCompressed);
+    device_.queue_.clean(cmask_bytes);
+    return true;
+  }
+  // A multisampled depth image: 2D tiled with the depth entry of its sample count (AmdPolarisGraphicsDevice::msaa_depth_tile_index).
+  [[nodiscard]] bool init_msaa_depth() {
+    const tables::TileTable& table = *device_.chip_.info->tile_table;
+    tile_index_ = device_.msaa_depth_tile_index(samples_);
+    if (tile_index_ == kGdNoTileIndex) [[unlikely]] return false;
+    Tiled2dInput in;
+    in.width = desc_.extent.width;
+    in.height = desc_.extent.height;
+    in.bits_per_element = 32;
+    in.samples = samples_;
+    in.depth = true;
+    in.row_size_bytes = device_.chip_.row_size_kib * 1024;
+    const Optional<Tiled2dLayout> layout = tiled_2d_thin_layout(decode_tile_mode(table.tile[tile_index_]), table.macro, table.macro_written, in);
+    if (!layout.has_value()) [[unlikely]] return false;
+    layout_2d_ = layout.value();
+    pitch_ = layout_2d_.pitch;
+    rows_ = layout_2d_.height;
+    bytes_ = layout_2d_.bytes;
+    span_ = bytes_;
+    return allocate_aligned(bytes_, layout_2d_.base_alignment);
+  }
+
   AmdPolarisGraphicsDevice& device_;
   graphics::ImageDesc desc_;
+  uint32_t samples_ = 1;
   uint32_t pitch_ = 0, rows_ = 0;
-  uint64_t bytes_ = 0;
-  Tiled1dLayout layout_{};   // depth images
+  uint64_t bytes_ = 0;    // the colour or depth surface (every sample)
+  uint64_t span_ = 0;     // the bytes copy_subresource moves: the surface and, multisampled colour, its FMASK and CMASK
+  uint32_t tile_index_ = 0;
+  Tiled1dLayout layout_{};      // single-sample depth images
+  Tiled2dLayout layout_2d_{};   // multisampled images
+  Tiled2dLayout resolve_{};
+  FmaskLayout fmask_{};
+  CmaskLayout cmask_{};
+  uint64_t offset_ = 0;         // of the surface from the allocation's start
+  uint64_t fmask_offset_ = 0, cmask_offset_ = 0, resolve_offset_ = 0;   // from the surface
   GdMemory memory_{};
 };
 
@@ -664,6 +779,131 @@ bool AmdPolarisGraphicsDevice::initialize() {
   barrier_.counter_address = scratch_.gpu + 4096;
   barrier_.eop_bug_address = scratch_.gpu + 4104;
   ready_ = true;
+  // Multisampling: the 2D thin entry of thin micro tiles at index 14 (colour surfaces, FMASKs and resolve surfaces), the memory row, the
+  // chip's tile pipes for the CMASK, and the resolve's draws. Each sample count whose surfaces the tables lay out is offered.
+  const TileMode msaa = decode_tile_mode(table.tile[kGdMsaaTileIndex]);
+  const uint32_t row = chip_.row_size_kib;
+  if ((table.tile_written >> kGdMsaaTileIndex & 1) && msaa.array_mode == amd_polaris::ArrayMode::Tiled2dThin1 &&
+      msaa.micro_tile_mode == amd_polaris::MicroTileMode::Thin && (row == 1 || row == 2 || row == 4)) {
+    msaa_index_ = kGdMsaaTileIndex;
+    uint32_t counts = 0;
+    for (const uint32_t samples : {2u, 4u, 8u}) counts |= layouts_for(samples) ? 1u << samples : 0u;
+    if (counts != 0 && prepare_blit()) {
+      sample_counts_ = counts;
+    } else {
+      msaa_index_ = kGdNoTileIndex;   // (prepare_blit gave back what it made)
+    }
+  }
+  return true;
+}
+
+uint32_t AmdPolarisGraphicsDevice::msaa_depth_tile_index(uint32_t samples) const {
+  // The 2D thin depth entries 0 .. 7 (DB_Z_INFO.TILE_MODE_INDEX has 3 bits). 9.8: the entry is chosen by the sample count and the bytes a
+  // sample takes; this device takes the one whose tile split keeps the most samples of a 32-bit tile together: the largest split at most
+  // min(row, samples * 256 bytes), else the smallest there is (status file: the documents give no finer rule).
+  if (chip_.info == nullptr || (samples != 2 && samples != 4 && samples != 8) || chip_.row_size_kib == 0) [[unlikely]] return kGdNoTileIndex;
+  const tables::TileTable& table = *chip_.info->tile_table;
+  const uint32_t row = chip_.row_size_kib * 1024;
+  const uint32_t wanted = samples * 256 < row ? samples * 256 : row;
+  uint32_t best = kGdNoTileIndex, best_split = 0, smallest = kGdNoTileIndex, smallest_split = 0;
+  for (uint32_t i = 0; i < 8; ++i) {
+    const TileMode mode = decode_tile_mode(table.tile[i]);
+    if (!(table.tile_written >> i & 1) || mode.array_mode != amd_polaris::ArrayMode::Tiled2dThin1 ||
+        mode.micro_tile_mode != amd_polaris::MicroTileMode::Depth) {
+      continue;
+    }
+    if (mode.tile_split_bytes <= wanted && mode.tile_split_bytes > best_split) best = i, best_split = mode.tile_split_bytes;
+    if (smallest == kGdNoTileIndex || mode.tile_split_bytes < smallest_split) smallest = i, smallest_split = mode.tile_split_bytes;
+  }
+  return best != kGdNoTileIndex ? best : smallest;
+}
+
+bool AmdPolarisGraphicsDevice::layouts_for(uint32_t samples) const {
+  const tables::TileTable& table = *chip_.info->tile_table;
+  const TileMode mode = decode_tile_mode(table.tile[msaa_index_]);
+  const uint32_t row = chip_.row_size_kib * 1024;
+  // The layouts do not depend on the size (only the padding does): any extent shows whether the tables take the element and samples.
+  Tiled2dInput in;
+  in.width = 64;
+  in.height = 64;
+  in.bits_per_element = 32;
+  in.samples = samples;
+  in.row_size_bytes = row;
+  const bool colour = tiled_2d_thin_layout(mode, table.macro, table.macro_written, in).has_value() &&
+                      fmask_layout(mode, table.macro, table.macro_written, 64, 64, samples, samples, row).has_value() &&
+                      cmask_layout(64, 64, chip_.gfx.tile_pipes).has_value();
+  in.samples = 1;
+  const bool resolve = tiled_2d_thin_layout(mode, table.macro, table.macro_written, in).has_value();
+  const uint32_t depth_index = msaa_depth_tile_index(samples);
+  bool depth = false;
+  if (depth_index != kGdNoTileIndex) {
+    in.samples = samples;
+    in.depth = true;
+    depth = tiled_2d_thin_layout(decode_tile_mode(table.tile[depth_index]), table.macro, table.macro_written, in).has_value();
+  }
+  return colour && resolve && depth;
+}
+
+// The two draws of a resolve (11.3) cover the image with one triangle that reaches past it ((-1, -1), (3, -1), (-1, 3) in clip space; the
+// clipper cuts it at the viewport), its second attribute the texture coordinate (0, 0) .. (2, 2) of the same corners, so that each pixel
+// centre samples its own texel. The CB_RESOLVE draw exports a colour (the CB writes the resolved samples instead, 11.5); the copy samples
+// the resolve surface with a nearest filter.
+bool AmdPolarisGraphicsDevice::prepare_blit() {
+  static const char kBlitVs[] =
+      "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n"
+      "  0: MOV OUT[0], IN[0]\n"
+      "  1: MOV OUT[1], IN[1]\n"
+      "  2: END\n";
+  static const char kBlitFs[] =
+      "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
+      "  0: MOV OUT[0], IN[0]\n"
+      "  1: END\n";
+  static const char kBlitFsTex[] =
+      "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n"
+      "  0: TEX OUT[0], IN[0], SAMP[0], 2D\n"
+      "  1: END\n";
+  graphics::ShaderModuleDesc sd;
+  sd.stage = graphics::ShaderStage::Vertex;
+  sd.tgsi = kBlitVs;
+  blit_vs_ = create_shader_module(sd);
+  sd.stage = graphics::ShaderStage::Fragment;
+  sd.tgsi = kBlitFs;
+  blit_fs_ = create_shader_module(sd);
+  sd.tgsi = kBlitFsTex;
+  blit_fs_tex_ = create_shader_module(sd);
+  graphics::GraphicsPipelineDesc d;
+  d.vertex_shader = blit_vs_;
+  d.fragment_shader = blit_fs_;
+  d.vertex_stride = 32;
+  d.attributes[0] = graphics::VertexAttribute{0, graphics::VertexFormat::Float4, 0};
+  d.attributes[1] = graphics::VertexAttribute{1, graphics::VertexFormat::Float4, 16};
+  d.attribute_count = 2;
+  d.varying_count = 1;
+  d.cull_mode = graphics::CullMode::None;
+  if (blit_vs_ != nullptr && blit_fs_ != nullptr && blit_fs_tex_ != nullptr) {
+    blit_resolve_ = create_graphics_pipeline(d);
+    d.fragment_shader = blit_fs_tex_;
+    d.texture_count = 1;
+    blit_copy_ = create_graphics_pipeline(d);
+  }
+  blit_vertices_ = create_buffer(96, graphics::kBufferVertex);
+  if (blit_resolve_ == nullptr || blit_copy_ == nullptr || blit_vertices_ == nullptr) [[unlikely]] {
+    destroy_buffer(blit_vertices_);
+    destroy_pipeline(blit_copy_);
+    destroy_pipeline(blit_resolve_);
+    destroy_shader_module(blit_fs_tex_);
+    destroy_shader_module(blit_fs_);
+    destroy_shader_module(blit_vs_);
+    blit_vertices_ = nullptr, blit_copy_ = nullptr, blit_resolve_ = nullptr, blit_fs_tex_ = nullptr, blit_fs_ = nullptr, blit_vs_ = nullptr;
+    return false;
+  }
+  constexpr uint32_t kMinusOne = 0xBF800000u, kThree = 0x40400000u, kTwo = 0x40000000u;
+  const uint32_t vertices[24] = {kMinusOne, kMinusOne, 0, kOne, 0,    0,    0, 0,    // position, texture coordinate
+                                 kThree,    kMinusOne, 0, kOne, kTwo, 0,    0, 0,
+                                 kMinusOne, kThree,    0, kOne, 0,    kTwo, 0, 0};
+  ByteView bytes = blit_vertices_->map();
+  for (uint32_t i = 0; i < 24; ++i) store32(bytes, 4u * i, vertices[i]);
+  blit_vertices_->unmap();
   return true;
 }
 
@@ -673,7 +913,9 @@ graphics::DeviceInfo AmdPolarisGraphicsDevice::info() const {
   info.kind = graphics::DeviceKind::Gpu;
   info.accelerated = true;
   info.max_push_constant_bytes = kGdPushConstantBytes;
-  info.features = graphics::kFeatureBlendState | graphics::kFeatureLines | graphics::kFeatureMultipleTargets | graphics::kFeatureIndependentBlend;
+  info.features = graphics::kFeatureBlendState | graphics::kFeatureLines | graphics::kFeatureMultipleTargets | graphics::kFeatureIndependentBlend |
+                  (sample_counts_ != 0 ? graphics::kFeatureMultisample : 0u);
+  info.sample_counts = sample_counts_;
   info.features2 = graphics::kFeature2DepthCopies;   // (copy_subresource and the depth plane through the CPU)
   info.blend_constant = true;
   info.limits.vertex_attributes = kGdVertexAttributes;
@@ -691,6 +933,18 @@ uint64_t AmdPolarisGraphicsDevice::gpu_address(const graphics::IBuffer* buffer) 
 uint64_t AmdPolarisGraphicsDevice::gpu_address(const graphics::IImage* image) const {
   const AmdPolarisGdImage* i = owned(images_, image);
   return i ? i->address() : 0;
+}
+uint64_t AmdPolarisGraphicsDevice::gpu_address_fmask(const graphics::IImage* image) const {
+  const AmdPolarisGdImage* i = owned(images_, image);
+  return i && i->tiled_2d() && !i->depth() ? i->fmask_address() : 0;
+}
+uint64_t AmdPolarisGraphicsDevice::gpu_address_cmask(const graphics::IImage* image) const {
+  const AmdPolarisGdImage* i = owned(images_, image);
+  return i && i->tiled_2d() && !i->depth() ? i->cmask_address() : 0;
+}
+uint64_t AmdPolarisGraphicsDevice::gpu_address_resolve(const graphics::IImage* image) const {
+  const AmdPolarisGdImage* i = owned(images_, image);
+  return i && i->tiled_2d() && !i->depth() ? i->resolve_address() : 0;
 }
 uint32_t AmdPolarisGraphicsDevice::image_pitch(const graphics::IImage* image) const {
   const AmdPolarisGdImage* i = owned(images_, image);
@@ -716,9 +970,14 @@ graphics::IImage* AmdPolarisGraphicsDevice::create_image(const graphics::ImageDe
   const bool depth = desc.format == graphics::Format::D32Float;
   // Colour images are targets, textures and scan-out; depth images (D32Float without stencil) only depth attachments: sampling one would
   // need the texture-compatible layouts of Descriptors 6.3, which the device does not make.
-  const uint32_t usage_ok = depth ? graphics::kImageDepthAttachment
-                                  : graphics::kImageColorAttachment | graphics::kImagePresent | graphics::kImageSampled;
-  if (!ready_ || !(colour || (depth && depth_index_ != kGdNoDepthIndex && desc.usage == graphics::kImageDepthAttachment)) || desc.stencil || desc.mip_levels != 1 || desc.kind != graphics::TextureKind::Texture2D || desc.samples > 1 ||
+  // Multisampled images (kFeatureMultisample): a count of sample_counts(), a colour or depth attachment and nothing else, one layer.
+  const bool msaa = desc.samples > 1;
+  const uint32_t usage_ok = depth || msaa ? (depth ? graphics::kImageDepthAttachment : graphics::kImageColorAttachment)
+                                          : graphics::kImageColorAttachment | graphics::kImagePresent | graphics::kImageSampled;
+  const bool samples_ok = !msaa || (desc.samples <= 8 && ((sample_counts_ >> desc.samples) & 1) != 0 && desc.layers <= 1 &&
+                                    desc.usage == usage_ok);
+  if (!ready_ || !(colour || (depth && (msaa || depth_index_ != kGdNoDepthIndex) && desc.usage == graphics::kImageDepthAttachment)) || desc.stencil ||
+      desc.mip_levels != 1 || desc.kind != graphics::TextureKind::Texture2D || !samples_ok ||
       desc.centre_samples || (desc.usage & ~usage_ok) != 0 || desc.extent.width == 0 || desc.extent.height == 0 ||
       desc.extent.width > kGdMaxDimension || desc.extent.height > kGdMaxDimension) [[unlikely]] {
     return nullptr;
@@ -762,7 +1021,7 @@ graphics::IPipeline* AmdPolarisGraphicsDevice::create_graphics_pipeline(const gr
   }
   // Stages and state of features the device does not offer: stencil, the other fill modes, line modes and point sizes (kFeature2RasterizerState,
   // kFeature2LineModes, kFeature3PointSize), logic operations, dual-source blending.
-  if (d.geometry_shader || d.hull_shader || d.domain_shader || d.stencil.enable || d.stream_output_count != 0 || d.alpha_to_coverage ||
+  if (d.geometry_shader || d.hull_shader || d.domain_shader || d.stencil.enable || d.stream_output_count != 0 || d.forced_samples != 0 ||
       d.fill_mode != graphics::FillMode::Solid || d.line_mode != graphics::LineMode::Aliased || d.points.enable || d.logic_op_enable ||
       d.attribute_count > kGdVertexAttributes || d.texture_count > kGdTextureUnits || d.varying_count > graphics::kMaxVaryings ||
       d.color_target_count == 0 || d.color_target_count > graphics::kMaxColorTargets) [[unlikely]] {
@@ -929,6 +1188,7 @@ struct AmdPolarisGraphicsDevice::Builder {
   const AmdPolarisGdImage* targets[graphics::kMaxColorTargets] = {};
   uint32_t target_count = 0;
   const AmdPolarisGdImage* depth = nullptr;
+  uint32_t samples = 1;   // the pass's samples per pixel (11.3: every attachment has them)
   // CB_COLORn_INFO may be set for n below this (the first pass of a submit turns off every target it does not use).
   uint32_t colour_bound = graphics::kMaxColorTargets;
   bool is_target(const AmdPolarisGdImage* image) const {
@@ -969,7 +1229,141 @@ struct AmdPolarisGraphicsDevice::Bindings {
   bool region_dirty = true;
   bool in_pass = false;
   uint32_t depth_control = 0xFFFFFFFFu;   // DB_DEPTH_CONTROL as last emitted (none yet)
+  // PA_SC_AA_CONFIG, DB_EQAA, PA_SC_MODE_CNTL_0, DB_ALPHA_TO_MASK as last emitted (msaa_emitted false: none yet).
+  uint32_t msaa[4] = {};
+  bool msaa_emitted = false;
+  bool internal = false;   // the resolve's own draws: they sample a multisampled image's resolve surface
 };
+
+namespace {
+
+// The multisample state of a draw (11.3; Registers PA_SC_AA_CONFIG, DB_EQAA, PA_SC_MODE_CNTL_0, DB_ALPHA_TO_MASK). Triangles of a pipeline
+// with `multisample` in a pass of several samples are rasterised at the pass's sample positions: MSAA_NUM_SAMPLES, MSAA_EXPOSED_SAMPLES and
+// the DB's anchor, mask-export and alpha-to-mask sample counts log2 of the samples, MAX_SAMPLE_DIST the farthest coordinate of the standard
+// pattern (in sixteenths: 4, 6, 7 for 2, 4, 8 samples), MSAA_ENABLE. Everything else - a pipeline without multisample, lines and points,
+// single-sample passes - is rasterised with one sample at the pixel centre, which covers every sample of the pixel (the interface's
+// rule; Mesa programs a non-multisample rasteriser the same way: AA_CONFIG 0). Alpha to coverage only with multisample, with the dither
+// offsets 3, 1, 0, 2 and OFFSET_ROUND that radeonsi writes (status file: the documents name the fields only). PA_SC_MODE_CNTL_0 keeps the
+// viewport scissor on.
+struct MsaaState {
+  uint32_t regs[4] = {};
+};
+uint32_t max_sample_distance(uint32_t samples) {
+  const graphics::SamplePosition* p = graphics::standard_sample_positions(samples);
+  uint32_t distance = 0;
+  for (uint32_t i = 0; p != nullptr && i < samples; ++i) {
+    const uint32_t x = static_cast<uint32_t>(p[i].x < 0 ? -p[i].x : p[i].x), y = static_cast<uint32_t>(p[i].y < 0 ? -p[i].y : p[i].y);
+    distance = x > distance ? x : distance;
+    distance = y > distance ? y : distance;
+  }
+  return distance;
+}
+MsaaState msaa_state(uint32_t pass_samples, bool multisample, bool triangles, bool alpha_to_coverage) {
+  MsaaState m;
+  const bool on = pass_samples > 1 && multisample && triangles;
+  const uint32_t log = pass_samples > 1 ? 31u - static_cast<uint32_t>(__builtin_clz(pass_samples)) : 0u;
+  m.regs[0] = on ? PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES.put(log) | PA_SC_AA_CONFIG.MAX_SAMPLE_DIST.put(max_sample_distance(pass_samples)) |
+                       PA_SC_AA_CONFIG.MSAA_EXPOSED_SAMPLES.put(log)
+                 : 0u;
+  m.regs[1] = on ? DB_EQAA.MAX_ANCHOR_SAMPLES.put(log) | DB_EQAA.MASK_EXPORT_NUM_SAMPLES.put(log) | DB_EQAA.ALPHA_TO_MASK_NUM_SAMPLES.put(log) : 0u;
+  m.regs[2] = PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE.put(1) | PA_SC_MODE_CNTL_0.MSAA_ENABLE.put(on ? 1 : 0);
+  m.regs[3] = on && alpha_to_coverage ? DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE.put(1) | DB_ALPHA_TO_MASK.ALPHA_TO_MASK_OFFSET0.put(3) |
+                                            DB_ALPHA_TO_MASK.ALPHA_TO_MASK_OFFSET1.put(1) | DB_ALPHA_TO_MASK.ALPHA_TO_MASK_OFFSET2.put(0) |
+                                            DB_ALPHA_TO_MASK.ALPHA_TO_MASK_OFFSET3.put(2) | DB_ALPHA_TO_MASK.OFFSET_ROUND.put(1)
+                                      : 0u;
+  return m;
+}
+
+}  // namespace
+
+// The standard sample positions of `samples` (IGraphicsDevice's Direct3D patterns, in sixteenths of a pixel, +y down) in the four pixels
+// of a 2 x 2 quad (PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 .. X1Y1_3: 4 bits signed a coordinate, S0_X in bits 3:0), and the centroid priority:
+// the samples ordered by their distance from the centre (PA_SC_CENTROID_PRIORITY_0/1 DISTANCE_0 .. 15, wrapping round the count).
+bool AmdPolarisGraphicsDevice::sample_locations(AmdPolarisCommandWriter& w, uint32_t samples) {
+  if (samples <= 1) return true;
+  const graphics::SamplePosition* p = graphics::standard_sample_positions(samples);
+  if (p == nullptr || samples > 16) [[unlikely]] return fail(GdFailure::StateRefused);
+  uint32_t locs[4] = {};
+  for (uint32_t i = 0; i < samples; ++i) {
+    const uint32_t shift = (i % 4) * 8;
+    locs[i / 4] |= (static_cast<uint32_t>(p[i].x) & 0xFu) << shift | (static_cast<uint32_t>(p[i].y) & 0xFu) << (shift + 4);
+  }
+  static_assert(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_3.kIndex == PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0.kIndex + 15, "the sample locations are consecutive");
+  uint32_t words[16];
+  for (uint32_t k = 0; k < 16; ++k) words[k] = locs[k % 4];
+  uint32_t order[16];
+  uint32_t distance[16];
+  for (uint32_t i = 0; i < samples; ++i) {
+    order[i] = i;
+    distance[i] = static_cast<uint32_t>(p[i].x * p[i].x + p[i].y * p[i].y);
+  }
+  for (uint32_t i = 1; i < samples; ++i) {   // insertion sort: stable, at most 16 entries
+    for (uint32_t j = i; j > 0 && distance[order[j - 1]] > distance[order[j]]; --j) {
+      const uint32_t t = order[j];
+      order[j] = order[j - 1];
+      order[j - 1] = t;
+    }
+  }
+  uint32_t priority[2] = {};
+  for (uint32_t k = 0; k < 16; ++k) priority[k / 8] |= order[k % samples] << (4 * (k % 8));
+  static_assert(PA_SC_CENTROID_PRIORITY_1.kIndex == PA_SC_CENTROID_PRIORITY_0.kIndex + 1, "PA_SC_CENTROID_PRIORITY_0/1");
+  return pm4_set_registers(w, PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0.kIndex, words) && pm4_set_registers(w, PA_SC_CENTROID_PRIORITY_0.kIndex, priority);
+}
+
+// The CB_COLORn registers (11.3, Descriptors 6.2, SouthernSeaIslands.md 9.10 step 4), consecutive: BASE, PITCH, SLICE, VIEW, INFO, ATTRIB,
+// DCC_CONTROL, CMASK, CMASK_SLICE, FMASK, FMASK_SLICE, CLEAR_WORD0/1, DCC_BASE. Bases are addresses >> 8 (no tile swizzle, no DCC, no fast
+// clear). A single-sample surface has no FMASK or CMASK: the FMASK base and tile index name the colour surface itself (9.10 step 4, as Mesa
+// does), and the CMASK base too. A multisampled one: NUM_SAMPLES and NUM_FRAGMENTS log2 of its samples (one fragment a sample), FMASK
+// compression on (INFO.COMPRESSION), its FMASK (tile index 14, FMASK_TILE_MAX, the slice) and CMASK. `resolve_surface`: the image's
+// single-sample resolve surface (2D, tile index 14) instead of the image.
+bool AmdPolarisGraphicsDevice::colour_target(AmdPolarisCommandWriter& w, uint32_t n, const AmdPolarisGdImage* t, bool resolve_surface) {
+  const PolarisFormatInfo& f = format_info(t->polaris_format());
+  uint32_t info = CB_COLOR0_INFO.FORMAT.put(f.cb_format) | CB_COLOR0_INFO.NUMBER_TYPE.put(f.cb_number) | CB_COLOR0_INFO.COMP_SWAP.put(f.cb_swap) |
+                  CB_COLOR0_INFO.BLEND_CLAMP.put(1);
+  uint64_t base = t->address();
+  uint32_t pitch = t->pitch(), rows = t->rows(), tile = t->tile_index(), attrib = 0, pitch_reg = 0;
+  uint64_t cmask = 0, fmask = 0;
+  uint32_t cmask_slice = 0, fmask_slice = 0;
+  if (resolve_surface) {
+    base = t->resolve_address();
+    pitch = t->resolve_layout().pitch;
+    rows = t->resolve_layout().height;
+    tile = msaa_index_;
+  }
+  const bool msaa = !resolve_surface && t->samples() > 1;
+  if (msaa) {
+    const uint32_t log = 31u - static_cast<uint32_t>(__builtin_clz(t->samples()));
+    info |= CB_COLOR0_INFO.COMPRESSION.put(1);
+    attrib = CB_COLOR0_ATTRIB.NUM_SAMPLES.put(log) | CB_COLOR0_ATTRIB.NUM_FRAGMENTS.put(log) | CB_COLOR0_ATTRIB.FMASK_TILE_MODE_INDEX.put(msaa_index_);
+    pitch_reg = CB_COLOR0_PITCH.FMASK_TILE_MAX.put(t->fmask().pitch_tile_max);
+    cmask = t->cmask_address();
+    cmask_slice = CB_COLOR0_CMASK_SLICE.TILE_MAX.put(t->cmask().slice_tile_max);
+    fmask = t->fmask_address();
+    fmask_slice = CB_COLOR0_FMASK_SLICE.TILE_MAX.put(t->fmask().slice_tile_max);
+  } else {
+    attrib = CB_COLOR0_ATTRIB.FMASK_TILE_MODE_INDEX.put(tile);
+    cmask = base;
+    fmask = base;
+  }
+  attrib |= CB_COLOR0_ATTRIB.TILE_MODE_INDEX.put(tile);
+  pitch_reg |= CB_COLOR0_PITCH.TILE_MAX.put(pitch / 8 - 1);
+  const uint32_t words[] = {
+      static_cast<uint32_t>(base >> 8),                                        // BASE
+      pitch_reg,                                                                // PITCH
+      CB_COLOR0_SLICE.TILE_MAX.put(pitch * rows / 64 - 1),                      // SLICE
+      0,                                                                        // VIEW
+      info,                                                                     // INFO
+      attrib,                                                                   // ATTRIB
+      0,                                                                        // DCC_CONTROL
+      static_cast<uint32_t>(cmask >> 8), cmask_slice,                           // CMASK, CMASK_SLICE
+      static_cast<uint32_t>(fmask >> 8), fmask_slice,                           // FMASK, FMASK_SLICE
+      0, 0, 0,                                                                  // CLEAR_WORD0, CLEAR_WORD1, DCC_BASE
+  };
+  static_assert(CB_COLOR0_DCC_BASE.kIndex == CB_COLOR0_BASE.kIndex + 13 && CB_COLOR0_FMASK.kIndex == CB_COLOR0_BASE.kIndex + 9 &&
+                    CB_COLOR0_CMASK.kIndex == CB_COLOR0_BASE.kIndex + 7,
+                "the CB_COLORn registers are consecutive");
+  return pm4_set_registers(w, CB_COLOR0_BASE.kIndex + n * kGdColorTargetStride, words);
+}
 
 // The depth target of a pass (11.3, Registers): a 1D thin Z_32_FLOAT surface without HTILE (TILE_SURFACE_ENABLE 0, so no
 // DB_HTILE_* and no fast clear) and without stencil (DB_STENCIL_INFO FORMAT invalid); DB_DEPTH_INFO carries the entry's array mode
@@ -983,12 +1377,21 @@ bool AmdPolarisGraphicsDevice::depth_target(AmdPolarisCommandWriter& w, const Am
   if (pass.clear_depth) {
     if (pm4_dma_fill(w, depth->address(), bits(pass.clear_depth_value), depth->bytes()) != RenderStatus::Ok) [[unlikely]] return false;
   }
-  const TileMode mode = decode_tile_mode(depth_tile_word_);
+  // The image's entry: the 1D thin one (depth_index_), or for a multisampled image its 2D thin entry, whose macro-tile parameters
+  // DB_DEPTH_INFO also carries (the codes of the entry the layout used, 9.8) and whose samples DB_Z_INFO.NUM_SAMPLES gives as log2.
+  const uint32_t tile_word = chip_.info->tile_table->tile[depth->tile_index()];
+  const TileMode mode = decode_tile_mode(tile_word);
   const uint32_t base = static_cast<uint32_t>(depth->address() >> 8);
-  const uint32_t info = DB_DEPTH_INFO.ADDR5_SWIZZLE_MASK.put(1) | DB_DEPTH_INFO.ARRAY_MODE.put(static_cast<uint32_t>(mode.array_mode)) |
-                        DB_DEPTH_INFO.PIPE_CONFIG.put(mode.pipe_config);
-  const uint32_t z_info = DB_Z_INFO.FORMAT.put(ZFormat::Z_32_FLOAT) | DB_Z_INFO.TILE_SPLIT.put(reg::kGbTileMode0_TileSplit.take(depth_tile_word_)) |
-                          DB_Z_INFO.TILE_MODE_INDEX.put(depth_index_);
+  uint32_t info = DB_DEPTH_INFO.ADDR5_SWIZZLE_MASK.put(1) | DB_DEPTH_INFO.ARRAY_MODE.put(static_cast<uint32_t>(mode.array_mode)) |
+                  DB_DEPTH_INFO.PIPE_CONFIG.put(mode.pipe_config);
+  if (depth->tiled_2d()) {
+    const MacroTileMode& m = depth->layout_2d().macro;
+    info |= DB_DEPTH_INFO.BANK_WIDTH.put(macro_field_code(m.bank_width)) | DB_DEPTH_INFO.BANK_HEIGHT.put(macro_field_code(m.bank_height)) |
+            DB_DEPTH_INFO.MACRO_TILE_ASPECT.put(macro_field_code(m.macro_aspect)) | DB_DEPTH_INFO.NUM_BANKS.put(bank_count_code(m.banks));
+  }
+  const uint32_t log_samples = 31u - static_cast<uint32_t>(__builtin_clz(depth->samples()));
+  const uint32_t z_info = DB_Z_INFO.FORMAT.put(ZFormat::Z_32_FLOAT) | DB_Z_INFO.NUM_SAMPLES.put(log_samples) |
+                          DB_Z_INFO.TILE_SPLIT.put(reg::kGbTileMode0_TileSplit.take(tile_word)) | DB_Z_INFO.TILE_MODE_INDEX.put(depth->tile_index());
   // DB_DEPTH_INFO, DB_Z_INFO, DB_STENCIL_INFO, the Z and stencil read and write bases, DB_DEPTH_SIZE, DB_DEPTH_SLICE are consecutive.
   const uint32_t words[] = {info, z_info, 0, base, base, base, base,
                             DB_DEPTH_SIZE.PITCH_TILE_MAX.put(depth->pitch() / 8 - 1) | DB_DEPTH_SIZE.HEIGHT_TILE_MAX.put(depth->rows() / 8 - 1),
@@ -1035,10 +1438,17 @@ bool AmdPolarisGraphicsDevice::begin_pass(Builder& b, const graphics::RenderPass
       return fail(GdFailure::BadPass);
     }
   }
+  // Every attachment of a pass has the same samples per pixel (ImageDesc::samples).
+  const uint32_t samples = target->samples();
+  for (uint32_t n = 1; n < count; ++n) {
+    if (targets[n]->samples() != samples) [[unlikely]] return fail(GdFailure::BadPass);
+  }
+  if (depth != nullptr && depth->samples() != samples) [[unlikely]] return fail(GdFailure::BadPass);
   b.target = target;
   for (uint32_t n = 0; n < graphics::kMaxColorTargets; ++n) b.targets[n] = targets[n];
   b.target_count = count;
   b.depth = depth;
+  b.samples = samples;
   bool ok = true;
   static_assert(CB_COLOR1_BASE.kIndex == CB_COLOR0_BASE.kIndex + kGdColorTargetStride, "CB_COLORn are 0x3C bytes apart");
   static_assert(CB_COLOR7_INFO.kIndex == CB_COLOR0_INFO.kIndex + 7 * kGdColorTargetStride, "CB_COLOR7_INFO");
@@ -1050,24 +1460,20 @@ bool AmdPolarisGraphicsDevice::begin_pass(Builder& b, const graphics::RenderPass
                      a = unorm8(pass.clear_color_value.w);
       const bool rgba = t->desc().format == graphics::Format::R8G8B8A8Unorm;
       const uint32_t value = rgba ? (r | g << 8 | bl << 16 | a << 24) : (bl | g << 8 | r << 16 | a << 24);
-      if (pm4_dma_fill(w, t->address(), value, t->bytes()) != RenderStatus::Ok) [[unlikely]] {
+      // Every sample of every pixel takes the colour (a fill is the same in any tiling); a multisampled surface's FMASK goes back to
+      // every sample in fragment 0 and its CMASK to the compressed state, which with that colour is the cleared image.
+      bool filled = pm4_dma_fill(w, t->address(), value, t->bytes()) == RenderStatus::Ok;
+      if (t->samples() > 1) {
+        filled = filled && pm4_dma_fill(w, t->fmask_address(), kGdFmaskFragment0, t->fmask().surface.bytes) == RenderStatus::Ok &&
+                 pm4_dma_fill(w, t->cmask_address(), kGdCmaskCompressedWord, t->cmask().slice_bytes) == RenderStatus::Ok;
+      }
+      if (!filled) [[unlikely]] {
         b.overflow = !w.ok();
         return b.overflow ? false : fail(GdFailure::StateRefused);
       }
       ++b.info.clears;
     }
-    const PolarisFormatInfo& f = format_info(t->polaris_format());
-    const uint32_t colour[] = {
-        static_cast<uint32_t>(t->address() >> 8),                                          // CB_COLORn_BASE
-        CB_COLOR0_PITCH.TILE_MAX.put(t->pitch() / 8 - 1),                                  // PITCH
-        CB_COLOR0_SLICE.TILE_MAX.put(t->pitch() * t->rows() / 64 - 1),                     // SLICE
-        0,                                                                                  // VIEW
-        CB_COLOR0_INFO.FORMAT.put(f.cb_format) | CB_COLOR0_INFO.NUMBER_TYPE.put(f.cb_number) | CB_COLOR0_INFO.COMP_SWAP.put(f.cb_swap) |
-            CB_COLOR0_INFO.BLEND_CLAMP.put(1),                                              // INFO
-        CB_COLOR0_ATTRIB.TILE_MODE_INDEX.put(linear_index_),                                // ATTRIB
-        0, 0, 0, 0, 0, 0, 0, 0,                                                             // DCC_CONTROL .. DCC_BASE
-    };
-    ok = pm4_set_registers(w, CB_COLOR0_BASE.kIndex + n * kGdColorTargetStride, colour);
+    ok = colour_target(w, n, t, false);
   }
   for (uint32_t n = count; ok && n < b.colour_bound; ++n) ok = pm4_set_register(w, CB_COLOR0_INFO.kIndex + n * kGdColorTargetStride, 0);
   b.colour_bound = count;
@@ -1079,6 +1485,7 @@ bool AmdPolarisGraphicsDevice::begin_pass(Builder& b, const graphics::RenderPass
   const uint32_t screen[] = {0, PA_SC_SCREEN_SCISSOR_BR.BR_X.put(width) | PA_SC_SCREEN_SCISSOR_BR.BR_Y.put(height)};
   ok = ok && pm4_set_registers(w, PA_SC_SCREEN_SCISSOR_TL.kIndex, screen);
   ok = ok && depth_target(w, depth, pass);
+  ok = ok && sample_locations(w, samples);
   if (!ok) [[unlikely]] {
     b.overflow = !w.ok();
     return b.overflow ? false : fail(GdFailure::StateRefused);
@@ -1087,7 +1494,7 @@ bool AmdPolarisGraphicsDevice::begin_pass(Builder& b, const graphics::RenderPass
   return true;
 }
 
-bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const graphics::RecordedCommand& c, ConstByteView constants) {
+bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const DrawArgs& c, ConstByteView constants) {
   AmdPolarisCommandWriter& w = *b.writer;
   if (!s.in_pass || s.pipeline == nullptr) [[unlikely]] return fail(GdFailure::BadDraw);
   // The topologies of kFeatureLines: triangle, line and point lists (the adjacency lists need a geometry shader, patches tessellation).
@@ -1096,7 +1503,7 @@ bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const graphics::Rec
   // The pipeline draws into its first color_target_count targets: the pass must have them.
   if (s.pipeline->targets() > b.target_count) [[unlikely]] return fail(GdFailure::BadDraw);
   const graphics::GraphicsPipelineDesc& d = s.pipeline->desc();
-  const bool indexed = c.type == graphics::RecordedCommand::Type::DrawIndexed;
+  const bool indexed = c.indexed;
   if (c.count == 0) return true;
   // The element the attributes start at: the first vertex, or the indexed draw's vertex offset (folded into each V# base, since the ABI has
   // no base-vertex user SGPR).
@@ -1131,15 +1538,16 @@ bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const graphics::Rec
   }
   for (uint32_t u = 0; u < d.texture_count; ++u) {
     const AmdPolarisGdImage* image = s.texture[u];
-    if (image == nullptr || (image->desc().usage & graphics::kImageSampled) == 0) [[unlikely]] return fail(GdFailure::TextureRefused);
+    if (image == nullptr || ((image->desc().usage & graphics::kImageSampled) == 0 && !s.internal)) [[unlikely]] return fail(GdFailure::TextureRefused);
     if (b.is_target(image)) [[unlikely]] return fail(GdFailure::BadPass);
+    const GdSampledSurface surface = image->sampled_surface();
     ImageDescriptorArgs t;
-    t.address = image->address();
+    t.address = surface.address;
     t.format = image->polaris_format();
     t.width = image->desc().extent.width;
     t.height = image->desc().extent.height;
-    t.pitch = image->pitch();
-    t.tiling_index = linear_index_;
+    t.pitch = surface.pitch;
+    t.tiling_index = surface.tile_index;
     uint32_t words[kImageDescriptorDwords];
     uint32_t sampler[kSamplerDwords];
     if (image_descriptor(t, ArrayView<uint32_t>(words, kImageDescriptorDwords)) != DescriptorResult::Ok ||
@@ -1167,6 +1575,15 @@ bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const graphics::Rec
     ok = ok && pm4_set_register(w, DB_DEPTH_CONTROL.kIndex, depth_control);
     s.depth_control = depth_control;
   }
+  // The multisample state of the draw (msaa_state): emitted when it changes.
+  const MsaaState m = msaa_state(b.samples, d.multisample, s.topology == graphics::PrimitiveTopology::TriangleList, d.alpha_to_coverage);
+  static_assert(PA_SC_AA_CONFIG.kIndex != DB_EQAA.kIndex, "");
+  const uint32_t msaa_index[4] = {PA_SC_AA_CONFIG.kIndex, DB_EQAA.kIndex, PA_SC_MODE_CNTL_0.kIndex, DB_ALPHA_TO_MASK.kIndex};
+  for (uint32_t k = 0; k < 4; ++k) {
+    if (!s.msaa_emitted || s.msaa[k] != m.regs[k]) ok = ok && pm4_set_register(w, msaa_index[k], m.regs[k]);
+    s.msaa[k] = m.regs[k];
+  }
+  s.msaa_emitted = true;
   if (s.region_dirty) {
     // PA_CL_VPORT_*: scale (w/2, h/2, max - min), offset (x + w/2, y + h/2, min); the scissor clamped to the target.
     const uint32_t hw = f32_mul(s.vw, kHalf), hh = f32_mul(s.vh, kHalf);
@@ -1221,6 +1638,109 @@ bool AmdPolarisGraphicsDevice::draw(Builder& b, Bindings& s, const graphics::Rec
     return fail(GdFailure::StateRefused);
   }
   ++b.info.draws;
+  return true;
+}
+
+// ICommandBuffer::resolve_image (kFeatureMultisample): the samples of a multisampled colour image averaged into a single-sample colour image
+// of the same format and extent. The CB resolves (11.5: CB_COLOR_CONTROL.MODE = CB_RESOLVE) from CB_COLOR0, the multisampled surface with
+// its FMASK and CMASK, into CB_COLOR1 when a draw covers the pixels; the destination must be tiled with the source's micro-tile mode, which
+// the device's linear-aligned images are not (Mesa's rule for GFX6 to GFX8, status file), so the resolve writes the source's own
+// single-sample 2D surface (tile index 14, thin micro tiles like the source) and a second draw samples that surface into the destination.
+// Both draws cover the image with one triangle; the CB and its metadata are flushed before and after the CB_RESOLVE draw (as Mesa does),
+// the texture caches invalidated before the copy reads, and after it the destination is flushed and L2 written back as at the end of a pass.
+// Depth resolves (kFeatureDepthResolve), the other modes (kFeatureResolveModes) and other layers (kFeature3MultisampleArrays) are not
+// offered: Unsupported.
+bool AmdPolarisGraphicsDevice::resolve(Builder& b, Bindings& s, const graphics::RecordedCommand& c) {
+  AmdPolarisCommandWriter& w = *b.writer;
+  const AmdPolarisGdImage* dst = owned(images_, c.image);
+  const AmdPolarisGdImage* src = owned(images_, c.image2);
+  if (dst == nullptr || src == nullptr || dst == src || src->samples() < 2 || dst->samples() != 1) [[unlikely]] return fail(GdFailure::BadDraw);
+  if (src->depth() || c.count != static_cast<uint32_t>(graphics::ResolveMode::Average) || c.first != 0) [[unlikely]] {
+    return fail(GdFailure::Unsupported);
+  }
+  if (dst->depth() || dst->desc().format != src->desc().format || dst->desc().extent.width != src->desc().extent.width ||
+      dst->desc().extent.height != src->desc().extent.height || blit_resolve_ == nullptr) [[unlikely]] {
+    return fail(GdFailure::BadDraw);
+  }
+  const AmdPolarisGdPipeline* resolve_pipeline = owned(pipelines_, static_cast<const graphics::IPipeline*>(blit_resolve_));
+  const AmdPolarisGdPipeline* copy_pipeline = owned(pipelines_, static_cast<const graphics::IPipeline*>(blit_copy_));
+  const AmdPolarisGdBuffer* vertices = owned(buffers_, static_cast<const graphics::IBuffer*>(blit_vertices_));
+  if (resolve_pipeline == nullptr || copy_pipeline == nullptr || vertices == nullptr) [[unlikely]] return fail(GdFailure::BadDraw);
+  const uint32_t width = src->desc().extent.width, height = src->desc().extent.height;
+  sf::Env env;
+  const uint32_t fw = static_cast<uint32_t>(sf::from_int(sf::Format::F32, width, env));
+  const uint32_t fh = static_cast<uint32_t>(sf::from_int(sf::Format::F32, height, env));
+  // The bindings of one of the two draws: the pipeline, the triangle, the whole image as viewport and scissor.
+  auto blit = [&](const AmdPolarisGdPipeline* pipeline) {
+    Bindings r;
+    r.pipeline = pipeline;
+    r.vertex[0] = vertices;
+    r.in_pass = true;
+    r.internal = true;
+    r.vw = fw;
+    r.vh = fh;
+    r.scissor = graphics::Rect2D{0, 0, width, height};
+    return r;
+  };
+  const uint32_t window[] = {PA_SC_WINDOW_SCISSOR_TL.WINDOW_OFFSET_DISABLE.put(1),
+                             PA_SC_WINDOW_SCISSOR_BR.BR_X.put(width) | PA_SC_WINDOW_SCISSOR_BR.BR_Y.put(height)};
+  const uint32_t screen[] = {0, PA_SC_SCREEN_SCISSOR_BR.BR_X.put(width) | PA_SC_SCREEN_SCISSOR_BR.BR_Y.put(height)};
+  const uint32_t no_depth[] = {0, 0};   // DB_Z_INFO, DB_STENCIL_INFO
+  // 1. CB_RESOLVE: CB_COLOR0 the source, CB_COLOR1 its resolve surface, the other targets off.
+  bool ok = pm4_barrier(w, Pm4Ring::Graphics, barrier::kFlushCbData | barrier::kFlushCbMeta | barrier::kWaitPs, barrier_);
+  ok = ok && pm4_set_register(w, CB_COLOR_CONTROL.kIndex, CB_COLOR_CONTROL.MODE.put(CBMode::CB_RESOLVE) | CB_COLOR_CONTROL.ROP3.put(0xCC));
+  ok = ok && colour_target(w, 0, src, false) && colour_target(w, 1, src, true);
+  for (uint32_t n = 2; ok && n < b.colour_bound; ++n) ok = pm4_set_register(w, CB_COLOR0_INFO.kIndex + n * kGdColorTargetStride, 0);
+  b.colour_bound = 2;
+  ok = ok && pm4_set_registers(w, PA_SC_WINDOW_SCISSOR_TL.kIndex, window) && pm4_set_registers(w, PA_SC_SCREEN_SCISSOR_TL.kIndex, screen);
+  ok = ok && pm4_set_registers(w, DB_Z_INFO.kIndex, no_depth) && sample_locations(w, src->samples());
+  if (!ok) [[unlikely]] {
+    b.overflow = !w.ok();
+    return b.overflow ? false : fail(GdFailure::StateRefused);
+  }
+  const AmdPolarisGdImage* resolve_targets[graphics::kMaxColorTargets] = {src};
+  for (uint32_t n = 0; n < graphics::kMaxColorTargets; ++n) b.targets[n] = resolve_targets[n];
+  b.target = src;
+  b.target_count = 1;   // (the pipeline writes target 0; the CB writes target 1 itself)
+  b.depth = nullptr;
+  b.samples = src->samples();
+  Bindings first = blit(resolve_pipeline);
+  if (!draw(b, first, DrawArgs{false, 3, 0, 0}, ConstByteView())) return false;
+  // CB_TARGET_MASK: the pipeline's draw wrote target 0's mask; target 1 (the resolve surface) is written by the CB in resolve mode.
+  ok = pm4_set_register(w, CB_COLOR_CONTROL.kIndex, CB_COLOR_CONTROL.MODE.put(CBMode::CB_NORMAL) | CB_COLOR_CONTROL.ROP3.put(0xCC));
+  ok = ok && pm4_barrier(w, Pm4Ring::Graphics,
+                         barrier::kFlushCbData | barrier::kFlushCbMeta | barrier::kWaitPs | barrier::kWaitEndOfPipe | barrier::kInvL1 |
+                             barrier::kInvKcache,
+                         barrier_);
+  // 2. The copy: CB_COLOR0 the destination, sampling the resolve surface.
+  ok = ok && colour_target(w, 0, dst, false) && pm4_set_register(w, CB_COLOR0_INFO.kIndex + kGdColorTargetStride, 0);
+  b.colour_bound = 1;
+  if (!ok) [[unlikely]] {
+    b.overflow = true;
+    return false;
+  }
+  b.targets[0] = dst;
+  b.target = dst;
+  b.samples = 1;
+  Bindings second = blit(copy_pipeline);
+  second.texture[0] = src;
+  second.sampler[0].filter = graphics::Filter::Nearest;
+  second.sampler[0].address_u = graphics::AddressMode::ClampToEdge;
+  second.sampler[0].address_v = graphics::AddressMode::ClampToEdge;
+  if (!draw(b, second, DrawArgs{false, 3, 0, 0}, ConstByteView())) return false;
+  if (!pm4_barrier(w, Pm4Ring::Graphics, barrier::kFlushCbData | barrier::kWaitPs | barrier::kWaitEndOfPipe | barrier::kWbL2, barrier_)) [[unlikely]] {
+    b.overflow = true;
+    return false;
+  }
+  b.target = nullptr;
+  b.target_count = 0;
+  b.targets[0] = nullptr;
+  // What the user's next draw finds changed: the pipeline registers, the multisample state, the depth control, viewport and scissor.
+  s.emitted = nullptr;
+  s.msaa_emitted = false;
+  s.depth_control = 0xFFFFFFFFu;
+  s.region_dirty = true;
+  ++b.info.resolves;
   return true;
 }
 
@@ -1375,7 +1895,8 @@ bool AmdPolarisGraphicsDevice::build(const AmdPolarisGdCommands& commands, Build
         if (!s.in_pass) [[unlikely]] return fail(GdFailure::BadPass);
         // The colour data to memory (Descriptors 7): flush the CB, wait for the pipe, write L2 back.
         if (!pm4_barrier(w, Pm4Ring::Graphics,
-                         barrier::kFlushCbData | (b.depth ? barrier::kFlushDbData : 0u) | barrier::kWaitPs | barrier::kWaitEndOfPipe | barrier::kWbL2,
+                         barrier::kFlushCbData | (b.samples > 1 ? barrier::kFlushCbMeta : 0u) | (b.depth ? barrier::kFlushDbData : 0u) |
+                             barrier::kWaitPs | barrier::kWaitEndOfPipe | barrier::kWbL2,
                          barrier_)) [[unlikely]] {
           *overflow = true;
           return false;
@@ -1384,6 +1905,7 @@ bool AmdPolarisGraphicsDevice::build(const AmdPolarisGdCommands& commands, Build
         b.target = nullptr;
         b.target_count = 0;
         b.depth = nullptr;
+        b.samples = 1;
         break;
       case T::BindPipeline: {
         const AmdPolarisGdPipeline* p = owned(pipelines_, c.pipeline);
@@ -1437,7 +1959,14 @@ bool AmdPolarisGraphicsDevice::build(const AmdPolarisGdCommands& commands, Build
         break;
       case T::Draw:
       case T::DrawIndexed:
-        if (!draw(b, s, c, constants)) {
+        if (!draw(b, s, DrawArgs{c.type == T::DrawIndexed, c.count, c.first, c.vertex_offset}, constants)) {
+          *overflow = b.overflow;
+          return false;
+        }
+        break;
+      case T::Resolve:
+        if (s.in_pass) [[unlikely]] return fail(GdFailure::BadPass);   // outside a render pass only
+        if (!resolve(b, s, c)) {
           *overflow = b.overflow;
           return false;
         }
@@ -1450,7 +1979,7 @@ bool AmdPolarisGraphicsDevice::build(const AmdPolarisGdCommands& commands, Build
         }
         break;
       default:
-        // Queries, compute, resolves, copies, stream output, storage and the other feature commands: features the device does not offer.
+        // Queries, compute, sample copies, stream output, storage and the other feature commands: features the device does not offer.
         return fail(GdFailure::Unsupported);
     }
   }

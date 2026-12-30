@@ -223,9 +223,11 @@ void test_navi31_through_the_registry() {
     CHECK(f.window.physical == kApertureBase && f.window.visible_bytes == (24ull << 30) && f.aperture_mapped == kApertureMapMaxBytes);
     CHECK(gpu.aperture() == &board.vram_window && gpu.registers() == &board.regs && gpu.doorbells() == &board.doorbells);
     CHECK(gpu.discovery() && gpu.discovery()->valid);
-    // 7.2 step 6 was asked (C2PMSG_81 reads 0: no reset); a lent window has no CPU byte view; no bring-up by default.
+    // 7.2 step 6 was asked (C2PMSG_81 reads 0: no reset); a lent window has no CPU byte view, so the default bring-up (kWhenPossible)
+    // leaves the GPU probe-only and says why.
     CHECK(f.reset_checked && !f.reset_needed && gpu.vram_cpu().empty() && gpu.bring_up() == nullptr);
-    CHECK(std::string(gpu.status()).find("probe only") != std::string::npos);
+    CHECK(std::string(gpu.status()).find("probe only: bring-up not safe here: no CPU view of VRAM") != std::string::npos);
+    CHECK(f.bring_up_skipped != nullptr && f.scanout.status == ScanoutStatus::kNoDisplay);
     // Decoding and bus mastering were switched on by start().
     CHECK((board.command() & 0x6) == 0x6);
     // Suspend saves the configuration space, resume restores it (the command register cleared in between as a power cut would).
@@ -259,7 +261,7 @@ void test_reset_check() {
 void test_bring_up_option() {
   navi3xtest::DiscoveryVersions v;
   InstanceOptions options;
-  options.bring_up = true;
+  options.bring_up = BringUpMode::kRequired;
   {
     Board board(0x744C, 0xC8, 24ull << 30, false, v);
     board.spaces.windows.push_back({kApertureBase, &board.vram_window});
@@ -271,8 +273,110 @@ void test_bring_up_option() {
     CHECK(std::string(gpu.status()).find("no CPU view of VRAM") != std::string::npos);
     // No bring-up: the INFO answers stay detached (ENODEV), with no VRAM loss counted.
     CHECK(!gpu.info().attached() && gpu.info().runtime_resume() == AmdNavi3xInfoDevice::kEnodev && gpu.vram_lost_count() == 0);
+    // Nor the command submission of step 14.
+    CHECK(gpu.cs() == nullptr);
   }
   CHECK(std::string(start_error_name(StartError::kBringUp)) == "bring-up");
+}
+
+// 9.2 step 4 in start(): the firmware scan-out of a Navi 31 with its DCN 3.2.0 listed in IP discovery (DisplayCore's default bases),
+// measured from HUBP0 / HUBPREQ0 in a probe-only start; a display engine the driver cannot read keeps the bring-up from running unless
+// InstanceOptions::reserved_vram_bytes says what to keep; no display engine listed: nothing to keep.
+void test_scanout_reservation() {
+  amd_display::AmdDisplayIdentity id = amd_display::amd_display_identify_by_ip(3, 2, 0, 145, 0x01, 0x744C);
+  const amd_display::AmdDisplaySegmentBases defaults = amd_display::amd_display_default_segments(id);
+  navi3xtest::DiscoveryVersions v;
+  v.dce[0] = 3;
+  v.dce[1] = 2;
+  for (uint32_t i = 0; i < 5; ++i) v.dce_bases.push_back(defaults.base[i]);
+  {
+    Board board(0x744C, 0xC8, 24ull << 30, false, v);
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    amd_display::AmdDisplayRegisterMap map(board.regs, amd_display::amd_display_register_table(id.version), defaults);
+    uint64_t vp = 0, pitch = 0;
+    CHECK(map.offset(amd_display::AmdDisplayReg::DcsurfPriViewportDimension, 0, &vp) &&
+          map.offset(amd_display::AmdDisplayReg::DcsurfSurfacePitch, 0, &pitch));
+    board.regs.model.poke(vp, map.field(amd_display::AmdDisplayField::DcsurfPriViewportDimension_PriViewportHeight).place(1440));
+    board.regs.model.poke(pitch, map.field(amd_display::AmdDisplayField::DcsurfSurfacePitch_Pitch).place(2560));
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    AmdNavi3xInstance gpu(context);
+    CHECK(gpu.start());
+    const ScanoutReservation& s = gpu.facts().scanout;
+    CHECK(s.status == ScanoutStatus::kOk && s.display.identity.version == amd_display::AmdDisplayVersion::Dcn32 && !s.scanout.vga_mode);
+    CHECK(s.scanout.bytes == 1440ull * 2560 * 4 && s.stolen.first_bytes == 9 * kMib && s.stolen.total() == 1440ull * 2560 * 4);
+    CHECK(gpu.facts().reserved_vram == 0 && board.regs.model.violations().empty());   // no bring-up: nothing reserved yet
+    gpu.stop();
+  }
+  {  // A DCN the display core does not know: the bring-up is refused before anything else, unless the option names the reservation.
+    navi3xtest::DiscoveryVersions unknown = v;
+    unknown.dce[0] = 9;
+    InstanceOptions options;
+    options.bring_up = BringUpMode::kRequired;
+    Board board(0x744C, 0xC8, 24ull << 30, false, unknown);
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    {
+      AmdNavi3xInstance gpu(context, options);
+      CHECK(!gpu.start() && gpu.error() == StartError::kBringUp && gpu.facts().scanout.status == ScanoutStatus::kUnknownDcn);
+      CHECK(std::string(gpu.status()).find("unknown display engine") != std::string::npos && (board.command() & 0x6) == 0);
+    }
+    {  // The default mode starts probe-only with the reason instead; kOff starts probe-only without one.
+      AmdNavi3xInstance gpu(context);
+      CHECK(gpu.start() && gpu.bring_up() == nullptr && gpu.facts().bring_up_skipped != nullptr);
+      CHECK(std::string(gpu.status()).find("probe only: bring-up not safe here: unknown display engine") != std::string::npos);
+      gpu.stop();
+      InstanceOptions off;
+      off.bring_up = BringUpMode::kOff;
+      AmdNavi3xInstance quiet(context, off);
+      CHECK(quiet.start() && quiet.facts().bring_up_skipped == nullptr && std::string(quiet.status()).find("probe only: bring-up off") != std::string::npos);
+      quiet.stop();
+    }
+    options.reserved_vram_bytes = 16 * kMib;
+    AmdNavi3xInstance gpu(context, options);
+    // The option stands in for the measurement: the next refusal is the lent window's.
+    CHECK(!gpu.start() && gpu.error() == StartError::kBringUp);
+    CHECK(std::string(gpu.status()).find("no CPU view of VRAM") != std::string::npos);
+  }
+  {  // No display engine listed: nothing to keep, the bring-up goes on (to the next refusal of this lent window).
+    InstanceOptions options;
+    options.bring_up = BringUpMode::kRequired;
+    Board board(0x744C, 0xC8, 24ull << 30, false, navi3xtest::DiscoveryVersions());
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    AmdNavi3xInstance gpu(context, options);
+    CHECK(!gpu.start() && gpu.facts().scanout.status == ScanoutStatus::kNoDisplay && gpu.facts().reserved_vram == 0);
+    CHECK(std::string(gpu.status()).find("no CPU view of VRAM") != std::string::npos);
+  }
+  {  // A VRAM mapping that takes no byte access (every architecture but x86-64 until R9): refused before the window is looked at.
+    Board board(0x744C, 0xC8, 24ull << 30, false, navi3xtest::DiscoveryVersions());
+    board.spaces.windows.push_back({kApertureBase, &board.vram_window});
+    driver::DriverBindContext context;
+    context.services = board.services();
+    context.pci_device = board.info();
+    InstanceOptions options;
+    options.vram_view_byte_access = false;
+    {
+      AmdNavi3xInstance gpu(context, options);
+      CHECK(gpu.start() && gpu.bring_up() == nullptr && gpu.facts().bring_up_skipped != nullptr);
+      CHECK(std::string(gpu.status()).find("probe only: bring-up not safe here: VRAM window mapped uncached") != std::string::npos);
+      gpu.stop();
+    }
+    options.bring_up = BringUpMode::kRequired;
+    AmdNavi3xInstance gpu(context, options);
+    CHECK(!gpu.start() && gpu.error() == StartError::kBringUp && (board.command() & 0x6) == 0);
+    CHECK(std::string(gpu.status()).find("VRAM window mapped uncached") != std::string::npos);
+  }
+#if defined(__x86_64__)
+  static_assert(kVramViewByteAccessSafe, "x86-64 takes byte access to the uncached window");
+#else
+  static_assert(!kVramViewByteAccessSafe, "byte access is assumed on x86-64 only");
+#endif
 }
 
 // The video BIOS read in start() (AmdNavi3xVbios) from the VRAM window of a posted Navi 31, and the reset host built over its BIOS scratch
@@ -515,6 +619,7 @@ int main() {
   test_reset_check();
   test_bring_up_option();
   test_vbios_and_reset_host();
+  test_scanout_reservation();
   if (g_failed) {
     printf("AmdNavi3xInstanceTest: %d failed\n", g_failed);
     return 1;

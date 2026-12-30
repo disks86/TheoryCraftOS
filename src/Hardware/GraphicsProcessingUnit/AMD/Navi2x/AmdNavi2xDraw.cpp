@@ -258,4 +258,65 @@ Optional<uint64_t> cmask_image_allocation_bytes(uint64_t bytes, bool has_cmask, 
   return (bytes + mask) & ~mask;
 }
 
+// --- conditional rendering and task / mesh dispatch
+
+void emit_set_predication(AmdCorePm4Writer& w, const Predication& p, const CpFirmwareVersions& versions) {
+  const uint32_t pred_op = static_cast<uint32_t>(p.op);
+  const bool clear = p.op == PredicationOp::kClear;
+  const bool bad_address = !clear && (p.address >= kAddressLimit || (p.address & 0xF) != 0);
+  const bool no_bool32 = p.op == PredicationOp::kBool32 && !predication_32bit_supported(versions);
+  if (pred_op > static_cast<uint32_t>(PredicationOp::kBool32) || bad_address || no_bool32 || (clear & p.continue_set)) [[unlikely]] {
+    w.refuse();
+    return;
+  }
+  const uint64_t address = clear ? 0 : p.address;
+  const uint32_t control = uint32_t{p.draw_if_visible} << 8 | uint32_t{p.no_wait} << 12 | pred_op << 16 | uint32_t{p.continue_set} << 31;
+  const uint32_t body[] = {control, lo32(address), hi32(address)};
+  emit_type3(w, op::kSetPredication, body);
+}
+
+void emit_dispatch_taskmesh_gfx(AmdCorePm4Writer& w, const TaskMeshGfx& d) {
+  if (!sh_offset_ok(d.xyz_dim_reg) || !sh_offset_ok(d.ring_entry_reg)) [[unlikely]] {
+    w.refuse();
+    return;
+  }
+  const uint32_t body[] = {d.xyz_dim_reg | d.ring_entry_reg << 16,
+                           uint32_t{d.linear_dispatch} << 28 | uint32_t{d.mode1} << 29 | uint32_t{d.xyz_dim_enable} << 30 |
+                               uint32_t{d.thread_trace_marker} << 31,
+                           d.draw_initiator};
+  emit_type3(w, kDispatchTaskmeshGfx, body);
+}
+
+void emit_dispatch_taskmesh_direct_ace(AmdCorePm4Writer& w, uint32_t x, uint32_t y, uint32_t z, const DispatchFlags& flags,
+                                       uint32_t ring_entry_reg) {
+  if (!sh_offset_ok(ring_entry_reg)) [[unlikely]] {
+    w.refuse();
+    return;
+  }
+  const uint32_t body[] = {x, y, z, dispatch_initiator(flags), ring_entry_reg};
+  emit_type3(w, kDispatchTaskmeshDirectAce, body, true);
+}
+
+TaskMeshPlan taskmesh_indirect_plan(bool zero_count_safe, bool count_indirect, uint32_t count) {
+  if (zero_count_safe) return TaskMeshPlan::kEmit;
+  if (count_indirect) return TaskMeshPlan::kRefuse;
+  return count == 0 ? TaskMeshPlan::kSkip : TaskMeshPlan::kEmit;
+}
+
+void emit_dispatch_taskmesh_indirect_multi_ace(AmdCorePm4Writer& w, const TaskMeshIndirectAce& d, bool zero_count_safe) {
+  const bool bad_count_address = d.count_indirect && (d.count_address >= kAddressLimit || (d.count_address & 3) != 0);
+  if (taskmesh_indirect_plan(zero_count_safe, d.count_indirect, d.count) != TaskMeshPlan::kEmit || d.data_address >= kAddressLimit ||
+      (d.data_address & 3) != 0 || bad_count_address || !sh_offset_ok(d.ring_entry_reg) || !sh_offset_ok(d.dispatch_index_reg) ||
+      !sh_offset_ok(d.xyz_dim_reg) || d.stride == 0 || (d.stride & 3) != 0) [[unlikely]] {
+    w.refuse();
+    return;
+  }
+  const uint64_t count_address = d.count_indirect ? d.count_address : 0;
+  const uint32_t flags = uint32_t{d.thread_trace_marker} | uint32_t{d.count_indirect} << 1 | uint32_t{d.dispatch_index_enable} << 2 |
+                         uint32_t{d.xyz_dim_enable} << 3 | d.dispatch_index_reg << 16;
+  const uint32_t body[] = {lo32(d.data_address), hi32(d.data_address), d.ring_entry_reg,         flags, d.xyz_dim_reg, d.count,
+                           lo32(count_address),  hi32(count_address),  d.stride, dispatch_initiator(d.flags)};
+  emit_type3(w, kDispatchTaskmeshIndirectMultiAce, body, true);
+}
+
 }  // namespace hardware::amd_navi2x

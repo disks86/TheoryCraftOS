@@ -109,6 +109,10 @@ void unposted(uint16_t chipset, uint16_t device) {
     CHECK(devinit_start != SIZE_MAX && fb != SIZE_MAX && devinit_start < fb);
     CHECK((b.bar0.peek(0x02240c) & 2) != 0);
     CHECK(b.bar0.writes_to(0x000260).empty());   // section 16
+    // 15: no open clock control on GM200..GP108: no performance levels, the boot clocks kept.
+    CHECK(d.perf() == nullptr);
+    CHECK(strstr(d.perf_missing(), "no open clock control") != nullptr);
+    CHECK(d.set_performance_level(0) == S::Unsupported);
     d.stop();
   }
   CHECK(b.untouched());

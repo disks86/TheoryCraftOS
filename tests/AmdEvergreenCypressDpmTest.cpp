@@ -42,6 +42,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomVoltage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenDefs.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressAtom.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenBtcDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMicrocode.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenRegisters.hpp"
@@ -61,7 +62,8 @@ static int g_failed = 0;
 
 namespace {
 
-constexpr uint16_t kCypress = 0x6898, kJuniper = 0x68B8, kCedar = 0x68E0, kTurks = 0x6758;
+constexpr uint16_t kCypress = 0x6898, kJuniper = 0x68B8, kCedar = 0x68E0, kTurks = 0x6758, kLombok = 0x6840, kBarts = 0x6738, kCayman = 0x6718;
+constexpr uint8_t kMsgEnableUlv = 0x62, kMsgDisableUlv = 0x63;
 constexpr uint32_t kRef = 2700;   // 27 MHz engine and memory references
 constexpr uint32_t kStateTable = 0x6400, kSoftRegs = 0x6A00, kMcTable = 0x6C00;
 constexpr uint8_t kMsgHalt = 0x10, kMsgResume = 0x11, kMsgZeroLevels = 0x13, kMsgTwoLevels = 0x15, kMsgThermal = 0x16, kMsgSwitch = 0x20,
@@ -427,7 +429,7 @@ void images() {
   std::vector<uint8_t> set(64);
   CHECK(cy_serialize_mc_set(mc, 2, ByteView(set.data(), set.size())));
   CHECK(set[3] == 102 && set[7] == 9 && set[11] == 0);
-  CHECK(!cy_serialize_mc_set(mc, 16, ByteView(set.data(), set.size())));
+  CHECK(!cy_serialize_mc_set(mc, cy_dpm::kMaxMcEntries, ByteView(set.data(), set.size())));
   CHECK(!cy_serialize_mc_set(mc, 0, ByteView(set.data(), 60)));
   std::vector<uint8_t> whole(388);
   CyState boot = Board::performance();
@@ -651,7 +653,7 @@ void failures() {
   {  // Not set up; not a Cypress-DPM chip.
     Board b;
     CHECK(b.dpm.enable(b.fw.firmware, Board::boot()) == CyDpmStatus::NotSetUp);
-    Board t(kTurks);
+    Board t(kCayman);   // Cayman has its own DPM (15.7.2)
     t.dpm.setup(t.board(), nullptr);
     CHECK(t.dpm.enable(t.fw.firmware, Board::boot()) == CyDpmStatus::NotEvergreen);
   }
@@ -963,6 +965,155 @@ void vram_and_board() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// BTC (15.7.1): the Cypress engine with the BTC additions on a Lombok (Turks) board.
+
+// A VBIOS memory-clock table: RAS (varies), MISC1 (varies: the EMRS/MRS entries follow it), CAS (constant).
+hardware::amd_atom::AtomMcRegisterTable btc_vbios() {
+  hardware::amd_atom::AtomMcRegisterTable t;
+  t.register_count = 3;
+  t.registers[0].index = static_cast<uint16_t>(reg::btc::kMcSeqRasTiming >> 2);
+  t.registers[1].index = static_cast<uint16_t>(reg::btc::kMcSeqMisc1 >> 2);
+  t.registers[2].index = static_cast<uint16_t>(reg::btc::kMcSeqCasTiming >> 2);
+  t.range_count = 3;
+  const uint32_t mclk[3] = {40000, 80000, 125000};
+  for (uint32_t e = 0; e < 3; ++e) {
+    t.ranges[e].max_mclk_10khz = mclk[e];
+    t.ranges[e].values[0] = 0x1000 + e;
+    t.ranges[e].values[1] = ((0x10u + e) << 16) | (0x20u + e);
+    t.ranges[e].values[2] = 0x7777;
+  }
+  return t;
+}
+
+CyBtcBoard btc_board(const hardware::amd_atom::AtomMcRegisterTable* vbios) {
+  CyBtcBoard bb;
+  bb.ulv = true;
+  bb.ulv_level = {15700, 30000, 900, 1000, 0};
+  bb.vbios_mc = vbios;
+  bb.stutter_threshold_10khz = btc_stutter_threshold(kLombok);
+  return bb;
+}
+
+void btc_engine() {
+  const hardware::amd_atom::AtomMcRegisterTable vbios = btc_vbios();
+  Board b(kLombok);
+  drivertest::RegisterModel& m = b.gpu.mmio;
+  namespace bt = reg::btc;
+  m.poke(bt::kMcPmgAutoCfg, 0x00000003);
+  m.poke(bt::kMcPmgCmdEmrs, 0xAAAA0000), m.poke(bt::kMcPmgCmdMrs, 0xBBBB0000);
+  b.dpm.setup(b.board(), &b.uvd);
+  b.dpm.setup_btc(btc_board(&vbios));
+  CHECK(b.dpm.enable(b.fw.firmware, Board::boot()) == CyDpmStatus::Ok);
+  CHECK(b.dpm.btc() && b.dpm.dynamic_ac_timing() && b.dpm.btc_mc_status() == BtcMcStatus::Ok && !b.dpm.ulv_enabled());
+  // No S0/S1 forcing and no ATOM AC timing reads on BTC: the table is the VBIOS's.
+  CHECK(b.first_write(eg::kMcSeqCg, 0xFF, cy_dpm::kSeqDramconfS0) == SIZE_MAX && b.atom.ac_calls.empty());
+  // The MC table: RAS, MISC1, EMRS, MRS (CAS constant), the _LP shadows as S0.
+  CHECK(b.byte(kMcTable) == 4);
+  CHECK(b.be16(kMcTable + 4) == (bt::kMcSeqRasTimingLp >> 2) && b.be16(kMcTable + 6) == (bt::kMcSeqRasTiming >> 2));
+  CHECK(b.be16(kMcTable + 4 + 8) == (bt::kMcSeqPmgCmdEmrsLp >> 2) && b.be16(kMcTable + 4 + 12) == (bt::kMcSeqPmgCmdMrsLp >> 2));
+  // data[1]: the ULV memory clock's entry (30000: entry 0).
+  CHECK(b.be32(kMcTable + 0x44 + 64) == 0x1000 && b.be32(kMcTable + 0x44 + 64 + 8) == 0xAAAA0010);
+  // Stutter: MC_PMG_AUTO_CFG (bit 9 was clear) and the stutter flag on levels at or below 300 MHz.
+  CHECK(m.peek(bt::kMcPmgAutoCfg) == ((0x3u & 0xFFFFFC0B) | 0x204));
+  const uint32_t initial = kStateTable + 0xB8, acpi = kStateTable + 0x1D0, ulv = kStateTable + 0x400;
+  CHECK((b.byte(level_at(initial, 0) + pl::kMcFlags) & sl::kSmcMcStutterEn) == 0);   // the initial state keeps only the EDC flags
+  // ACPI uses MC set 0 on BTC; the ULV state: DC flag, F0, MC set 1, the ULV clocks; the ULV registers.
+  CHECK(b.byte(level_at(acpi, 0) + pl::kAcIndex) == 0);
+  CHECK(b.byte(ulv) == sl::kPpsmcSwstateFlagDc);
+  for (uint32_t i = 0; i < 3; ++i) {
+    CHECK(b.byte(level_at(ulv, i) + pl::kArbValue) == cy_dpm::kArbF0 && b.byte(level_at(ulv, i) + pl::kAcIndex) == 1);
+    CHECK(b.be32(level_at(ulv, i) + pl::kSclk + 0x14) == 15700 && b.be32(level_at(ulv, i) + pl::kMclk + 0x20) == 30000);
+  }
+  CHECK(m.peek(bt::kCgUlvControl) == 0x1450 && m.peek(bt::kCgUlvParameter) == 0x00040035);
+  // Clock gating: the Turks enable sequences ran (their last entries hold).
+  const BtcCgSequences cg = btc_cg_sequences(b.c);
+  const power_tables::CgEntry& cg_last = cg.mgcg_enable[cg.mgcg_enable.size() - 1];
+  CHECK((m.peek(cg_last.offset) & cg_last.mask) == (cg_last.value & cg_last.mask));
+  CHECK(b.messages_copy() == std::vector<uint8_t>({kMsgNoDisplay}));
+
+  // A switch to a state whose low level is the ULV level: DisableULV first, the boot timings in set 0, EnableULV last.
+  b.clear_messages();
+  b.atom.dram_calls.clear();
+  CyState perf = Board::performance();
+  perf.levels[0] = {15700, 30000, 900, 1000, 0};
+  CHECK(b.dpm.set_state(perf) == CyDpmStatus::Ok);
+  CHECK(b.messages_copy() == std::vector<uint8_t>({kMsgDisableUlv, kMsgNoForced, kMsgTwoLevels, kMsgHalt, kMsgResume, kMsgSwitch, kMsgEnableUlv}));
+  CHECK(b.dpm.ulv_enabled() && b.sram_model.word(kSoftRegs + 0x9C) == 0);
+  CHECK((b.byte(level_at(kStateTable + 0x2E8, 0) + pl::kMcFlags) & sl::kSmcMcStutterEn) != 0);   // 300 MHz: stutter
+  CHECK(!b.atom.dram_calls.empty() && b.atom.dram_calls.front() == std::make_pair(15700u, 30000u));
+  CHECK(b.atom.dram_calls.back() == std::make_pair(15700u, 30000u));   // the ULV timings into set 0 last
+  CHECK(eg::kMcArbBurstTime_State0.take(static_cast<uint32_t>(m.peek(eg::kMcArbBurstTime))) == cy_burst_time(true, 15700, 30000));
+  // A UVD state: the soft register is 1 and the thresholds are BTC's UVD values; its low memory clock is not the ULV one: no ULV.
+  b.clear_messages();
+  CyState video = Board::performance();
+  video.uvd = true;
+  video.levels[0].mclk_10khz = 35000;   // not the ULV memory clock
+  CHECK(b.dpm.set_state(video) == CyDpmStatus::Ok);
+  CHECK(b.sram_model.word(kSoftRegs + 0x9C) == 1);
+  const std::vector<uint8_t> msgs = b.messages_copy();
+  CHECK(!msgs.empty() && msgs.front() == kMsgDisableUlv && msgs.back() == kMsgSwitch && !b.dpm.ulv_enabled());
+  const UAndP low = calculate_u_and_p(1000, kRef, 16), high = calculate_u_and_p(400000, kRef, 16);
+  uint32_t at[3];
+  CHECK(cy_thresholds(video, low.p, high.p, at, btc_activity(true, true)));
+  const uint32_t driver = kStateTable + 0x2E8;
+  CHECK(b.be32(level_at(driver, 1) + pl::kAT) == at[1]);
+  // The stutter flag: 90000 and 120000 are above the threshold.
+  CHECK((b.byte(level_at(driver, 2) + pl::kMcFlags) & sl::kSmcMcStutterEn) == 0);
+  // DisableULV refused: the switch fails before anything else changes.
+  b.refuse.insert(kMsgDisableUlv);
+  CHECK(b.dpm.set_state(perf) == CyDpmStatus::SmcFailed);
+  b.refuse.clear();
+  CHECK(b.dpm.set_state(perf) == CyDpmStatus::Ok && b.dpm.ulv_enabled());
+  // Disable: DisableULV, the disable sequences.
+  b.clear_messages();
+  b.dpm.disable();
+  CHECK(!b.dpm.enabled() && !b.dpm.ulv_enabled());
+  const std::vector<uint8_t> off = b.messages_copy();
+  CHECK(!off.empty() && off.front() == kMsgDisableUlv);
+  const power_tables::CgEntry& cg_off = cg.mgcg_disable[cg.mgcg_disable.size() - 1];
+  CHECK((m.peek(cg_off.offset) & cg_off.mask) == (cg_off.value & cg_off.mask));
+  CHECK(b.sram_model.bad_accesses() == 0);
+
+  {  // No VBIOS table: no dynamic AC timing, the levels use set 0; Barts has no stutter.
+    Board n(kBarts);
+    n.gpu.mmio.poke(bt::kMcPmgAutoCfg, 0x3);
+    CyBtcBoard bb = btc_board(nullptr);
+    bb.stutter_threshold_10khz = btc_stutter_threshold(kBarts);
+    n.dpm.setup(n.board(), &n.uvd);
+    n.dpm.setup_btc(bb);
+    CHECK(n.dpm.enable(n.fw.firmware, Board::boot()) == CyDpmStatus::Ok);
+    CHECK(!n.dpm.dynamic_ac_timing() && n.dpm.btc_mc_status() == BtcMcStatus::NoRanges);
+    CHECK(n.byte(level_at(kStateTable + 0x400, 0) + pl::kAcIndex) == 0 && n.gpu.mmio.peek(bt::kMcPmgAutoCfg) == 0x3);
+    CHECK((n.byte(level_at(kStateTable + 0xB8, 0) + pl::kMcFlags) & sl::kSmcMcStutterEn) == 0);
+  }
+  {  // A VBIOS table with 17 changing registers: dynamic AC timing off, the reason kept.
+    hardware::amd_atom::AtomMcRegisterTable wide;
+    wide.register_count = 17;
+    wide.range_count = 2;
+    for (uint32_t r = 0; r < 17; ++r) {
+      wide.registers[r].index = static_cast<uint16_t>(0x2800 / 4 + r);
+      wide.ranges[0].values[r] = r, wide.ranges[1].values[r] = r + 1;
+    }
+    Board w(kTurks);
+    w.dpm.setup(w.board(), &w.uvd);
+    w.dpm.setup_btc(btc_board(&wide));
+    CHECK(w.dpm.enable(w.fw.firmware, Board::boot()) == CyDpmStatus::Ok);
+    CHECK(!w.dpm.dynamic_ac_timing() && w.dpm.btc_mc_status() == BtcMcStatus::TooManyRegisters);
+  }
+  {  // No ULV level: no ULV messages in the switch.
+    Board u(kTurks);
+    CyBtcBoard bb = btc_board(&vbios);
+    bb.ulv = false;
+    u.dpm.setup(u.board(), &u.uvd);
+    u.dpm.setup_btc(bb);
+    CHECK(u.dpm.enable(u.fw.firmware, Board::boot()) == CyDpmStatus::Ok);
+    u.clear_messages();
+    CHECK(u.dpm.set_state(perf) == CyDpmStatus::Ok);
+    CHECK(u.messages_copy() == std::vector<uint8_t>({kMsgNoForced, kMsgTwoLevels, kMsgHalt, kMsgResume, kMsgSwitch}));
+  }
+}
+
 // Several threads on one DPM: state changes, forcing and display changes interleave under the DPM's lock.
 void threads() {
   Board b;
@@ -997,6 +1148,7 @@ int main() {
   spread_spectrum();
   other_chips();
   vram_and_board();
+  btc_engine();
   threads();
   if (g_failed == 0) printf("AmdEvergreenCypressDpmTest: all passed\n");
   return g_failed == 0 ? 0 : 1;

@@ -53,6 +53,8 @@ struct VbiosSpec {
   std::vector<VbiosModule> modules{VbiosModule{}};
   uint8_t apu_type = 0x18;           // DMI type 17: DDR4
   uint8_t apu_channels = 2;
+  // ASIC_Init 2.1 bytecode (empty: no ASIC_Init command), for the POST after a reset (AtomBios.md 7.6).
+  std::vector<uint8_t> asic_init;
 };
 
 inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
@@ -93,6 +95,7 @@ inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
     }
     (void)b.data(data::kvram_info, body, 2, 3);
   }
+  if (!spec.asic_init.empty()) (void)b.command(hardware::amd_atom::command::kASIC_Init, spec.asic_init, 0, 72, 2, 1);
   std::vector<uint8_t> image = b.build();
   image.resize(static_cast<size_t>(image[2]) * 512, 0);   // the length byte covers whole 512-byte blocks
   return image;

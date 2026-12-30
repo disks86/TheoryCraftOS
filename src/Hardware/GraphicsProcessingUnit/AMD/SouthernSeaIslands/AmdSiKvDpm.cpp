@@ -683,6 +683,26 @@ bool AmdSiKvDpm::snapshot(KvAdjustedState* state, KvPlatform* platform) {
   return true;
 }
 
+bool AmdSiKvDpm::dpm_running() {
+  kernel::ScopedMutex lock(mutex_);
+  return enabled_;
+}
+
+bool AmdSiKvDpm::current_clocks(uint32_t* sclk_10khz, uint32_t* mclk_10khz) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!enabled_) return false;
+  const uint32_t index = g7::kTargetAndCurrentProfileIndex_CurrSclkIndex.take(access_.smc_read(g7::kTargetAndCurrentProfileIndex));
+  *sclk_10khz = index < level_count_ ? levels_[index].sclk_10khz : 0;
+  *mclk_10khz = platform_.boot_uma_clock_10khz;
+  return true;
+}
+
+// 15.5: SMC 0xC0300E0C, degrees C = value / 8 - 49 (AmdSiSmc).
+bool AmdSiKvDpm::temperature(int32_t* millicelsius) {
+  *millicelsius = smc_.temperature_millicelsius();
+  return true;
+}
+
 KvDpmStatus AmdSiKvDpm::set_thermal_range(int32_t low_milli, int32_t high_milli) {
   kernel::ScopedMutex lock(mutex_);
   return set_thermal_range_locked(low_milli, high_milli);

@@ -89,6 +89,9 @@ struct MesBlockConfig {
   bool limit_single_process = false;             // process isolation enforced
   bool sriov = false;                            // a VF: the MES info area, the VF command time-out
   bool emulation = false;                        // the emulation time-out (x 100)
+  // 16.5 `amdgpu_user_queue` = 2 (user queues only): the kernel keeps no VMID for its own contexts, so VMIDs 1 to 15 of both hubs go to
+  // the MES in SET_HW_RESOURCES (9.1 "VMIDs"); otherwise it keeps 0 to 7 (kKernelVmidMask).
+  bool kernel_queues_disabled = false;
   driver::IRegisterSpace* doorbells = nullptr;   // BAR 2
 };
 

@@ -53,7 +53,8 @@ const char* dpm_level_status_name(DpmLevelStatus status) {
 DpmLevelStatus sclk_params(uint32_t sclk_10khz, uint32_t reference_10khz, uint32_t ref_div, uint32_t post_div, const SpllWords& initial,
                            const EngineSpread* spread, SclkParams* out) {
   if (!out) [[unlikely]] return DpmLevelStatus::BadClock;
-  if (sclk_10khz == 0 || reference_10khz == 0 || post_div == 0) [[unlikely]] return DpmLevelStatus::BadClock;
+  // An engine clock of 0 is valid: the SPLL table of 1.7 starts at 0 (fbdiv 0).
+  if (reference_10khz == 0 || post_div == 0) [[unlikely]] return DpmLevelStatus::BadClock;
   if (!fits(ref_div, g6::kCgSpllFuncCntl_SpllRefDiv.bits) || !fits(post_div, g6::kCgSpllFuncCntl_SpllPdivA.bits)) [[unlikely]] {
     return DpmLevelStatus::DoesNotFit;
   }

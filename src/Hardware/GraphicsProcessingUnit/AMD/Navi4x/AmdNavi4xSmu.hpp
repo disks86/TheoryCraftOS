@@ -38,6 +38,7 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMetrics.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuStart.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xGfxOff.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xPsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xSmuTables.hpp"
@@ -188,7 +189,7 @@ struct PstateClocks {
   uint32_t gfx_standard_mhz = 0, gfx_peak_mhz = 0, uclk_standard_mhz = 0, uclk_peak_mhz = 0;
 };
 
-class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
+class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks, public IGfxOffSmu {
  public:
   static constexpr uint64_t kMetricsIntervalUs = 1000;   // 6.8 step 4
   static constexpr uint64_t kMode1WaitUs = 1'000'000;    // FirmwarePspSmu 15.9: 1000 ms on MP1 14.0.2
@@ -230,6 +231,12 @@ class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
   // with ULPS (3). resume() follows. InvalidArgument: not in BACO, or the scratch registers outside the register BAR.
   [[nodiscard]] amd_fw::SmuStatus exit_baco(uint32_t bios_scratch0);
   bool in_baco() const { return baco_ != BacoState::kNone; }
+
+  // --- 15.2 GFXOFF: usable when running with FEATURE_GFXOFF enabled (decided by start()).
+  bool gfxoff_supported() const { return running_ && gfxoff_feature_; }
+  // IGfxOffSmu: AllowGfxOff (0x28) / DisallowGfxOff (0x29) with argument 0. InvalidArgument when not running, NotSupported without the
+  // feature.
+  [[nodiscard]] amd_fw::SmuStatus set_gfxoff(bool allow) override;
 
   bool running() const { return running_; }
   const PowerplayFacts& powerplay() const { return facts_; }
@@ -292,6 +299,7 @@ class AmdNavi4xSmu final : private amd_fw::ISwsmuStartHooks {
   enum class BacoState : uint8_t { kNone, kEntered, kArmed };
   BacoState baco_ = BacoState::kNone;
   bool baco_usable_ = false, bamaco_ = false;   // kept across suspend() for enter_baco()
+  bool gfxoff_feature_ = false;
 };
 
 }  // namespace hardware::amd_navi4x

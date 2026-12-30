@@ -184,7 +184,7 @@ class AmdNavi4xGart {
   [[nodiscard]] bool restore(ConstByteView saved);
 
  private:
-  [[nodiscard]] MemoryStatus flush_if_live();
+  [[nodiscard]] MemoryStatus flush(bool live);
 
   driver::IRegisterSpace& aperture_;
   AmdNavi4xTlb& tlb_;

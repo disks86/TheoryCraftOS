@@ -230,7 +230,9 @@ class AmdNavi4xCpRing {
     return finish(writer, start, max_words);
   }
   // The same, followed by the fence of the next sequence number (RELEASE_MEM, or the KIQ fence), whose number goes to `sequence`. When
-  // `fill` is refused the fence alone is still published in its place (the number is taken), and kBadConfig is returned.
+  // `fill` is refused the fence alone is still published in its place (the number is taken and also goes to `sequence`), and kBadConfig
+  // is returned; a refusal before anything was reserved leaves `sequence` alone. `fill` runs under the ring's lock, so the fence of the
+  // job before this one is `fences()->last_emitted() - 1` inside it, whoever else submits on the ring.
   template <class Fill>
   [[nodiscard]] CpStatus submit_fenced(uint32_t max_words, bool interrupt, uint64_t* sequence, Fill&& fill);
   // A fence of the next sequence number (RELEASE_MEM on graphics and compute, the KIQ's WRITE_DATA fence on a KIQ) with or without the
@@ -256,6 +258,15 @@ class AmdNavi4xCpRing {
   // reset the hardware queue first and maps it again afterwards.
   [[nodiscard]] CpStatus restore_after_reset();
   bool descriptor_saved() const { return saved_; }
+  // Every emitted fence taken as complete (recovery, 15.4): the waiters are released and the fence memory is set to the last sequence
+  // emitted, so that a later job's pipeline sync on the ring (WAIT_REG_MEM on this fence) does not wait for a job that died with the
+  // queue.
+  void force_completion();
+  // Jobs the kernel itself put on the ring outside the CS schedulers (the 3D device's indirect buffers, AmdNavi4xGdRingQueue), counted
+  // inside their submit_fenced() fill. The CS ring reads the count inside its own fill: a change means another context ran, so its
+  // job switches context.
+  void note_kernel_job() { __atomic_fetch_add(&kernel_jobs_, 1, __ATOMIC_RELAXED); }
+  uint64_t kernel_jobs() const { return __atomic_load_n(&kernel_jobs_, __ATOMIC_RELAXED); }
 
   CpRingKind kind() const { return kind_; }
   uint32_t doorbell_index() const { return doorbell_index_; }
@@ -283,6 +294,7 @@ class AmdNavi4xCpRing {
   [[nodiscard]] CpStatus finish(amd_core::AmdCorePm4Writer& writer, uint32_t start, uint32_t max_words);
   uint32_t load_slot() const;
   void store_slot(uint32_t value);
+  void force_completion_locked();   // force_completion() with the lock held
 
   CpRingContext context_;
   CpRingKind kind_;
@@ -294,6 +306,7 @@ class AmdNavi4xCpRing {
   uint32_t dwords_ = 0;
   bool mes_frames_ = true;
   bool saved_ = false;
+  uint64_t kernel_jobs_ = 0;
   // The descriptor as first built (10.3, 15.5: restored rather than rebuilt after a reset or a resume). Cold: read only on recovery.
   uint32_t saved_descriptor_[mqd_compute::kDwords] = {};
   static_assert(mqd_compute::kDwords == mqd_gfx::kDwords, "one saved copy holds either descriptor");
@@ -336,6 +349,7 @@ inline CpStatus AmdNavi4xCpRing::submit_fenced(uint32_t max_words, bool interrup
   amd_core::AmdCorePm4Writer alone(ring_->words(), start, room, amd_core::CpGeneration::kGfx12);
   fence(alone);
   (void)finish(alone, start, max_words + fence_words);
+  *sequence = number;
   return CpStatus::kBadConfig;
 }
 

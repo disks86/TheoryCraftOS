@@ -109,7 +109,7 @@ class PvrRogueObjects {
   static bool unheld(const SharedPointer<PvrRogueFreeList>& list, PvrRogueFreeListRegistry& registry);
   static bool unheld(const SharedPointer<PvrRogueZsBuffer>& buffer, PvrRogueZsBufferRegistry& registry);
   template <class T>
-  static GpuStatus move_to_dead(List<SharedPointer<T>>& live, List<SharedPointer<T>>& dead, const T* object);
+  [[nodiscard]] static GpuStatus move_to_dead(List<SharedPointer<T>>& live, List<SharedPointer<T>>& dead, const T* object);
   template <class F>
   void for_each_context(F&& f);
 

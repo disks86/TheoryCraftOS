@@ -130,6 +130,19 @@ class TestPlatform final : public IAmdGfx9BringUpPlatform, public IGmcPlatform, 
     }
     buffer = BringUpBuffer();
   }
+  // 8.4: the table stays where the bring-up built it (these GPU addresses are all below 1 TiB); refused on request.
+  bool place_cp_table(ArrayView<const uint32_t> table, uint64_t* mc_address) override {
+    ++cp_table_placements;
+    *mc_address = 0;
+    if (refuse_cp_table) return false;
+    for (Block& b : blocks_) {
+      if (b.words && b.words->data() == table.data()) {
+        *mc_address = b.gpu;
+        return true;
+      }
+    }
+    return false;
+  }
   bool load_microcode(bool resume, MicrocodeState* out) override {
     ++loads;
     load_at = bar_.write_count();
@@ -140,7 +153,7 @@ class TestPlatform final : public IAmdGfx9BringUpPlatform, public IGmcPlatform, 
     out->versions.me_feature = 52;
     out->versions.pfp = 0xC0;
     out->versions.pfp_feature = 52;
-    out->versions.mec = 0x1B0;
+    out->versions.mec = mec_version;
     out->versions.mec_feature = 52;
     out->sdma_version = 430;     // SDMA 4.0.0 >= 430: page queues (8.3)
     out->rlc = &rlc;
@@ -159,6 +172,8 @@ class TestPlatform final : public IAmdGfx9BringUpPlatform, public IGmcPlatform, 
     return setup;
   }
   void unload_microcode(bool suspend) override { unloads.push_back(suspend); }
+  uint32_t cp_table_placements = 0;
+  bool refuse_cp_table = false;
   IGmcPlatform& gmc_platform() override { return *this; }
   IAmdGfx9IhPlatform& ih_platform() override { return *this; }
 
@@ -183,6 +198,7 @@ class TestPlatform final : public IAmdGfx9BringUpPlatform, public IGmcPlatform, 
   uint64_t load_at = 0;
   bool resumed_load = false;
   bool microcode_ok = true;
+  uint32_t mec_version = 0x1B0;   // >= 0x193: the combined write-then-wait on the KIQ (8.3, GC 9.0.1)
   std::vector<bool> unloads;
   RlcFirmware rlc;
   bool cp_images = false, without_mec2 = false;
@@ -570,6 +586,179 @@ void test_arcturus_and_aldebaran() {
   }
 }
 
+// 9.6: once the bring-up runs, the TLB flushes go through the KIQ; before init and after fini through MMIO engine 17.
+void test_kiq_flushes() {
+  Rig rig;
+  CHECK(!rig.gmc.kiq_attached());
+  CHECK(rig.bring_up.init(rig.params(), nullptr));
+  CHECK(rig.gmc.kiq_attached());
+  const hub::Layout* G = hub_layout(Chip::kVega10, HubId::kGfx);
+  const hub::Layout* M = hub_layout(Chip::kVega10, HubId::kMm0);
+  CHECK(G != nullptr && M != nullptr);
+  if (G == nullptr || M == nullptr) return;
+  rig.hubs[0]->clear();
+  rig.hubs[1]->clear();
+  // One write-then-wait (WAIT_REG_MEM operation 1) on engine 17's REQ / ACK, reference the request word, mask the VMID bit.
+  CHECK(rig.gmc.flush_vmid(5, HubId::kGfx, FlushType::kLightweight) == HubStatus::kOk);
+  auto waits = rig.engines.wait_packets();
+  CHECK_EQ(waits.size(), 1);
+  if (waits.size() == 1) {
+    CHECK_EQ((waits[0][1] >> 6) & 3, 1);
+    CHECK_EQ(waits[0][2], hub_word(Chip::kVega10, HubId::kGfx, G->inv_req) + 17);
+    CHECK_EQ(waits[0][3], hub_word(Chip::kVega10, HubId::kGfx, G->inv_ack) + 17);
+    CHECK_EQ(waits[0][4], invalidate_request(*G, 5, FlushType::kLightweight));
+    CHECK_EQ(waits[0][5], 1u << 5);
+  }
+  CHECK_EQ(rig.hubs[0]->requests().size(), 1);
+  // MMHUB through the KIQ: no semaphore (one packet).
+  CHECK(rig.gmc.flush_vmid(7, HubId::kMm0, FlushType::kLegacy) == HubStatus::kOk);
+  CHECK_EQ(rig.hubs[1]->requests().size(), 1);
+  CHECK_EQ(rig.hubs[1]->acquired(), 0);
+  CHECK_EQ(rig.engines.wait_packets().size(), 2);
+  // The PASID flush: INVALIDATE_TLBS with DST_SEL 1, ALL_HUB, PASID, FLUSH_TYPE; no register walk.
+  uint32_t flushed = 0xDEAD;
+  const uint64_t athub_reads = rig.gpu.bar.read_count(4ull * (bases(Chip::kVega10).athub + 0x0C + 1));
+  CHECK(rig.gmc.flush_pasid(0x1234, FlushType::kHeavyweight, true, &flushed) == HubStatus::kOk);
+  CHECK_EQ(flushed, 0);
+  auto tlbs = rig.engines.tlb_packets();
+  CHECK_EQ(tlbs.size(), 1);
+  if (tlbs.size() == 1) CHECK_EQ(tlbs[0][1], 1u | 1u << 4 | 0x1234u << 5 | 2u << 29);
+  CHECK_EQ(rig.gpu.bar.read_count(4ull * (bases(Chip::kVega10).athub + 0x0C + 1)), athub_reads);
+  CHECK(rig.gmc.flush_pasid(0x1234, static_cast<FlushType>(3), false) == HubStatus::kBadConfig);
+  // An ACK that never comes: the KIQ stalls on the wait, its fence never lands, the flush fails.
+  rig.hubs[0]->set_deaf(true);
+  CHECK(rig.gmc.flush_vmid(3, HubId::kGfx, FlushType::kLegacy) == HubStatus::kKiqFailed);
+  CHECK(rig.engines.stalls() >= 1);
+  rig.hubs[0]->set_deaf(false);
+  CHECK_EQ(rig.engines.violations(), 0);
+  // After the fini the flushes are MMIO again (the KIQ is gone).
+  CHECK(rig.bring_up.fini(GfxFiniReason::kUnload));
+  CHECK(!rig.gmc.kiq_attached());
+  const size_t before = rig.engines.wait_packets().size();
+  rig.hubs[1]->clear();
+  CHECK(rig.gmc.flush_vmid(7, HubId::kMm0, FlushType::kLegacy) == HubStatus::kOk);
+  CHECK_EQ(rig.engines.wait_packets().size(), before);
+  CHECK_EQ(rig.hubs[1]->acquired(), 1);   // the MMIO path takes MMHUB's semaphore
+}
+
+// 8.3: MEC firmware below the write-then-wait gate: a KIQ register write, then KIQ reads of ACK.
+void test_kiq_flush_old_firmware() {
+  Rig rig;
+  rig.platform.mec_version = 0x190;
+  CHECK(rig.bring_up.init(rig.params(), nullptr));
+  rig.hubs[0]->clear();
+  const uint32_t writes = rig.engines.opcode_count(0x37), copies = rig.engines.opcode_count(0x40);
+  CHECK(rig.gmc.flush_vmid(4, HubId::kGfx, FlushType::kLegacy) == HubStatus::kOk);
+  CHECK(rig.engines.wait_packets().empty());
+  CHECK_EQ(rig.hubs[0]->requests().size(), 1);
+  CHECK(rig.engines.opcode_count(0x37) > writes);   // the request (and the fences)
+  CHECK(rig.engines.opcode_count(0x40) > copies);   // the ACK read
+  // The ACK never set: the reads go on until the usual timeout.
+  rig.hubs[0]->set_deaf(true);
+  CHECK(rig.gmc.flush_vmid(4, HubId::kGfx, FlushType::kLegacy) == HubStatus::kAckTimeout);
+  rig.hubs[0]->set_deaf(false);
+  CHECK(rig.bring_up.fini(GfxFiniReason::kUnload));
+}
+
+// 15.8 / 18 step 11: the GDS clear and the counter reset at cold boot of a GFX RAS chip, not on a resume.
+void test_ras_late_init() {
+  Rig rig(Chip::kArcturus);
+  BringUpParams p = rig.params();
+  p.gfx_ras = true;
+  const uint64_t gds_size = 4ull * (bases(Chip::kArcturus).gc[0] + gcr::kGdsVmid0Size.offset);
+  BringUpReport report;
+  CHECK(rig.bring_up.init(p, &report));
+  CHECK(report.ras_gds_cleared && !report.ras_gds_skipped && report.ras_counters_reset);
+  auto dma = rig.engines.dma_packets();
+  CHECK_EQ(dma.size(), 1);
+  if (dma.size() == 1) CHECK_EQ(dma[0][6] & 0x3FFFFFF, gds_info(Chip::kArcturus).gds_bytes);   // the byte count
+  const auto sizes = rig.gpu.bar.writes_to(gds_size);
+  CHECK(sizes.size() >= 2 && sizes.front() == gds_info(Chip::kArcturus).gds_bytes && sizes.back() == 0);
+  // A resume does not clear the GDS again (several boards' CP firmware does not move the read pointer then).
+  CHECK(rig.bring_up.suspend());
+  rig.engines.reset_engines();
+  CHECK(rig.bring_up.resume(&report));
+  CHECK(!report.ras_gds_cleared && !report.ras_counters_reset);
+  CHECK_EQ(rig.engines.dma_packets().size(), 1);
+  CHECK(rig.bring_up.fini(GfxFiniReason::kUnload));
+  // Without RAS on the GFX block nothing of step 11 runs.
+  Rig off(Chip::kArcturus);
+  CHECK(off.bring_up.init(off.params(), &report));
+  CHECK(!report.ras_gds_cleared && !report.ras_counters_reset);
+  CHECK(off.engines.dma_packets().empty());
+  // Compute ring 0 not ready: no GDS clear, the counters still reset.
+  Rig dead(Chip::kArcturus);
+  dead.engines.set_dead(doorbell_dword(doorbell_indices(Chip::kArcturus).mec_ring0), true);
+  CHECK(dead.bring_up.init(p, &report));
+  CHECK(report.ras_gds_skipped && !report.ras_gds_cleared && report.ras_counters_reset);
+  CHECK(dead.engines.dma_packets().empty());
+  // A chip without GFX RAS ignores the option.
+  Rig v10;
+  BringUpParams q = v10.params();
+  q.gfx_ras = true;
+  CHECK(v10.bring_up.init(q, &report));
+  CHECK(!report.ras_counters_reset && v10.engines.dma_packets().empty());
+}
+
+// 9.7 / 18 step 13: the VM fault interrupts are on after init and off after fini; a fault entry in IH ring 0 reaches the fault path.
+void test_faults_through_ih() {
+  Rig rig;
+  CHECK(rig.bring_up.init(rig.params(), nullptr));
+  const hub::Layout* G = hub_layout(Chip::kVega10, HubId::kGfx);
+  CHECK(G != nullptr);
+  if (G == nullptr) return;
+  const uint32_t enables = G->ctx_interrupt_range.mask() | G->ctx_interrupt_valid.mask() | G->ctx_interrupt_write.mask();
+  const uint64_t ctx1 = 4ull * (hub_word(Chip::kVega10, HubId::kGfx, G->context0_cntl) + 1);
+  CHECK_EQ(rig.gpu.bar.peek(ctx1) & enables, enables);
+  AmdGfx9Ih* ih = rig.bring_up.ih();
+  CHECK(ih != nullptr);
+  if (ih == nullptr) return;
+  // The IV in ring 0 (14.3 layout), then the write pointer in its write-back slot.
+  const uint64_t ring_bus = uint64_t{static_cast<uint32_t>(rig.gpu.bar.peek(4ull * (bases(Chip::kVega10).osssys + 0x81)))} << 8;
+  uint32_t* ring = rig.platform.translate(ring_bus - TestPlatform::kBusOffset);
+  uint32_t* wptr = rig.platform.translate(ih->wptr_writeback_address());
+  CHECK(ring != nullptr && wptr != nullptr);
+  if (ring == nullptr || wptr == nullptr) return;
+  const uint64_t address = 0x0000000123456000ull;
+  auto put = [&](uint32_t at, uint8_t client, bool retry, uint64_t ts) {
+    uint32_t* e = ring + at * 8;
+    e[0] = client | 0u << 8 | 0u << 16 | 3u << 24;
+    e[1] = static_cast<uint32_t>(ts);
+    e[2] = static_cast<uint32_t>(ts >> 32) & 0xFFFF;
+    e[3] = 0x42;
+    e[4] = static_cast<uint32_t>(address >> 12);
+    e[5] = (retry ? 0x80u : 0u) | 0x20u;
+    e[6] = 0;
+    e[7] = 0;
+  };
+  rig.gpu.bar.poke(4ull * (hub_word(Chip::kVega10, HubId::kGfx, G->fault_status)), 3u << 20);
+  put(0, kClientUtcl2, false, 100);
+  put(1, kClientUtcl2, true, 200);
+  put(2, 0x14, false, 300);   // a CP entry: to the table (none registered: unhandled)
+  __atomic_store_n(wptr, 3u * 32, __ATOMIC_RELEASE);
+  hardware::amd_core::AmdCoreIrqTable table;
+  table.seal();
+  CHECK_EQ(ih->process_all(table), 3);
+  CHECK_EQ(ih->unhandled(), 1);
+  const FaultCounts c = rig.bring_up.faults().counts();
+  CHECK_EQ(c.reported, 1);
+  CHECK_EQ(c.delegated, 1);   // the ring-0 retry fault waits on the soft ring
+  CHECK_EQ(ih->processed_timestamp(0), 300);
+  const LastFault last = rig.bring_up.faults().last_fault();
+  CHECK(last.valid && last.hub == HubId::kGfx);
+  CHECK_EQ(last.status.vmid, 3);
+  // The worker: no VM owner, so the retry fault is reported too.
+  CHECK_EQ(rig.bring_up.faults().drain(), 1);
+  CHECK_EQ(rig.bring_up.faults().counts().reported, 2);
+  // The last written timestamp of ring 0 is that of the newest entry.
+  uint64_t ts = 0;
+  CHECK(ih->last_written_timestamp(0, &ts));
+  CHECK_EQ(ts, 300);
+  CHECK(rig.bring_up.fini(GfxFiniReason::kUnload));
+  CHECK_EQ(rig.gpu.bar.peek(ctx1) & enables, 0);
+  CHECK(!ih_ring_present(Chip::kRaven, 1));
+}
+
 // 15.3 / 15.5 / 7.7 step 6 / 8.4 on Raven with GFXOFF permitted.
 std::unique_ptr<Rig> raven_rig(bool permitted) {
   auto rig = std::make_unique<Rig>(Chip::kRaven);
@@ -631,6 +820,7 @@ void test_raven_gfxoff() {
     CHECK_EQ(rig->gfxoff.count(true), 2);
     CHECK_EQ(rig->gfxoff.count(false), 1);
     CHECK_EQ(rig->platform.setups, 2);
+    CHECK_EQ(rig->platform.cp_table_placements, 2);   // placed again on every RLC resume
     CHECK(rig->bring_up.fini(GfxFiniReason::kUnload));
     CHECK_EQ(rig->gfxoff.count(true), 2);
     CHECK_EQ(rig->gfxoff.count(false), 2);
@@ -684,6 +874,21 @@ void test_raven_gfxoff() {
     check_everything_off(*rig);
   }
   {
+    // 8.4: the platform cannot place the CP table where the RLC reaches it (no VRAM below 1 TiB): the RLC step refuses before
+    // RLC_JUMP_TABLE_RESTORE is written, everything is undone, GFXOFF never allowed.
+    std::unique_ptr<Rig> rig = raven_rig(true);
+    rig->platform.refuse_cp_table = true;
+    BringUpReport report;
+    CHECK(!rig->bring_up.init(rig->params(), &report));
+    CHECK(report.failed == BringUpStage::kRlc);
+    CHECK_EQ(report.detail, static_cast<uint32_t>(RlcStatus::kBadArgument));
+    CHECK_EQ(rig->platform.cp_table_placements, 1);
+    CHECK_EQ(rig->first_write(gc_byte(gcr::kRlcJumpTableRestore)), -1);
+    CHECK(rig->gfxoff.events.empty());
+    CHECK_EQ(rig->platform.live, 0);
+    check_everything_off(*rig);
+  }
+  {
     // The RLC stops answering safe mode before the gate (clock gating off so that step 10 starts with the gate): the gate fails after
     // it re-allowed GFXOFF (D29), the unwinding ungates (disallow), and the pairs are balanced.
     std::unique_ptr<Rig> rig = raven_rig(true);
@@ -712,6 +917,10 @@ int main() {
   test_suspend_resume();
   test_failures();
   test_arcturus_and_aldebaran();
+  test_kiq_flushes();
+  test_kiq_flush_old_firmware();
+  test_ras_late_init();
+  test_faults_through_ih();
   test_raven_gfxoff();
   if (g_failed) {
     printf("AmdGfx9BringUpTest: %d failed\n", g_failed);

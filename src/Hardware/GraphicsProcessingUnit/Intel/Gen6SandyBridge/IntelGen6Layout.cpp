@@ -294,8 +294,20 @@ Optional<uint64_t> tiled_offset(TileMode mode, uint32_t pitch, uint32_t x, uint3
 Optional<uint64_t> cpu_offset(TileMode mode, uint32_t pitch, uint32_t x, uint32_t y, bool swizzling) {
   Optional<uint64_t> offset = tiled_offset(mode, pitch, x, y);
   if (!offset.has_value() || !swizzling) return offset;
-  const intel_mem::Swizzle s = mode == TileMode::X ? intel_mem::Swizzle::Bit9_10 : (mode == TileMode::Y ? intel_mem::Swizzle::Bit9 : intel_mem::Swizzle::None);
+  const intel_mem::Swizzle s = mode == TileMode::X ? intel_mem::Swizzle::Bit9_10
+                               : (mode == TileMode::Y || mode == TileMode::W) ? intel_mem::Swizzle::Bit9
+                                                                               : intel_mem::Swizzle::None;
   return swizzle_offset(s, offset.value());
+}
+
+void stencil_view_to_w(uint32_t x, uint32_t y, uint32_t* wx, uint32_t* wy) {
+  *wx = ((x & ~0xBu) >> 1) | ((y & 1u) << 2) | (x & 1u);
+  *wy = ((y & ~1u) << 1) | ((x & 8u) >> 2) | ((x & 2u) >> 1);
+}
+
+void w_to_stencil_view(uint32_t wx, uint32_t wy, uint32_t* x, uint32_t* y) {
+  *x = ((wx & ~5u) << 1) | ((wy & 2u) << 2) | ((wy & 1u) << 1) | (wx & 1u);
+  *y = ((wy & ~3u) >> 1) | ((wx & 4u) >> 2);
 }
 
 Optional<uint32_t> stencil_pitch(uint32_t width) {
@@ -373,8 +385,8 @@ bool image_position(const SurfaceLayout& l, uint32_t level, uint32_t layer, uint
 
 bool interleaved_sample(uint32_t x, uint32_t y, uint32_t s, uint32_t* sx, uint32_t* sy) {
   if (s > 3 || x >= PipelineLimits::kMax2dSize || y >= PipelineLimits::kMax2dSize) [[unlikely]] return false;
-  *sx = x * 2u + (s & 1u);
-  *sy = y * 2u + (s >> 1);
+  *sx = ((x & ~1u) << 1) | ((s & 1u) << 1) | (x & 1u);
+  *sy = ((y & ~1u) << 1) | (s & 2u) | (y & 1u);
   return true;
 }
 

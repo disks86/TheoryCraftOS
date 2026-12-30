@@ -113,9 +113,14 @@ class AmdNavi3xGcInit {
   [[nodiscard]] GcInitResult init();
   // Undoes every finished step in reverse (nothing when none ran).
   void fini();
-  // S3: the whole list undone; resume() runs it again. suspend() without a finished init is refused.
+  // S3: the whole list undone; resume() runs it again. suspend() with no step done is refused (after a failed restart_from() the steps
+  // still done are undone).
   [[nodiscard]] bool suspend();
   [[nodiscard]] GcInitResult resume();
+  // 15.4 GFX soft reset step 10: the plan's steps from the first at or after `first` (7.3 step 14.1 for the CP restart) run again on a
+  // finished init. The reset took down what they had set up, so they are not undone first. A failure undoes the steps this call ran;
+  // the earlier ones stay done (suspend() and fini() then undo them).
+  [[nodiscard]] GcInitResult restart_from(GcStep first);
 
   bool initialised() const { return done_ == plan_.count && plan_.count != 0; }
   bool suspended() const { return suspended_; }

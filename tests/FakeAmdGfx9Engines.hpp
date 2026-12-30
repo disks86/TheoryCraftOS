@@ -24,7 +24,10 @@
 //   - CP rings (graphics, compute, KIQ) run type-3 packets: NOP (0x10; the one-word padding NOP with count 0x3FFF), WRITE_DATA (0x37:
 //     DST_SEL 0 register, 5 memory), COPY_DATA (0x40: register to memory), SET_UCONFIG_REG (0x79: register 0xC000 + offset),
 //     SET_RESOURCES / MAP_QUEUES / UNMAP_QUEUES (0xA0 / 0xA2 / 0xA3, recorded), and the preamble packets of 7.9 (PREAMBLE_CNTL 0x4A,
-//     CONTEXT_CONTROL 0x28, SET_CONTEXT_REG 0x69, CLEAR_STATE 0x12, SET_BASE 0x11), which are counted;
+//     CONTEXT_CONTROL 0x28, SET_CONTEXT_REG 0x69, CLEAR_STATE 0x12, SET_BASE 0x11), which are counted; WAIT_REG_MEM (0x3C) on a
+//     register, with OPERATION 1 (write REG0, then wait on REG1) or 0 (wait only): the wait is checked once the writes before it have
+//     landed, and an unmet wait stalls the ring (nothing after it runs: a fence behind it never lands); INVALIDATE_TLBS (0x98) and
+//     DMA_DATA (0x50), which are recorded;
 //   - SDMA rings run NOP (op 0, count in bits 29:16) and WRITE linear (op 2, sub-op 0: address, count - 1, data);
 //   - a graphics ring runs only while CP_ME_CNTL is 0 (the pipe started, 7.6), a compute ring or the KIQ only while CP_MEC_CNTL is 0, and
 //     a compute ring only once a MAP_QUEUES named its doorbell (10.6) and no UNMAP_QUEUES took it away again;
@@ -86,6 +89,22 @@ class FakeAmdGfx9Engines {
     std::lock_guard<std::mutex> guard(mutex_);
     return opcodes_[opcode];
   }
+  std::vector<std::vector<uint32_t>> wait_packets() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return wait_packets_;
+  }
+  std::vector<std::vector<uint32_t>> tlb_packets() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return tlb_packets_;
+  }
+  std::vector<std::vector<uint32_t>> dma_packets() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return dma_packets_;
+  }
+  uint32_t stalls() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return stalls_;
+  }
   uint32_t violations() {
     std::lock_guard<std::mutex> guard(mutex_);
     return violations_;
@@ -106,6 +125,8 @@ class FakeAmdGfx9Engines {
     bool memory = false;
     uint64_t address = 0;   // register byte offset, or GPU address
     uint32_t value = 0;
+    bool wait = false;      // a register wait: (register & mask) == value, else the ring stalls here
+    uint32_t mask = 0;
   };
 
   void run(uint32_t doorbell, uint64_t wptr) {
@@ -144,6 +165,14 @@ class FakeAmdGfx9Engines {
       done = rptr;
     }
     for (const Effect& e : effects) {
+      if (e.wait) {
+        if ((static_cast<uint32_t>(bar_.read(e.address, 4)) & e.mask) != (e.value & e.mask)) {   // the CP reads the register
+          std::lock_guard<std::mutex> guard(mutex_);
+          ++stalls_;
+          break;   // the CP keeps polling; nothing after the wait runs
+        }
+        continue;
+      }
       if (!e.memory) {
         bar_.write(e.address, 4, e.value);
         continue;
@@ -204,6 +233,28 @@ class FakeAmdGfx9Engines {
         for (size_t i = 2; i < p.size(); ++i) effects->push_back({false, 4ull * (0xC000u + offset + (i - 2)), p[i]});
         return words;
       }
+      case 0x3C: {   // WAIT_REG_MEM on registers
+        if (p.size() != 7 || ((p[1] >> 4) & 3) != 0) return 0;
+        const uint32_t operation = (p[1] >> 6) & 3;
+        if (operation == 1) {
+          effects->push_back({false, 4ull * (p[2] & 0x3FFFF), p[4]});
+          effects->push_back({false, 4ull * (p[3] & 0x3FFFF), p[4], true, p[5]});
+        } else if (operation == 0) {
+          effects->push_back({false, 4ull * (p[2] & 0x3FFFF), p[4], true, p[5]});
+        } else {
+          return 0;
+        }
+        wait_packets_.push_back(p);
+        return words;
+      }
+      case 0x98:   // INVALIDATE_TLBS
+        if (p.size() != 2) return 0;
+        tlb_packets_.push_back(p);
+        return words;
+      case 0x50:   // DMA_DATA
+        if (p.size() != 7) return 0;
+        dma_packets_.push_back(p);
+        return words;
       case 0xA0:   // SET_RESOURCES
         queue_packets_.push_back(p);
         return words;
@@ -243,8 +294,8 @@ class FakeAmdGfx9Engines {
   std::map<uint32_t, uint64_t> rptr_;
   std::set<uint32_t> mapped_, dead_;
   std::map<uint8_t, uint32_t> opcodes_;
-  std::vector<std::vector<uint32_t>> queue_packets_;
-  uint32_t violations_ = 0, ignored_ = 0, sdma_writes_ = 0;
+  std::vector<std::vector<uint32_t>> queue_packets_, wait_packets_, tlb_packets_, dma_packets_;
+  uint32_t violations_ = 0, ignored_ = 0, sdma_writes_ = 0, stalls_ = 0;
 };
 
 }  // namespace amdgfx9test

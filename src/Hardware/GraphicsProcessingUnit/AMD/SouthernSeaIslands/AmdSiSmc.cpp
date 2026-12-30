@@ -211,7 +211,9 @@ SmcStatus AmdSiSmc::smu7_header_word(Smu7HeaderField field, uint32_t* value) {
 SmcStatus AmdSiSmc::send_locked(uint32_t message, bool with_argument, uint32_t argument) {
   if (!running()) [[unlikely]] return SmcStatus::NotRunning;
   const uint32_t mask = generation_ == Generation::Gfx6 ? 0xFFu : 0xFFFFu;
-  if (with_argument) access_.write(g7::kSmcMsgArg0, argument);
+  // GFX6 takes a message's parameter in SMC_SCRATCH0 (the reference drivers' si_send_msg_to_smc_with_parameter: 6.4 gives only the GFX7
+  // register; status file, open-gap table), GFX7 in SMC_MSG_ARG_0.
+  if (with_argument) access_.write(generation_ == Generation::Gfx6 ? g6::kSmcScratch0 : g7::kSmcMsgArg0, argument);
   access_.write(message_register(), message & mask);
   uint32_t response = access_.read(response_register()) & mask;
   for (uint32_t poll = 0; response == 0 && poll < kRegisterTimeoutPolls; ++poll) {
@@ -228,7 +230,6 @@ SmcStatus AmdSiSmc::send(uint32_t message) {
 }
 
 SmcStatus AmdSiSmc::send(uint32_t message, uint32_t argument) {
-  if (generation_ == Generation::Gfx6) [[unlikely]] return SmcStatus::UnknownCommand;   // GFX6 messages take no argument register
   kernel::ScopedMutex lock(mailbox_mutex_);
   return send_locked(message, true, argument);
 }

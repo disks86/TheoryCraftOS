@@ -370,6 +370,27 @@ PdsStatus pds_ddmad_control(PdsStore store, uint32_t offset, uint32_t dwords, bo
   return PdsStatus::Ok;
 }
 
+PdsStatus pds_douti_word(const PdsIterator& it, bool last, uint64_t* out) {
+  using F = csb::pdsinst::DoutFieldsDoutiSrc;
+  // DOUT_FIELDS_DOUTI_SRC0 (PowerVrRogue.PdsIsa.md): ISSUE 63, DEST 61:54, ISSUE0 28:0 (the DOUT_FIELDS_DOUTI_SRC word).
+  constexpr uint32_t kIssueBit = 63, kDestShift = 54, kDestLimit = 256;
+  const uint32_t size = static_cast<uint32_t>(it.size), model = static_cast<uint32_t>(it.shademodel);
+  if (it.dest >= kDestLimit || size > static_cast<uint32_t>(DoutiSize::k4d) || model > static_cast<uint32_t>(DoutiShademodel::kGouraud)) [[unlikely]]
+    return PdsStatus::Invalid;
+  // The sets the iteration writes must stay inside the DEST range.
+  if (it.dest + size >= kDestLimit) [[unlikely]] return PdsStatus::Invalid;
+  uint32_t w[1] = {};
+  ArrayView<uint32_t> v(w, 1);
+  // F32 values only: f16 0, and the f16 offset the same as the f32 one (the field is unused then; Mesa writes it so).
+  if (!csb::set_raw(v, F::f32_offset, it.f32_offset) || !csb::set_raw(v, F::f16_offset, it.f32_offset) || !csb::set_raw(v, F::size_, size) ||
+      !csb::set_raw(v, F::shademodel, model) || !csb::set_raw(v, F::perspective, it.perspective ? 1 : 0) ||
+      !csb::set_raw(v, F::pointsprite, it.point_sprite ? 1 : 0) || !csb::set_raw(v, F::depthbias, it.depth_bias ? 1 : 0)) [[unlikely]] {
+    return PdsStatus::Invalid;
+  }
+  *out = uint64_t{w[0]} | uint64_t{it.dest} << kDestShift | uint64_t{last ? 1u : 0u} << kIssueBit;
+  return PdsStatus::Ok;
+}
+
 // ---- Program and builder -----------------------------------------------------------------------------------------------------------------------
 
 const PdsSlot* PdsProgram::find_slot(PdsSlotKind kind, uint32_t item) const {
@@ -695,6 +716,33 @@ PdsStatus pds_build_set_view_index(const PdsTarget& target, PdsStore store, uint
   return pds_build_data_upload(target, ArrayView<const PdsUploadEntry>(&entry, 1), nullptr, out);
 }
 
+PdsStatus pds_build_coefficient_loading(const PdsTarget& target, ArrayView<const PdsIterator> iterators, PdsProgram* out) {
+  PvrRoguePdsBuilder b(target, out);
+  if (iterators.size() == 0 || iterators.size() > kPdsMaxIterators) [[unlikely]] {
+    b.emit(PdsStatus::Invalid, kNoWord);
+    return b.finish();
+  }
+  for (uint32_t i = 0; i < iterators.size(); ++i) {
+    uint64_t source = 0;
+    const PdsStatus status = pds_douti_word(iterators[i], i + 1 == iterators.size(), &source);
+    if (status != PdsStatus::Ok) [[unlikely]] {
+      b.emit(status, kNoWord);
+      break;
+    }
+    PdsReg reg;
+    if (!b.const64(source, &reg, PdsSlotKind::DoutiSource, i)) [[unlikely]] break;
+    PdsDout dout;
+    dout.dst = Dstdout::kI;
+    dout.src0 = reg;
+    dout.src1 = pds_const(0);   // (DOUTI reads src0 only, as DOUTU)
+    dout.src2 = pds_const(0);
+    uint32_t word = 0;
+    b.emit(pds_encode_dout(target, dout, &word), word);
+  }
+  emit_halt(b);
+  return b.finish();
+}
+
 PdsStatus pds_build_vertex(const PdsTarget& target, const PdsVertex& vertex, PdsProgram* out) {
   PvrRoguePdsBuilder b(target, out);
   if (vertex.attribute_count > kPdsMaxAttributes) [[unlikely]] {
@@ -718,7 +766,7 @@ PdsStatus pds_build_vertex(const PdsTarget& target, const PdsVertex& vertex, Pds
   for (uint32_t i = 0; i < vertex.attribute_count; ++i) {
     const PdsVertexAttribute& a = vertex.attributes[i];
     const bool last = ++written == writes;
-    if ((a.address & 3) != 0 || !fits40(a.address) || a.stride > 0xFFFFu) [[unlikely]] {
+    if (!fits40(a.address) || a.stride > 0xFFFFu) [[unlikely]] {   // (any byte address: DDMAD's ADDRESS has no alignment shift)
       b.emit(PdsStatus::Invalid, kNoWord);
       break;
     }

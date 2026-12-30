@@ -345,7 +345,206 @@ void test_tiled_1d() {
   CHECK(!micro_tile_thin_index(MicroTileMode::Depth, 12, 0, 0).has_value());
 }
 
+// 2D thin layouts (SouthernSeaIslands.md 9.8), FMASK (9.10) and CMASK, worked out by hand from the document's steps.
+void test_tiled_2d() {
+  const tables::TileTable& p10 = tables::kTilePolaris10;
+  const TileMode thin = decode_tile_mode(p10.tile[14]);   // 2D thin1, P8_32x32_16x16, thin micro tiles, sample split 2
+  CHECK(thin.array_mode == ArrayMode::Tiled2dThin1 && thin.micro_tile_mode == MicroTileMode::Thin && thin.sample_split == 2 && thin.pipes == 8);
+  // 4 samples of 32 bits, 100 x 50, 2 KiB rows: split max(256, 2 * 256) = 512; tile bytes min(512, 1024) = 512; index 3 (0xE8: bank width
+  // 1, height 4, aspect 4, 16 banks); macro tile 8 * 1 * 8 * 4 = 256 wide, 8 * 4 * 16 / 4 = 128 high; base 8 * 1 * 16 * 4 * 512.
+  Tiled2dInput in;
+  in.width = 100;
+  in.height = 50;
+  in.bits_per_element = 32;
+  in.samples = 4;
+  in.row_size_bytes = 2048;
+  Optional<Tiled2dLayout> l = tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, in);
+  CHECK(l.has_value());
+  if (l.has_value()) {
+    CHECK_EQ(l->macro_index, 3);
+    CHECK_EQ(l->tile_bytes, 512);
+    CHECK_EQ(l->tile_split_bytes, 512);
+    CHECK(l->macro.bank_width == 1 && l->macro.bank_height == 4 && l->macro.macro_aspect == 4 && l->macro.banks == 16);
+    CHECK_EQ(l->macro_size.width, 256);
+    CHECK_EQ(l->macro_size.height, 128);
+    CHECK_EQ(l->pitch, 256);
+    CHECK_EQ(l->height, 128);
+    CHECK_EQ(l->base_alignment, 262144);
+    CHECK_EQ(l->bytes, 256 * 128 * 4 * 4);
+  }
+  // The same with 1 KiB rows: tile bytes * bank width * bank height = 2048 exceeds the row, and the bank height (4, its minimum 1) would be
+  // halved: refused.
+  in.row_size_bytes = 1024;
+  CHECK(!tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, in).has_value());
+  // One sample: tile bytes 256, index 2 (also 0xE8); the aspect needs at least 256 / (256 * 8 * 1) = 0, kept.
+  in.row_size_bytes = 2048;
+  in.samples = 1;
+  l = tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, in);
+  CHECK(l.has_value() && l->macro_index == 2 && l->tile_bytes == 256 && l->base_alignment == 131072 && l->pitch == 256 && l->height == 128 &&
+        l->bytes == 256 * 128 * 4);
+  // 8 samples, 4 KiB rows: split 512 (the sample split), tile bytes 512, index 3.
+  in.samples = 8;
+  in.row_size_bytes = 4096;
+  l = tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, in);
+  CHECK(l.has_value() && l->macro_index == 3 && l->bytes == 256ull * 128 * 4 * 8);
+  // A depth entry (index 3: 2D thin1, depth micro tiles, TILE_SPLIT 512): 4 samples of 32 bits, tile bytes min(512, 1024).
+  const TileMode depth = decode_tile_mode(p10.tile[3]);
+  CHECK(depth.array_mode == ArrayMode::Tiled2dThin1 && depth.micro_tile_mode == MicroTileMode::Depth && depth.tile_split_bytes == 512);
+  Tiled2dInput d;
+  d.width = 64;
+  d.height = 64;
+  d.bits_per_element = 32;
+  d.samples = 4;
+  d.depth = true;
+  d.row_size_bytes = 2048;
+  l = tiled_2d_thin_layout(depth, p10.macro, p10.macro_written, d);
+  CHECK(l.has_value() && l->macro_index == 3 && l->tile_bytes == 512 && l->tile_split_bytes == 512 && l->pitch == 256 && l->height == 128);
+  // 1 KiB rows: refused at 32 bits, but kept at 64 bits (depth of 64 or more bits skips the bank-height step): tile bytes 512, index 3.
+  d.row_size_bytes = 1024;
+  CHECK(!tiled_2d_thin_layout(depth, p10.macro, p10.macro_written, d).has_value());
+  d.bits_per_element = 64;
+  d.samples = 1;
+  l = tiled_2d_thin_layout(depth, p10.macro, p10.macro_written, d);
+  CHECK(l.has_value() && l->macro_index == 3 && l->tile_bytes == 512);
+  // Refusals: not a 2D thin entry, bad sizes, an FMASK with samples, a row size, an index the table does not write.
+  Tiled2dInput ok;
+  ok.width = 16;
+  ok.height = 16;
+  ok.bits_per_element = 32;
+  ok.row_size_bytes = 2048;
+  CHECK(tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, ok).has_value());
+  CHECK(!tiled_2d_thin_layout(decode_tile_mode(p10.tile[8]), p10.macro, p10.macro_written, ok).has_value());   // linear aligned
+  for (int k = 0; k < 9; ++k) {
+    Tiled2dInput bad = ok;
+    switch (k) {
+      case 0: bad.width = 0; break;
+      case 1: bad.height = 16385; break;
+      case 2: bad.bits_per_element = 12; break;
+      case 3: bad.bits_per_element = 256; break;
+      case 4: bad.samples = 3; break;
+      case 5: bad.samples = 32; break;
+      case 6: bad.fmask = true, bad.samples = 2; break;
+      case 7: bad.row_size_bytes = 3000; break;
+      default: bad.bits_per_element = 4; break;
+    }
+    if (tiled_2d_thin_layout(thin, p10.macro, p10.macro_written, bad).has_value()) {
+      printf("FAILED: 2D layout refusal %d accepted\n", k);
+      ++g_failed;
+    }
+  }
+  CHECK(!tiled_2d_thin_layout(thin, p10.macro, 0, ok).has_value());   // GB_MACROTILE_MODE2 not written
+  // A table entry the bank-height raise would change: bank height 1 for 64-byte FMASK tiles needs 256 / 64 = 4.
+  uint32_t low[16] = {};
+  low[0] = 0x0u | 3u << 6;   // bank width 1, height 1, aspect 1, 16 banks
+  CHECK(!fmask_layout(thin, low, 0x1, 64, 64, 2, 2, 2048).has_value());
+  // ... and one the single-sample aspect raise would: P2, bank width 1, height 4, aspect 1 with 64-byte tiles needs aspect 256 / 128 = 2.
+  const TileMode p2 = decode_tile_mode(tables::kTileTopaz.tile[14]);
+  CHECK(p2.pipes == 2 && p2.array_mode == ArrayMode::Tiled2dThin1);
+  low[0] = 2u << 2 | 3u << 6;
+  CHECK(!fmask_layout(p2, low, 0x1, 64, 64, 2, 2, 2048).has_value());
+  low[0] = 2u << 2 | 1u << 4 | 3u << 6;   // aspect 2: accepted
+  CHECK(fmask_layout(p2, low, 0x1, 64, 64, 2, 2, 2048).has_value());
+
+  // FMASK elements (9.10 step 1).
+  struct E {
+    uint32_t samples, fragments;
+    bool resolved;
+    uint32_t bits, element_samples;
+  };
+  const E elements[] = {
+      {2, 2, false, 1, 8},  {4, 4, false, 2, 4},  {8, 8, false, 4, 8},  {2, 2, true, 8, 1},   {4, 4, true, 8, 1},    {8, 8, true, 32, 1},
+      {4, 1, false, 1, 8},  {16, 1, false, 1, 16}, {8, 2, false, 2, 8}, {16, 4, false, 4, 16}, {16, 8, false, 4, 16},
+      {8, 1, true, 8, 1},   {16, 1, true, 16, 1}, {8, 2, true, 16, 1},  {4, 2, true, 8, 1},    {16, 4, true, 64, 1},  {16, 8, true, 64, 1},
+  };
+  for (const E& e : elements) {
+    const Optional<FmaskElement> f = fmask_element(e.samples, e.fragments, e.resolved);
+    if (!f.has_value() || f->bits_per_element != e.bits || f->samples != e.element_samples) {
+      printf("FAILED: FMASK element %u samples %u fragments %s\n", e.samples, e.fragments, e.resolved ? "resolved" : "unresolved");
+      ++g_failed;
+    }
+  }
+  CHECK(!fmask_element(1, 1, false).has_value());
+  CHECK(!fmask_element(16, 16, false).has_value());
+  CHECK(!fmask_element(8, 8 * 2, false).has_value());
+  CHECK(!fmask_element(4, 8, false).has_value());
+  CHECK(!fmask_element(3, 1, false).has_value());
+  CHECK(!fmask_element(8, 3, false).has_value());
+  // The macro selection value: log2(F) (+1 when S > F), 3 -> 4, max(8, bits * S).
+  CHECK_EQ(fmask_macro_bits(2, 2).value_or(0), 8);
+  CHECK_EQ(fmask_macro_bits(4, 4).value_or(0), 8);
+  CHECK_EQ(fmask_macro_bits(8, 8).value_or(0), 32);
+  CHECK_EQ(fmask_macro_bits(2, 1).value_or(0), 8);
+  CHECK_EQ(fmask_macro_bits(16, 1).value_or(0), 16);
+  CHECK_EQ(fmask_macro_bits(8, 4).value_or(0), 32);
+  CHECK_EQ(fmask_macro_bits(16, 8).value_or(0), 64);
+  CHECK(!fmask_macro_bits(16, 16).has_value());
+  // FMASK surfaces of Polaris 10 (index 14): 4x is 8 bits a pixel (2 bits, 4 samples), macro index 0 (64-byte tiles, the bank height 4
+  // already at its minimum 256 / 64), 100 x 50 laid out 256 x 128.
+  Optional<FmaskLayout> f = fmask_layout(thin, p10.macro, p10.macro_written, 100, 50, 4, 4, 2048);
+  CHECK(f.has_value());
+  if (f.has_value()) {
+    CHECK_EQ(f->element.bits_per_pixel(), 8);
+    CHECK_EQ(f->surface.macro_index, 0);
+    CHECK_EQ(f->surface.tile_bytes, 64);
+    CHECK_EQ(f->surface.pitch, 256);
+    CHECK_EQ(f->surface.height, 128);
+    CHECK_EQ(f->surface.bytes, 256 * 128);
+    CHECK_EQ(f->surface.base_alignment, 8 * 1 * 16 * 4 * 64);
+    CHECK_EQ(f->slice_tile_max, 256 * 128 / 64 - 1);
+    CHECK_EQ(f->pitch_tile_max, 31);
+  }
+  // 8x: 32 bits a pixel, selection 32, index 2 (256-byte tiles).
+  f = fmask_layout(thin, p10.macro, p10.macro_written, 100, 50, 8, 8, 2048);
+  CHECK(f.has_value() && f->element.bits_per_pixel() == 32 && f->surface.macro_index == 2 && f->surface.bytes == 256 * 128 * 4);
+  // 2x: 8 bits (1 bit, 8 samples), index 0.
+  f = fmask_layout(thin, p10.macro, p10.macro_written, 100, 50, 2, 2, 2048);
+  CHECK(f.has_value() && f->element.bits_per_pixel() == 8 && f->surface.macro_index == 0);
+  // Topaz (P2): index 0 is 0x9A (bank width 4, height 4, aspect 2, 8 banks): 64 * 4 = 256 needs no raise; macro tile 128 x 128.
+  f = fmask_layout(p2, tables::kTileTopaz.macro, tables::kTileTopaz.macro_written, 100, 50, 4, 4, 1024);
+  CHECK(f.has_value() && f->surface.macro_size.width == 128 && f->surface.macro_size.height == 128 && f->surface.pitch == 128);
+  CHECK(!fmask_layout(thin, p10.macro, p10.macro_written, 100, 50, 4, 3, 2048).has_value());
+  CHECK(!fmask_layout(thin, p10.macro, p10.macro_written, 0, 50, 4, 4, 2048).has_value());
+
+  // CMASK: 256 x 128 on 8 pipes: aligned to (8 * 64, 8 * 32) = 512 x 256; 512 * 256 / 128 = 1024 bytes, aligned to 2048; TILE_MAX 15.
+  Optional<CmaskLayout> c = cmask_layout(256, 128, 8);
+  CHECK(c.has_value() && c->pitch == 512 && c->height == 256 && c->slice_bytes == 2048 && c->base_alignment == 2048 && c->slice_tile_max == 15);
+  // 2 pipes (32, 16): 300 x 100 -> 512 x 128, 512 bytes (a multiple of 512), base 512.
+  c = cmask_layout(300, 100, 2);
+  CHECK(c.has_value() && c->pitch == 512 && c->height == 128 && c->slice_bytes == 512 && c->base_alignment == 512 && c->slice_tile_max == 3);
+  // 4 pipes (32, 32) and 16 (64, 64).
+  c = cmask_layout(256, 256, 4);
+  CHECK(c.has_value() && c->pitch == 256 && c->height == 256 && c->slice_bytes == 1024 && c->base_alignment == 1024);
+  c = cmask_layout(16384, 16384, 16);
+  CHECK(c.has_value() && c->slice_tile_max == 16383);
+  CHECK(!cmask_layout(256, 256, 3).has_value());
+  CHECK(!cmask_layout(0, 256, 8).has_value());
+  CHECK(!cmask_layout(256, 16385, 8).has_value());
+
+  // Register codes.
+  CHECK(macro_field_code(1) == 0 && macro_field_code(2) == 1 && macro_field_code(4) == 2 && macro_field_code(8) == 3);
+  CHECK(bank_count_code(2) == 0 && bank_count_code(4) == 1 && bank_count_code(8) == 2 && bank_count_code(16) == 3);
+
+  // Every chip's table lays out what the 3D device makes: 32-bit colour of 1, 2, 4 and 8 samples and their FMASKs on index 14 with
+  // 2 KiB rows.
+  const tables::TileTable* all[] = {&tables::kTileTopaz, &tables::kTileFijiVegaM, &tables::kTileTonga, &tables::kTilePolaris11, &tables::kTilePolaris10, &tables::kTileStoney, &tables::kTileCarrizo};
+  for (const tables::TileTable* t : all) {
+    const TileMode m = decode_tile_mode(t->tile[14]);
+    for (uint32_t s : {1u, 2u, 4u, 8u}) {
+      Tiled2dInput c32 = ok;
+      c32.width = 640;
+      c32.height = 480;
+      c32.samples = s;
+      if (!tiled_2d_thin_layout(m, t->macro, t->macro_written, c32).has_value() ||
+          (s > 1 && !fmask_layout(m, t->macro, t->macro_written, 640, 480, s, s, 2048).has_value())) {
+        printf("FAILED: table %p, %u samples\n", static_cast<const void*>(t), s);
+        ++g_failed;
+      }
+    }
+  }
+}
+
 int main() {
+  test_tiled_2d();
   test_tiled_1d();
   test_decode();
   test_macro_index();

@@ -19,6 +19,8 @@
 // The global GTT (Xe2Xe3.md 9.2): entry encoding, scratch fill, the usable range, allocations, invalidation through the GuC or by
 // MMIO, workaround 22019338487, and several threads mapping at once. A GGTT smaller than 4 GiB keeps the register model small.
 #include <stdio.h>
+#include <stdlib.h>
+#include <atomic>
 #include <thread>
 #include <vector>
 #include "FakeIntelXe2Device.hpp"
@@ -50,6 +52,24 @@ struct RecordingGuc final : IXe2GucTlb {
   bool invalidate_guc_tlb(Gt gt) override {
     calls.push_back(gt);
     return running[gt == Gt::Media ? 1 : 0];
+  }
+};
+
+struct HeapAllocator final : allocators::IAllocator {
+  std::atomic<int64_t> live{0};
+  std::atomic<int64_t> fail_after{-1};   // allocations that still succeed (-1: all)
+  void* allocate(uint64_t size) override { return allocate_aligned(size, 16); }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    int64_t left = fail_after.load();
+    while (left > 0 && !fail_after.compare_exchange_weak(left, left - 1)) {}
+    if (left == 0) return nullptr;
+    void* p = aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
+    if (p) ++live;
+    return p;
+  }
+  void deallocate(void* p) override {
+    if (p) --live;
+    free(p);
   }
 };
 
@@ -282,6 +302,77 @@ void test_threads() {
   CHECK(dev.regs.violations().empty());
 }
 
+// 15.3 resume step 3: the copies of every range, written back after a power loss.
+void test_restore() {
+  HeapAllocator heap;
+  {
+    FakeIntelXe2Device dev;
+    dev.add_ggtt(1024);
+    IntelXe2Mmio mmio(dev.regs, false);
+    // Without copies: nothing to restore from.
+    IntelXe2Ggtt plain(mmio, small_config());
+    CHECK(plain.restore() == GgttStatus::NotInitialised);
+    CHECK(plain.init() == GgttStatus::Ok && !plain.restorable());
+    CHECK(plain.restore() == GgttStatus::NoCopy && plain.copied_entry(2 * kMiB) == 0);
+
+    Xe2GgttConfig c = small_config();
+    c.shadow_allocator = &heap;
+    IntelXe2Ggtt ggtt(mmio, c);
+    CHECK(ggtt.init() == GgttStatus::Ok && ggtt.restorable());
+    const uint64_t scratch = kScratch | 1 | (1ull << 53);
+    const Optional<uint64_t> a = ggtt.allocate(4 * 4096);
+    const Optional<uint64_t> b = ggtt.allocate(2 * 4096);
+    CHECK(a.has_value() && b.has_value());
+    if (!a.has_value() || !b.has_value()) return;
+    const uint64_t pages[3] = {0x10000, 0x20000, 0x30000};
+    CHECK(ggtt.map(a.value(), ArrayView<const uint64_t>(pages), false, 3) == GgttStatus::Ok);
+    CHECK(ggtt.unmap(a.value() + 4096, 1) == GgttStatus::Ok);
+    CHECK(ggtt.map_contiguous(b.value(), 0x40000000, 2, true, 0) == GgttStatus::Ok);
+    CHECK(ggtt.reserve(3 * kMiB, 4096));
+    CHECK(ggtt.map_contiguous(3 * kMiB, 0x50000, 1, false, 1) == GgttStatus::Ok);
+    // A released range keeps no copy.
+    const Optional<uint64_t> gone = ggtt.allocate(4096);
+    CHECK(gone.has_value() && ggtt.map_contiguous(gone.value(), 0x60000, 1, false, 2) == GgttStatus::Ok);
+    CHECK(gone.has_value() && ggtt.release(gone.value()));
+    CHECK(ggtt.copied_entry(a.value()) == (0x10001ull | (3ull << 52)) && ggtt.copied_entry(a.value() + 4096) == scratch);
+    CHECK(ggtt.copied_entry(a.value() + 3 * 4096) == scratch && ggtt.copied_entry(b.value() + 4096) == (0x40001000ull | 3));
+    CHECK(ggtt.copied_entry(0) == scratch);
+    // The power goes: every entry reads 0. restore() writes the whole table, scratch where nothing is mapped.
+    for (uint64_t i = 0; i < 512; ++i) dev.regs.poke(8 * kMiB + 8 * i, 0);
+    dev.regs.clear_log();
+    CHECK(ggtt.restore() == GgttStatus::Ok);
+    CHECK(ggtt.read_entry(a.value()) == (0x10001ull | (3ull << 52)));
+    CHECK(ggtt.read_entry(a.value() + 4096) == scratch);
+    CHECK(ggtt.read_entry(a.value() + 8192) == (0x30001ull | (3ull << 52)));
+    CHECK(ggtt.read_entry(b.value()) == (0x40000000ull | 3) && ggtt.read_entry(b.value() + 4096) == (0x40001000ull | 3));
+    CHECK(ggtt.read_entry(3 * kMiB) == (0x50001ull | (1ull << 52)));
+    CHECK(gone.has_value() && ggtt.read_entry(gone.value()) == scratch);
+    bool all_present = true;
+    for (uint64_t i = 0; i < 1024; ++i) all_present = all_present && (ggtt.read_entry(i * 4096) & 1) != 0;
+    CHECK(all_present);
+    // 1024 scratch entries and the 5 mapped ones.
+    CHECK(dev.regs.writes().size() == 1024 + 5);
+    CHECK(dev.regs.violations().empty());
+    // No memory for a range's copy: the allocation is refused and its space given back; a reservation likewise, and not taken.
+    heap.fail_after.store(0);
+    CHECK(!ggtt.allocate(4096).has_value());
+    CHECK(!ggtt.reserve(3 * kMiB + 8192, 4096));
+    heap.fail_after.store(-1);
+    CHECK(ggtt.reserve(3 * kMiB + 8192, 4096));
+    std::vector<uint64_t> got;
+    for (;;) {
+      const Optional<uint64_t> x = ggtt.allocate(64 * 1024);
+      if (!x.has_value()) break;
+      got.push_back(x.value());
+    }
+    CHECK(got.size() > 20);
+    for (const uint64_t x : got) CHECK(ggtt.release(x));
+    // init() again forgets every copy.
+    CHECK(ggtt.init() == GgttStatus::Ok && ggtt.copied_entry(a.value()) == scratch);
+  }
+  CHECK(heap.live.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -292,6 +383,7 @@ int main() {
   test_invalidate();
   test_flush_workaround();
   test_threads();
+  test_restore();
   if (g_failed) {
     printf("IntelXe2GgttTest: %d failed\n", g_failed);
     return 1;

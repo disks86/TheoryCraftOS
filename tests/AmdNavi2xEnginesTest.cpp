@@ -53,6 +53,7 @@ static int g_failed = 0;
 
 namespace navi2xengines {
 void navi21_firmware(std::map<std::string, std::vector<uint8_t>>& out);   // tests/AmdNavi2xEnginesFiles.cpp
+std::vector<uint8_t> psp_only_dmcub();   // a DMCUB file the PSP takes and DisplayCore's parser refuses
 }
 
 namespace {
@@ -124,7 +125,7 @@ Bytes powerplay_body() {
 }
 
 // The video BIOS: firmware_info 3.4 (clocks, scratch base, pptable ID 0: the VBIOS's own table), ASIC_Init 2.1, the power-play table.
-Bytes vbios(bool with_powerplay) {
+Bytes vbios(bool with_powerplay, bool with_display = true) {
   amdatomtest::ImageBuilder b;
   Bytes info(0x80 - 4, 0);
   put32(info, 0x08 - 4, 0x00012345);   // boot sclk
@@ -133,6 +134,22 @@ Bytes vbios(bool with_powerplay) {
   put32(info, 0x3C - 4, 0);
   b.data(atom::data::kfirmwareinfo, info, 3, 4);
   b.command(atom::command::kASIC_Init, asic_init_code(), 0, 72, 2, 1);
+  // The display's VBIOS tables (Navi2x.md 12, AtomBios.md 12.16 and 12.5): dce_info 4.4 (crystal 27 MHz, DENTIST VCO 3.6 GHz) and
+  // displayobjectinfo 1.4 with one DisplayPort path on UNIPHY A and no HPD record.
+  if (with_display) {
+    Bytes dce(212 - 4, 0);
+    put16(dce, 0x0C - 4, 2700);
+    put16(dce, 0x24 - 4, 27000);
+    put32(dce, 0x30 - 4, 360000);
+    b.data(atom::data::kdce_info, dce, 4, 4);
+    Bytes objects(0x20 - 4, 0);
+    put16(objects, 0x04 - 4, 0x0001);   // supported devices
+    objects[0x06 - 4] = 1;              // one path
+    put16(objects, 0x08 - 4, 0x3113);   // DisplayPort connector
+    put16(objects, 0x0C - 4, 0x211E);   // UNIPHY, link A
+    put16(objects, 0x14 - 4, 0x0001);   // device tag
+    b.data(atom::data::kdisplayobjectinfo, objects, 1, 4);
+  }
   if (with_powerplay) {
     Bytes dpm(pplayout::kSmcDpmInfoV49Bytes - 4, 0);
     b.data(atom::data::ksmc_dpm_info, dpm, 4, 9);
@@ -216,7 +233,7 @@ struct Board {
     pci.pci_device(0, &context.pci_device);
   }
   void posted() { gpu.dev.bar.poke((kScratch + 7) * 4, atom::legacy::ATOM_S7_ASIC_INIT_COMPLETE_MASK); }
-  void put_vbios(bool with_powerplay = true) { gpu.dev.put_vram(0, vbios(with_powerplay)); }
+  void put_vbios(bool with_powerplay = true, bool with_display = true) { gpu.dev.put_vram(0, vbios(with_powerplay, with_display)); }
   void bootloader_ready() {
     fw::PspRegisterMap map;
     if (!fw::psp_registers(fw::ip(11, 0, 7), false, &map)) return;
@@ -420,6 +437,37 @@ void test_video_block() {
   CHECK(device.probe() == nullptr && device.engines() == nullptr);
 }
 
+void test_display_block() {
+  // 12, 7.1 step 4: Navi 21 (DCN 3.0.0) builds the display block from the VBIOS's dce_info and display paths; the block takes the PSP's
+  // DMCUB file in its software init, after the PSP's and the SMU's. A DMCUB file DisplayCore's parser refuses stops the start there, the
+  // block named in the status, everything given back.
+  Board board(true, true);
+  board.posted();
+  board.put_vbios();
+  board.navi21_firmware();
+  board.files.files["amdgpu/sienna_cichlid_dmcub.bin"] = navi2xengines::psp_only_dmcub();
+  board.hubs_acknowledge();
+  {
+    AmdNavi2xDevice device(board.context);
+    CHECK(!device.start());
+    CHECK_STR(device.status(), "bring-up failed: display bring-up failed: DMCUB file refused");
+    CHECK_EQ(board.command(), kCommandInitial);
+    CHECK(device.probe() == nullptr && device.engines() == nullptr);
+  }
+  CHECK_EQ(board.arena.live_device_allocations(), 0);
+  // A VBIOS without the display tables (dce_info, displayobjectinfo) is refused before the bring-up starts.
+  Board b2(true, true);
+  b2.posted();
+  b2.put_vbios(true, false);
+  b2.navi21_firmware();
+  b2.hubs_acknowledge();
+  AmdNavi2xDevice d2(b2.context);
+  CHECK(!d2.start());
+  CHECK_STR(d2.status(), "display tables refused");
+  CHECK_EQ(b2.command(), kCommandInitial);
+  CHECK_EQ(b2.arena.live_device_allocations(), 0);
+}
+
 void test_allocation_failures() {
   // Every allocation of a start that reaches the bring-up failing in turn: a clean refusal each time.
   for (int64_t n = 0; n < 40; ++n) {
@@ -445,6 +493,7 @@ int main() {
   test_post();
   test_power_play_and_bring_up();
   test_video_block();
+  test_display_block();
   test_allocation_failures();
   if (g_failed) {
     printf("AmdNavi2xEnginesTest: %d failed\n", g_failed);

@@ -116,4 +116,71 @@ inline constexpr uint32_t kCmaskImageSyncMicrocode = 28;
 [[nodiscard]] Optional<uint64_t> cmask_image_allocation_bytes(uint64_t bytes, bool has_cmask, uint32_t cp_microcode_version,
                                                               uint64_t fragment_bytes);
 
+// --- conditional rendering and task / mesh dispatch (11.1, 11.7, 16) ------------------------------------------------------------------------
+// The packet layouts are not in Navi2x.Packets.md; they are taken from Navi3x.Commands.md (the GFX11 PM4 table, whose opcodes 0x20, 0x4D,
+// 0xAA and 0xAD GFX10.3 shares), an assumption recorded in the status file.
+
+// SET_PREDICATION (PFP, graphics ring): PRED_BOOL [8], HINT [12], PRED_OP [18:16], CONTINUE [31]; START_ADDR_LO [31:4]; START_ADDR_HI.
+enum class PredicationOp : uint8_t {
+  kClear = 0,       // end predication (no address)
+  kZpass = 1,       // occlusion: the ZPASS_DONE results at the address
+  kPrimCount = 2,   // stream-out overflow: the primitive counts at the address
+  kBool64 = 3,      // a 64-bit value at the address (PAL's DX12 form)
+  kBool32 = 4,      // a 32-bit value at the address (the Vulkan form; 11.7: ME feature version 32 or newer)
+};
+struct Predication {
+  PredicationOp op = PredicationOp::kClear;
+  uint64_t address = 0;          // 16-byte aligned, below 2^48; ignored by kClear
+  bool draw_if_visible = true;   // PRED_BOOL 1: draw if visible / no overflow (non-zero value); 0: the inverse
+  bool no_wait = false;          // HINT 1: draw if the final ZPASS result is not written yet; 0: wait for it
+  bool continue_set = false;     // CONTINUE 1: one more result address of the same set (not with kClear)
+};
+// Refused (the writer fails, nothing written): an op above kBool32, kBool32 on ME microcode with a feature version below 32
+// (predication_32bit_supported), a misaligned or out-of-range address, CONTINUE with kClear.
+void emit_set_predication(AmdCorePm4Writer& w, const Predication& p, const CpFirmwareVersions& versions);
+
+// Task / mesh dispatch: the task shader runs on a compute (ACE) queue, the mesh shader on the graphics ring; the two meet through the
+// task ring whose entry index the CP writes into the SH register `ring_entry_reg` (dwords from 0xB000) on both sides.
+inline constexpr uint8_t kDispatchTaskmeshGfx = 0x4D;
+inline constexpr uint8_t kDispatchTaskmeshDirectAce = 0xAA;
+inline constexpr uint8_t kDispatchTaskmeshIndirectMultiAce = 0xAD;
+
+// DISPATCH_TASKMESH_GFX (PFP, ME): XYZ_DIM_LOC [15:0] and RING_ENTRY_LOC [31:16]; LINEAR_DISPATCH_ENABLE [28], MODE1_ENABLE [29],
+// XYZ_DIM_ENABLE [30], THREAD_TRACE_MARKER_ENABLE [31]; the draw initiator.
+struct TaskMeshGfx {
+  uint32_t xyz_dim_reg = 0;      // SH register receiving the group dimensions (with xyz_dim_enable)
+  uint32_t ring_entry_reg = 0;
+  bool linear_dispatch = false, mode1 = false, xyz_dim_enable = false, thread_trace_marker = false;
+  uint32_t draw_initiator = 0;   // draw_initiator_auto()
+};
+void emit_dispatch_taskmesh_gfx(AmdCorePm4Writer& w, const TaskMeshGfx& d);
+// DISPATCH_TASKMESH_DIRECT_ACE (MEC): X, Y, Z, the dispatch initiator, RING_ENTRY_LOC [15:0].
+void emit_dispatch_taskmesh_direct_ace(AmdCorePm4Writer& w, uint32_t x, uint32_t y, uint32_t z, const DispatchFlags& flags,
+                                       uint32_t ring_entry_reg);
+
+// DISPATCH_TASKMESH_INDIRECT_MULTI_ACE (MEC): DATA_ADDR (4-byte aligned), RING_ENTRY_LOC; THREAD_TRACE_MARKER [0], COUNT_INDIRECT [1],
+// DISPATCH_INDEX_ENABLE [2], COMPUTE_XYZ_DIM_ENABLE [3], DISPATCH_INDEX_LOC [31:16]; COMPUTE_XYZ_DIM_LOC [15:0]; COUNT; COUNT_ADDR
+// (4-byte aligned); STRIDE; the dispatch initiator.
+struct TaskMeshIndirectAce {
+  uint64_t data_address = 0;
+  uint32_t ring_entry_reg = 0;
+  bool thread_trace_marker = false;
+  bool dispatch_index_enable = false;   // write the dispatch index into dispatch_index_reg
+  uint32_t dispatch_index_reg = 0;
+  bool xyz_dim_enable = false;          // write the group dimensions into xyz_dim_reg
+  uint32_t xyz_dim_reg = 0;
+  uint32_t count = 1;                   // the number of records (the maximum with count_indirect)
+  bool count_indirect = false;
+  uint64_t count_address = 0;
+  uint32_t stride = 12;                 // bytes between records (x, y, z)
+  DispatchFlags flags;
+};
+// 11.1 / 16: on MEC microcode older than 100 (18 on Raphael and Mendocino; taskmesh_zero_count_safe) a zero count hangs. A dispatch whose
+// count is known to be 0 is then skipped on both queues (kSkip: emit neither the ACE packet nor the graphics packet); one whose count is
+// read from memory may be 0 and is refused (kRefuse: the caller reads the count back and issues a direct count instead).
+enum class TaskMeshPlan : uint8_t { kEmit, kSkip, kRefuse };
+TaskMeshPlan taskmesh_indirect_plan(bool zero_count_safe, bool count_indirect, uint32_t count);
+// Writes the packet only for TaskMeshPlan::kEmit; refuses (the writer fails) otherwise and for a bad argument.
+void emit_dispatch_taskmesh_indirect_multi_ace(AmdCorePm4Writer& w, const TaskMeshIndirectAce& d, bool zero_count_safe);
+
 }  // namespace hardware::amd_navi2x

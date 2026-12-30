@@ -21,6 +21,9 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xHub.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xNbio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSdma.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSmu.hpp"
+#include "Kernel/Thread.hpp"
 
 namespace hardware::amd_navi3x {
 
@@ -84,8 +87,14 @@ bool AmdNavi3xInstance::fail(StartError error, const char* detail) {
 
 void AmdNavi3xInstance::release() {
   started_ = false;
-  // The INFO answers first (they read the bring-up), then the bring-up: it uses the register window, the VRAM view and the PCI function.
+  // The INFO answers and the kernel rings first (they read the bring-up), then the bring-up: it uses the register window, the VRAM view
+  // and the PCI function.
   detach_info();
+  detach_engines();
+  // The user queues before the bring-up that owns their memory and MES. Every process's manager is gone by now (the render-node files
+  // that own them hold the device open), so fini() finds no queue.
+  if (userq_) (void)userq_->fini();
+  userq_ = UniquePointer<AmdNavi3xUserqDevice>();
   bring_up_ = UniquePointer<AmdNavi3xBringUp>();
   post_ = UniquePointer<AmdNavi3xPost>();
   reset_host_ = UniquePointer<AmdNavi3xResetHost>();
@@ -243,6 +252,16 @@ void AmdNavi3xInstance::check_reset() {
   facts_.reset_needed = needed.value();
 }
 
+void AmdNavi3xInstance::measure_scanout() {
+  ScanoutInputs in;
+  in.table = table_.get();
+  in.chip = facts_.chip;
+  in.external_revision = facts_.external_revision;
+  in.pci_device = context_.pci_device.device_id;
+  in.vram_bytes = facts_.vram_bytes;
+  facts_.scanout = measure_scanout_reservation(*registers_, in);
+}
+
 bool AmdNavi3xInstance::fetch_vbios() {
   facts_.vbios = VbiosError::kNoImage;
   if (!options_.vbios) return true;
@@ -285,11 +304,28 @@ bool AmdNavi3xInstance::enable_bus_mastering() {
   return function_ && function_->set_bus_master(true) == amd_core::PciStatus::kOk;
 }
 
+const char* AmdNavi3xInstance::bring_up_blocker() {
+  // 9.2 step 4: the firmware's frame buffer stays out of the kernel's VRAM. Without a measurement only the option can say how much.
+  const ScanoutStatus scanout = facts_.scanout.status;
+  if (scanout != ScanoutStatus::kOk && scanout != ScanoutStatus::kNoDisplay && options_.reserved_vram_bytes == 0) {
+    return scanout_status_name(scanout);
+  }
+  if (!options_.vram_view_byte_access) return "VRAM window mapped uncached (no byte access on this architecture)";
+  if (vram_cpu_.empty()) return "no CPU view of VRAM";
+  if (!context_.services.firmware) return "no firmware source";
+  const uint64_t measured = facts_.scanout.stolen.total();
+  facts_.reserved_vram = measured > options_.reserved_vram_bytes ? measured : options_.reserved_vram_bytes;
+  return nullptr;
+}
+
 bool AmdNavi3xInstance::start_bring_up() {
-  if (!options_.bring_up) return true;
+  if (options_.bring_up == BringUpMode::kOff) return true;
   const driver::DriverServices& s = context_.services;
-  if (vram_cpu_.empty()) [[unlikely]] return fail(StartError::kBringUp, "no CPU view of VRAM");
-  if (!s.firmware) [[unlikely]] return fail(StartError::kBringUp, "no firmware source");
+  if (const char* blocked = bring_up_blocker()) {
+    if (options_.bring_up == BringUpMode::kRequired) [[unlikely]] return fail(StartError::kBringUp, blocked);
+    facts_.bring_up_skipped = blocked;
+    return true;
+  }
   // AmdgpuCore.md 7.5 rule 5: a GPU the boot firmware did not post is POSTed first. A chip that needs the reset of 7.2 step 6 is POSTed
   // after that reset, inside the bring-up (rule 4).
   if (facts_.vbios_needs_post && !facts_.reset_needed) {
@@ -307,13 +343,14 @@ bool AmdNavi3xInstance::start_bring_up() {
   config.pci_revision = facts_.pci_revision;
   config.vram_mib = static_cast<uint32_t>(facts_.vram_bytes >> 20);
   config.vram_cpu = vram_cpu_;
-  config.reserved_bytes = options_.reserved_vram_bytes;
+  config.reserved_bytes = facts_.reserved_vram;
   config.doorbells = doorbells_;
   config.doorbell_bus = facts_.bars.doorbells.base;
   config.firmware = s.firmware;
   config.reset_host = reset_host_.get();
   config.post = post_.get();
   config.bios_scratch0_dword = facts_.bios_scratch_base;
+  config.kernel_queues_disabled = !kernel_queues_enabled(options_.queue_mode);
   if (const AmdNavi3xVbios* v = vbios()) config.smc_dpm_info = v->smc_dpm_info();
   if (!bring_up_->init(config)) [[unlikely]] {
     const BringUpError e = bring_up_->error();
@@ -321,7 +358,199 @@ bool AmdNavi3xInstance::start_bring_up() {
   }
   // 7.1 step 11: the late init of the blocks (fault interrupts, clock and power gating) and the reset magic of 15.4.
   if (!bring_up_->late_init()) [[unlikely]] return fail(StartError::kBringUp, "late init");
-  return attach_info();
+  return attach_engines() && attach_info();
+}
+
+bool AmdNavi3xInstance::attach_engines() {
+  detach_engines();
+  if (!bring_up_ || !bring_up_->running()) [[unlikely]] return fail(StartError::kBringUp, "kernel rings: not running");
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  AmdNavi3xGcBlock* gc = bring_up_->gc_block();
+  AmdNavi3xIh* ih = bring_up_->ih();
+  if (gc == nullptr || ih == nullptr) [[unlikely]] return fail(StartError::kBringUp, "kernel rings: no GC or IH");
+  kernel_rings_ = UniquePointer<AmdNavi3xKernelRings>::make(allocator, gc->gc(), allocator, *context_.services.time);
+  if (!kernel_rings_) [[unlikely]] return fail(StartError::kOutOfMemory, "kernel rings");
+  for (uint32_t i = 0; i < gc->ring_count(); ++i) {
+    amd_core::AmdCoreRing* ring = gc->ring(i);
+    const GcHostRing* host = gc->host_ring(i);
+    if (ring == nullptr || host == nullptr || !kernel_rings_->add_cp_ring(*ring, host->slot)) [[unlikely]] {
+      return fail(StartError::kBringUp, "kernel rings: a CP ring refused");
+    }
+  }
+  if (AmdNavi3xSdmaBlock* sdma = bring_up_->sdma_block()) {
+    for (uint32_t i = 0; i < sdma->instances(); ++i) {
+      amd_core::AmdCoreRing* ring = sdma->ring(i);
+      if (ring == nullptr || !kernel_rings_->add_sdma_ring(*ring, i)) [[unlikely]] return fail(StartError::kBringUp, "kernel rings: an SDMA ring refused");
+    }
+  }
+  interrupts_ = UniquePointer<AmdNavi3xInterrupts>::make(allocator, *kernel_rings_, ih->plan().init.retry_cam, gc->gfxhub(), bring_up_->mmhub());
+  if (!interrupts_) [[unlikely]] return fail(StartError::kOutOfMemory, "interrupts");
+  if (!interrupts_->init()) [[unlikely]] return fail(StartError::kBringUp, "interrupts: router refused");
+  if (!attach_recovery()) [[unlikely]] return false;
+  if (!attach_cs()) [[unlikely]] return false;
+  if (!attach_user_queues()) [[unlikely]] return false;
+  attach_line();
+  return true;
+}
+
+// Step 14: command submission through the kernel queues (17.3), over the kernel rings just built.
+bool AmdNavi3xInstance::attach_cs() {
+  // 16.5 user queues only: the kernel rings are the kernel's own (no DRM_AMDGPU_CS on them), and the recovery has no CS scheduler.
+  if (!kernel_queues_enabled(options_.queue_mode)) return true;
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  AmdNavi3xGcBlock* gc = bring_up_->gc_block();
+  if (gc == nullptr) [[unlikely]] return fail(StartError::kBringUp, "command submission: no GC block");
+  CsDeviceConfig config;
+  config.gc = facts_.gc;
+  const AmdNavi3xFirmwareSet& files = bring_up_->firmware();
+  config.f32_firmware = files.loaded() && files.gc().cp == CpArchitecture::kF32;
+  const GcStepFacts* steps = gc->step_facts();
+  config.total_cus = steps != nullptr ? steps->constants.units.cu_count : 0;
+  cs_ = UniquePointer<AmdNavi3xCs>::make(allocator, allocator, *kernel_rings_, gc->gc(), gc->gfxhub(), *context_.services.time,
+                                         static_cast<ICsHost&>(*this), config);
+  if (!cs_) [[unlikely]] return fail(StartError::kOutOfMemory, "command submission");
+  if (!cs_->init()) [[unlikely]] {
+    cs_ = UniquePointer<AmdNavi3xCs>();
+    return fail(StartError::kBringUp, "command submission: no scheduler");
+  }
+  recovery_->set_schedulers(cs_.get());
+  return true;
+}
+
+bool AmdNavi3xInstance::accel_working() {
+  return bring_up_ && bring_up_->running() && kernel_rings_ && !(recovery_ && recovery_->lost());
+}
+
+// Step 13: the user queues' device side (17.2), built once, its MES set again after every resume.
+bool AmdNavi3xInstance::attach_user_queues() {
+  if (!user_queues_enabled(options_.queue_mode)) return true;
+  AmdNavi3xMesBlock* mes_block = bring_up_->mes_block();
+  amd_core::AmdCoreMes* mes = mes_block != nullptr && mes_block->running() ? mes_block->mes() : nullptr;
+  if (mes == nullptr) [[unlikely]] return fail(StartError::kBringUp, "user queues: the MES does not run");
+  if (!userq_) {
+    UserqDeviceConfig config;
+    config.va_bits = kVmVaBits;
+    userq_ = UniquePointer<AmdNavi3xUserqDevice>::make(*context_.services.allocator, *context_.services.allocator, bring_up_->memory(), mes,
+                                                       *context_.services.time, config);
+    if (!userq_) [[unlikely]] return fail(StartError::kOutOfMemory, "user queues");
+    UserqRegisterDefaults defaults;
+    AmdNavi3xGcBlock* gc_block = bring_up_->gc_block();
+    if (gc_block == nullptr) [[unlikely]] return fail(StartError::kBringUp, "user queues: no GC block");
+    defaults.sdma_ib_cntl = read_sdma_ib_cntl(gc_block->gc());
+    if (userq_->init(defaults) != UserqDeviceStatus::kOk) [[unlikely]] {
+      userq_ = UniquePointer<AmdNavi3xUserqDevice>();
+      return fail(StartError::kBringUp, "user queues: no seq64 area");
+    }
+  } else {
+    userq_->set_mes(mes);
+  }
+  interrupts_->set_user_queues(userq_.get());
+  return true;
+}
+
+// Step 12: the recovery over the kernel rings, the blocks' sequencer and the reset host (15.4).
+bool AmdNavi3xInstance::attach_recovery() {
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  amd_core::AmdCoreBringUp* blocks = bring_up_->sequencer();
+  if (blocks == nullptr || !reset_host_ || !post_) [[unlikely]] return fail(StartError::kBringUp, "recovery: no sequencer or reset host");
+  recovery_config_ = RecoveryDeviceConfig{};
+  recovery_config_.chip = facts_.chip;
+  recovery_config_.reset_host = reset_host_.get();
+  recovery_config_.post = post_.get();
+  recovery_config_.vram_lost = &vram_lost_;
+  recovery_engines_ = UniquePointer<AmdNavi3xRecoveryEngines>::make(allocator, *bring_up_, *kernel_rings_, *core_, *context_.services.time,
+                                                                     recovery_config_);
+  if (!recovery_engines_) [[unlikely]] return fail(StartError::kOutOfMemory, "recovery engines");
+  if (!recovery_engines_->init()) [[unlikely]] return fail(StartError::kBringUp, "recovery: no IB-test page");
+  const AmdNavi3xSmu* smu = bring_up_->smu();
+  const bool baco = smu != nullptr && smu->baco_usable();
+  const amd_core::ResetMethod method = core_reset_method(choose_reset_method(facts_.mp1, baco, options_.reset_method));
+  recovery_ = UniquePointer<AmdNavi3xRecovery>::make(allocator, *kernel_rings_, *recovery_engines_, *blocks, bring_up_->magic(),
+                                                     *context_.services.time, method);
+  if (!recovery_) [[unlikely]] return fail(StartError::kOutOfMemory, "recovery");
+  return true;
+}
+
+Optional<RecoveryReport> AmdNavi3xInstance::recover_if_needed() {
+  if (!recovery_ || !interrupts_) return {};
+  // The user queues' MES traffic waits for the whole recovery: a full reset rebuilds the MES block's AmdCoreMes.
+  if (userq_) userq_->pause_mes();
+  const Optional<RecoveryReport> report = run_recovery();
+  if (userq_) {
+    AmdNavi3xMesBlock* mes_block = bring_up_ ? bring_up_->mes_block() : nullptr;
+    userq_->resume_mes(mes_block != nullptr && mes_block->running() ? mes_block->mes() : nullptr);
+  }
+  return report;
+}
+
+Optional<RecoveryReport> AmdNavi3xInstance::run_recovery() {
+  if (interrupts_->fatal()) {
+    const RecoveryReport report = recovery_->recover(amd_core::RecoveryTrigger::kRasFatal);
+    interrupts_->clear_fatal();
+    return report;
+  }
+  // A user queue without progress within its job time-out, or one the MES could not remove: the full reset (AmdgpuCore.md 15.2).
+  if (userq_) {
+    (void)userq_->check_watchdog();
+    if (userq_->take_reset_request()) return recovery_->recover(amd_core::RecoveryTrigger::kUserQueueHang);
+  }
+  return recovery_->check();
+}
+
+// The IH raises one message (14.2). On x86-64 an MSI aimed at the boot core; elsewhere (or with no line, no MSI capability) the owner polls.
+void AmdNavi3xInstance::attach_line() {
+#if defined(__x86_64__)
+  driver::IInterruptLines* lines = context_.services.interrupts;
+  AmdNavi3xIh* ih = bring_up_ ? bring_up_->ih() : nullptr;
+  if (lines == nullptr || context_.services.pci == nullptr || ih == nullptr || !interrupts_) return;
+  const uint64_t destination = kernel::core_hardware_id(0);
+  if (destination > 0xFF) return;   // not an 8-bit destination: no message form for it
+  const Optional<driver::IInterruptLines::MessageLine> message = lines->allocate_message_line();
+  if (!message.has_value() || message.value().vector > 0xFF) return;
+  msi_ = UniquePointer<PciMsi>::make(*context_.services.allocator, *context_.services.pci);
+  if (!msi_) [[unlikely]] return;
+  if (!msi_->enable(context_.pci_device.address, 0xFEE00000ull | (destination << 12), static_cast<uint16_t>(message.value().vector))) {
+    msi_ = UniquePointer<PciMsi>();
+    return;
+  }
+  if (!interrupts_->attach(*ih, *lines, message.value().number)) {
+    msi_->disable();
+    msi_ = UniquePointer<PciMsi>();
+  }
+#endif
+}
+
+void AmdNavi3xInstance::detach_engines() {
+  // The line first (no work thread runs the router afterwards), then the message off, then the timelines (unfinished jobs fail). The
+  // user queues keep their device side but lose the MES (it goes with the MES block's suspend).
+  if (interrupts_) interrupts_->set_user_queues(nullptr);
+  if (userq_) userq_->set_mes(nullptr);
+  if (interrupts_) interrupts_->detach();
+#if defined(__x86_64__)
+  if (msi_) msi_->disable();
+  msi_ = UniquePointer<PciMsi>();
+#endif
+  // The schedulers before the rings they emit to: their jobs still queued or in flight finish (ENODEV through the store, or the rings'
+  // forced completion).
+  if (recovery_) recovery_->set_schedulers(nullptr);
+  cs_ = UniquePointer<AmdNavi3xCs>();
+  recovery_ = UniquePointer<AmdNavi3xRecovery>();
+  recovery_engines_ = UniquePointer<AmdNavi3xRecoveryEngines>();
+  interrupts_ = UniquePointer<AmdNavi3xInterrupts>();
+  kernel_rings_ = UniquePointer<AmdNavi3xKernelRings>();
+}
+
+uint32_t AmdNavi3xInstance::service_interrupts() {
+  AmdNavi3xIh* ih = bring_up_ ? bring_up_->ih() : nullptr;
+  if (!interrupts_ || ih == nullptr) return 0;
+  const uint32_t handled = interrupts_->poll(*ih);
+  // The CS schedulers retire what the interrupts signalled and emit what can run, before and after a recovery.
+  if (cs_) cs_->run();
+  if (Optional<RecoveryReport> report = recover_if_needed()) {
+    last_recovery_ = report;
+    if (cs_) cs_->run();
+  }
+  return handled;
 }
 
 void AmdNavi3xInstance::detach_info() {
@@ -363,6 +592,7 @@ bool AmdNavi3xInstance::attach_info() {
   host.real_vram = facts_.vram_bytes;
   host.visible_vram = facts_.window.visible_bytes;
   host.vram_lost = &vram_lost_;
+  host.queue_mode = options_.queue_mode;
   info_host_ = UniquePointer<AmdNavi3xInfoHost>::make(*context_.services.allocator, *bring_up_, *registers_, host);
   if (!info_host_) [[unlikely]] return fail(StartError::kOutOfMemory, "device information");
   if (!info_.attach(info_facts, *info_host_)) [[unlikely]] return fail(StartError::kBringUp, "device information: attach");
@@ -379,15 +609,20 @@ bool AmdNavi3xInstance::start() {
   if (!enable_function() || !map_windows() || !identify() || !read_facts() || !map_vram()) [[unlikely]] return false;
   if (!fetch_vbios() || !make_reset_host()) [[unlikely]] return false;
   check_reset();
+  measure_scanout();
   if (!start_bring_up()) [[unlikely]] return false;
   started_ = true;
   status_.clear();
   (void)status_.append("identified ");
   (void)status_.append(facts_.chip->name);
   if (bring_up_) {
-    (void)status_.append(" (memory, interrupts, firmware, GC, SDMA and MES scheduler up; no display, H1)");
+    (void)status_.append(" (memory, interrupts, firmware, GC, SDMA, MES and kernel rings up; no display, H1)");
+  } else if (facts_.bring_up_skipped != nullptr) {
+    (void)status_.append(" (probe only: bring-up not safe here: ");
+    (void)status_.append(facts_.bring_up_skipped);
+    (void)status_.append(")");
   } else {
-    (void)status_.append(" (probe only: GC bring-up not enabled, N1b-2)");
+    (void)status_.append(" (probe only: bring-up off)");
   }
   if (facts_.reset_needed) (void)status_.append(" [PSP bootloader already ran: reset needed before init]");
   return true;
@@ -401,8 +636,9 @@ void AmdNavi3xInstance::stop() {
 
 bool AmdNavi3xInstance::suspend() {
   if (!started_) return true;
-  // The INFO answers stop first; the blocks (7.1 in reverse: PSP, IH, GMC, COMMON), then the configuration space.
+  // The INFO answers and the kernel rings stop first; the blocks (7.1 in reverse: PSP, IH, GMC, COMMON), then the configuration space.
   detach_info();
+  detach_engines();
   if (bring_up_ && !bring_up_->suspend()) [[unlikely]] return false;
   return function_->save_config();
 }
@@ -419,14 +655,14 @@ bool AmdNavi3xInstance::resume() {
     return false;
   }
   // 15.4: the GART table's magic (recorded at late init) gone before the blocks resume means VRAM was lost: VRAM_LOST_COUNTER.
-  const bool lost = bring_up_ && !bring_up_->reset_magic().empty() && !bring_up_->reset_magic_intact();
+  const bool lost = bring_up_ && bring_up_->reset_magic_recorded() && !bring_up_->reset_magic_intact();
   if (bring_up_ && !bring_up_->resume()) [[unlikely]] {
     (void)fail(StartError::kBringUp, "resume");
     return false;
   }
   if (bring_up_) {
     vram_lost_ += lost;
-    if (!attach_info()) [[unlikely]] return false;
+    if (!attach_engines() || !attach_info()) [[unlikely]] return false;
   }
   return true;
 }

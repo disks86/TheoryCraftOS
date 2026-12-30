@@ -393,6 +393,19 @@ void test_psp_silent() {
   check_undone(r, __LINE__);
 }
 
+// 16.5 `amdgpu_user_queue` = 2 reaches the GC block (one gfx ring, no compute rings) and the MES block (every VMID but 0 to the MES);
+// the default keeps kernel queues.
+void test_kernel_queues_disabled() {
+  for (bool disabled : {false, true}) {
+    Rig r;
+    r.config.kernel_queues_disabled = disabled;
+    CHECK(!r.bringup.init(r.config) && r.bringup.error() == BringUpError::kSequencer);
+    CHECK(r.bringup.gc_config().kernel_queues_disabled == disabled && r.bringup.mes_config().kernel_queues_disabled == disabled);
+    CHECK(r.bringup.gc_config().compute_rings == kMaxKernelComputeRings && r.bringup.gc_config().sdma_instances == 1);
+    check_undone(r, __LINE__);
+  }
+}
+
 void test_out_of_memory() {
   Rig base;
   CHECK(!base.bringup.init(base.config));
@@ -421,6 +434,7 @@ int main() {
   test_missing_sdma();
   test_missing_firmware();
   test_psp_silent();
+  test_kernel_queues_disabled();
   test_out_of_memory();
   if (g_failed) {
     printf("AmdNavi3xBringUpTest: %d check(s) failed\n", g_failed);

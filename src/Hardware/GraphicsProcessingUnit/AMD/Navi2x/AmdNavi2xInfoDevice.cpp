@@ -119,6 +119,12 @@ amd_core::AmdInfoFirmware InfoFirmwareTable::get(InfoFirmware which, uint32_t in
 
 bool info_pstate_clocks(IpVersion mp1, const DpmClockTable& gfx, const DpmClockTable& uclk, InfoPstateClocks* out) {
   InfoPstateClocks p;
+  // The APU back ends (Van Gogh, Yellow Carp class, 13.0.5) keep no pstate table: the reference answers 0 for all four (status file).
+  amd_fw::swsmu::Backend backend = amd_fw::swsmu::Backend::Count;
+  if (navi2x_smu_backend(mp1, &backend) && backend != amd_fw::swsmu::Backend::SiennaCichlid) {
+    *out = p;
+    return true;
+  }
   if (mp1.major != 11 || mp1.minor != 0) [[unlikely]] return false;
   switch (mp1.revision) {
     case 7:
@@ -133,25 +139,82 @@ bool info_pstate_clocks(IpVersion mp1, const DpmClockTable& gfx, const DpmClockT
   return true;
 }
 
-bool InfoSensorReader::init(amd_fw::MetricsLayout layout) {
+bool InfoSensorReader::resolve(Slot slot, const char* path) {
+  amd_fw::SmuField field;
+  const StringView header(header_);
+  const bool found = header.empty() ? amd_fw::swsmu_table_field(backend_, amd_fw::swsmu::Table::SmuMetrics, StringView(path), &field)
+                                    : amd_fw::swsmu_layout_field(header, StringView(layout_name_), StringView(path), &field);
+  if (!found) [[unlikely]] return false;
+  // Every reading is an unsigned field of at most 32 bits.
+  const bool is_unsigned = field.kind == amd_fw::SmuFieldKind::U8 || field.kind == amd_fw::SmuFieldKind::U16 ||
+                           field.kind == amd_fw::SmuFieldKind::U32;
+  if (!is_unsigned) [[unlikely]] return false;
+  fields_[slot] = field;
+  present_ = static_cast<uint16_t>(present_ | (1u << slot));
+  return true;
+}
+
+bool InfoSensorReader::init(amd_fw::swsmu::Backend backend, amd_fw::MetricsLayout layout) {
+  using amd_fw::MetricsLayout;
+  using amd_fw::swsmu::Backend;
   ready_ = false;
-  layout_ = amd_fw::MetricsLayout::None;
-  const char* prefix = nullptr;
-  switch (layout) {
-    case amd_fw::MetricsLayout::SiennaV1: prefix = "SmuMetrics."; break;
-    case amd_fw::MetricsLayout::SiennaV2: prefix = "SmuMetrics_V2."; break;
-    case amd_fw::MetricsLayout::SiennaV3: prefix = "SmuMetrics_V3."; break;
-    default: return false;
-  }
-  // CurrClock[PPCLK_UCLK]: PPCLK_e of smu11_driver_if_sienna_cichlid.h has UCLK = 2 (FirmwarePspSmu.TablesSmu9to12.md).
-  const char* const names[kSlots] = {"AverageGfxclkFrequencyPostDs", "AverageGfxclkFrequencyPreDs", "AverageGfxActivity",
-                                     "CurrClock[2]", "AverageSocketPower", "TemperatureEdge"};
-  for (uint32_t i = 0; i < kSlots; ++i) {
-    FixedString<96> path;
-    if (!path.assign(StringView(prefix)) || !path.append(StringView(names[i]))) [[unlikely]] return false;
-    if (!amd_fw::swsmu_table_field(amd_fw::swsmu::Backend::SiennaCichlid, amd_fw::swsmu::Table::SmuMetrics, path, &fields_[i]))
-        [[unlikely]] {
+  present_ = 0;
+  for (amd_fw::SmuField& f : fields_) f = amd_fw::SmuField{};
+  backend_ = backend;
+  layout_ = MetricsLayout::None;
+  header_ = "";
+  layout_name_ = "";
+  // One field path per slot (null: the layout does not report it).
+  const char* paths[kSlots] = {};
+  if (backend == Backend::SiennaCichlid) {
+    const char* prefix = nullptr;
+    switch (layout) {
+      case MetricsLayout::SiennaV1: prefix = "SmuMetrics."; break;
+      case MetricsLayout::SiennaV2: prefix = "SmuMetrics_V2."; break;
+      case MetricsLayout::SiennaV3: prefix = "SmuMetrics_V3."; break;
+      default: return false;
+    }
+    // CurrClock[PPCLK_UCLK]: PPCLK_e of smu11_driver_if_sienna_cichlid.h has UCLK = 2 (FirmwarePspSmu.TablesSmu9to12.md).
+    const char* const names[kSlots] = {"AverageGfxclkFrequencyPostDs", "AverageGfxclkFrequencyPreDs", "AverageGfxActivity",
+                                       "CurrClock[2]", "AverageSocketPower", nullptr, "TemperatureEdge", nullptr, nullptr};
+    FixedString<96> full[kSlots];
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (!names[i]) continue;
+      if (!full[i].assign(StringView(prefix)) || !full[i].append(StringView(names[i]))) [[unlikely]] return false;
+    }
+    activity_divisor_ = 1;
+    power_factor_ = 1000;
+    centidegrees_ = false;
+    deep_sleep_rule_ = true;
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (names[i] && !resolve(static_cast<Slot>(i), full[i].c_str())) [[unlikely]] return false;
+    }
+  } else {
+    activity_divisor_ = 100;
+    power_factor_ = 1;
+    centidegrees_ = true;
+    deep_sleep_rule_ = false;
+    if (backend == Backend::Vangogh && layout == MetricsLayout::VangoghLegacy) {
+      header_ = "smu11_driver_if_vangogh.h";
+      layout_name_ = "SmuMetrics_legacy_t";
+      const char* const names[kSlots] = {"GfxclkFrequency", nullptr, "GfxActivity", "MemclkFrequency", "CurrentSocketPower", nullptr,
+                                         "GfxTemperature", "Voltage[2]", "Voltage[1]"};
+      for (uint32_t i = 0; i < kSlots; ++i) paths[i] = names[i];
+    } else if (backend == Backend::Vangogh && layout == MetricsLayout::Vangogh) {
+      const char* const names[kSlots] = {"Current.GfxclkFrequency", nullptr, "Current.GfxActivity", "Current.MemclkFrequency",
+                                         "Average.CurrentSocketPower", "Current.CurrentSocketPower", "Current.GfxTemperature",
+                                         "Current.Voltage[2]", "Current.Voltage[1]"};
+      for (uint32_t i = 0; i < kSlots; ++i) paths[i] = names[i];
+      activity_divisor_ = 1;   // the current table reports whole percent
+    } else if ((backend == Backend::YellowCarp || backend == Backend::Smu13_0_5) && layout == MetricsLayout::Single) {
+      const char* const names[kSlots] = {"GfxclkFrequency", nullptr, "GfxActivity", "MemclkFrequency", nullptr, "CurrentSocketPower",
+                                         "GfxTemperature", "Voltage[0]", "Voltage[1]"};
+      for (uint32_t i = 0; i < kSlots; ++i) paths[i] = names[i];
+    } else {
       return false;
+    }
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (paths[i] && !resolve(static_cast<Slot>(i), paths[i])) [[unlikely]] return false;
     }
   }
   layout_ = layout;
@@ -159,48 +222,85 @@ bool InfoSensorReader::init(amd_fw::MetricsLayout layout) {
   return true;
 }
 
-bool InfoSensorReader::from_metrics(InfoSensor sensor) {
+bool InfoSensorReader::is_pstate(InfoSensor sensor) {
   switch (sensor) {
-    case InfoSensor::kGfxSclk:
-    case InfoSensor::kGfxMclk:
-    case InfoSensor::kGpuTemp:
-    case InfoSensor::kGpuLoad:
-    case InfoSensor::kGpuAvgPower:
+    case InfoSensor::kStablePstateSclk:
+    case InfoSensor::kStablePstateMclk:
+    case InfoSensor::kPeakPstateSclk:
+    case InfoSensor::kPeakPstateMclk:
       return true;
     default:
       return false;
   }
 }
 
+bool InfoSensorReader::reports(InfoSensor sensor) const {
+  if (!ready_) return false;
+  Slot slot = kSlots;
+  switch (sensor) {
+    case InfoSensor::kGfxSclk: slot = kGfxClk; break;
+    case InfoSensor::kGfxMclk: slot = kUclk; break;
+    case InfoSensor::kGpuTemp: slot = kEdge; break;
+    case InfoSensor::kGpuLoad: slot = kGfxActivity; break;
+    case InfoSensor::kGpuAvgPower: slot = kAvgPower; break;
+    case InfoSensor::kGpuInputPower: slot = kInputPower; break;
+    case InfoSensor::kVddgfx: slot = kVddgfx; break;
+    case InfoSensor::kVddnb: slot = kVddnb; break;
+    default: return false;
+  }
+  return (present_ >> slot) & 1u;
+}
+
+int InfoSensorReader::read_slot(ConstByteView metrics, Slot slot, uint32_t* value) const {
+  if (((present_ >> slot) & 1u) == 0) [[unlikely]] return kEinval;
+  return read_u32(metrics, fields_[slot], value) ? 0 : kEinval;
+}
+
 int InfoSensorReader::read(ConstByteView metrics, InfoSensor sensor, const InfoPstateClocks& pstates, uint32_t* value) const {
-  if (from_metrics(sensor) && !ready_) [[unlikely]] return kEinval;
+  if (!is_pstate(sensor) && !ready_) [[unlikely]] return kEinval;
   uint32_t v = 0;
   switch (sensor) {
     case InfoSensor::kGfxSclk: {
-      uint32_t activity = 0, clock = 0;
-      if (!read_u32(metrics, fields_[kGfxActivity], &activity)) [[unlikely]] return kEinval;
-      const Slot which = activity <= kInfoGfxBusyThresholdPercent ? kGfxPostDs : kGfxPreDs;
-      if (!read_u32(metrics, fields_[which], &clock) || !scaled(clock, 100, &v)) [[unlikely]] return kEinval;
+      Slot which = kGfxClk;
+      if (deep_sleep_rule_) {
+        uint32_t activity = 0;
+        if (read_slot(metrics, kGfxActivity, &activity) != 0) [[unlikely]] return kEinval;
+        which = activity <= kInfoGfxBusyThresholdPercent ? kGfxClk : kGfxPreDs;
+      }
+      uint32_t clock = 0;
+      if (read_slot(metrics, which, &clock) != 0 || !scaled(clock, 100, &v)) [[unlikely]] return kEinval;
       break;
     }
     case InfoSensor::kGfxMclk: {
       uint32_t clock = 0;
-      if (!read_u32(metrics, fields_[kUclk], &clock) || !scaled(clock, 100, &v)) [[unlikely]] return kEinval;
+      if (read_slot(metrics, kUclk, &clock) != 0 || !scaled(clock, 100, &v)) [[unlikely]] return kEinval;
       break;
     }
     case InfoSensor::kGpuTemp: {
-      uint32_t degrees = 0;
-      if (!read_u32(metrics, fields_[kEdge], &degrees) || !scaled(degrees, 1000, &v)) [[unlikely]] return kEinval;
+      uint32_t t = 0;
+      if (read_slot(metrics, kEdge, &t) != 0) [[unlikely]] return kEinval;
+      // Hundredths of a degree are cut to whole degrees first, as the reference does.
+      if (centidegrees_) t /= 100;
+      if (!scaled(t, 1000, &v)) [[unlikely]] return kEinval;
       break;
     }
     case InfoSensor::kGpuLoad:
-      if (!read_u32(metrics, fields_[kGfxActivity], &v)) [[unlikely]] return kEinval;
+      if (read_slot(metrics, kGfxActivity, &v) != 0) [[unlikely]] return kEinval;
+      v /= activity_divisor_;
       break;
-    case InfoSensor::kGpuAvgPower: {
-      uint32_t watts = 0;
-      if (!read_u32(metrics, fields_[kSocketPower], &watts) || !scaled(watts, 1000, &v)) [[unlikely]] return kEinval;
+    case InfoSensor::kGpuAvgPower:
+    case InfoSensor::kGpuInputPower: {
+      uint32_t power = 0;
+      const Slot slot = sensor == InfoSensor::kGpuAvgPower ? kAvgPower : kInputPower;
+      if (read_slot(metrics, slot, &power) != 0 || !scaled(power, power_factor_, &v)) [[unlikely]] return kEinval;
       break;
     }
+    case InfoSensor::kVddgfx:
+      if (read_slot(metrics, kVddgfx, &v) != 0) [[unlikely]] return kEinval;
+      break;
+    case InfoSensor::kVddnb:
+      if (read_slot(metrics, kVddnb, &v) != 0) [[unlikely]] return kEinval;
+      break;
     case InfoSensor::kStablePstateSclk:
       if (!scaled(pstates.gfx_standard, 100, &v)) [[unlikely]] return kEinval;
       break;
@@ -214,7 +314,7 @@ int InfoSensorReader::read(ConstByteView metrics, InfoSensor sensor, const InfoP
       if (!scaled(pstates.uclk_peak, 100, &v)) [[unlikely]] return kEinval;
       break;
     default:
-      return kEinval;   // GPU_INPUT_POWER, VDDNB (VDDGFX is the device's register read)
+      return kEinval;
   }
   *value = v;
   return 0;
@@ -262,6 +362,9 @@ InfoStatus build_info_facts(const InfoFactsInput& in, InfoDeviceFacts* out) {
   f.state.max_pfn = kInfoVmMaxPfn;
   f.state.fragment_size = kInfoVmFragmentLog2;
   f.state.cpu_page_size = 4096;
+  // The PCI Express masks of the device's link (AmdNavi2xPcieLink).
+  f.state.pcie_gen_mask = in.pcie_gen_mask;
+  f.state.pcie_mlw_mask = in.pcie_mlw_mask;
   // The clocks: the DPM range while the SMU runs it (MHz to 10 kHz), the video BIOS's boot clocks otherwise.
   const bool dpm = in.gfx_dpm && in.uclk_dpm && in.gfx_dpm->valid;
   f.state.dpm_enabled = dpm;
@@ -301,8 +404,23 @@ InfoStatus build_info_facts(const InfoFactsInput& in, InfoDeviceFacts* out) {
   f.firmware.set_sdma(in.sdma_firmware, 0, f.sdma.instances);
   f.firmware.set(InfoFirmware::kSmc, in.smc_version, 0);
   f.firmware.set(InfoFirmware::kVcn, in.vcn_firmware, 0);
+  if (in.files) {
+    // The files the PSP read: every entry they give (the RLC parts, sOS / TOC / ASD / CAP, the TAs, DMCUB, CE, and the feature versions
+    // of PFP, MEC and SDMA), except SMC, which reports the running PMFW's GetSmuVersion as the reference does.
+    for (uint32_t i = 0; i < kPspFileFirmwareKinds; ++i) {
+      const InfoFirmware which = static_cast<InfoFirmware>(i);
+      const amd_core::AmdInfoFirmware* e = in.files->find(which);
+      if (e == nullptr || which == InfoFirmware::kSmc) continue;
+      if (which == InfoFirmware::kSdma) {
+        f.firmware.set_sdma(e->version, e->feature, f.sdma.instances);
+      } else {
+        f.firmware.set(which, e->version, e->feature);
+      }
+    }
+  }
 
   f.sensors = dpm;
+  if (!navi2x_smu_backend(id.mp1, &f.smu_backend)) f.smu_backend = amd_fw::swsmu::Backend::Count;   // no SMU back end: no metrics
   if (dpm) f.pstates_known = info_pstate_clocks(id.mp1, *in.gfx_dpm, *in.uclk_dpm, &f.pstates);
   *out = f;
   return InfoStatus::kOk;
@@ -485,23 +603,23 @@ bool AmdNavi2xInfoDevice::dpm_enabled() {
 int AmdNavi2xInfoDevice::read_sensor(InfoSensor sensor, uint32_t* value) {
   kernel::ScopedMutex guard(lock_);
   if (!host_ || !facts_.sensors) [[unlikely]] return kEinval;
-  if (sensor == InfoSensor::kVddgfx) {
+  if (InfoSensorReader::is_pstate(sensor)) {
+    if (!facts_.pstates_known) [[unlikely]] return kEinval;
+    return sensors_.read(ConstByteView(), sensor, facts_.pstates, value);
+  }
+  if (sensor == InfoSensor::kVddgfx && InfoSensorReader::vddgfx_from_svi(facts_.smu_backend)) {
     const Optional<uint32_t> telemetry = host_->svi_telemetry();
     if (!telemetry.has_value()) [[unlikely]] return kEinval;
     *value = amd_fw::vddgfx_millivolts(*telemetry);
     return 0;
-  }
-  if (!InfoSensorReader::from_metrics(sensor)) {
-    if (!facts_.pstates_known) [[unlikely]] return kEinval;
-    return sensors_.read(ConstByteView(), sensor, facts_.pstates, value);
   }
   uint32_t bytes = 0;
   amd_fw::MetricsLayout layout = amd_fw::MetricsLayout::None;
   const ByteView copy(metrics_, sizeof(metrics_));
   if (host_->read_metrics(copy, &bytes, &layout) != amd_fw::SmuStatus::Ok || bytes > sizeof(metrics_)) [[unlikely]] return kEinval;
   // The layout is chosen once per SMU start; the fields are resolved again only when it changes.
-  if (!sensors_.ready() || sensors_.layout() != layout) {
-    if (!sensors_.init(layout)) [[unlikely]] return kEinval;
+  if (!sensors_.ready() || sensors_.layout() != layout || sensors_.backend() != facts_.smu_backend) {
+    if (!sensors_.init(facts_.smu_backend, layout)) [[unlikely]] return kEinval;
   }
   return sensors_.read(ConstByteView(copy.first(bytes)), sensor, facts_.pstates, value);
 }

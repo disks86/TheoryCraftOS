@@ -93,6 +93,9 @@ InterruptsStatus AmdNavi1xInterrupts::start(const InterruptsSetup& setup) {
   if (setup.power_sources && !add_power_sources(table_, &AmdNavi1xInterrupts::on_entry, this)) [[unlikely]] {
     return fail(InterruptsStatus::kSources);
   }
+  for (const uint8_t source : setup.display_sources) {
+    if (!table_.add(ih_client::kDce, source, &AmdNavi1xInterrupts::on_entry, this)) [[unlikely]] return fail(InterruptsStatus::kSources);
+  }
   table_.seal();
 
   // The thread half, then the message line: RPTR_REARM (14.2 step 4) is set only when MSI delivers the interrupt.

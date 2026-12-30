@@ -196,6 +196,11 @@ class NvTegraNvdecSession {
   NvTegraBuffer* surface(uint32_t slot);
   // A buffer of `bytes` (zeroed) that the engine can be told about, for surfaces a caller keeps itself; empty when out of memory or closed.
   [[nodiscard]] UniquePointer<NvTegraBuffer> allocate(uint64_t bytes);
+  // A buffer the session keeps for its decoder (given back with the rest of its hardware, so shut_down() frees it while the decoder lives): the one
+  // named `index`, holding at least `bytes`. Made (zeroed) when it does not exist or is smaller, which loses what it held. Null when out of memory,
+  // closed, or `index` is not below kMaxBuffers. The pointer stays valid until the same index is asked for more, or the session closes.
+  static constexpr uint32_t kMaxBuffers = 24;
+  NvTegraBuffer* buffer(uint32_t index, uint64_t bytes);
   // The engine's address of a buffer (for a surface its luma plane; its chroma plane is layout().chroma_offset behind it).
   uint64_t address(const NvTegraBuffer& buffer) const;
 
@@ -234,6 +239,7 @@ class NvTegraNvdecSession {
   NvTegraNvdecSurface layout_;
   UniquePointer<NvTegraBuffer> setup_, status_, gather_, slices_, offsets_;
   UniquePointer<NvTegraBuffer> surfaces_[kMaxSlots];
+  UniquePointer<NvTegraBuffer> buffers_[kMaxBuffers];
   uint64_t jobs_ = 0;
 };
 

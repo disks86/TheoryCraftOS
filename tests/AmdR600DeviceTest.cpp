@@ -24,7 +24,9 @@
 //   sequence driver accelerated over the board's CP and DMA models; UVD running and the codec offered; the status text;
 // - suspend and resume through the host: the codec withdrawn while suspended and offered again; stop releases everything;
 // - without the BIOS (the shadow not mapped): the sequence driver still runs on the posted card (no UVD: no reference clock), no display;
-// - an unposted card without a BIOS: the probe only; BAR 0 without a size; interrupts without MSI (the device polls);
+// - an unposted card without a BIOS: the probe only; BAR 0 without a size; interrupts without MSI (the device polls); MSI through the
+//   capability (message address and data, INTx masked, the routine on the message line, all undone at stop), and an APIC id MSI
+//   cannot address;
 // - pci_memory_bar_bytes on 32- and 64-bit BARs, I/O BARs and absent ones.
 #include <stdint.h>
 #include <stdio.h>
@@ -246,6 +248,45 @@ void test_failures() {
     AmdR600Device gpu(c);
     CHECK(gpu.start() && strcmp(gpu.status(), "identified; no display: BAR 0 has no size") == 0);
     CHECK(gpu.probe() != nullptr && gpu.video_codec() == nullptr && !gpu.runtime().running() && gpu.graphics_device() == nullptr);
+    gpu.stop();
+  }
+  {  // An MSI capability (64-bit message address): the message goes to the given APIC id with the line's vector, INTx is masked, the
+     // routine is attached to the message line; an interrupt with an empty IH ring is not the device's. Stop takes it all back.
+    Machine m(AmdR600Chip::for_tests(Family::RV770, 0x9440), 0x9440);
+    constexpr uint16_t kMsi = 0x80;
+    m.pci.add_capability(0x05, kMsi);
+    m.pci.poke(kMsi, (m.pci.read32(m.pci.info().address, kMsi) & 0xFFFFu) | 0x0080u << 16);   // 64-bit capable
+    FakeInterruptLines lines;
+    driver::DriverBindContext c = m.context();
+    c.services.interrupts = &lines;
+    AmdR600Device gpu(c);
+    gpu.set_message_destination(3);
+    CHECK(gpu.start());
+    m.runtime = &gpu.runtime();
+    CHECK(gpu.runtime().running() && gpu.interrupt_attached());
+    const PciAddress at = m.pci.info().address;
+    CHECK(((m.pci.read32(at, kMsi) >> 16) & 1) == 1 && ((m.pci.read32(at, kMsi) >> 20) & 7) == 0);   // on, one vector
+    CHECK(m.pci.read32(at, kMsi + 4) == (0xFEE00000u | 3u << 12) && m.pci.read32(at, kMsi + 8) == 0);
+    CHECK(m.pci.read32(at, kMsi + 12) == 0x40);                    // the first message line's vector
+    CHECK((m.pci.read32(at, 0x04) & (1u << 10)) != 0);             // INTx disabled
+    CHECK(lines.attached(1000) == 1 && lines.total_attached() == 1);
+    CHECK(!lines.raise(1000) && lines.raised(1000) == 1 && lines.unhandled(1000) == 1);
+    m.runtime = nullptr;
+    gpu.stop();
+    CHECK(lines.total_attached() == 0 && ((m.pci.read32(at, kMsi) >> 16) & 1) == 0);
+  }
+  {  // An APIC id an xAPIC message cannot carry (above 255): no MSI, the device polls.
+    Machine m(AmdR600Chip::for_tests(Family::RV770, 0x9440), 0x9440);
+    m.pci.add_capability(0x05, 0x80);
+    FakeInterruptLines lines;
+    driver::DriverBindContext c = m.context();
+    c.services.interrupts = &lines;
+    AmdR600Device gpu(c);
+    gpu.set_message_destination(256);
+    CHECK(gpu.start());
+    m.runtime = &gpu.runtime();
+    CHECK(gpu.runtime().running() && !gpu.interrupt_attached() && lines.total_attached() == 0);
+    m.runtime = nullptr;
     gpu.stop();
   }
   {  // An interrupt service whose function has no MSI capability: the device polls, nothing attached.

@@ -225,9 +225,9 @@ void AmdEvergreenIrqHardware::set_enables(uint64_t enabled) {
   }
   const bool thermal = on(IrqSource::Thermal);
   if (hw_.chip.is(Family::Aruba)) {
-    const uint32_t old = hw_.windows.indexed_read(amd_radeon::IndexSpace::Smc, eg::kTnCgThermalIntCtrl);
-    const uint32_t value = thermal ? (old | kThermalMasks) : (old & ~kThermalMasks);
-    if (value != old) hw_.windows.indexed_write(amd_radeon::IndexSpace::Smc, eg::kTnCgThermalIntCtrl, value);
+    // TN_CG_THERMAL_INT_CTRL is a register (the Registers companion's MMIO rows; the radeon driver reads and writes it directly), not
+    // an SMC-space address (status file, open gaps).
+    update_if_needed(mmio, eg::kTnCgThermalIntCtrl, kThermalMasks, thermal);
   } else {
     update_if_needed(mmio, eg::kCgThermalInt, kThermalMasks, thermal);
   }

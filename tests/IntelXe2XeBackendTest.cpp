@@ -189,6 +189,7 @@ struct Part {
   bool discrete = false;
   uint32_t batch_slots = 2;
   uint64_t vram_bytes = 64 * kMiB;
+  bool flat_ccs = false;
 };
 
 Part battlemage() {
@@ -248,6 +249,7 @@ struct Rig final : IXe2SubmissionHost {
     mc.system_pat_index = 1;
     mc.mocs = 2;
     mc.batch_slots = p.batch_slots;
+    mc.flat_ccs = p.flat_ccs;
     CHECK(migrate.initialize(mc) == PtStatus::Ok);
     if (p.discrete) CHECK(vram.init_range(0, p.vram_bytes) == VramStatus::Ok);
     Xe2SubmissionParts parts;
@@ -275,7 +277,7 @@ struct Rig final : IXe2SubmissionHost {
     bp.vram = p.discrete ? &vram : nullptr;
     bp.migrate = &migrate;
     Xe2XeBackendConfig bc;
-    bc.flat_ccs = false;
+    bc.flat_ccs = p.flat_ccs;
     be.emplace(bp, bc);
   }
   ~Rig() {
@@ -819,13 +821,151 @@ void test_local_memory() {
   CHECK(bind(r, vm, {map_step(filler, 0x80000000, 64 * 1024)}, &f) == 0);
   r.settle();
   CHECK(r.be->object_info(filler, &info) && info.backed && !info.purged && f->signaled());
-  // Prefetch to the other region of backed memory is not done yet; to its own region it is nothing.
+  // Prefetch to a region the placement does not allow is refused; to its own region it is nothing.
   XeBindStep pf = map_step(big, 0x40000000, 64 * 1024);
   pf.op = im::XeStepOp::Prefetch;
   pf.region = 0;
-  CHECK(bind(r, vm, {pf}, &f) == -err::kOpNotSupp);
+  CHECK(bind(r, vm, {pf}, &f) == -err::kInval);
   pf.region = 1;
   CHECK(bind(r, vm, {pf}, &f) == 0);
+  CHECK(r.be->counters().moves == 0);
+}
+
+// --- Moving memory between regions (9.8): prefetch, eviction under pressure, suspend
+
+uint32_t copy_commands(Rig& r, size_t from) {
+  // The copy batches of the migration jobs since `from`: every second batch is a copy batch (the update batch comes first).
+  return static_cast<uint32_t>((r.primary.engine.ppgtt_batches.size() - from) / 2);
+}
+
+void test_moves() {
+  for (bool ccs : {false, true}) {
+    Part p = battlemage();
+    p.flat_ccs = ccs;
+    Rig r(p);
+    const uint64_t vm = r.vm();
+    // 12 MiB allowed in both regions, backed in local memory, mapped.
+    const uint64_t o = r.object(12 * kMiB, 3);
+    IntelXe2XeBackend::ObjectInfo info;
+    CHECK(r.be->object_info(o, &info) && info.local);
+    FenceRef f;
+    CHECK(bind(r, vm, {map_step(o, 0x40000000, 12 * kMiB, 0, 3)}, &f) == 0);
+    r.settle();
+    CHECK(f->signaled() && (r.walk(vm, 0x40000000).entry & pte::kDevice));
+    CHECK(r.be->local_memory_in_use() == 12 * kMiB);
+    const uint64_t free_before = r.vram.stats().free;
+    // Prefetch to system memory: copied (8 + 4 MiB blocks, 4 MiB chunks with CCS), mapped again without the device bit, the TLB told,
+    // the old local memory given back.
+    const size_t batches = r.primary.engine.ppgtt_batches.size();
+    (void)r.tlb.take();
+    XeBindStep pf = map_step(o, 0x40000000, 12 * kMiB);
+    pf.op = im::XeStepOp::Prefetch;
+    pf.region = 0;
+    CHECK(bind(r, vm, {pf}, &f) == 0);
+    r.settle();
+    CHECK(f->signaled() && !f->failed());
+    CHECK(r.be->object_info(o, &info) && info.backed && !info.local && info.mappings == 1);
+    CHECK(info.ccs_buffers == (ccs ? 3u : 0u));
+    const uint32_t copies = ccs ? 3 : 2;
+    CHECK(r.be->counters().moves == 1 && r.be->counters().copies == copies && copy_commands(r, batches) == copies);
+    const Xe2Walk w = r.walk(vm, 0x40000000);
+    CHECK(w.kind == Xe2Walk::Page && !(w.entry & pte::kDevice));
+    CHECK(!r.tlb.take().empty());
+    CHECK(r.vram.stats().free == free_before + 12 * kMiB && r.be->local_memory_in_use() == 0);
+    // And back: the saved CCS goes back with the data (or, without one, nothing extra); the mapping is local again.
+    const size_t batches2 = r.primary.engine.ppgtt_batches.size();
+    pf.region = 1;
+    CHECK(bind(r, vm, {pf}, &f) == 0);
+    r.settle();
+    CHECK(r.be->object_info(o, &info) && info.local && info.ccs_buffers == 0 && info.mappings == 1);
+    CHECK(r.be->counters().moves == 2 && copy_commands(r, batches2) == copies);
+    CHECK(r.walk(vm, 0x40000000).entry & pte::kDevice);
+
+    // A small object out and not back.
+    const uint64_t sys = r.object(64 * 1024, 3);
+    CHECK(bind(r, vm, {map_step(sys, 0x50000000, 64 * 1024)}, &f) == 0);
+    r.settle();
+    XeBindStep ps = map_step(sys, 0x50000000, 64 * 1024);
+    ps.op = im::XeStepOp::Prefetch;
+    ps.region = 0;
+    CHECK(bind(r, vm, {ps}, &f) == 0);
+    r.settle();
+    CHECK(r.be->object_info(sys, &info) && !info.local);
+
+    // Suspend (15.3 step 4): every local object leaves, whatever its placement; resume step 6 brings them back.
+    const uint64_t only_local = r.object(4 * kMiB, 2);
+    r.settle();
+    CHECK(r.be->local_memory_in_use() == 16 * kMiB);
+    CHECK(r.be->evict_local_memory() == 0);
+    CHECK(r.be->local_memory_in_use() == 0 && r.be->counters().suspend_evictions == 2);
+    CHECK(r.be->object_info(only_local, &info) && !info.local && info.evicted);
+    CHECK(r.be->object_info(sys, &info) && !info.local && !info.evicted);   // it was in system memory: it stays there
+    CHECK(r.be->restore_local_memory() == 0);
+    CHECK(r.be->local_memory_in_use() == 16 * kMiB && r.be->counters().suspend_restores == 2);
+    CHECK(r.be->object_info(only_local, &info) && info.local && !info.evicted);
+    CHECK(r.be->object_info(o, &info) && info.local && info.mappings == 1 && (r.walk(vm, 0x40000000).entry & pte::kDevice));
+
+    // Eviction under pressure: local memory is 64 MiB; a 52 MiB local-only object pushes the idle 12 MiB one (system allowed) out.
+    const uint64_t huge = r.object(52 * kMiB, 2);
+    CHECK(r.be->object_info(huge, &info) && info.local);
+    CHECK(r.be->object_info(o, &info) && !info.local && r.be->counters().evictions == 1);
+    CHECK(!(r.walk(vm, 0x40000000).entry & pte::kDevice));
+    r.settle();
+    // An object that was never in local memory (it went to system memory while local memory was full) comes in by prefetch: with flat
+    // CCS its CCS is cleared first (one clear and one copy per 4 MiB chunk), without it two 8 MiB copies.
+    const uint64_t late = r.object(16 * kMiB, 3);
+    CHECK(r.be->object_info(late, &info) && !info.local);
+    r.be->destroy_object(huge);
+    r.settle();
+    CHECK(bind(r, vm, {map_step(late, 0x60000000, 16 * kMiB)}, &f) == 0);
+    r.settle();
+    const uint64_t copies_before = r.be->counters().copies;
+    const size_t batches3 = r.primary.engine.ppgtt_batches.size();
+    XeBindStep pl = map_step(late, 0x60000000, 16 * kMiB);
+    pl.op = im::XeStepOp::Prefetch;
+    pl.region = 1;
+    CHECK(bind(r, vm, {pl}, &f) == 0);
+    r.settle();
+    CHECK(r.be->object_info(late, &info) && info.local && (r.walk(vm, 0x60000000).entry & pte::kDevice));
+    CHECK(r.be->counters().copies - copies_before == (ccs ? 4u : 2u));
+    CHECK(copy_commands(r, batches3) == (ccs ? 8u : 2u));
+    CHECK(r.be->counters().move_failures == 0);
+  }
+}
+
+// A move waits for exec jobs of VMs that map the object; with them stuck it is refused (EBUSY) and nothing changes. A copy job that
+// fails leaves the object in its old memory.
+void test_move_failures() {
+  Rig r(battlemage());
+  const uint64_t vm = r.vm();
+  const uint64_t o = r.object(1 * kMiB, 3);
+  FenceRef f;
+  CHECK(bind(r, vm, {map_step(o, 0x40000000, 1 * kMiB, 0, 3)}, &f) == 0);
+  r.settle();
+  const uint64_t q = r.queue(vm);
+  {
+    std::lock_guard<std::mutex> g(r.primary.engine.mutex);
+    r.primary.engine.paused = true;
+  }
+  FenceRef j;
+  CHECK(exec(r, q, vm, 0x100000, &j) == 0);
+  r.settle();
+  CHECK(r.be->evict_local_memory() == -err::kBusy);
+  IntelXe2XeBackend::ObjectInfo info;
+  CHECK(r.be->object_info(o, &info) && info.local && !info.evicted);
+  CHECK(r.be->counters().move_failures >= 1);
+  {
+    std::lock_guard<std::mutex> g(r.primary.engine.mutex);
+    r.primary.engine.paused = false;
+  }
+  r.settle(20);
+  CHECK(r.be->evict_local_memory() == 0 && r.be->object_info(o, &info) && !info.local && info.evicted);
+  CHECK(r.be->restore_local_memory() == 0 && r.be->object_info(o, &info) && info.local);
+  // No migration batch slots: nothing can move.
+  Part p = battlemage();
+  p.batch_slots = 0;
+  Rig none(p);
+  CHECK(none.be->evict_local_memory() == 0);   // nothing in local memory (no object could be cleared there)
 }
 
 void test_small_bar() {
@@ -1062,6 +1202,8 @@ int main() {
   test_userptr();
   test_invalidate_range();
   test_local_memory();
+  test_moves();
+  test_move_failures();
   test_small_bar();
   test_bind_out_of_memory();
   test_tlb_failure();

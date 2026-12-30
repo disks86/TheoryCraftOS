@@ -158,6 +158,19 @@ void test_dpg() {
     CHECK(b.mmio.writes_to(Bench::S1(0, v30::kUvdDpgLmaData.dword)).empty());
     CHECK(b.block.instance(0)->encode_tested());
     CHECK(decode_job(*b.block.instance(0), b.time));
+    // The encode ring tests run inside the power manager's use (15.3): a DPG start leaves the encode rings unprogrammed, so each test
+    // is preceded by the pause that programs them at 0. Without it the second resume found the hardware read pointer where the first
+    // test left it and the ring "full".
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      const uint32_t pauses = b.pauses[0];
+      CHECK(b.block.suspend());
+      CHECK(b.block.resume());
+      CHECK(b.block.running());
+      CHECK(b.pauses[0] > pauses);
+      const std::vector<uint64_t> rptr = b.mmio.writes_to(Bench::S1(0, v30::kUvdRbRptr.dword));
+      CHECK(!rptr.empty() && rptr.back() == 0);
+    }
+    CHECK(decode_job(*b.block.instance(0), b.time));
     b.block.hw_fini();
     CHECK(b.all_down());
     b.block.sw_fini();
@@ -343,6 +356,109 @@ void test_suspend_resume() {
   CHECK(s.block.running());
   CHECK_EQ(s.platform.balance(0), 1);   // instance 0 came back
   CHECK(decode_job(*s.block.instance(0), s.time));
+}
+
+// ---- Forced halt on the teardown paths: an engine whose stop refuses (VideoCodecs' stop answers Busy) is halted by force before its
+// memory goes (VideoCodecs.md 15.4 steps 3 to 6 without the waits).
+
+void expect_clean(Bench& b, const char* what);
+
+bool vcpu_halted(Bench& b, uint32_t i) {
+  const uint64_t cntl = b.mmio.peek(Bench::S1(i, v30::kUvdVcpuCntl.dword));
+  const uint64_t soft = b.mmio.peek(Bench::S1(i, v30::kUvdSoftReset.dword));
+  const uint64_t arb = b.mmio.peek(Bench::S1(i, v30::kUvdRbArbCtrl.dword));
+  const uint64_t lmi2 = b.mmio.peek(Bench::S1(i, v30::kUvdLmiCtrl2.dword));
+  return (cntl & v30::kUvdVcpuCntl_BlkRst.mask()) != 0 && (cntl & v30::kUvdVcpuCntl_ClkEn.mask()) == 0 &&
+         (soft & v30::kUvdSoftReset_VcpuSoftReset.mask()) != 0 && (soft & v30::kUvdSoftReset_LmiSoftReset.mask()) != 0 &&
+         (soft & v30::kUvdSoftReset_LmiUmcSoftReset.mask()) != 0 && (arb & v30::kUvdRbArbCtrl_VcpuDis.mask()) != 0 &&
+         (lmi2 & v30::kUvdLmiCtrl2_StallArbUmc.mask()) != 0;
+}
+
+void test_forced_halt() {
+  {
+    // Static start: instance 1's LMI never reports clean, so its stop refuses. The teardown halts it and the memory goes.
+    Bench b(identity(Chip::kNavi21, kVcn30, 0b11), config(false));
+    CHECK(b.start());
+    b.mmio.define(Bench::S1(1, v30::kUvdLmiStatus.dword)).on_read([](uint64_t) { return uint64_t{0}; });
+    const size_t status_writes = b.mmio.writes_to(Bench::S1(1, v30::kUvdStatus.dword)).size();
+    b.block.hw_fini();
+    CHECK(!b.block.running());
+    CHECK_EQ(b.block.forced_halts(), 1);   // instance 0 stopped normally
+    CHECK(vcpu_halted(b, 1));
+    CHECK((b.mmio.peek(Bench::S1(0, v30::kUvdSoftReset.dword)) & v30::kUvdSoftReset_VcpuSoftReset.mask()) == 0);
+    const std::vector<uint64_t> status = b.mmio.writes_to(Bench::S1(1, v30::kUvdStatus.dword));
+    CHECK(status.size() > status_writes && status.back() == 0);
+    CHECK(b.all_down());   // every engine held, PowerDownVcn x2 and PowerDownJpeg sent
+    expect_clean(b, "forced halt at teardown");
+  }
+  {
+    // DPG: the firmware never gates the engine (UVD_POWER_STATUS stays "on"), so the DPG stop refuses with Busy; the halt takes the
+    // dynamic mode back first.
+    Bench b(identity(Chip::kNavi21, kVcn30, 0b1), config(true));
+    CHECK(b.start());
+    const uint64_t power = Bench::S1(0, v30::kUvdPowerStatus.dword);
+    CHECK((b.mmio.peek(power) & v30::kUvdPowerStatus_UvdPgMode.mask()) != 0);
+    b.mmio.define(power).on_read([](uint64_t v) { return (v & ~uint64_t{3}) | 2; });
+    b.block.hw_fini();
+    CHECK_EQ(b.block.forced_halts(), 1);
+    CHECK((b.mmio.peek(power) & v30::kUvdPowerStatus_UvdPgMode.mask()) == 0);
+    CHECK((b.mmio.peek(Bench::S1(0, v30::kUvdDpgPause.dword)) & v30::kUvdDpgPause_NjPauseDpgReq.mask()) == 0);
+    CHECK(vcpu_halted(b, 0));
+    CHECK(b.all_down());
+    expect_clean(b, "forced DPG halt");
+  }
+  {
+    // A failed hardware init whose rollback stop refuses: the failing instance's ring test stalls and its LMI never reports clean.
+    // The instance is halted; a later hardware init takes the VCPU soft reset back before the start and runs.
+    Bench b(identity(Chip::kNavi21, kVcn30, 0b1), config(false));
+    CHECK(b.block.sw_init());
+    b.attach_devices();
+    b.decode[0]->stalled = true;
+    b.mmio.define(Bench::S1(0, v30::kUvdLmiStatus.dword)).on_read([](uint64_t) { return uint64_t{0}; });
+    CHECK(!b.block.hw_init());
+    CHECK(b.block.step() == VcnBlockStep::kRingTest);   // the first failure is the one reported
+    CHECK_EQ(b.block.forced_halts(), 1);
+    CHECK(vcpu_halted(b, 0));
+    CHECK(b.all_down());
+    // The engine and the ring model fixed: the instance starts again from its halted state.
+    b.mmio.define(Bench::S1(0, v30::kUvdLmiStatus.dword)).on_read([](uint64_t) { return uint64_t{0x24F}; });
+    b.attach_devices();
+    CHECK(b.block.hw_init());
+    CHECK((b.mmio.peek(Bench::S1(0, v30::kUvdSoftReset.dword)) & v30::kUvdSoftReset_VcpuSoftReset.mask()) == 0);
+    CHECK(decode_job(*b.block.instance(0), b.time));
+    b.block.hw_fini();
+    CHECK_EQ(b.block.forced_halts(), 1);
+    CHECK(b.all_down());
+    expect_clean(b, "restart after a forced halt");
+  }
+  {
+    // The JPEG tile never gates: the JPEG stop refuses (PowerTimeout) before the VCN is touched. The halt keeps the decoder in its JMI
+    // soft reset and stops the VCN too.
+    Bench b(identity(Chip::kNavi21, kVcn30, 0b1), config(false));
+    CHECK(b.start());
+    b.mmio.define(Bench::S1(0, v30::kUvdPgfsmStatus.dword)).on_read([](uint64_t v) { return v & ~(uint64_t{3} << 22); });
+    b.block.hw_fini();
+    CHECK_EQ(b.block.forced_halts(), 1);
+    CHECK((b.mmio.peek(Bench::S0(0, v30::kUvdJmiCntl.dword)) & v30::kUvdJmiCntl_SoftReset.mask()) != 0);
+    CHECK(vcpu_halted(b, 0));
+    CHECK(b.all_down());
+    expect_clean(b, "forced halt after a JPEG stop refusal");
+  }
+  {
+    // A resume whose ring test fails and whose stop then refuses: halted, nothing held after the teardown.
+    Bench b(identity(Chip::kNavi21, kVcn30, 0b11), config(false));
+    CHECK(b.start());
+    CHECK(b.block.suspend());
+    b.decode[1]->stalled = true;
+    b.mmio.define(Bench::S1(1, v30::kUvdLmiStatus.dword)).on_read([](uint64_t) { return uint64_t{0}; });
+    CHECK(!b.block.resume());
+    CHECK(b.block.step() == VcnBlockStep::kRingTest);
+    CHECK_EQ(b.block.forced_halts(), 1);
+    CHECK(vcpu_halted(b, 1));
+    CHECK(b.all_down());
+    b.block.hw_fini();
+    expect_clean(b, "forced halt after a failed resume");
+  }
 }
 
 // ---- Interrupts
@@ -590,6 +706,7 @@ int main() {
   test_interrupts();
   test_threads();
   test_failures();
+  test_forced_halt();
   if (g_failed == 0) printf("AmdNavi2xVcnBlockTest: all passed\n");
   return g_failed == 0 ? 0 : 1;
 }

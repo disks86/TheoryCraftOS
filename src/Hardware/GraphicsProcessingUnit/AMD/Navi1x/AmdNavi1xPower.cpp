@@ -441,6 +441,88 @@ int32_t AmdNavi1xPower::temperature_millicelsius() {
   return value > static_cast<uint32_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(value);
 }
 
+// ------------------------------------------------------------------------------------------------------------------------------- display
+
+namespace {
+
+constexpr uint32_t kUnlimitedMhz = 0xFFFFFFFFu;
+
+uint32_t mhz_to_khz(uint32_t mhz) {
+  const uint64_t khz = uint64_t{mhz} * 1000;
+  return khz > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(khz);
+}
+
+}  // namespace
+
+SmuStatus AmdNavi1xPower::display_clocks(DisplaySmuClocks* out) {
+  *out = DisplaySmuClocks{};
+  kernel::ScopedMutex guard(lock_);
+  if (!running_ || chip_.chip == Chip::kCyanSkillfish) [[unlikely]] return SmuStatus::NotSupported;
+  const DpmTable& mem = dpm_[static_cast<uint32_t>(DpmClock::kMem)];
+  if (mem.levels == 0 || mem.levels > kDisplayMaxMemoryLevels) [[unlikely]] return SmuStatus::Failed;
+  DisplaySmuClocks c;
+  c.memory_levels = mem.levels;
+  for (uint32_t i = 0; i < mem.levels; ++i) c.memory_level_khz[i] = mhz_to_khz(mem.mhz[i]);
+
+  uint32_t uclk = boot_.mem_10khz / 100, socclk = boot_.soc_10khz / 100, dcefclk = boot_.dcef_10khz / 100;
+  uint32_t dispclk = kUnlimitedMhz, phyclk = kUnlimitedMhz, pixclk = kUnlimitedMhz;
+  amd_fw::AmdFwSmuControl& control = smu_.control();
+  // GetDcModeMaxDpmFreq, then GetMaxDpmFreq when the first answers 0.
+  const auto sustainable = [&control](Clock clock, uint32_t* mhz) {
+    uint32_t value = 0;
+    SmuStatus status = control.dpm_max(clock, true, &value);
+    if (status == SmuStatus::Ok && value == 0) status = control.dpm_max(clock, false, &value);
+    if (status == SmuStatus::Ok) *mhz = value;
+    return status;
+  };
+  SmuStatus status = SmuStatus::Ok;
+  if (feature_enabled(feat::kDpmUclk)) status = sustainable(Clock::Uclk, &uclk);
+  if (status == SmuStatus::Ok && feature_enabled(feat::kDpmSocclk)) status = sustainable(Clock::Socclk, &socclk);
+  if (status == SmuStatus::Ok && feature_enabled(feat::kDpmDcefclk)) {
+    status = sustainable(Clock::Dcefclk, &dcefclk);
+    if (status == SmuStatus::Ok) status = sustainable(Clock::Dispclk, &dispclk);
+    if (status == SmuStatus::Ok) status = sustainable(Clock::Phyclk, &phyclk);
+    if (status == SmuStatus::Ok) status = sustainable(Clock::Pixclk, &pixclk);
+  }
+  if (status != SmuStatus::Ok) [[unlikely]] return status;
+  uclk = uclk > socclk ? socclk : uclk;
+  (void)pixclk;   // asked as the sequence does; the bounding box has no pixel-clock limit
+  c.have_maxima = true;
+  c.max_dcfclk_khz = mhz_to_khz(dcefclk);
+  c.max_socclk_khz = mhz_to_khz(socclk);
+  c.max_dispclk_khz = mhz_to_khz(dispclk);
+  c.max_phyclk_khz = mhz_to_khz(phyclk);
+  c.max_memclk_khz = mhz_to_khz(uclk);
+  *out = c;
+  return SmuStatus::Ok;
+}
+
+SmuStatus AmdNavi1xPower::write_watermarks(ConstByteView table) {
+  kernel::ScopedMutex guard(lock_);
+  if (!running_ || chip_.chip == Chip::kCyanSkillfish) [[unlikely]] return SmuStatus::NotSupported;
+  if (table.size() != smu::watermarks::kBytes || driver_table_.cpu.size() < table.size()) [[unlikely]] return SmuStatus::InvalidArgument;
+  return smu_.mailbox().table_to_smu(device_, driver_table_.cpu, amd_fw::swsmu::Table::Watermarks, 0, table);
+}
+
+SmuStatus AmdNavi1xPower::display_hard_min(DisplaySmuClock clock, uint32_t mhz) {
+  kernel::ScopedMutex guard(lock_);
+  if (!running_ || chip_.chip == Chip::kCyanSkillfish || !feature_enabled(feat::kDpmDcefclk)) [[unlikely]] return SmuStatus::NotSupported;
+  Clock id = Clock::Dcefclk;
+  switch (clock) {
+    case DisplaySmuClock::kDcefclk: id = Clock::Dcefclk; break;
+    case DisplaySmuClock::kDispclk: id = Clock::Dispclk; break;
+    case DisplaySmuClock::kPixclk: id = Clock::Pixclk; break;
+    case DisplaySmuClock::kPhyclk: id = Clock::Phyclk; break;
+  }
+  return smu_.control().set_hard_min(id, mhz);
+}
+
+SmuStatus AmdNavi1xPower::display_count(uint32_t displays) {
+  kernel::ScopedMutex guard(lock_);
+  if (!running_ || chip_.chip == Chip::kCyanSkillfish) [[unlikely]] return SmuStatus::NotSupported;
+  return smu_.mailbox().send(Message::NumOfDisplays, displays);
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------- Cyan Skillfish
 
 SmuStatus AmdNavi1xPower::request_gfxclk(uint32_t mhz) {

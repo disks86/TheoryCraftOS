@@ -63,6 +63,13 @@ uint64_t AmdNavi2xPspBlock::vcn_tmr_address(uint32_t instance) const {
   return report_.tmr_address[static_cast<uint32_t>(id)];
 }
 
+uint32_t AmdNavi2xPspBlock::psp_version() const {
+  // The reference hands the DMCUB the sOS firmware version (status file, open gaps): the FW_VERSION answer of the sOS file.
+  const PspFileVersions versions = psp_.file_versions();
+  const amd_core::AmdInfoFirmware* sos = versions.find(amd_core::InfoFirmware::kSos);
+  return sos != nullptr ? sos->version : 0;
+}
+
 bool AmdNavi2xPspBlock::vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const {
   const FirmwareVersion v = psp_.version(FwFile::kVcn);
   if (!v.present) return false;

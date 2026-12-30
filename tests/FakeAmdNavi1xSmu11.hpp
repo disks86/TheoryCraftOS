@@ -92,16 +92,19 @@ class FakeAmdNavi1xSmu11 {
   uint32_t if_version = 0x37, smu_version = 0x002A3C00, umc_reply = 0;
   uint64_t allowed = 0, enabled = 0, refuse = 0;
   std::map<uint8_t, std::vector<uint32_t>> levels;   // clock id -> MHz per level
+  std::map<uint8_t, uint32_t> dc_max;                 // clock id -> GetDcModeMaxDpmFreq answer (MHz; 0 when absent)
   bool fine_grained = false;
   uint64_t driver_table = 0, dummy_table = 0;
   std::map<uint32_t, std::vector<uint8_t>> uploaded;   // table number -> bytes copied at TransferTableDram2Smu
   std::vector<uint8_t> metrics;
   std::function<ByteView(uint64_t gpu_address)> memory;   // the CPU view of the buffer at a GPU address
+  std::function<void(uint32_t number)> on_sent;          // called with each message number before it is answered (a test's chip model)
 
  private:
   void on_message(uint32_t n) {
     const uint32_t argument = static_cast<uint32_t>(dev_.bar.peek(kArgument));
     sent.push_back({n, argument});
+    if (on_sent) on_sent(n);
     uint32_t out = argument;
     const auto is = [this, n](Message m) { return n == number(m); };
     if (is(Message::GetDriverIfVersion)) out = if_version;
@@ -125,6 +128,9 @@ class FakeAmdNavi1xSmu11 {
       if (is(Message::GetMaxDpmFreq)) out = list.empty() ? 0 : list.back();
       else if (index == 0xFF) out = static_cast<uint32_t>(list.size()) | (fine_grained ? 0x80000000u : 0);
       else out = index < list.size() ? list[index] : 0;
+    } else if (is(Message::GetDcModeMaxDpmFreq)) {
+      const auto found = dc_max.find(static_cast<uint8_t>(argument >> 16));
+      out = found == dc_max.end() ? 0 : found->second;
     } else if (is(Message::TransferTableDram2Smu) && memory) {
       const ByteView table = memory(driver_table);
       uploaded[argument & 0xFFFF] = std::vector<uint8_t>(table.data(), table.data() + table.size());

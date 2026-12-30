@@ -62,6 +62,9 @@ class IIntelGen6RenderEngine {
   virtual const TierLimits& limits() const = 0;
   // Changes at every attach: buffers of an older generation are not bound any more.
   virtual uint32_t generation() const = 0;
+  // 9.6: whether the GT stores tiled surfaces with bit-6 swizzling (set up once by 7.3 step 4), which the CPU must apply when it tiles or
+  // detiles through a plain mapping (X: the 9/10 mode, Y: the 9 mode).
+  virtual bool swizzling() const = 0;
 
  protected:
   ~IIntelGen6RenderEngine() = default;
@@ -83,6 +86,7 @@ class IntelGen6RenderEngine final : public IIntelGen6RenderEngine {
   bool blitter_usable() const override;
   const TierLimits& limits() const override;
   uint32_t generation() const override;
+  bool swizzling() const override;
 
   // The GT and its request path (started): the device's render context is created (a copy of the saved golden image). NotReady before
   // the default image was saved, OutOfMemory; the engine stays detached then.
@@ -115,6 +119,7 @@ class IntelGen6RenderEngine final : public IIntelGen6RenderEngine {
   IntelGen6Requests* requests_ = nullptr;
   IntelGen6Context* context_ = nullptr;     // the device's render context
   bool blitter_ = false;
+  bool swizzling_ = false;                  // the set-up report's (guarded by mutex_)
   const TierLimits* limits_ = &tier_limits(Tier::Gt1);
   mutable kernel::Mutex mutex_;
   bool attached_ = false;

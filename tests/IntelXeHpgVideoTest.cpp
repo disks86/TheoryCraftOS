@@ -260,17 +260,18 @@ void test_hevc_s2l_frame() {
   CHECK(space[i++] == vcmd::huc_start::kHeader && space[i++] == 1u);
   // VD_PIPELINE_FLUSH after the HuC: HEVC done, parser done, HEVC flush.
   CHECK(space[i++] == vcmd::vd_pipeline_flush::kHeader && space[i++] == ((1u << 0) | (1u << 4) | (1u << 16)));
-  // VD_CONTROL_STATE initialization, MFX_WAIT, HCP_PIPE_MODE_SELECT, MFX_WAIT.
-  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 1u && space[i++] == 0u);
+  // VD_CONTROL_STATE initialization, MFX_WAIT, HCP_PIPE_MODE_SELECT, MFX_WAIT. Meteor Lake: every VD_CONTROL_STATE also disables
+  // the VDBOX pipeline clock gating (Wa_16021867713, body bit 1).
+  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 3u && space[i++] == 0u);
   CHECK(space[i++] == kMfxWait);
   for (uint32_t k = 0; k < 7; ++k) CHECK(space[i++] == hcp[k]);
   CHECK(space[i++] == kMfxWait);
   // Pipe lock and unlock.
-  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 0u && space[i++] == 1u);
-  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 0u && space[i++] == 2u);
+  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 2u && space[i++] == 1u);
+  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 2u && space[i++] == 2u);
   i += 9;   // the second pipe-mode select
   // End: memory implicit flush, VD_PIPELINE_FLUSH, MI_FLUSH_DW (no fence).
-  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 0u && space[i++] == 4u);
+  CHECK(space[i++] == vcmd::vd_control_state::kHeader && space[i++] == 2u && space[i++] == 4u);
   CHECK(space[i++] == vcmd::vd_pipeline_flush::kHeader && space[i++] == ((1u << 0) | (1u << 4) | (1u << 16)));
   CHECK(space[i++] == kFlushDw);
   i += 3;

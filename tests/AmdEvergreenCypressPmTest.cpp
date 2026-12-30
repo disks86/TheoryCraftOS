@@ -49,7 +49,8 @@ static int g_failed = 0;
 
 namespace {
 
-constexpr uint16_t kCypress = 0x6898, kCedar = 0x68E0, kBarts = 0x6738;
+constexpr uint16_t kCypress = 0x6898, kCedar = 0x68E0, kBarts = 0x6738, kTurks = 0x6758, kLombok = 0x6840, kCayman = 0x6718;
+constexpr uint8_t kMsgEnableUlv = 0x62, kMsgDisableUlv = 0x63;
 // The state indices of cyb::kStates as read_power_states keeps them (every state has a usable mode).
 constexpr uint32_t kBoot = 0, kBalancedSingle = 1, kBalanced = 2, kBattery = 3, kPerformance = 4, kUvd = 5;
 
@@ -74,6 +75,10 @@ class Env final : public IAmdEvergreenCypressPmEnvironment {
     std::lock_guard<std::mutex> g(mutex);
     updates.push_back({high, low});
   }
+  uint32_t vblank_time_us() override {
+    std::lock_guard<std::mutex> g(mutex);
+    return vblank_us;
+  }
   void set_crtcs(uint32_t mask) {
     std::lock_guard<std::mutex> g(mutex);
     crtcs = mask;
@@ -81,6 +86,7 @@ class Env final : public IAmdEvergreenCypressPmEnvironment {
   std::mutex mutex;
   bool idle = true;
   uint32_t crtcs = 1;
+  uint32_t vblank_us = 0xFFFFFFFFu;
   uint32_t idle_waits = 0;
   std::vector<std::pair<WatermarkClocks, WatermarkClocks>> updates;
 };
@@ -341,7 +347,7 @@ void bring_up_and_states() {
 
 void init_failures() {
   {
-    Board b(kBarts);   // BTC has its own DPM
+    Board b(kCayman);   // Cayman has its own DPM (15.7.2)
     AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
     CHECK(b.init(pm) == CyPmStatus::NotCypress && !pm.enabled());
   }
@@ -458,6 +464,116 @@ void other_chip() {
   CHECK(pm.current_state() == kBalancedSingle);
 }
 
+// BTC (15.7.1): Turks with the BTC BIOS: what init gathers (the ULV level, the VBIOS MC table, the dependency tables, the AC and DC
+// limits, the display-clock table), the adjust rules applied to each state choice (memory-clock switching with two CRTCs or a short
+// vertical blank, the DC clamp and DC compatibility), ULV entered in the switch, the failures (a dependency table too long, no VRAM_Info
+// 2.1, no ULV state).
+cyb::BiosOptions btc_options() {
+  cyb::BiosOptions o;
+  o.btc = true;
+  return o;
+}
+
+void btc_controller() {
+  {
+    Board b(kTurks, btc_options());
+    AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+    CHECK(b.init(pm) == CyPmStatus::Ok && pm.enabled() && pm.engine()->btc());
+    const CyBtcBoard bb = pm.btc_board();
+    CHECK(bb.ulv && bb.ulv_level.sclk_10khz == 15700 && bb.ulv_level.mclk_10khz == 30000 && bb.ulv_level.vddc == 900 && bb.ulv_level.vddci == 1000);
+    CHECK(bb.vbios_mc != nullptr && bb.vbios_mc->range_count == 3 && bb.vbios_mc->register_count == 3);
+    CHECK(bb.stutter_threshold_10khz == 0 && !pm.board().lombok);   // not a Lombok board
+    CHECK(pm.engine()->dynamic_ac_timing() && pm.engine()->btc_mc_status() == BtcMcStatus::Ok);
+    const AmdEvergreenCypressPm::BtcTables t = pm.btc_tables();
+    CHECK(t.vddc_on_sclk.count == 3 && t.vddc_on_sclk.entries[2].clock_10khz == 90000 && t.vddc_on_sclk.entries[2].mv == 1150);
+    CHECK(t.vddci_on_mclk.count == 2 && t.vddc_on_mclk.count == 1 && t.vddc_on_dispclk.count == 4);
+    CHECK(t.dc_limits && t.dc.sclk_10khz == 50000 && t.dc.mclk_10khz == 80000 && t.dc.vddc == 1050 && t.dc.vddci == 1000);
+    CHECK(t.ac.sclk_10khz == 90000 && t.ac.mclk_10khz == 125000 && t.ac.vddc == cyb::kMaxVddc && t.ac.vddci == 1100);
+    // One CRTC with a long vertical blank: switching allowed; the balanced single-display state's low level is the ULV level's memory
+    // clock and VDDCI: ULV enabled after the switch.
+    CHECK(pm.late_enable() == CyPmStatus::Ok);
+    b.env.vblank_us = 1000;
+    b.model.clear_messages();
+    CHECK(pm.apply() == CyPmStatus::Ok && pm.current_state() == kBalancedSingle && pm.last_adjust().mclk_switching);
+    std::vector<uint8_t> m = b.model.messages();
+    CHECK(m.size() >= 2 && m[0] == cyb::kMsgHasDisplay && m[1] == kMsgDisableUlv && m.back() == kMsgEnableUlv && pm.engine()->ulv_enabled());
+    // The adjust rules ran: level 2 of the state (45000/90000 at 1050/1000) gets VDDC from the engine-clock table (1050 at 60000 is
+    // the entry at or above 45000) and VDDCI from the memory-clock table (1100 for 90000).
+    CyState cur = pm.current_levels();
+    CHECK(cur.levels[2].sclk_10khz == 45000 && cur.levels[2].vddc == 1050 && cur.levels[2].vddci == 1100);
+    // A short vertical blank (GDDR5: under 450 us): memory-clock switching off, every level at the high memory clock; no ULV.
+    b.env.vblank_us = 300;
+    b.model.clear_messages();
+    CHECK(pm.apply() == CyPmStatus::Ok && !pm.last_adjust().mclk_switching);
+    cur = pm.current_levels();
+    for (const CyLevel& l : cur.levels) CHECK(l.mclk_10khz == 90000);
+    m = b.model.messages();
+    CHECK(!m.empty() && m.back() != kMsgEnableUlv && !pm.engine()->ulv_enabled());
+    // Nothing changed: unchanged.
+    CHECK(pm.apply() == CyPmStatus::Unchanged);
+    // Two CRTCs: switching off as well.
+    b.env.vblank_us = 1000;
+    b.env.set_crtcs(0x3);
+    CHECK(pm.apply() == CyPmStatus::Ok && !pm.last_adjust().mclk_switching);
+    // Performance on battery: the DC clamp (50000 / 80000, 1050 mV).
+    b.env.set_crtcs(0x1);
+    CHECK(pm.set_user_state(CyUserState::Performance) == CyPmStatus::Ok && pm.current_state() == kPerformance);
+    CHECK(pm.set_power_source(false) == CyPmStatus::Ok);   // performance is not allowed on DC: balanced, clamped
+    cur = pm.current_levels();
+    for (const CyLevel& l : cur.levels) CHECK(l.sclk_10khz <= 50000 && l.mclk_10khz <= 80000 && l.vddc <= 1050);
+    CHECK(pm.last_adjust().dc_compatible);
+    // Disable and resume: ULV and the BTC set-up again.
+    pm.disable();
+    CHECK(!pm.enabled() && pm.resume(b.firmware) == CyPmStatus::Ok && pm.enabled() && pm.engine()->btc());
+    CHECK(b.model.sram.bad_accesses() == 0);
+  }
+  {  // A Lombok board: stutter on.
+    Board b(kLombok, btc_options());
+    AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+    CHECK(b.init(pm) == CyPmStatus::Ok && pm.btc_board().stutter_threshold_10khz == 30000 && pm.board().lombok);
+  }
+  {  // A dependency table longer than the rules keep: refused.
+    cyb::BiosOptions o = btc_options();
+    o.btc_vddc_on_sclk_entries = 33;
+    Board b(kTurks, o);
+    AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+    CHECK(b.init(pm) == CyPmStatus::BadBoard && !pm.enabled());
+  }
+  {  // No VRAM_Info 2.1 and no ULV state: no dynamic AC timing, no ULV.
+    cyb::BiosOptions o = btc_options();
+    o.btc_mc_table = false;
+    o.btc_ulv = false;
+    Board b(kBarts, o);
+    AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+    CHECK(b.init(pm) == CyPmStatus::Ok && !pm.btc_board().ulv && pm.btc_board().vbios_mc == nullptr);
+    CHECK(!pm.engine()->dynamic_ac_timing() && pm.engine()->btc_mc_status() == BtcMcStatus::NoRanges);
+    CHECK(pm.late_enable() == CyPmStatus::Ok && pm.apply() == CyPmStatus::Ok && b.model.count(kMsgEnableUlv) == 0);
+  }
+  {  // The BTC BIOS cut and flipped: a status every time.
+    const std::vector<uint8_t> good = cyb::cypress_bios(btc_options());
+    for (size_t at = 0; at < good.size(); at += 29) {
+      Board b(kTurks, btc_options());
+      b.bios = good;
+      b.bios[at] ^= static_cast<uint8_t>(1u << (at % 8));
+      b.read_states();
+      AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+      if (b.init(pm) == CyPmStatus::Ok) {
+        const CyPmStatus a = pm.apply();
+        CHECK(a == CyPmStatus::Ok || a == CyPmStatus::Unchanged || a == CyPmStatus::StateFailed);
+      }
+      CHECK(b.model.sram.bad_accesses() == 0);
+    }
+    for (size_t cut = 0; cut < good.size(); cut += 97) {
+      Board b(kTurks, btc_options());
+      b.bios.assign(good.begin(), good.begin() + static_cast<long>(cut));
+      b.read_states();
+      AmdEvergreenCypressPm pm(b.arena, b.gpu.hw, b.atom, b.env);
+      const CyPmStatus s = b.init(pm);
+      CHECK(s != CyPmStatus::Ok || pm.enabled());
+    }
+  }
+}
+
 // Truncations and bit flips of the BIOS: init ends with a status every time, and an enabled DPM always has a convertible state.
 void untrusted_bios() {
   const std::vector<uint8_t> good = cyb::cypress_bios();
@@ -523,6 +639,7 @@ int main() {
   bring_up_and_states();
   init_failures();
   other_chip();
+  btc_controller();
   untrusted_bios();
   threads();
   if (g_failed == 0) printf("AmdEvergreenCypressPmTest: all passed\n");

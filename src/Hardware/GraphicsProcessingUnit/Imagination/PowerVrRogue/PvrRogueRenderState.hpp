@@ -49,6 +49,7 @@ bool user_mode_enhancement(const Bvnc& bvnc, uint32_t ern);
 struct UserCoreFeatures {
   uint32_t vdm_cam_size = 0;
   bool vdm_degenerate_culling = false;
+  uint32_t max_multisample = 1;   // the most samples per pixel of a render pass (1, 2, 4 or 8)
 };
 [[nodiscard]] bool user_core_features(const Bvnc& bvnc, UserCoreFeatures* out);
 
@@ -74,7 +75,7 @@ struct GeometryJobDesc {
 // The GEOM command stream. Invalid: a value does not fit its field (alignment, range, stride not a multiple of 4096) or no device information.
 [[nodiscard]] GpuStatus write_geometry_stream(const RenderCore& core, const GeometryJobDesc& desc, ByteBuffer& out);
 
-// A colour target: linear, one sample. `packmode` is the memory format the PBE writes; `swizzle[i]` the source channel (PBESTATE SWIZ) stored in
+// A colour target: linear, one sample in memory. `packmode` is the memory format the PBE writes; `swizzle[i]` the source channel (PBESTATE SWIZ) stored in
 // memory channel i; the pixel-output registers it reads start at `source_register` (0..7; 4..7 need the 8_OUTPUT_REGISTERS layout, not modelled:
 // refused).
 struct ColourTargetDesc {
@@ -87,6 +88,9 @@ struct ColourTargetDesc {
   bool source_8bit = false;              // SOURCE_FORMAT: false F16_PER_CHANNEL (32-bit registers), true 8_PER_CHANNEL
   uint32_t source_register = 0;
   uint32_t mrt_index = 0;                // 0..7
+  // REG_WORD0 downscale: the pass has several samples per pixel and the PBE writes each pixel as the average of its samples (the resolve at the end
+  // of the tile; Mesa's PBE resolve). Linear single-sample memory either way.
+  bool downscale = false;
 };
 
 // The three PBE register words of a target (REG_WORD0, REG_WORD1, REG_WORD2). False when a value does not fit.

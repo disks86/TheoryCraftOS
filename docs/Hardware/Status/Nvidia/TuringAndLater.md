@@ -78,7 +78,15 @@ directory levels over RM's 512 MiB window at 4 GiB are reported for COPY_SERVER_
 plan, GspRm's golden-context channel at every start, the TU10x 570.144 scrubber channel on a fixed channel ID with its GR fini at stop,
 and graphics kernel channels (`create_channel(Graphics)`: the later-channel promote, the 3D and compute objects, SET_OBJECT on
 subchannels 0 and 1 as the first submission), checked in NvTuringGspHostTest `graphics`, `graphics_failures` and `gpu_memory`.
-Not done yet: the FECS/GPCCS ACR boot (B8, so no graphics channel and no golden context without GSP-RM), display (H2), channels surviving a non-GSP suspend (K2), and the upper interfaces beyond the probe and the video codec
+Wave 2 pass 7 (wave2d pass 1) added the ACR boot of FECS and GPCCS without GSP-RM (`NvTuringAcr`, 7.2 step 7: the WPR image in VRAM, the HS AHESASC and ASB through a dedicated ACR address space, the SEC2 LS RTOS, BOOTSTRAP_FALCON for FECS and GPCCS, their external start, the unload) and `NvTuringHost::start_ctxsw`. Wave2d pass 2 ran the GA10x branch of that chain in NvTuringAcrTest (GA102, GA104, GA107: HS v2 through the boot ROM, the PKC signature of the SEC2 secure bootloader, the NET_img.bin FECS/GPCCS code, the v2 WPR image, BOOTSTRAP_FALCON _v1, the unload on SEC2, with its failures; B8 progress). Not done yet: the golden context without GSP-RM (rest of B8, so no graphics channel on that path), display (H2), channels surviving a non-GSP suspend (K2), and the upper interfaces beyond the probe and the video codec
+Wave2d pass 3 added the user API of 17 on the non-GSP host (`NvTuringUapi`, M4): `NvTuringUapiClient`, one per DRM file, over
+MemoryAndFifo's uAPI helpers (request decoding, GETPARAM, GEM layouts, VM_INIT/VM_BIND with `NvMemFifoUapiVm`, EXEC, the legacy
+GEM_PUSHBUF with presumed placements and relocations, CPU_PREP): buffers in VRAM (cleared by the copy engine with a remapped CONST_A copy
+before anyone sees them, reached by the CPU through BAR1) or system memory, the client's own VER2 page tables in VRAM, copy channels
+whose instance block, ring, push buffer, fence and 4 KiB GART notifier live in the client's space (`NvTuringHost::create_user_channel`,
+`submit_entries`), fences per channel slot with a generation, syncobj waits and signals through an `INvTuringUapiSyncs` the DRM layer
+gives, and clients told when the host stops (`INvTuringHostUser`). `tests/FakeNvTuringHost.hpp` now runs the copy engine's
+pitch-linear LAUNCH_DMA (plain and constant-remapped), so NvTuringUapiTest checks an EXEC copy end to end through the client's tables.
 (M3, M4). An independent review after pass 6 checked the document against the code (more than 60
 register offsets, fields and constants of 1.1-1.3, 4.1-4.4, 5.1-5.6, 7.1, 11.1, 11.2, 11.9, 12, 13.1 and 14.1: no difference
 found), re-ran the threaded tests under TSan, and fixed one defect: every start of the instance (each resume) allocated a new
@@ -97,6 +105,34 @@ trusted RM's FB regions: a region whose page rounding wraps at the top of the ad
 became a heap; such regions are now skipped (NvTuringGspHostTest `start_failures`). And 11.10's third SET_PRIV_REG register, the
 conservative rasterisation control (0x418800, Hopper 0x420800, bits 24:23), had no builder: `nv_turing_set_conservative_raster_priv`
 (NvTuring3dInitTest `conservative_raster`, every 3D class through the FECS model).
+Wave2d pass 4 added the display without GSP-RM (H2) for TU10x, TU11x and GA102-GA107: `NvTuringDisplayBios` (the board VBIOS for
+DisplayEvo's `INvEvoBios`: DCB outputs, GPIO, CCB, hot-plug pins, IED and DP scripts on the VideoBios interpreter with GA100's script 0
+rate list, VPLL programming and limits, LVDS, DAC load), `NvTuringDisplay` (identification against section 12, one VRAM block with the
+instance block, RAMHT and ctxdmas, sync buffer and push buffers seen through BAR1 and flushed before INST, the engine, the core channel and
+its init methods, window 2h of each head, the interrupt routines on the PMC tree bits 26/21 (Turing) or vectors 154/149 (GA10x), the
+boot state, the scanout area, the output engine and `NvEvoDisplayDevice`, hot-plug watches), `NvTuringHostDisplayMemory` and
+`NvTuringHostDisplay` over the non-GSP host, and the instance's step 10 with `display()`.
+Wave2d pass 5 added the display through GSP-RM (H3) for TU10x, TU11x, GA10x and AD10x: `NvTuringRmDisplayCalls` (DisplayEvo's
+`INvEvoRmDisplay` over GspRm's RM client: every control and allocation of GspRm.md 12.2 to 12.4 in both versions, RM's statuses turned
+into DisplayEvo's), `NvTuringGspDisplay` (instance memory in the host's VRAM written through PRAMIN, coherent system-memory sync buffer,
+push buffers and scanout area, the RM bring-up of `NvEvoRmDisplay`, ctxdmas and NVIDIA's RAMHT, the core and window channels with their
+PUTs saved across stop and start, the core init methods, the DISP vector of RM's interrupt table, `NvEvoRmOutputEngine` and
+`NvEvoDisplayDevice`, RM's HOTPLUG and DP IRQ events on a deferred refresh), `NvTuringGspHostDisplayMemory`, NvTuringGsp starting it on
+its host and forwarding RM's events, and the instance's step 11. Still open: B8, K2 and the graphics device and shader backend (M3).
+Wave2 pass 6 (the last implementation pass of this round) added the golden context without GSP-RM (the rest of B8): `NvTuringGrCtx`
+(the per-family constants and the attribute buffer size, the global context buffers and the patch list of MaxwellPascal 11.2 for
+Turing and GA10x, the bundle and method-default ports of 11.1 with Turing's built-in 64-bit bundles, the main sequence of 7.10 step 4
+with the family differences, the golden sequence of 7.10 "Golden context" with the FECS methods of 11.3 (bind pointer 0x03, WFI golden
+save 0x09) through the Falcon unit's `NvFalconGr`, the image read back and its magic checked, and a new channel's image from the
+golden one), and `NvTuringHost::start_graphics` / `init_graphics` / `make_golden` / `stop_graphics` (the GR register bring-up of 7.3,
+the ACR boot, the four global buffers in VRAM mapped privileged into the kernel space, a golden channel bound to the kernel space with
+a zeroed VRAM context buffer, given back after the save, and the image kept in system memory). Several Turing/GA10x constants are not
+in the documents and were resolved as facts (Open gaps, "Golden context decisions"). Still open: K2 and M3 (graphics channels and the
+graphics device on the non-GSP path), and nothing has run on hardware.
+The independent review after wave 2 pass 6 re-ran the check, spot-checked the register offsets, fields and sequence steps of 5.1-5.6,
+7.1, 7.3, 9.5, 10.2-10.7 and 11.9 against the code, and wired the ShaderIsa unit's SM 7.x compiler (`NvIsaSm70Backend`) into the
+instance as `shader_backend()` (manifest `needs:` ShaderIsa; the tests that link the needed units also link TgsiParse and SoftFloat,
+which ShaderIsa uses). Still open: K2 and M3 (the graphics device itself).
 
 ## Checklist
 
@@ -162,13 +198,55 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       suspend and resume over `INvGspPreservedMemory`, a Failed device kept until a function level reset; wired into
       `NvTuringInstance` as step 8. NvTuringGspTest against GspRm's whole-GPU model on TU104, GA104 and GH100 with both versions,
       NvTuringInstanceTest `gsp_refused`. The channels registered in `channels()` and their `free_dead()` come with E6)
-- [ ] B8 non-GSP GR bring-up of 7.3 (TU10x, TU11x, GA102-GA107): the register writes, floorsweeping (GPC/TPC/PPC masks), the
+- [x] B8 non-GSP GR bring-up of 7.3 (TU10x, TU11x, GA102-GA107): the register writes, floorsweeping (GPC/TPC/PPC masks), the
       unnamed registers listed in 19, and the ZBC tables (the LTC index and colour words of 5.6 and the GR colour, depth and stencil
       entries of 7.3; moved here from F1: they are GR and L2 register state, not channel state, and GSP-RM owns them on its path)
       (wave 2 pass 1: done in `NvTuringGr` and tested in NvTuringGrTest: topology and floorsweeping, tile map, init_fs, ZCULL, ZBC
       tables in LTC and GR for Turing and GA102, the full register sequence for Turing and GA102 in write order, idle wait, FECS/GPCCS
       context-switch resets, golden preparation and GR vectors. Remaining: booting FECS/GPCCS through ACR (Falcon unit) and
       generating the golden context through FECS methods)
+      (wave2d pass 1: the ACR boot is done in `NvTuringAcr` on the Falcon unit's builders: the files of 8 by role, the SEC2 LS image
+      from its descriptor (v1 by size on Turing, v2 with hs_bl_sig on GA10x), FECS and GPCCS as split images with the bootloader's
+      start tag (Turing nvfw_bl_desc; GA10x 0x7e00/0x3400 with the NET_img regions 0-3), GPCCS FORCE_PRIV_LOAD, the WPR image
+      laid out and written to the shadow half of a 0x40000-aligned VRAM block, the HS copies in system memory mapped at 4 KiB pages
+      into an ACR VER2 space whose 4 KiB instance block is bound to the falcon (Turing; GA10x by physical DMA), AHESASC on SEC2 and ASB
+      on GSP with the WPR bounds checked, the SEC2 RTOS started from WPR, BOOTSTRAP_FALCON for FECS then GPCCS after the 7.3 resets,
+      `NvFalconGr::start_external` with empty images (watchdog, the three sizes), `bootstrap_gr()` after a GR reset, and `stop()`
+      (SEC2 UNLOAD, the unload image on the PMU or GA10x SEC2, everything given back), every failure undoing all of it.
+      `NvTuringHost::start_ctxsw` runs it after `start()` and `teardown` stops it first. NvTuringAcrTest on TU104 against the Falcon
+      unit's SEC2/GSP/PMU/FECS/GPCCS models and FakeNvTuringHost's VRAM and MMU: the descriptor reached through the ACR space, the WPR
+      headers and LSB tails in VRAM, the command words, every missing file, truncated files, bit flips of the SEC2 descriptor and the
+      FECS bootloader, each HS/RTOS/bootstrap/start failure, a GPU off the bus, every allocation failure; NvTuringHostTest `ctxsw`.
+      (wave2d pass 2: the GA10x chain is run in NvTuringAcrTest on GA102, GA104 and GA107: AHESASC and ASB as HS v2 images loaded by the
+      boot ROM by physical DMA from coherent system memory below 4 GiB, the AHESASC model reading flcn_acr_desc_v1 from DMEM and
+      checking the v2 WPR image (wpr_header_v2 with GSP-lite as lazy owner, lsb_header_v2 with the 7.3 entries 0x7e00/0x3400 and GPCCS
+      FORCE_PRIV_LOAD, SEC2's hs_fmc_params with the PKC signature of hs_bl_sig.bin chosen by the fuse), the WPR2 bounds read back,
+      the SEC2 v2 descriptor with its secure bootloader, FECS and GPCCS assembled from NET_img.bin regions 1/0 and 3/2 behind the 0x10de
+      bootloaders, BOOTSTRAP_FALCON _v1 (24-byte command, 20-byte reply), the unload image on SEC2; every missing GA10x file (and
+      none of Turing's asked for), truncations, bit flips of hs_bl_sig.bin and the GA10x bootloader, a fuse read as a priv error,
+      the AHESASC and BOOTSTRAP failures and every allocation failure, each with everything undone. The test found no defect in the
+      driver; it corrected its own NET_img.bin, whose region IDs it had swapped.)
+      Remaining: the golden context through FECS methods (MaxwellPascal 7.10 steps 1-6 on a channel with its context buffer, patch
+      list and global buffers; the Turing/GA10x page-pool, bundle and attribute buffer sizes and registers are not in the documents
+      and must be resolved as facts), and with it the instance's use of the non-GSP graphics path: the instance runs
+      `start_ctxsw` only once a golden context can be made, because FECS and GPCCS running with no graphics channel to serve is
+      firmware loaded for nothing (and run before the 7.3 GR register bring-up, which needs the same step))
+      (wave2 pass 6: done. `NvTuringGrCtx`: the constants per family (TU10x/TU11x and GA102-GA107; GA100 and AD10x+ refused), the
+      attribute buffer size from the topology, the 11.2 writes for the page pool, bundle, attribute and the fourth buffer of Turing (the
+      PPC alpha/beta areas by PES TPC counts, the GV100 attribute registers 0x419e00/0x419e04), into a patch list (512 pairs, overflow
+      reported) or straight to BAR0; the bundle port (data only on change, the GO_IDLE wait, the drain poll with its 2 s limit, the
+      64-bit high word, the built-in rows) and the method-default port; main in the 7.10 order (sw_ctx, golden preparation, GA10x's
+      0x419ea8, the idle timeout cleared and put back, the globals, the unit enables per family, SM IDs by PES-aware TPC (Turing also at
+      + 0x088), the screen tiles, the ROP mapping, the bundles with 0x400088 bits 18:17 cleared, the method defaults, Turing's 0x419c0c
+      fix-up), and the golden sequence (power on, FECS reset per family, power auto, SCC RAM init, the context pointer at instance
+      + 0x210/0x214, bind, the header words, main with direct writes, the save, 0x409b00's valid bit, the read-back with the magic check,
+      the pointer cleared on every path). `NvTuringHost::start_graphics` runs 7.3, the ACR boot and the golden context in nouveau's order
+      and undoes what it did on failure; teardown gives the buffers back. NvTuringGrCtxTest worked every write by hand for a two-GPC
+      topology with a harvested PPC and ran each failure; NvTuringHostTest `graphics_engine` ran it on the host against FakeNvTuringHost's
+      VRAM and MMU with a FECS that finds the context buffer through the instance block's page tables. Graphics channels on this path
+      (each with its own context image, patch list and the global buffers mapped into its space) are not offered yet: they belong to
+      the graphics device of M3, and the instance does not call `start_graphics` until that consumer exists, for the reason above.
+      Never run on hardware.)
 - [x] B9 `sw_bundle_init`/`sw_method_init`/`sw_ctx`/`sw_nonctx` and NET_img.bin parsing (7.3, 8): bounds-checked parser with
       truncation and bit-flip tests
 - [x] B10 firmware file names per chip and per path (8): GSP, booter, FWSEC (via VBIOS), GR (FECS/GPCCS) for the non-GSP path,
@@ -234,7 +312,8 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       (`INvTuringRunlistEvents`) a CTXSW timeout recovers its TSG, a fatal PBDMA error its channel's TSG, BAD_TSG or a reason without
       its record the whole runlist. The owner gets `channel_killed` with the causes (MMU fault, CTXSW timeout, fatal PBDMA, runlist,
       TSG sibling) and `runlist_recovered` with the engines reset. The error notifier itself is the user buffer of 17's
-      CHANNEL_ALLOC, whose layout the document does not give: it is written by the uAPI (M4) from `channel_killed`. NvTuringRecoveryTest,
+      CHANNEL_ALLOC, whose layout the document does not give: the uAPI (M4) allocates and maps it and answers ENODEV for a killed channel, but does not write the
+      unspecified contents (open gaps). NvTuringRecoveryTest,
       also under TSan. Using it in the instance comes with the non-GSP wiring)
 - [x] E6 channel allocation through GSP-RM (GspRm objects/FIFO): runlist and doorbell from the RM reply (wave 2c pass 3:
       `NvTuringGspHost`. Start-up: NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE (with NV_CE_GRCE_MASK on GB20x), the constructed-falcon
@@ -338,7 +417,27 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 ### H. Display (12; checklist 12)
 
 - [x] H1 display class sets per family (12) and the Blackwell scanout modifier rule (D8)
-- [ ] H2 wire DisplayEvo (EVO/NVDisplay core, windows, cursor) without GSP-RM, and GspRm's display control with it; display fuse (A10)
+- [x] H2 wire DisplayEvo (NVDisplay core, windows) without GSP-RM; display fuse (A10) (wave2d pass 4: `NvTuringDisplayBios.hpp/.cpp`,
+      `NvTuringDisplay.hpp/.cpp`, the instance's step 10. TU10x, TU11x and GA102 to GA107, the chips the host drives; a fused-off display
+      (5.6) is not started and says so in the status. NvTuringDisplayBiosTest (TU104, GA104: every table answer, scripts run on the
+      interpreter, GA100's script 0 list, failures, every truncation and single-bit flip of the image), NvTuringDisplayTest (DisplayEvo's
+      register model as BAR0: bring-up, interrupt routines reached by a PMC or vector-tree walk, takeover of a head the VBIOS lit with the
+      commit on the core and window 2, scanout fallback to 16 MiB and refusal below 8 MiB, a failure at every step with everything undone,
+      the host memory over `tests/FakeNvTuringHost.hpp` with BAR1 pages walked back to the block, a host display start undone), NvTuringHostTest
+      `instance` (step 10 through the instance: the VBIOS from the PROM window, BAR1 through a register mapper, the start refused by the
+      host model and undone). The cursor channel is not made: DisplayEvo's display device draws the pointer into the picture and sends
+      nothing to a cursor channel. Never run on hardware)
+- [x] H3 the display through GSP-RM (GspRm's display control with DisplayEvo, DisplayEvo.md 14.4, 14.5) (wave2d pass 5:
+      `NvTuringGspDisplay.hpp/.cpp`; `NvTuringGsp::set_display` starts it on the GSP-RM host after the video engine and stops it before
+      the host, forwards RM's events to it and abandons it when RM goes; the instance's step 11 makes it on a chip with a display that is
+      not fused off and offers it as `display()`. TU10x, TU11x, GA10x and AD10x; GB20x falls under the Hopper/Blackwell gap: the GSP-RM
+      host refuses those chips, and GB202 has no ctxdmas. NvTuringGspDisplayTest (the RM calls byte by byte on a real `NvGspRmClient` over
+      GspRm's RPC rig in both versions, the status mapping, the whole start on TU104/535.113.01, GA104 and AD104/570.144 with DisplayEvo's
+      register model as BAR0: RPC order, instance memory contents, push buffers as coherent system memory, channel objects under the root
+      object, core init methods, a DVI monitor lit through RM's SOR assignment, the vector reached by a tree walk; a failure at every step
+      with every RM object, event, VRAM block, DMA block and the vector given back; stop and start with the PUTs handed back to RM; abandon
+      without RPCs; RM refusing a free; hot plug through RM's events), NvTuringGspTest (the display is not started while the host is not).
+      Never run on hardware)
 
 ### I. Video and other engines (13; VideoMethods, VideoStructures; checklist 13)
 
@@ -465,8 +564,24 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] M2 registration: PCI vendor 0x10de, class 0x03 (display), Turing to Blackwell chipsets by BOOT_42 (pass 6: `NvTuringRegistration`)
 - [ ] M3 display, graphics device, shader backend (ShaderIsa) and video codec interfaces (pass 6: the probe, `IGpuProbe`, is offered;
       wave 2c pass 4: the video codec, `video_codec()`, while GSP-RM and NVDEC0 run (I6); wave 2c pass 6: graphics kernel channels
-      exist on the GSP path (E7). Remaining: display (H2) and the graphics device and shader backend over those channels)
-- [ ] M4 the user API of 17 through MemoryAndFifo's uAPI
+      exist on the GSP path (E7); wave2d pass 4: `display()` with the host-driven display of H2; wave2d pass 5: `display()` with the
+      display through GSP-RM of H3; review after wave 2 pass 6: `shader_backend()`, the ShaderIsa unit's `NvIsaSm70Backend` for the
+      chip's generation (SM 7.5 to SM 12.x), made at the first start and offered while the instance runs, manifest `needs:` ShaderIsa,
+      NvTuringInstanceTest `every_family` and `suspend_resume`. Remaining: the graphics device (`NvTuringGraphicsDevice`, an
+      `IGraphicsDevice` over graphics channels, calling that backend from `create_shader_module`))
+- [x] M4 the user API of 17 through MemoryAndFifo's uAPI (wave2d pass 3: `NvTuringUapi.hpp/.cpp`, `NvTuringUapiClient`, for the
+      non-GSP host of TU10x/TU11x/GA10x. Every ioctl of 17: GETPARAM (every parameter of the table; GRAPH_UNITS from the 7.3 topology
+      registers, PTIMER_TIME from USERMODE by the high-low-high read of 6), CHANNEL_ALLOC (copy engines; graphics and NVDEC refused,
+      see open gaps) with the GART notifier, CHANNEL_FREE, GEM_NEW/GEM_INFO (VRAM, GART, both; tile flags and kinds, no compression
+      tags), GEM_CPU_PREP/CPU_FINI (NOWAIT, WRITE, the 30 s limit), GEM_PUSHBUF (legacy clients: kernel-chosen addresses, presumed
+      placements, relocations, SYNC, the reply's available sizes), VM_INIT, VM_BIND (MAP/UNMAP, sparse, RUN_ASYNC with waits and
+      signals, one TLB invalidation per call), EXEC (pushes, waits, signals, the 510-push limit), GET_ZCULL_INFO (ENODEV), SVM_INIT/BIND
+      (ENOSYS), the deprecated and NVIF codes (EINVAL); mmap targets of `map_target` (BAR1 or the system pages); a killed channel
+      answers ENODEV and fails its fences; the host stopping loses the client (ENODEV for everything after). NvTuringUapiTest on TU104
+      and GA104: every ioctl, the copy engine's clear and an EXEC copy through the client's own tables in the model, the legacy client,
+      CPU_PREP with readers and writers, deferred frees, recovery, the host stopping, every allocation failure of CHANNEL_ALLOC and
+      GEM_NEW with nothing left behind, a second client leaving exactly what the first did, and three threads on one client. The error
+      notifier's contents are not written (no layout in the documents, open gaps); the GSP-RM path's uAPI and the DRM file wiring are R8)
 - [x] M5 device model of the Turing host side (BAR0 registers of 5, a GPFIFO consumer that executes push buffers into a method log)
       for whole-driver tests, with a multi-threaded test (pass 6: `tests/FakeNvTuringBoard.hpp` and `tests/FakeNvTuringPci.hpp` model
       the PCI function and the BAR0 registers the probe uses, with a multi-threaded interrupt test; wave 2c pass 2:
@@ -493,15 +608,17 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 11.3, 11.4, Descriptors (SPH) | `NvTuringShader.hpp/.cpp` | NvTuringShaderTest | complete |
 | 11.2 | `NvTuring3dInit.hpp/.cpp` | NvTuring3dInitTest | complete (ZBC tables: B8) |
 | 4.3, 4.4, 5.1, 5.5, 7.1, 7.2 | `NvTuringBringUp.hpp/.cpp` (on MemoryAndFifo and GspRm) | NvTuringBringUpTest | B1-B4 complete; B5 without the scrubber and WPR; engine reset of K1 |
+| 7.2 step 7, 7.3 (ACR) | `NvTuringAcr.hpp/.cpp` (on the Falcon unit's ACR, RTOS and GR builders) | NvTuringAcrTest (TU104; GA102, GA104, GA107), NvTuringHostTest `ctxsw` | the ACR boot of FECS/GPCCS complete on Turing and GA10x |
+| 7.2 step 8 (golden context without GSP-RM), MaxwellPascal 7.10, 11.1-11.3 | `NvTuringGrCtx.hpp/.cpp`; `NvTuringHost::start_graphics`/`make_golden` | NvTuringGrCtxTest, NvTuringHostTest `graphics_engine` | complete (B8); graphics channels on it: M3 |
 | 7.3, 8 | `NvTuringFirmware.hpp/.cpp` | NvTuringFirmwareTest | B9, B10 complete |
 | 5.2, 14.1 | `NvTuringInterrupt.hpp/.cpp` | NvTuringInterruptTest | J1 complete |
 | 14.1 delivery (J4) | `NvTuringIrq.hpp/.cpp` (vector slots, fast routine, deferred work, polling) | NvTuringIrqTest (threads), NvTuringIrqPumpTest (no thread) | complete against the board's vector tree model |
 | 4.1, 15 (FLR), MSI | `NvTuringPci.hpp/.cpp` | NvTuringPciTest | complete against `tests/FakeNvTuringPci.hpp` |
 | 4.3, 9.6 (instance memory) | `NvTuringInstmem.hpp/.cpp` (VRAM allocator, shadows through PRAMIN, page-table memory, save/restore; `NvTuringSysmemSpace`) | NvTuringHostTest `instmem`, `sysmem_space` | complete |
-| 7.2 (non-GSP host), 9.6, 9.7, 10, 14.2, 14.3, 15 (non-GSP suspend) | `NvTuringHost.hpp/.cpp` (bring-up order, BAR2/BAR1, fault buffer, FIFO, runlists, interrupts, recovery, kernel copy channels), `tests/FakeNvTuringHost.hpp` (GPU model with PRAMIN, VER2 MMU, BAR2, GPFIFO consumer) | NvTuringHostTest (TU104 and GA104; threads) | complete for copy channels; graphics needs B8 |
-| Checklist 1-3, 5; 1.2, 7.1, 7.4, 15 | `NvTuringInstance.hpp/.cpp` (driver instance, probe, step 8 GSP-RM, step 9 non-GSP host) | NvTuringInstanceTest (threads, through the registry) | complete as a probe against `tests/FakeNvTuringBoard.hpp`; the GSP-RM boot runs when the services carry a firmware source (the board model has no GSP side: its refusals are tested there, the boot itself in NvTuringGspTest) |
+| 7.2 (non-GSP host), 9.6, 9.7, 10, 14.2, 14.3, 15 (non-GSP suspend) | `NvTuringHost.hpp/.cpp` (bring-up order, BAR2/BAR1, fault buffer, FIFO, runlists, interrupts, recovery, kernel copy channels, steps 7 and 8), `tests/FakeNvTuringHost.hpp` (GPU model with PRAMIN, VER2 MMU, BAR2, GPFIFO consumer) | NvTuringHostTest (TU104 and GA104; threads) | complete for copy channels and the golden context; graphics channels: M3 |
+| Checklist 1-3, 5; 1.2, 7.1, 7.4, 15 | `NvTuringInstance.hpp/.cpp` (driver instance, probe, step 8 GSP-RM, step 9 non-GSP host, step 10 its display) | NvTuringInstanceTest (threads, through the registry) | complete as a probe against `tests/FakeNvTuringBoard.hpp`; the GSP-RM boot runs when the services carry a firmware source (the board model has no GSP side: its refusals are tested there, the boot itself in NvTuringGspTest) |
 | Registration | `NvTuringRegistration.hpp/.cpp` | NvTuringInstanceTest | complete |
-| 7.3 GR register bring-up, ZBC | `NvTuringGr.hpp/.cpp` | NvTuringGrTest | B8 without the FECS/GPCCS ACR boot and golden context generation |
+| 7.3 GR register bring-up, ZBC | `NvTuringGr.hpp/.cpp` | NvTuringGrTest | complete (B8) |
 | 9.1-9.6, 16 (compression, PLC, BAR flush) | `NvTuringMemory.hpp/.cpp` (on MemoryAndFifo) | NvTuringMemoryTest | B6, C1-C3, C5 complete |
 | 9.7 | `NvTuringFault.hpp/.cpp` (on MemoryAndFifo's fault buffer) | NvTuringFaultTest | C4 complete; Blackwell IDs unknown (gap) |
 | 7.2 step 2, 16 (VPR) | `NvTuringVpr.hpp/.cpp` (on Falcon's VPR scrub) | NvTuringVprTest (with `tests/FakeNvFalcon.hpp`) | scrubber complete; WPR with B7 |
@@ -510,13 +627,15 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 13.2, 13.3, VideoMethods, VideoStructures | `NvTuringVideoDecode.hpp/.cpp` | NvTuringVideoDecodeTest | I2, I3 complete; used by the H.264 session (I6) |
 | 10.1-10.10, 16 (doorbell enable, GPPut order, subcontexts) | `NvTuringChannel.hpp/.cpp` (on MemoryAndFifo), `tests/FakeNvTuringFifo.hpp` (TU104 and GA104 FIFO registers and channel memory) | NvTuringChannelTest | E1-E4 complete, E5 with `NvTuringRecovery`; used by `NvTuringHost` |
 | 7.4 step 3, 10 under GSP-RM; GspRm.md 9.1, 9.4, 10.6, 10.7 | `NvTuringGspHost.hpp/.cpp` (on GspRm's FIFO and VM calls, MemoryAndFifo's ring and tables, `NvTuringInstmem`), `tests/FakeNvTuringHost.hpp` (`rm_channel`: channels RM scheduled) | NvTuringGspHostTest (threads), NvTuringGspTest | E6 and E7 complete (copy, video and graphics kernel channels; `GpuMemory` for GspRm's GR context) |
-| 12 | DisplayEvo and GspRm; wiring not started | | H2 |
+| 12 (display without GSP-RM) | `NvTuringDisplayBios.hpp/.cpp` (the VBIOS for DisplayEvo), `NvTuringDisplay.hpp/.cpp` (`NvTuringDisplay`, `NvTuringHostDisplayMemory`, `NvTuringHostDisplay`, `NvTuringBar1Aperture`), the instance's step 10; `tests/FakeNvTuringDisplayVbios.hpp` (synthetic board VBIOS), DisplayEvo's `tests/FakeNvEvoDisplay.hpp` (read only) | NvTuringDisplayBiosTest, NvTuringDisplayTest, NvTuringHostTest `instance` | H2 complete; never run on hardware |
+| 12 (display through GSP-RM), GspRm.md 12, DisplayEvo.md 14.4 | `NvTuringGspDisplay.hpp/.cpp` (`NvTuringRmDisplayCalls`, `NvTuringGspDisplay`, `NvTuringGspHostDisplayMemory`), `NvTuringGsp::set_display`, the instance's step 11 | NvTuringGspDisplayTest (GspRm's `tests/FakeNvGspRmRig.hpp` and DisplayEvo's `tests/FakeNvEvoDisplay.hpp`, both read only), NvTuringGspTest | H3 complete |
 | 13.3 decode on the engine, video upper interface | `NvTuringVideoEngine.hpp/.cpp` (engine interface, NVDEC0 through `NvTuringGspHost`), `NvTuringNvdecH264.hpp/.cpp` (the H.264 session), `NvTuringVideoCodec.hpp/.cpp` (`IVideoCodecDevice`), `tests/FakeNvTuringNvdec.hpp` (NVDEC model on the CPU decoder's `decode_external`) | NvTuringNvdecTest | I6 complete; never run on an engine |
 | 13.4, 13.5, VideoMethods, VideoStructures (NVENC, NVJPG) | `NvTuringVideoEncode.hpp/.cpp` | NvTuringVideoEncodeTest | I4 complete for what 13.4 publishes; the sequence is the gap of 19; I5 (gap) |
 | 14.1 PMC tree, 14.2 | `NvTuringIrq` (PMC slots), `NvTuringFifoIrq.hpp/.cpp` (on MemoryAndFifo's GF100-TU10x handler), `tests/FakeNvTuringPfifo.hpp` (TU104 PMC, PFIFO and PBDMA interrupt registers; assumptions at its top) | NvTuringFifoIrqTest (no thread), NvTuringIrqTest, NvTuringRecoveryTest (end to end, threads) | J2 complete against the PFIFO model; attached by `NvTuringHost` |
 | 16 | applied where their parts live (L1 table) | see the L1 table; NvTuringGspHostTest `gsp_path_quirks` | complete |
 | channels across a non-GSP suspend | not started | | K2 |
-| 17, upper interfaces beyond the probe | not started | | M3, M4 |
+| 17, upper interfaces beyond the probe | `display()` (H2, H3), `video_codec()` (I6), `shader_backend()` (ShaderIsa's `NvIsaSm70Backend`); graphics device not started | NvTuringInstanceTest | M3 |
+| 17, the user API (non-GSP host) | `NvTuringUapi.hpp/.cpp` (`NvTuringUapiClient`), `NvTuringHost` user channels, VRAM clear, BAR1 mappings, `INvTuringHostUser`; `tests/FakeNvTuringHost.hpp` (copy engine LAUNCH_DMA) | NvTuringUapiTest (threaded) | M4 complete for the non-GSP host; GSP-RM path and DRM wiring: R8 |
 | Test helpers | `tests/FakeNvTuringCheck.hpp` (CHECK, report), `tests/RegisterModel.hpp` | all | complete |
 | Device models (pass 6) | `tests/FakeNvTuringPci.hpp` (the PCI function: BAR sizing, capabilities, MSI, FLR, Resizable BAR; assumptions at its top), `tests/FakeNvTuringBoard.hpp` (BAR0 boot, VRAM, fuse, device information and vector tree registers, the services a `DriverHost` lends) | NvTuringPciTest, NvTuringIrqTest, NvTuringInstanceTest | complete for the probe; written from the document and the PCI specifications by the same agent as the driver (not independently) |
 
@@ -534,7 +653,9 @@ No Turing-or-later NVIDIA card is available to this unit's checks, and QEMU has 
 only against register models and formulas built from the same document. The kernel of each architecture will reach the unit through
 PCI enumeration through the registration (M2) once the integrator lists the unit in `Units.list`: on x86-64 `GpuPool` offers every
 NVIDIA display-class function its own table leaves without a driver to `DriverHost::bind_pci`, and the instance's probe becomes the
-node's probe. The AArch64 and RISC-V kernels have no PCI host hook for units (DriverArchitecture.md 3.14), so there the sources are
+node's probe (or, when the host-driven display of H2 or the display through GSP-RM of H3 runs, its `display()` the node's driver; the
+host-driven one is not started on the boot display). The display through GSP-RM scans out of coherent system memory (Open gaps, H3
+decisions), which no hardware run has confirmed. The AArch64 and RISC-V kernels have no PCI host hook for units (DriverArchitecture.md 3.14), so there the sources are
 compiled but not reached.
 
 ## Open gaps
@@ -543,15 +664,20 @@ compiled but not reached.
 |---|---|
 | Recovery decisions (wave 2 pass 6) | Not in 9.7/10.9: a fault matches a channel only when both the instance block address and its aperture agree (this unit's channels have VRAM instance blocks); the low 12 bits of the entry's address word are ignored. A fault of a channel that is killed already, or of an instance block no channel of the table has, recovers nothing (counted as unmatched). More than 64 channels of one runlist to recover are handed to `nv_turing_recover` in batches of 64 (its limit). A recovery that fails (a runlist update that never finishes, an engine without a reset) still kills its channels, as `nv_turing_recover` does, and the first failure is returned. The slot generation is 7 bits: a fault that waits for the work across 128 reuses of the same slot by channels at the same address could recover the wrong channel (not reachable while the work runs at least once per 128 channel creations). |
 | FIFO interrupt decisions (wave 2c pass 1) | 5.4 says to write 0x80600008 to METHOD0; MemoryAndFifo writes 0x80400008 (VALID, FIRST and the NOP method without the unnamed bit 21, its document 5.8 and open gap 5), and this unit keeps MemoryAndFifo's value. MemoryAndFifo does not write INTR_PBDMA_ID (0x0025a0) back; this unit writes the bits it read back after the pass (5.3), which is harmless if the register only reflects the PBDMAs. A reason that arrives without its record recovers nothing on Turing: the record is always written before its reason, so its record was handled by an earlier batch (the Ampere receiver still recovers the whole runlist there). An unhandled software method (PBDMA DEVICE, bit 23) is reported as a PBDMA error and NOPed: no class this unit binds has software methods. CTXNOTVALID on Turing: MemoryAndFifo also sets TARGET's context valid bits (it does so from Volta on), and the channel is killed as nouveau does; NVIDIA's "lazy" context creation (14.2 step 5) is not done. The TSG preempt is started only when the channel is in the recovery table (the lookup); otherwise the recovery's runlist preempt follows in the work. The model's latching of INTR_PBDMA_ID and INTR_0 bit 29 is an assumption (FakeNvTuringPfifo.hpp). Never run on hardware. |
-| Checklist items marked `[ ]` | Not done yet (after wave 2c pass 6): B8 (FECS/GPCCS ACR boot, golden context without GSP-RM), H2, K2 (channels surviving a suspend), M3 (display, graphics device, shader backend; the video codec is offered), M4. |
+| ACR boot decisions (wave2d pass 1, B8) | Falcon.md says in its chip list that on TU102+ "GSP-lite RTOS bootstraps the rest", while its 7.9 and the Falcon unit's API (BOOTSTRAP_FALCON on SEC2 unit 0x07 for TU102 and later, the _v1 form on GA102) have the SEC2 RTOS do it; the SEC2 route is taken (the WPR headers still name GSP-lite as bootstrap owner, as 8.5 says). Decided here, not stated: SEC2 is started for its RTOS without a reset of its own after the AHESASC run (the HS ACR loaded it from WPR); the SEC2 descriptor version is taken from the file size on Turing (656 bytes nvfw_ls_desc_v1, otherwise v0) and is v2 on GA10x; the WPR blob lists SEC2, FECS, GPCCS in that order; the ACR address space puts each HS copy at its own 16 MiB slot from 16 MiB (8.6 gives no addresses); the HS copies are in coherent system memory; SEC2's queues are drained by polling (no SWGEN0 handler). The TU10x PMU binds through PMU_NEW_INSTBLK but reads its bind state from its own 0x0dc (the Falcon unit's choice); the Falcon unit's PMU model reads the ICD for every PMU, so NvTuringAcrTest models that register itself. GA10x (run in the test since wave2d pass 2): the GA10x HS models are this unit's, written from Falcon.md 7.4/8.4 (descriptor at DMEM 0x200 after the boot ROM's data DMA, the WPR2 registers 0x1fa81c/0x1fa820); the falcon models' DMA reads only from their own arena, so the chain's buffers come from it in that test. The fuse registers read 0 in the test (the last signature of each file is chosen); a fuse above an image's own version (NoSignature) is the Falcon unit's tested refusal. Never run on hardware. |
+| Checklist items marked `[ ]` | Not done yet (after wave2 pass 6): K2 (channels surviving a suspend: not started; the user channels of M4 and now the display are the owners that need it, but for now they are taken down with the host and their clients lost, and the display is brought up again by resume), M3 (the graphics device: B8 is done and the ShaderIsa unit's SM 7.x backend is offered as `shader_backend()` since the review after wave 2 pass 6, so what is missing is the device itself and graphics channels on the non-GSP host with their context images (`nv_turing_grctx_channel_image`); the display, the video codec and the shader backend are offered). This is implementable work, not a gap with an outside cause. |
+| Display decisions (wave2d pass 4, H2) | Not in section 12 or DisplayEvo.md, decided here: section 12 names GV100_DISP_CAPS 0xc373 as the capability class of TU10x and GA10x, DisplayEvo 1.2 the chips' own 0xc573 / 0xc673; identification compares the channel classes only (both capability classes map the same area at 0x640000, the only thing the host reads). All display objects are in one 128 KiB VRAM block (instance block at 0, sync buffer at 64 KiB, push buffers in VRAM: DisplayEvo.md 7.5 step 3 allows either target from Volta on) mapped through BAR1 with the pitch kind and 4 KiB pages; the CPU writes them through the kernel's uncached mapping of BAR1 and the BAR1 write flush (0x070000) runs before INST names the block. Only window 2h of each head gets a channel (the display device's static mapping); window-immediate and cursor channels are not made. The scanout area is the largest power of two from 32 MiB down to 8 MiB that VRAM and BAR1 give, mapped write-combined when the mapper can. The display and GPIO/I2C sources are taken from the PMC stall tree (bits 26 and 21) on Turing and from vectors 154 and 149 of the vector tree on GA10x (14.1); the fast routine always claims its source, so the interrupt path never disables it. The host, and so the display, is still not started on the boot display (the firmware console keeps it: the policy of step 9); the display is taken down before the host on stop and suspend and brought up again by resume. The kernel's BAR1 mappings are never given back (the mapper has no unmap): eight are kept and reused by offset. Never run on hardware: checked against DisplayEvo's register model and this unit's VBIOS image. |
+| Display decisions (wave2d pass 5, H3) | Not in section 12, GspRm.md 12 or DisplayEvo.md, decided here: (1) the host has no CPU view of VRAM on the GSP-RM path (BAR1 is RM's directory, GspRm.md 9.3), so the sync buffer, the push buffers and the scanout area are coherent system memory, the push buffers told to RM as ADDR_SYSMEM with cacheSnoop (12.3 step 1 allows it) and the two ctxdmas in their GV100 form with the coherent PCI target (DisplayEvo.md 6.5: "follow the manual"); that the engine scans out of system memory through such a ctxdma under GSP-RM has never been tried on hardware. (2) The display instance memory is 64 KiB of the host's VRAM written through PRAMIN, all of it (RAMHT and objects) before the first channel exists; RM is told its address in step 1 before anything is written (12.2 orders it so). (3) Window 2h of each head RM reports, when RM reports the window present, as on the host-driven path (NvEvoDisplayDevice's static mapping); a board where no head has its window 2h is refused (Unsupported). (4) GET_CONNECTOR_DATA's 12-byte records are read as {index, type, location} (GspRm's reading; the document names the fields, not their order) and the first record is the display's connector; a display with no record is a connector of its own named by its display-ID bit. (5) DP_AUXCH_CTRL's `size` after the transfer is taken as the bytes moved (the request carries bytes - 1), never more than were asked for; GspRm.md 12.4 does not say which. (6) 535.113.01's `actualPclkHz` and `linkClkFreqHz` of DP_CONFIG_STREAM are sent as 0: DisplayEvo's stream request has no field for them. (7) RM's HOTPLUG and DP IRQ events are only recorded on GSP-RM's dispatching thread; the connector refresh (or, with nothing lit yet, a full initialize) runs on a deferred work, since an RM call from the dispatching thread would wait on the queue that thread drains. (8) An object RM refuses to free keeps the memory RM's objects read (instance memory, push buffers, scanout) until a later stop or start frees it; RM's unload (NvTuringGsp::stop) and a GPU that is gone abandon it without an RPC. (9) The PUTs read back at a stop are handed back to RM at the next channel allocation (12.3 step 3) after a suspend; after an unload they are forgotten. (10) No backlight table reaches the display yet (the platform's ACPI table is not read by this unit): `load_backlight` is not asked of RM and RM keeps its default (`NvTuringGsp::set_display` takes the table for when the platform layer provides one). |
+| Golden context decisions (wave2 pass 6, B8) | MaxwellPascal.md 7.10/11.1-11.3 give the sequence and the Pascal values; the Turing/GA10x values below are not in TuringAndLater.md and were resolved from the reference tree as facts (no code taken): the context buffer reserve 0x80000 bytes ahead of the image; TU10x/TU11x bundle token limit 0xa80, attribute counts 0x800 max / 0x700, alpha 0xc00 max / 0x800, GfxP 0xfa8, page pool 0x20000, bundle 0x3000 with a minimum GPM FIFO depth 0x180; GA10x token limit 0x1140, attribute 0x4a1, GfxP 0xd28; the fourth global buffer of 0x80000 bytes (0x408070/0x419034 address >> 8, 0x408074 size >> 8, 0x408078 = 0); the GV100 attribute registers 0x419e00 (address >> 12) and 0x419e04 (bit 31, size >> 7) in place of Pascal's; the GV100 ROP mapping (0x418bb8, 0x418b08/0x41bf00/0x40780c, 0x41bfd0, 0x41bfb0 words, 0x4078bc); SM IDs at TPC + 0x608 (and + 0x088 on Turing) by PES-aware TPC; the unit enables (GA10x only 0x41980c bit 4 and 0x41be08 bit 2; Turing also 0x4064c0 bit 31, 0x405800 bit 27, 0x419c00 bit 3); Turing's 0x419c0c/0x40584c/0x400080 fix-up and GA10x's 0x419ea8 (= 0x504728 \| bit 27); 0x406500 = 0; 0x400088 bits 18:17 cleared around the bundles; 0x404154 saved, zeroed and put back; Turing's built-in 64-bit bundles; the FECS reset values (Turing 0x409614 0x70 then \| 0x700; GA10x 0x409614/0x41a614 0x10/0x20 then 0x110/0xa20, no GPCCS pulse); the alignments 0x100/0x100/0x1000/0x100. Decided here: the header words 0x1c = 1, 0x20/0x28/0x2c = 0 are written into the image (reserve + offset) before the save, where the reference writes them at the buffer start; the image must have 0x600dc0de at 0xfc or the golden run fails (BadImage); the patch writes of the golden run go straight to BAR0; the global buffers are VRAM, 4 KiB pages, privileged in the kernel space, kept for the life of the graphics engine and given back at stop (so every start, also a resume, makes a new golden context, as on the GSP path); the context buffer is zeroed by the copy engine (PRAMIN when there is none) and freed with its instance block right after the save; FECS's own context size (from the ACR start) sizes the image. Never run on hardware: checked against the register models and FakeNvTuringHost. |
+| User API decisions (wave2d pass 3, M4) | Not in 17 or MemoryAndFifo.md 17, decided here: buffers never migrate between VRAM and GART (a GEM_PUSHBUF that needs another place than the buffer has is EINVAL); VRAM\|GART buffers go to VRAM and fall back to system memory only when VRAM is full and the layout has 4 KiB pages; new VRAM is cleared by the copy engine before GEM_NEW returns (a clear that does not finish in 10 s, this unit's limit, refuses the buffer with ENODEV); no compression tags (compressed kinds fall back, 16); graphics channels are EINVAL without GSP-RM because the non-GSP host offers no graphics channels yet (the golden context exists since wave2 pass 6; the channels are M3) and NVDEC channels EINVAL because video needs GSP-RM; GET_ZCULL_INFO is ENODEV (its values come from GSP-RM or the GR firmware, 17); SVM is ENOSYS (no HMM); RUN_ASYNC binds are run synchronously after their waits and their signals get a fence that is already done; a syncobj wait blocks in the DRM layer's `INvTuringUapiSyncs::wait`; more than 256 syncs in one call are EINVAL and more than 2^20 bind ops ENOMEM; the kernel range of VM_INIT is used only below 2^40 (the channel's own buffers are placed there; CHANNEL_ALLOC is ENOMEM when it is above) and NVK's own kernel range was not confirmed; a buffer mapped through VM_BIND counts as busy for CPU_PREP while any of the client's channels has unfinished work (EXEC names no buffers); legacy clients have at most 4096 kernel-chosen ranges in `[0x100000, 2^40)`; the error notifier is allocated and mapped but its contents are not written, because neither document gives its layout (a killed channel answers ENODEV); 8 channels per client and 48 host channels; all clients are lost when the host stops (K2). The GSP-RM path has no uAPI yet (its channels are RM objects; R8). Never run against Mesa or on hardware. |
 | Graphics through GSP-RM (wave 2c pass 6, E7) | Not in the documents, decided here: the golden-context channel runs at every start of the host, also after a GSP-RM resume, because the host gives its VRAM back at every stop (K2's design; GspRm.md 11.1 says the "initialise" buffers keep their contents across suspend, and RM's golden image may refer to the global buffers of the first start): whether RM takes a second golden run after a resume, or needs the first start's global buffers kept at their addresses, is not stated. Keeping them needs the preserved-object list of 15.2 with fixed VRAM addresses (with K2/M4); settle on hardware. GspRm's VRAM is zeroed through PRAMIN word by word (its interface asks for zeroed blocks; nouveau zeroes only the "initialise" buffers), which costs about one 32-bit BAR0 write per 4 bytes at start (a few MiB). A 2 MiB-page GR buffer takes its size rounded up to 2 MiB of VRAM and VA. The directories over RM's window are made by a 4 KiB table walk of the page just below it (one PD0 and one page table RM never sees), since MemoryAndFifo cannot make directories without a leaf (R7). The scrubber channel's chid is the first one above the 16 kernel channels. The compute object handle range 0xe0100000 is this unit's choice. A golden context RM refuses leaves the host running without graphics (`graphics_status()`), not failed. Hopper and Blackwell: refused with the whole GSP host (see below). Never run on hardware: checked against GspRm's RPC rig with this unit's RM model and GPU model. |
 | NVENC and NVJPG (wave 2c pass 5, I4) | 19: no open driver drives either engine, so the order of methods of an encode or a JPEG job and the sizes of their buffers are not published; `NvTuringVideoEncode` offers the methods and structures, not a sequence, and `IVideoCodecDevice` encoding stays refused. The class headers name only CODEC_TYPE H264 = 3 for SET_CONTROL_PARAMS, so H.265 and AV1 control words are refused. The unit of the buffer-address methods is not stated for NVENC and NVJPG (13.2 states it for NVDEC only); they are written as NVDEC's (address >> 8, 256-byte aligned), the convention of the structures' own surface offsets ("in units of 256", `nvenc_*_surface_cfg_s`) and the starting point 19 names; to be confirmed on hardware. The per-core arrays have no element count in the headers: 0xc9b7 takes cores 0-3 (the NVENC instance limit of 13.1), 0xc9d1 cores 0-4 (a sixth would overlap SET_GP_TIMER at 0x07b0). Which structure SET_OUT_ENC_STATUS receives is not stated; `nvenc_pic_stat_s` is the first member of `nvenc_stat_data_s` and is what the reader decodes. The setup structures' other members are tabulated (generated in `NvTuringVideo.hpp`) but how a driver fills them is not described, so no field writer beyond magic and timeout is offered. |
 | Doorbell enable on the GSP-RM path (wave 2c pass 5, L1) | 16 gives the quirk without saying who sets it under GSP-RM. GspRm.md 1 gives PFIFO to RM, and nouveau's GSP-RM path (resolved from the reference tree: its r535 FIFO functions replace the TU102/GA100 init that writes 0xb65000 and runlist +0x300) never writes it, so the host does not either; NvTuringGspHostTest checks that it does not. Never run on hardware. |
 | NVDEC H.264 decisions (wave 2c pass 4) | Not in 13.3, settled from the H.264 specification and checked only against the engine model: the scaling lists are written in raster order (the effective lists of 7.4.2.1.1/7.4.2.2 after the zig-zag), flat 16 when neither SPS nor PPS has a matrix; CurrFieldOrderCnt of a field picture holds the field's own POC in its slot and the other slot 0 for the first field, the first field's POC for the second; the second field names its own frame (the first field, by its marking) in the DPB; a non-existing frame of a frame_num gap gets a slot whose surfaces hold a copy of the previous reference's samples (mid-grey without one) and is marked not_existing; the bitstream buffer holds each slice NAL behind a 3-byte start code, the slice table the start offsets plus the end; the NV12 surfaces use luma 1 byte and chroma 2 bytes per element with one GOB height for both. The NVK tree was consulted for the order of the weight scales only, not copied. |
 | NVDEC limits (wave 2c pass 4) | 13.1 gives no maximum picture size for H.264 on NVDEC: the session refuses more than 4096 x 4096 (H.264 level 5.2's frame size) and chroma formats other than 4:2:0 and monochrome, 4:4:4 and 10-bit H.264 (high 10 / high 4:4:4 profiles) are refused because 13.3 gives no fields for them. The GOB arrangement of the video surfaces on Blackwell (TuringColor2D vs. the Blackwell GOB of 9.8) is not stated for NVDEC; the session uses `nv_turing_image_layout`'s choice for the chip. HEVC, VP9, AV1, MPEG-2, VC-1 and VP8 decoding have buffer sizes (I3) but no decode sequence in 13.3, so `info()` offers H.264 only; encoding (NVENC) has no sequence (13.4, 19) and `create_encoder` returns null. Never run on an engine: no GPU with GSP-RM firmware was available. |
-| GSP-RM channels on Hopper and Blackwell (wave 2c pass 3) | 9.5 gives the host TLB invalidation registers for Turing to Ada only and MemoryAndFifo refuses VER3 chips, so a host-owned kernel space could not be made visible after a change: `NvTuringGspHost::start` refuses GH100, GB10x and GB20x before any RM call. Settle with the document (the Hopper/Blackwell invalidate interface, or an RM control that invalidates for an externally owned VA space) and a MemoryAndFifo change. |
+| GSP-RM channels on Hopper and Blackwell (wave 2c pass 3) | 9.5 gives the host TLB invalidation registers for Turing to Ada only and MemoryAndFifo refuses VER3 chips, so a host-owned kernel space could not be made visible after a change: `NvTuringGspHost::start` refuses GH100, GB10x and GB20x before any RM call. With no host there is no display through GSP-RM either (H3): its instance memory is the host's VRAM; GB20x's display would also need the physical-address form of 6.5 instead of ctxdmas and its low-latency vector. Settle with the document (the Hopper/Blackwell invalidate interface, or an RM control that invalidates for an externally owned VA space) and a MemoryAndFifo change. |
 | GSP-RM channel decisions (wave 2c pass 3) | Not in the documents: the kernel VA-space object uses handle 0x90f10001 (17.2's 0x90f10000 + 1, so the golden channel's own VA space never meets it) and engine objects 0xe0000000 | chid; the instance block given to RM is 4 KiB (the golden channel of GspRm.md 11.1 also gives 0x1000); USERD stays in VRAM as GspRm.md 10.6's table says and the CPU reaches it through PRAMIN (no BAR2 on this path yet), which costs a window move per GPPut; only the two largest usable FB regions become heaps (NvTuringInstmem takes two); the VRAM given to RM for RAMFC is zeroed by the host (RM fills it). |
-| Host decisions (wave 2c pass 2) | The CPU has no direct view of VRAM (BAR1 is not mapped by the CPU side here, BAR2 only as a register window), so every VRAM object the CPU fills (instance blocks, BAR and channel page tables, runlists) has a system-memory shadow that is written to VRAM through PRAMIN word by word (32-bit accesses, the window moved per MiB and put back to 0), each batch ending with a read-back of its last word (all-ones with BOOT_0 all-ones is a dead GPU); page tables also keep a mirror, so only changed words are written. Objects the GPU writes or the CPU reads (GPFIFO ring, push buffer, fence slot, fault buffer) are in system memory, mapped SystemCoherent (fault buffer through BAR2, the others in the kernel's channel address space of 2^40 bytes). USERD and the copy engine's method buffer are VRAM blocks mapped through BAR2; the CPU reaches USERD through the BAR2 window. The copy engine's method buffer size is not in the document: 64 KiB, inferred from GspRm.md's golden channel layout (method buffer at +0x2000 of 0x12000). Kernel channel IDs and TSG IDs are the host's slot numbers (16 slots); the push buffer (64 KiB per channel) is reused from the start once the last fence has been seen. The flush page (0x100c10) stays allocated for the life of the host object and the instance frees it only after bus mastering is put back off. The host is not started on the boot display (class 0x0300 with I/O decoding left on, the bIsPrimary test of the GSP path) nor when WPR2 is set, and without a mapped BAR2 the instance stays a probe. Without B8 (FECS/GPCCS through ACR) only copy runlists are offered: `create_copy_channel` refuses the copy engines on the graphics runlist (GRCOPY) and graphics channels are not created. VPR locked without a scrubber image (no image is loaded by the instance) is reported in the status and left locked. A fault on BAR1 or BAR2 binds the BAR again from its unchanged instance block in the deferred work; IFB faults are counted. Never run on hardware: the BAR2 walk, PRAMIN and the GPFIFO consumer are this agent's model of the document (tests/FakeNvTuringHost.hpp, assumptions at its top). |
+| Host decisions (wave 2c pass 2) | The CPU has no direct view of VRAM (BAR1 is not mapped by the CPU side here, BAR2 only as a register window), so every VRAM object the CPU fills (instance blocks, BAR and channel page tables, runlists) has a system-memory shadow that is written to VRAM through PRAMIN word by word (32-bit accesses, the window moved per MiB and put back to 0), each batch ending with a read-back of its last word (all-ones with BOOT_0 all-ones is a dead GPU); page tables also keep a mirror, so only changed words are written. Objects the GPU writes or the CPU reads (GPFIFO ring, push buffer, fence slot, fault buffer) are in system memory, mapped SystemCoherent (fault buffer through BAR2, the others in the kernel's channel address space of 2^40 bytes). USERD and the copy engine's method buffer are VRAM blocks mapped through BAR2; the CPU reaches USERD through the BAR2 window. The copy engine's method buffer size is not in the document: 64 KiB, inferred from GspRm.md's golden channel layout (method buffer at +0x2000 of 0x12000). Kernel channel IDs and TSG IDs are the host's slot numbers (16 slots); the push buffer (64 KiB per channel) is reused from the start once the last fence has been seen. The flush page (0x100c10) stays allocated for the life of the host object and the instance frees it only after bus mastering is put back off. The host is not started on the boot display (class 0x0300 with I/O decoding left on, the bIsPrimary test of the GSP path) nor when WPR2 is set, and without a mapped BAR2 the instance stays a probe. Until graphics channels exist on this path (M3; the golden context is `start_graphics`, B8) only copy runlists are offered: `create_copy_channel` refuses the copy engines on the graphics runlist (GRCOPY) and graphics channels are not created. VPR locked without a scrubber image (no image is loaded by the instance) is reported in the status and left locked. A fault on BAR1 or BAR2 binds the BAR again from its unchanged instance block in the deferred work; IFB faults are counted. Never run on hardware: the BAR2 walk, PRAMIN and the GPFIFO consumer are this agent's model of the document (tests/FakeNvTuringHost.hpp, assumptions at its top). |
 | GSP-RM decisions (wave 2 pass 2) | GspSystemInfo: the PCI domain is 0, because the bus interface's `PciAddress` carries no segment (every function it reaches is on segment 0); maxUserVa is 2^47, the kernel's lower-half user top; bIsPrimary is set for a VGA-compatible controller (class 0x0300) the firmware left decoding I/O space, which is where the legacy VGA ranges go (7.6 names "the boot VGA device" without a test). The ACPI results (`_DOD`, JT and NVOP `_DSM`, MXDM/MXDS) are left at NV_ERR_NOT_SUPPORTED: the driver services have no ACPI method interface, so RM is told the methods are absent rather than given invented answers. The VBIOS for FWSEC is taken from the PRAMIN copy or the PROM window of BAR0 (the PCI ROM BAR and ACPI `_ROM` sources need platform interfaces the services do not offer). The instance boots GSP-RM only when the services carry a firmware source; a failed boot leaves the probe running with the reason in its status, and a Failed device is reset (FLR) before its memory is given back. On the GSP path the unit has no VRAM objects of its own yet, so its preserved list for 15.2 is empty. |
 | GR decisions (wave 2 pass 1) | The SM list is TPC-major, as 7.3 writes it (nouveau's gv100 code orders SMs differently; settle on hardware). The ZCULL tile count is the chip's fixed maxima (max GPCs x max TPCs per GPC, 7.3) with the 4-bit bank numbers masked so they wrap (nouveau's tu102 uses the present GPC x TPC counts; consulted read-only). The per-TPC 0x644/0x64c values of Pascal are kept on Turing (7.3 names no change). The second Turing FECS reset write of 0x409614 sets bits 10:8 by read-modify-write. The GA102 rule for PLC is applied to GA10x and AD10x. DEBUG_CYA bit 30 is written 0 (nouveau's default, 9.6). The golden context itself (FECS method 0x9 and the context save) needs FECS running, which needs the ACR boot. |
 | Memory decisions (wave 2 pass 1) | BAR binding is allowed on booter chips (Turing to Ada) and refused on GSP-only chips (RM binds the BARs there). On GA100 and later a compressed mapping is made one page per MemoryAndFifo request so that its encoder writes COMPTAGLINE 0 (R3). Fault IDs between GRAPHICS and BAR1 (per-subcontext graphics IDs) are not in the companion and decode as Unknown, recovering the channel by instance block like every other fault. Blackwell has no published engine ID table: every ID is Unknown there (GSP-RM owns faults on those chips anyway). |
@@ -659,9 +785,21 @@ compiled but not reached.
 - Without it: `NvTuringGspHost::GpuMemory::reserve_rm_window` preallocates the 4 KiB page just below the window and reads the tables
   back through `directory_entry` (one PD0 and one page table per RM-shared space that nothing uses).
 
+### R8: DRM files for the NVIDIA user API (Linux DRM emulation)
+- Files: the Linux compatibility layer's DRM device (`/dev/dri/renderD*` and `card*` for an NVIDIA GPU), and this unit's
+  `NvTuringInstance` (a public accessor for the PCI device ID it read).
+- Change: create one `hardware::nv_turing::NvTuringUapiClient` per opened DRM file on an instance whose `host()` runs (call `open()`,
+  give it the PCI vendor and device IDs and the GART size), pass each nouveau ioctl to `ioctl(code, args, user, syncs)` with an
+  `INvTuringUserMemory` over the caller's address space and an `INvTuringUapiSyncs` over the DRM syncobj table, serve `mmap` of a
+  `map_handle` from `map_target()` (BAR1 offset or system pages) and destroy the client on the last close. Through GSP-RM the same
+  client needs channels and memory as RM objects (`NvTuringGspHost`), which is a follow-up in this unit.
+- Why: the unit cannot register a DRM device or reach user memory itself.
+- Without it: the user API is reachable only from its host tests.
+
 Nothing outside the unit folder, its tests and this file was changed. Since pass 6 the manifest has a `register` line
 (`hardware::nv_turing::register_nv_turing`); listing the unit in `Units.list` (after MemoryAndFifo and GspRm, which it needs) is the
-integrator's usual step. GspRm's request R3 (this unit builds
+integrator's usual step; since wave2d pass 4 it also needs DisplayEvo (manifest `needs:`), so it goes after DisplayEvo and VideoBios
+too, and since the review after wave 2 pass 6 after ShaderIsa (manifest `needs:`). GspRm's request R3 (this unit builds
 `NvGspDeviceConfig` and implements `INvGspDeviceEvents`) is done as checklist item B7, and GspRm's request R2 (the FWSEC section, the
 PC-AT length and BIT 'p') is met inside this unit through the VideoBios unit's existing ROM, BIT and shadow code (manifest `needs:`
 VideoBios), so neither needs a change elsewhere.
@@ -713,13 +851,34 @@ doorbell enables, RAMFC and USERD of a new channel word by word, runlist entries
 across BAR0 and USERD through one event log, a full ring, reclaim and wrap, the fence words and its reads, teardown, TSGs of several
 channels, every configuration refusal leaving BAR0 untouched, a runlist update and a preempt that never finish, GA104's channel RAM and
 runlist block, recovery with the engine reset, a killed channel, and recovery with a stuck preempt and an engine without a reset ID).
+NvTuringDisplayBiosTest (`tests/KernelStubs.cpp`; the board VBIOS of `tests/FakeNvTuringDisplayVbios.hpp` on TU104 and GA104: DCB,
+GPIO, CCB and hot-plug answers, the IED Init and DP scripts run on the interpreter, GA100's script 0 rate list, the link-compare list,
+drive levels, no image, no ROM, no BIT, no DCB, a lost GPU, the copy of the image, every 16-byte truncation and every single-bit flip of
+the tables through every query) and NvTuringDisplayTest (threaded; DisplayEvo's `tests/FakeNvEvoDisplay.hpp` as BAR0 with a VRAM model:
+TU104 and GA104 bring-up, the ctxdmas and INST, core methods decoded from the push buffer, windows 0/2/4/6, the interrupt routines reached
+by a PMC or vector-tree walk, takeover of a lit head with the UPDATE answered through the sync buffer, the scanout fallback, a failure at
+every step with memory and routines given back, then the host memory over `tests/FakeNvTuringHost.hpp` with the BAR1 PTEs walked and
+a display start on the host undone).
+NvTuringGrCtxTest (threaded helpers for the Falcon unit's FECS model): the constants of every family and the refusals, the attribute
+size worked by hand for four topologies, every 11.2 write for a two-GPC topology with a harvested PPC on TU104 and GA102 (patch list,
+BAR0, a list that overflows, each refusal writing nothing), the bundle ports (32-bit, 64-bit, the built-in rows, GO_IDLE, a port that
+never drains, GR never idle, a dead GPU) and the method port, main on TU104 and GA102 in write order with the family differences and
+its failures (0x404154 and 0x400088 put back), the golden sequence against a FECS that checks the pointer, the power mode, SCC RAM and
+the header before saving an image, with a failure at every step and the pointer cleared on every one, the adapter over `NvFalconGr`
+against the Falcon unit's FECS model, and a new channel's image with its refusals.
 
-Threaded tests (`tests/HostThreads.cpp`, `-pthread`): NvTuringHostTest (instance memory through PRAMIN with its table diffs, save, restore and refusals; the 7.2 bring-up on TU104 and GA104 register by register with the BAR2 tables walked by the model; copy channels end to end through the GPFIFO consumer, push-buffer wrap, a stuck engine; BAR and channel faults; suspend; system memory running out at every allocation of a start and of a channel create with everything undone; four threads of channels with a fifth raising faults; the instance's step 9 with suspend, resume, the boot display, no BAR2 and WPR2), NvTuringIrqTest (message delivery and each fallback to polling, the message line kept across starts, the 14.1 write
+Threaded tests (`tests/HostThreads.cpp`, `-pthread`): NvTuringHostTest (instance memory through PRAMIN with its table diffs, save, restore and refusals; the 7.2 bring-up on TU104 and GA104 register by register with the BAR2 tables walked by the model; copy channels end to end through the GPFIFO consumer, push-buffer wrap, a stuck engine; BAR and channel faults; suspend; steps 7 and 8 (`graphics_engine`: the topology refused, the GR init, a failed save with nothing kept, the golden context with the buffers' VAs in the 11.2 registers and walked through the kernel space, stop_graphics, start_graphics without ACR files, stop giving everything back); system memory running out at every allocation of a start and of a channel create with everything undone; four threads of channels with a fifth raising faults; the instance's step 9 with suspend, resume, the boot display, no BAR2 and WPR2, and step 10 through a register mapper), NvTuringIrqTest (message delivery and each fallback to polling, the message line kept across starts, the 14.1 write
 order of a walk, the deferred work, unknown vectors disabled, add/remove rules, a dead GPU, and two threads raising the line while one
 polls and the main thread registers and removes a vector) and NvTuringInstanceTest (through `register_nv_turing` and `DriverHost`: one
 chip of every family with its name, probe, VRAM, DMA bits, BARs, engines and boot register; chips that are not this unit's left as they
 were; every refusal of `start()` with decoding put back; WPR2 with the FLR and the second GFW wait, and each way that fails; suspend,
 resume (five cycles on one message line) and a resume that finds another chip; the interrupt path of a started instance; memory running out in the factory).
+NvTuringUapiTest (threaded): the user API of 17 on TU104 and GA104 hosts against `tests/FakeNvTuringHost.hpp`: GETPARAM against
+the registers it reads, request codes and sizes, every VM_BIND client ioctl with the client's tables walked by the model's MMU and the
+TLB invalidations counted, the copy engine's clear of new VRAM and an EXEC copy from system memory into VRAM run by the model's copy
+engine, syncs, fences and their generations, CPU_PREP, deferred frees, recovery killing a channel, the legacy client's GEM_PUSHBUF with
+presumed placements and SYNC, the host stopping under a client, every allocation failure of CHANNEL_ALLOC and GEM_NEW, and three
+threads on one client.
 NvTuringRecoveryTest (threaded): the channel table and its refusals, an MMU fault recovering the whole TSG of its channel with the
 causes and the engine reset reported, faults that are not channel faults, of an unknown context or of the wrong aperture, faults that
 raced with the removal of their channel (another address, and the same address reused), every runlist batch (CTXSW timeout, fatal
@@ -749,6 +908,22 @@ vector tree drained by the work with the RC, MMU-fault and Xid events counted, a
 kept until discarded, a refused vector (GSP-RM unloaded again), wrong-state calls, memory running out at each of this unit's
 allocations, and suspend/resume on GA104 r570, TU104 r535 and GH100.
 
+NvTuringGspDisplayTest (KernelStubs: the hot-plug refresh runs from `service()`): `NvTuringRmDisplayCalls` on a real `NvGspRmClient`
+over GspRm's RPC rig in both versions (WRITE_INST_MEM on RM's internal subdevice, the common and root objects under the device,
+GET_STATIC_INFO's size per version, the backlight table and its bounds, manual DP, heads, GET_SUPPORTED renumbered in 570.144, OR info,
+connector data with no and too many records, HOTPLUG and DP IRQ event objects, push-buffer and channel parameters, connect state, EDID
+with a short buffer, SOR assignment, one DP_CTRL, AUX with RM's length field and a size RM overstates, DP caps, HDMI, ELD and audio,
+RM refusing, NOT_SUPPORTED and no reply), the status mapping, and `NvTuringGspDisplay` on TU104 with 535.113.01 and GA104 and AD104
+with 570.144 against that rig and DisplayEvo's `tests/FakeNvEvoDisplay.hpp` as BAR0: the RPC order, the instance memory written once
+with both ctxdmas word for word and their RAMHT entries for the core and windows 0/2/4/6, five push buffers as coherent system memory,
+the channel objects under the root object, SET_CONTEXT_DMA_NOTIFIER = SYNCBUF, a DVI monitor lit at 1920x1080 through RM's SOR
+assignment, the vector reached by a tree walk, stop with the frees in order and the PUTs read back, a second start handing them to RM;
+GA100 and Hopper refused, a missing service, no VRAM, a misaligned instance block, no DMA memory, no scanout area, RM refusing each
+object and a control, no usable window, the instance write refused, the core, a window and a push buffer refused, no DISP vector, a
+taken vector and a second start, each with every RM object, event, VRAM and DMA block and the vector given back; abandon without an
+RPC; RM refusing to free the root object (memory kept, the next start retries and then works); hot plug and DP IRQ events, an event
+that is not the display's, and events after the stop.
+
 NvTuringGspHostTest (threads): `NvTuringGspHost` against GspRm's RPC rig (`tests/FakeNvGspRmRig.hpp`: a real NvGspRpc and queue,
 every ALLOC, CONTROL and FREE logged) with an RM model in the test (the device information table, falcon sizes, method buffer size; it
 keeps SET_PAGE_DIRECTORY's root and on a channel allocation writes RAMFC's signature, GP_BASE/LIMIT2 and the VER2 PDB into the host's
@@ -761,14 +936,17 @@ memory back, all slots taken, RC_TRIGGERED killing a channel (also from another 
 window entry checked, every promoted buffer walked through its channel's root, graphics kernel channels end to end, a refusal at every
 graphics step, and the `INvGspGpuMemory` adapter's rules.
 
-Last run (third review after wave 2c pass 6; the 66 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
+NvTuringAcrTest: `NvTuringAcr` on TU104 against the Falcon unit's falcon, SEC2 RTOS and FECS/GPCCS models on one BAR0 with FakeNvTuringHost's VRAM, PRAMIN and MMU: its HS ACR model finds its flcn_acr_desc_v1 by translating the BL descriptor's data VA through the instance block the falcon was bound to, checks the WPR headers and the GR LSB tails in VRAM and sets the 0x100cd4 bounds; the RTOS answers BOOTSTRAP_FALCON and UNLOAD; then the split image bytes in VRAM, refusals, each missing and truncated file, bit flips, every HS, RTOS, bootstrap and start failure with the unload run and all memory back, a stop that times out, every allocation failure, the re-bootstrap after a GR reset and a second boot after stop (resume).
+
+Last run (`--clean`, review after wave 2 pass 6; NvTuringInstanceTest also built with `-fsanitize=thread` into
+`build/hosttmp/NvTuring/tsan/`: no reports; the 78 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
 
 ```
-compile x86_64: ok (33 sources, 0 warnings)
-compile aarch64: ok (33 sources, 0 warnings)
-compile riscv64: ok (33 sources, 0 warnings)
-compile loongarch64: ok (33 sources, 66 warnings)
-test NvTuringChipTest ... NvTuringVideoEncodeTest: passed (31 tests)
+compile x86_64: ok (39 sources, 0 warnings)
+compile aarch64: ok (39 sources, 0 warnings)
+compile riscv64: ok (39 sources, 0 warnings)
+compile loongarch64: ok (39 sources, 78 warnings)
+test NvTuringChipTest ... NvTuringGspDisplayTest, NvTuringGrCtxTest: passed (37 tests)
 driver-unit-check: NvTuring passed
 ```
 
@@ -791,6 +969,8 @@ On real hardware, look first at the instance's boot-log line (x86-64: `Driver un
 ("NVIDIA GA102 (GA10x)") and status ("identified", or the step that refused: the GFW boot timeout, WPR2 still set after the reset, a
 BAR the walk did not find), then the identification (chipset, revision, BOOT_42 architecture and implementation, the display fuse), the
 VRAM size against the board's, and whether a function level reset ran (`function_resets()`). With GSP-RM running, the GPU node
-should offer a video codec: decode a short H.264 file with the video player and compare it with the CPU decoder's output (a
+should offer a display (the instance's status ends in "display: running through GSP-RM", or the step and the RM status it stopped
+at: an RM refusal names the control in the GSP log; a picture that stays black with the commit answered points at the scanout from
+system memory, Open gaps, H3 decisions (1)) and a video codec: decode a short H.264 file with the video player and compare it with the CPU decoder's output (a
 difference in one picture points at a structure field or a reference of that picture; a timeout at the first picture at the method
 sequence or the channel; the session's `last_status()` holds the engine's error status).

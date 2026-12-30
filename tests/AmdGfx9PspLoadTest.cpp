@@ -313,6 +313,143 @@ void test_apus_and_aldebaran() {
         plan.find(UcodeId::RlcRestoreListSrmMem) == nullptr);
 }
 
+// The VCN 1.0 image of the Raven family (8.1 `_vcn`, 13.2): its payload is loaded by the PSP as UcodeId Vcn after the SMU slot; a bad
+// file is not fatal (D59: the video engine stays off, the rest loads); the other chips do not load it here (their video engines are I1).
+void test_vcn_image() {
+  Files files;
+  const File vcn = plain_file(1, 32, 0x20000, 0xB1, 0x01100000);
+  Gfx9FirmwareFiles v = files.views();
+  v.smc = ConstByteView();
+  v.sdma[1] = ConstByteView();
+  v.vcn = vcn.view();
+  for (Chip chip : {Chip::kRaven, Chip::kPicasso, Chip::kRaven2}) {
+    CHECK(loads_vcn1(chip));
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(chip, v, false, &fw) == PspPlanError::kNone);
+    CHECK(!fw.vcn_bad && is_part(fw.vcn, vcn, kPayloadOffset, 0x20000));
+    CHECK(fw.vcn_version == 0x01100000);
+    PspPlan plan;
+    CHECK(plan_psp_images(chip, fw, &plan) == PspPlanError::kNone);
+    const PspImage* image = plan.find(UcodeId::Vcn);
+    CHECK(image != nullptr && is_part(image->bytes, vcn, kPayloadOffset, 0x20000));
+    // The loader's order is by UcodeId: VCN (0x3E) after every CP, RLC and SDMA image.
+    CHECK(image != nullptr && image == &plan.images[plan.count - 1]);
+  }
+  // Without the file: no image, not bad (the video engine reports the missing image).
+  {
+    Gfx9FirmwareFiles none = v;
+    none.vcn = ConstByteView();
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kRaven, none, false, &fw) == PspPlanError::kNone && fw.vcn.empty() && !fw.vcn_bad);
+    PspPlan plan;
+    CHECK(plan_psp_images(Chip::kRaven, fw, &plan) == PspPlanError::kNone && plan.find(UcodeId::Vcn) == nullptr);
+  }
+  // Every truncation of the file, and a payload that points past the end: vcn_bad, nothing else changes.
+  for (size_t cut = 0; cut < 64; ++cut) {
+    Gfx9FirmwareFiles t = v;
+    t.vcn = ConstByteView(vcn.b.data(), cut == 0 ? 1 : cut);
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kRaven, t, false, &fw) == PspPlanError::kNone && fw.vcn.empty() && fw.vcn_bad);
+    PspPlan plan;
+    CHECK(plan_psp_images(Chip::kRaven, fw, &plan) == PspPlanError::kNone && plan.find(UcodeId::Vcn) == nullptr &&
+          plan.find(UcodeId::CpMec1) != nullptr);
+  }
+  {
+    File past = vcn;
+    past.put32(20, 0x40000);   // ucode bytes beyond the file
+    Gfx9FirmwareFiles t = v;
+    t.vcn = past.view();
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kRaven, t, false, &fw) == PspPlanError::kNone && fw.vcn_bad);
+    // A flipped bit in the payload offset that moves it out of the file.
+    File flipped = vcn;
+    flipped.put32(24, kPayloadOffset ^ 0x80000000u);
+    t.vcn = flipped.view();
+    CHECK(parse_firmware(Chip::kRaven, t, false, &fw) == PspPlanError::kNone && fw.vcn_bad);
+  }
+  // Vega 10 and Renoir ignore the file here.
+  for (Chip chip : {Chip::kVega10, Chip::kRenoir, Chip::kArcturus}) {
+    CHECK(!loads_vcn1(chip));
+    Gfx9FirmwareFiles t = files.views();
+    t.vcn = vcn.view();
+    Gfx9Firmware fw;
+    (void)parse_firmware(chip, t, false, &fw);
+    CHECK(fw.vcn.empty() && !fw.vcn_bad);
+  }
+}
+
+// The UVD 7 image of Vega 10/12/20 (8.1 `_uvd`, 13.2, VideoCodecs.md 7.4): its payload is loaded as UcodeId Uvd, and on Vega 20 again as
+// Uvd1 for the second instance from the same placement; a bad file is not fatal (D61); the other chips do not load it.
+void test_uvd_image() {
+  Files files;
+  const File uvd = plain_file(1, 32, 0x3F000, 0xC3, 0x01500001);
+  for (Chip chip : {Chip::kVega10, Chip::kVega12, Chip::kVega20}) {
+    CHECK(loads_uvd7(chip));
+    CHECK(uvd7_instances(chip) == (chip == Chip::kVega20 ? 2u : 1u));
+    Gfx9FirmwareFiles v = files.views();
+    v.uvd = uvd.view();
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(chip, v, false, &fw) == PspPlanError::kNone);
+    CHECK(!fw.uvd_bad && is_part(fw.uvd, uvd, kPayloadOffset, 0x3F000));
+    CHECK(fw.uvd_version == 0x01500001);
+    PspPlan plan;
+    CHECK(plan_psp_images(chip, fw, &plan) == PspPlanError::kNone);
+    const PspImage* image = plan.find(UcodeId::Uvd);
+    CHECK(image != nullptr && is_part(image->bytes, uvd, kPayloadOffset, 0x3F000));
+    const PspImage* second = plan.find(UcodeId::Uvd1);
+    if (chip == Chip::kVega20) {
+      CHECK(second != nullptr && image != nullptr && second->placement == image->placement && second->bytes.data() == image->bytes.data());
+      CHECK(second != nullptr && second == &plan.images[plan.count - 1]);   // UVD1 (0x3C) last, after the SMC (0x39) and UVD (0x3B)
+    } else {
+      CHECK(second == nullptr);
+      CHECK(image != nullptr && image == &plan.images[plan.count - 1]);
+    }
+    // The placement holds the image once: the buffer grew by one 4 KiB-rounded payload.
+    Gfx9Firmware without = fw;
+    without.uvd = ConstByteView();
+    PspPlan smaller;
+    CHECK(plan_psp_images(chip, without, &smaller) == PspPlanError::kNone);
+    CHECK(plan.buffer_bytes - smaller.buffer_bytes == 0x3F000);
+    CHECK(plan.count - smaller.count == uvd7_instances(chip));
+  }
+  // Every truncation and a payload past the end: uvd_bad, the rest still plans.
+  for (size_t cut = 0; cut < 64; ++cut) {
+    Gfx9FirmwareFiles t = files.views();
+    t.uvd = ConstByteView(uvd.b.data(), cut == 0 ? 1 : cut);
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kVega20, t, false, &fw) == PspPlanError::kNone && fw.uvd.empty() && fw.uvd_bad);
+    PspPlan plan;
+    CHECK(plan_psp_images(Chip::kVega20, fw, &plan) == PspPlanError::kNone && plan.find(UcodeId::Uvd) == nullptr &&
+          plan.find(UcodeId::Uvd1) == nullptr && plan.find(UcodeId::Smc) != nullptr);
+  }
+  {
+    File past = uvd;
+    past.put32(20, 0x80000);   // ucode bytes beyond the file
+    Gfx9FirmwareFiles t = files.views();
+    t.uvd = past.view();
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kVega10, t, false, &fw) == PspPlanError::kNone && fw.uvd_bad);
+    File flipped = uvd;
+    flipped.put32(24, kPayloadOffset ^ 0x40000000u);
+    t.uvd = flipped.view();
+    CHECK(parse_firmware(Chip::kVega10, t, false, &fw) == PspPlanError::kNone && fw.uvd_bad);
+  }
+  // No file: no image, not bad.
+  {
+    Gfx9Firmware fw;
+    CHECK(parse_firmware(Chip::kVega10, files.views(), false, &fw) == PspPlanError::kNone && fw.uvd.empty() && !fw.uvd_bad);
+  }
+  // The VCN chips and the compute parts ignore the file.
+  for (Chip chip : {Chip::kRaven, Chip::kArcturus, Chip::kAldebaran}) {
+    CHECK(!loads_uvd7(chip) && uvd7_instances(chip) == 0);
+    Gfx9FirmwareFiles t = files.views();
+    t.uvd = uvd.view();
+    Gfx9Firmware fw;
+    (void)parse_firmware(chip, t, false, &fw);
+    CHECK(fw.uvd.empty() && !fw.uvd_bad);
+  }
+}
+
 void test_missing_and_bad() {
   Files files;
   struct Case {
@@ -509,6 +646,8 @@ int main() {
   test_vega10_vf();
   test_arcturus();
   test_apus_and_aldebaran();
+  test_vcn_image();
+  test_uvd_image();
   test_missing_and_bad();
   test_truncation_and_flips();
   test_options();

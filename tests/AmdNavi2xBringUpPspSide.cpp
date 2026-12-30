@@ -19,6 +19,7 @@
 // The PSP half of AmdNavi2xBringUpTest (FakeAmdNavi2xPspSide.hpp).
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #include "FakeAmdFwGpu.hpp"
 #include "FakeAmdFwPsp.hpp"
 #include "FakeAmdNavi2xPspFiles.hpp"
@@ -67,10 +68,23 @@ class Side final : public PspSide {
     fake_ = std::make_unique<amd_fw_test::FakeAmdFwPsp>(gpu_, regs, virtual_function);
     fake_->image_bytes = 0x40;
     if (fault == Fault::kRingRefused) fake_->ring_status = 1;
+    place_vcn_ = fault != Fault::kNoVcnAddress;
     fake_->respond = [this](const amd_fw_test::FakeAmdFwPsp::Command& c, uint8_t* r) {
       if (c.id == navi2xpsp::kLoadTa || c.id == navi2xpsp::kLoadAsd) {
         const uint32_t s = 0x100 + sessions_++;
         memcpy(r + 4, &s, 4);
+      }
+      // LOAD_IP_FW (body: address low, high, size, type): the VCN images are placed in the TMR at kVcnTmr (+ 1 MiB for instance 1),
+      // the address the PSP reports back at +8/+12 (VideoCodecs.md 9.2: window 0 of the VCPU).
+      if (c.id == kLoadIpFw && c.body.size() >= 16) {
+        uint32_t type = 0;
+        memcpy(&type, c.body.data() + 12, 4);
+        ip_fw_types_.push_back(type);
+        if (place_vcn_ && (type == kFwTypeVcn || type == kFwTypeVcn1)) {
+          const uint64_t at = kVcnTmr + (type == kFwTypeVcn1 ? kVcnTmrStride : 0);
+          const uint32_t words[2] = {static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32)};
+          memcpy(r + 8, words, 8);
+        }
       }
       if (on_command) on_command();
     };
@@ -92,6 +106,11 @@ class Side final : public PspSide {
   bool status_psp_failed() const override { return block_.status() == PspFwStatus::kPspFailed; }
   bool failed_at_ring() const override { return block_.report().failed_step == fw::PspLoadStep::Ring; }
   bool report_clean() const override { return block_.report().failed_step == fw::PspLoadStep::None; }
+  uint32_t ip_fw_loads_of_type(uint32_t type) const override {
+    uint32_t n = 0;
+    for (uint32_t t : ip_fw_types_) n += t == type;
+    return n;
+  }
 
  private:
   amd_fw_test::FakeAmdFwGpu gpu_;
@@ -104,6 +123,8 @@ class Side final : public PspSide {
   AmdNavi2xPspBlock block_;
   std::unique_ptr<amd_fw_test::FakeAmdFwPsp> fake_;
   uint32_t sessions_ = 0;
+  std::vector<uint32_t> ip_fw_types_;
+  bool place_vcn_ = true;
 };
 
 }  // namespace

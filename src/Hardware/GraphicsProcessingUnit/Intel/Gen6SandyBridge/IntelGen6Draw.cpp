@@ -440,7 +440,7 @@ MemStatus emit_vs(IntelMemCommandWriter& w, const TierLimits& limits, const VsDe
 MemStatus emit_gs(IntelMemCommandWriter& w, const TierLimits& limits, const GsDesc& d) {
   namespace g = cmd::x3dstate_gs;
   Packet p = Packet::command(g::kHeader, g::kDwords);
-  p.set(g::kStatisticsEnable, 1);
+  p.set(g::kStatisticsEnable, d.statistics ? 1u : 0u);
   p.set(g::kRenderingEnabled, 1);
   if (d.kind == GsKind::None) {
     p.set(g::kDispatchGrfStartRegisterForUrbData, 1);

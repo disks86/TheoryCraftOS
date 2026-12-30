@@ -46,6 +46,7 @@ const char* sdma_block_status_name(SdmaBlockStatus status) {
     case SdmaBlockStatus::kRoute: return "SDMA doorbell route failed";
     case SdmaBlockStatus::kRingTest: return "SDMA ring test failed";
     case SdmaBlockStatus::kNotReady: return "not ready";
+    case SdmaBlockStatus::kReset: return "SDMA reset failed";
   }
   return "unknown";
 }
@@ -217,6 +218,61 @@ void AmdNavi3xSdmaBlock::sw_fini() {
   if (ring_memory_.valid()) (void)memory_.release(ring_memory_);
   ring_memory_ = GttBuffer{};
   sw_done_ = false;
+}
+
+bool AmdNavi3xSdmaBlock::restart_instance(uint32_t instance) {
+  amd_core::AmdCoreRing& ring = *rings_[instance];
+  // The kernel ring scheduler's fence timeline watches the ring's fence slot: taking the slots again must give it back.
+  const uint32_t fence_slot = ring.fence_slot();
+  if (ring.init() != amd_core::RingError::kNone || ring.fence_slot() != fence_slot) [[unlikely]] {
+    ring.set_ready(false);
+    failed_instance_ = instance;
+    return fail(SdmaBlockStatus::kNoWriteback);
+  }
+  SdmaRingSetup setup;
+  setup.ring_gpu = ring.gpu_address();
+  setup.ring_bytes = ring.size_words() * 4;
+  setup.rptr_report_gpu = ring.slot_address(ring.rptr_slot());
+  setup.wptr_poll_gpu = ring.slot_address(ring.wptr_slot());
+  setup.doorbell_slot = ring.config().doorbell_slot;
+  setup.sriov = config_.sriov;
+  setup.usec_timeout_us = config_.usec_timeout_us;
+  sdma_status_ = sdma_start(gc_, instance, setup);
+  if (sdma_status_ != SdmaStatus::kOk && sdma_status_ != SdmaStatus::kNotApplicable) [[unlikely]] {
+    ring.set_ready(false);
+    failed_instance_ = instance;
+    return fail(SdmaBlockStatus::kStart);
+  }
+  sdma_status_ = sdma_ring_test(ring, time_, config_.usec_timeout_us);
+  if (sdma_status_ != SdmaStatus::kOk) [[unlikely]] {
+    failed_instance_ = instance;
+    return fail(SdmaBlockStatus::kRingTest);
+  }
+  failed_instance_ = 0xFFFFFFFFu;
+  status_ = SdmaBlockStatus::kOk;
+  return true;
+}
+
+bool AmdNavi3xSdmaBlock::reset_queue(uint32_t instance) {
+  if (!running_ || instance >= config_.instances || !rings_[instance]) [[unlikely]] return fail(SdmaBlockStatus::kNotReady);
+  rings_[instance]->set_ready(false);
+  sdma_status_ = sdma_queue_reset(gc_, instance, 0, time_, config_.usec_timeout_us);
+  if (sdma_status_ != SdmaStatus::kOk) [[unlikely]] {
+    failed_instance_ = instance;
+    return fail(SdmaBlockStatus::kReset);
+  }
+  return restart_instance(instance);
+}
+
+bool AmdNavi3xSdmaBlock::soft_reset(uint32_t instance) {
+  if (!running_ || instance >= config_.instances || !rings_[instance]) [[unlikely]] return fail(SdmaBlockStatus::kNotReady);
+  rings_[instance]->set_ready(false);
+  sdma_status_ = sdma_soft_reset(gc_, instance, time_);
+  if (sdma_status_ != SdmaStatus::kOk) [[unlikely]] {
+    failed_instance_ = instance;
+    return fail(SdmaBlockStatus::kReset);
+  }
+  return restart_instance(instance);
 }
 
 }  // namespace hardware::amd_navi3x

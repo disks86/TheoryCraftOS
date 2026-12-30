@@ -68,6 +68,9 @@ struct UscMachine {
   // derivatives (the model runs one instance, so the test says what it is).
   const uint8_t* memory = nullptr;
   uint64_t memory_base = 0, memory_size = 0;
+  // A second region the TPU reads (a second texture somewhere else in the GPU's address space); unused when memory2 is null.
+  const uint8_t* memory2 = nullptr;
+  uint64_t memory2_base = 0, memory2_size = 0;
   float implicit_lod = 0;
   uint32_t smp_groups = 0;
   uint32_t smp_dmn = 0, smp_lodm = 0;   // of the last SMP
@@ -78,15 +81,18 @@ struct UscMachine {
 // A model of the texture unit for SMP, from the state words of PowerVrRogue.ControlStream.md (rogue/texstate.xml). What the document does
 // not give is the model's own choice, and the graphics device has to write the same: width, height and depth are stored minus one; the
 // texels are stored linearly (row after row, slice after slice, level after level from level 0, each level max(1, size >> level); cube maps
-// six faces +X, -X, +Y, -Y, +Z, -Z per layer); twiddled and STRIDE layouts, border colours and the OGL clamp are refused. Formats:
+// six faces +X, -X, +Y, -Y, +Z, -Z per layer); the STRIDE type (textype 4, STRIDE_IMAGE_WORD1) is a 2D image of one level whose rows are
+// `stride` + 1 texels apart (Mesa's reading, see the status file); twiddled layouts, border colours and the OGL clamp are refused. Formats:
 // U8U8U8U8 and U8 (with FCNORM), F32 and F32F32F32F32. Filters: point and linear, mipmaps nearest or linear (mipfilter). LOD: the normal LOD
 // is UscMachine::implicit_lod, a bias adds S3, replace takes S3; then the sampler's dadjust bias, clamped to minlod..maxlod (4.6 fixed point).
 namespace tpu {
 inline uint64_t bits64(uint32_t lo, uint32_t hi) { return uint64_t{lo} | uint64_t{hi} << 32; }
 inline uint32_t field(uint64_t w, uint32_t hi, uint32_t lo) { return static_cast<uint32_t>((w >> lo) & ((uint64_t{1} << (hi - lo + 1)) - 1)); }
+inline uint64_t field64(uint64_t w, uint32_t hi, uint32_t lo) { return (w >> lo) & ((uint64_t{1} << (hi - lo + 1)) - 1); }
 
 struct Texture {
   uint32_t textype = 0, format = 0, swiz[4] = {}, width = 1, height = 1, depth = 1, levels = 1;
+  uint32_t row_texels = 0;   // STRIDE: texels from one row to the next (0: the level's width)
   bool mipmaps = false;
   uint64_t address = 0;
   uint32_t addr[3] = {}, mag = 0, min = 0;
@@ -104,12 +110,25 @@ inline bool decode(const uint32_t image[4], const uint32_t sampler[4], Texture* 
   t->swiz[3] = field(w0, 7, 5);
   t->width = field(w0, 47, 34) + 1;
   t->height = field(w0, 61, 48) + 1;
-  if (t->textype == 4 || t->textype == 5 || t->textype == 6) { *error = "a texture type the TPU model does not read (STRIDE, PAGETILE, BUFFER_LOOKUP)"; return false; }
-  t->depth = field(w1, 14, 4) + 1;
-  t->levels = field(w1, 3, 0);
-  t->mipmaps = field(w1, 15, 15);
-  t->address = static_cast<uint64_t>(field(w1, 53, 16)) << 2;
-  if (field(w1, 63, 54) != 0 || field(w0, 63, 62) != 0 || field(w0, 26, 17) != 0 || field(w0, 4, 3) != 0) {
+  if (t->textype == 5 || t->textype == 6) { *error = "a texture type the TPU model does not read (PAGETILE, BUFFER_LOOKUP)"; return false; }
+  if (t->textype == 4) {
+    // STRIDE_IMAGE_WORD1: num_mip_levels 63:60, texaddr 53:16, mipmaps_present 15, stride 14:0 (texels minus one).
+    t->row_texels = field(w1, 14, 0) + 1;
+    t->levels = field(w1, 63, 60);
+    t->mipmaps = field(w1, 15, 15);
+    t->address = field64(w1, 53, 16) << 2;
+    t->depth = 1;
+    if (t->mipmaps || t->levels > 1) { *error = "a STRIDE image with mip levels (their layout is not modelled)"; return false; }
+    if (t->row_texels < t->width) { *error = "a STRIDE image whose rows are shorter than its width"; return false; }
+    if (field(w1, 59, 54) != 0) { *error = "STRIDE image state bits the TPU model does not read"; return false; }
+  } else {
+    t->depth = field(w1, 14, 4) + 1;
+    t->levels = field(w1, 3, 0);
+    t->mipmaps = field(w1, 15, 15);
+    t->address = field64(w1, 53, 16) << 2;
+    if (field(w1, 63, 54) != 0) { *error = "image state bits the TPU model does not read"; return false; }
+  }
+  if (field(w0, 63, 62) != 0 || field(w0, 26, 17) != 0 || field(w0, 4, 3) != 0) {
     *error = "image state bits the TPU model does not read";
     return false;
   }
@@ -243,6 +262,10 @@ class UscModel {
           case 141: *v = 0x80000000u; return true;
           case 142: *v = 0x7F800000u; return true;
           case 143: *v = 0xFFFFFFFFu; return true;
+          // x_p / y_p: the pixel's position, the point the model iterates at (the reading the status file records: Mesa reads them as
+          // gl_FragCoord.xy, binary32 window coordinates of the pixel's centre).
+          case 97: *v = fbits(m_.x); return true;
+          case 100: *v = fbits(m_.y); return true;
           default: return fail("a special register the model does not know");
         }
       case Regbank::kTemp:
@@ -803,7 +826,7 @@ class UscModel {
     tpu::Texture t;
     if (!tpu::decode(&m_.shared[s[0].index], &m_.shared[s[2].index], &t, &m_.error)) return false;
     // TEXTYPE 1D 0, 2D 1, 3D 2, CUBE 3 against the dimension.
-    const uint32_t want_dmn = t.textype == 0 ? 1u : t.textype == 1 ? 2u : 3u;
+    const uint32_t want_dmn = t.textype == 0 ? 1u : t.textype == 1 || t.textype == 4 ? 2u : 3u;
     if (dmn != want_dmn) return fail("the SMP dimension does not match the texture type");
     if (tpu::texel_bytes(t.format) == 0) return fail("a texture format the TPU model does not read");
     // Cube maps: the face by the major axis (+X, -X, +Y, -Y, +Z, -Z), its two coordinates; then 2D on that face.
@@ -856,9 +879,12 @@ class UscModel {
       uint32_t w, h, d;
       level_dim(level, &w, &h, &d);
       const uint64_t slice = (uint64_t{layer} * faces + face) * d + z;
-      const uint64_t addr = t.address + level_offset(level) + ((slice * h + y) * w + x) * bpt;
-      if (addr < m_.memory_base || addr - m_.memory_base + bpt > m_.memory_size || !m_.memory) return fail("a texel outside the texture memory");
-      const uint8_t* p = m_.memory + (addr - m_.memory_base);
+      const uint64_t row = t.row_texels != 0 ? t.row_texels : w;   // (a STRIDE image has one level)
+      const uint64_t addr = t.address + level_offset(level) + ((slice * h + y) * row + x) * bpt;
+      const uint8_t* p = nullptr;
+      if (m_.memory && addr >= m_.memory_base && addr - m_.memory_base + bpt <= m_.memory_size) p = m_.memory + (addr - m_.memory_base);
+      else if (m_.memory2 && addr >= m_.memory2_base && addr - m_.memory2_base + bpt <= m_.memory2_size) p = m_.memory2 + (addr - m_.memory2_base);
+      if (p == nullptr) return fail("a texel outside the texture memory");
       float c[4] = {0, 0, 0, 1};
       switch (t.format) {
         case 12: for (uint32_t k = 0; k < 4; ++k) c[k] = p[k] / 255.0f; break;

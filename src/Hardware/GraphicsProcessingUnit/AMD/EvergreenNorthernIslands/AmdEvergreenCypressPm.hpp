@@ -40,6 +40,8 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenBtcDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressAtom.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenCypressDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPowerStates.hpp"
@@ -63,8 +65,33 @@ struct CyPickInput {
   uint16_t max_vddc_mv = 0;   // for the 0xFF01 placeholder (cy_state_from_power_state)
 };
 
-// The state to run (the rules in the header comment). False only when not even the default state converts.
-[[nodiscard]] bool cy_pick_state(const PowerStateTable& table, const CyPickInput& input, uint32_t* index);
+// Whether a PowerPlay state converts into the levels of a DPM (the 0xFF01 placeholder resolved with the maximum VDDC).
+using CyStateCheck = bool (*)(const PowerState& state, uint16_t max_vddc_mv);
+// The Cypress check: cy_state_from_power_state.
+bool cy_state_converts(const PowerState& state, uint16_t max_vddc_mv);
+
+// The state to run (the rules in the header comment); `converts` decides which states the DPM can run (null: the Cypress check). False
+// only when not even the default state converts.
+[[nodiscard]] bool cy_pick_state(const PowerStateTable& table, const CyPickInput& input, uint32_t* index, CyStateCheck converts = nullptr);
+
+// The BTC and Cayman adjust-rule inputs read from the BIOS (15.7.1, 15.7.2): the dependency tables of the PowerPlay table, the display-clock
+// table of the chip, the AC and DC limits.
+struct BtcPmTables {
+  BtcDependencyTable vddc_on_sclk, vddci_on_mclk, vddc_on_mclk, vddc_on_dispclk;
+  BtcLimits ac, dc;
+  bool dc_limits = false;
+  uint32_t dispclk_10khz = 0;
+};
+// Reads them: the PowerPlay dependency and DC-limit tables (a missing table is empty), the AC maxima (the extended header's clocks where it
+// gives them, else the highest clocks of the states; `board_max_vddc` and the highest VDDCI of the states), `dispclk_table` with the
+// FirmwareInfo default display clock. False for a PowerPlay table that does not open, a malformed table, more than 32 entries or a
+// voltage flag `max_vddc` cannot resolve. `scratch` is about 3 KB of work space.
+[[nodiscard]] bool btc_read_pm_tables(const amd_atom::AmdAtomImage& image, const PowerStateTable& table, uint16_t max_vddc,
+                                      uint16_t board_max_vddc, const BtcDependencyTable& dispclk_table, uint32_t dispclk_10khz,
+                                      amd_atom::AtomClockVoltageTable* scratch, BtcPmTables* out);
+// The adjust-rule input of the moment from the tables, the chip's limits and the board's voltage steps.
+BtcAdjustInput btc_adjust_input(const BtcPmTables& tables, const AmdEvergreenChip& chip, const CyBoard& board, const CyPickInput& pick,
+                                uint32_t vblank_us, bool gddr5);
 
 // What the device needs of the rest of itself.
 class IAmdEvergreenCypressPmEnvironment {
@@ -75,6 +102,8 @@ class IAmdEvergreenCypressPmEnvironment {
   virtual uint32_t active_crtc_mask() = 0;
   // 12.5 for the state about to run: `high` its high level's clocks, `low` its low level's (kHz).
   virtual void dpm_bandwidth_update(const WatermarkClocks& high, const WatermarkClocks& low) = 0;
+  // The shortest vertical blank of the CRTCs scanning out, in microseconds; 0xFFFFFFFF when none scans out (BTC rule 2 of 15.7.1).
+  virtual uint32_t vblank_time_us() = 0;
 
  protected:
   ~IAmdEvergreenCypressPmEnvironment() = default;
@@ -82,11 +111,11 @@ class IAmdEvergreenCypressPmEnvironment {
 
 enum class CyPmStatus : uint8_t {
   Ok,
-  NotCypress,      // not one of the chips of the Cypress DPM (Cedar .. Hemlock)
+  NotCypress,      // not one of the chips of the Cypress DPM (Cedar .. Hemlock, Barts, Turks, Caicos)
   NoImage,         // the BIOS image does not open
   NoFirmwareInfo,  // FirmwareInfo is missing, unreadable, or not a 2.x table (the memory PLL reference is only there)
   NoReference,     // a PLL reference of 0
-  BadBoard,        // cy_board_from_bios refused (voltage objects, no PowerPlay states)
+  BadBoard,        // cy_board_from_bios refused (voltage objects, no PowerPlay states); BTC: a dependency table too long or malformed
   NoBootState,     // the default state does not convert into three levels
   NoMemory,        // an allocation failed
   EnableFailed,    // AmdEvergreenCypressDpm::enable refused (dpm_status() says why)
@@ -134,6 +163,12 @@ class AmdEvergreenCypressPm final {
   // The current state's high and low level clocks, for the display watermarks.
   void watermark_clocks(WatermarkClocks* high, WatermarkClocks* low) const;
   CyBoard board() const;
+  // BTC (15.7.1): the additions given to the engine and the inputs of the adjust rules (the dependency tables and the limits).
+  CyBtcBoard btc_board() const;
+  using BtcTables = BtcPmTables;
+  BtcTables btc_tables() const;
+  // The last state built for the engine after the adjust rules (BTC) and whether memory-clock switching was allowed for it.
+  BtcAdjustResult last_adjust() const;
   uint16_t max_vddc() const;
   const AmdEvergreenCypressDpm* engine() const { return dpm_.get(); }
   // The copy of the power states init() was given (null before); unchanged after init.
@@ -141,6 +176,8 @@ class AmdEvergreenCypressPm final {
 
  private:
   [[nodiscard]] CyPmStatus apply_locked();
+  [[nodiscard]] CyPmStatus btc_init(const PowerStateTable& table, uint32_t bios_scratch4, uint32_t dispclk_10khz);
+  void btc_adjust(CyState* state);
   [[nodiscard]] CyPmStatus enable_locked(const AmdEvergreenFirmware& firmware);
   void disable_locked();
 
@@ -157,6 +194,10 @@ class AmdEvergreenCypressPm final {
   UniquePointer<AmdEvergreenUpll> upll_;
   UniquePointer<AmdEvergreenCypressDpm> dpm_;
   CyBoard board_;
+  CyBtcBoard btc_board_;
+  UniquePointer<amd_atom::AtomMcRegisterTable> vbios_mc_;
+  UniquePointer<BtcTables> btc_tables_;
+  BtcAdjustResult last_adjust_;
   CyState boot_;
   uint16_t max_vddc_ = 0;
   bool enabled_ = false;

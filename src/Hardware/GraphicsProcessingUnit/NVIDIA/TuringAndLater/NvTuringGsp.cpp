@@ -193,14 +193,37 @@ void NvTuringGsp::start_host() {
   host_result_ = host_.start(host);
   video_result_ = NvTuringFifoStatus::Unsupported;
   if (video_ != nullptr && host_.running()) video_result_ = video_->start(host_);
+  start_display();
+}
+
+void NvTuringGsp::start_display() {
+  display_result_ = nv_evo::NvEvoStatus::Unsupported;
+  if (display_ == nullptr || !host_.running() || irq_ == nullptr) return;
+  const nv_gsp::NvGspChip* gchip = nv_gsp::nv_gsp_chip_by_id(setup_.chip->chipset);
+  if (gchip == nullptr || !gchip->has_display) [[unlikely]] return;
+  if (!display_memory_.has_value()) display_memory_.emplace(host_);   // kept: the display holds it until its memory is given back
+  NvTuringGspDisplayConfig config;
+  config.allocator = setup_.allocator;
+  config.bar0 = setup_.bar0;
+  config.time = setup_.time;
+  config.chip = setup_.chip;
+  config.client = &device_->client();
+  config.internal = device_->internal();
+  config.memory = &display_memory_.value();
+  config.irq = irq_;
+  config.vectors_valid = nv_gsp::nv_gsp_find_display_vectors(device_->client().rpc().version(), gchip->family, device_->info().intr, &config.vectors);
+  config.backlight_table = backlight_;
+  display_result_ = display_->start(config);
 }
 
 void NvTuringGsp::stop_host() {
-  if (video_ != nullptr) video_->stop();   // the NVDEC channel is the host's: it goes first
+  if (display_ != nullptr) display_->stop();   // its instance memory is the host's VRAM
+  if (video_ != nullptr) video_->stop();       // the NVDEC channel is the host's: it goes first
   host_.stop();
 }
 
 void NvTuringGsp::abandon_host() {
+  if (display_ != nullptr) display_->abandon();
   if (video_ != nullptr) video_->abandon();
   host_.abandon();
 }
@@ -208,6 +231,9 @@ void NvTuringGsp::abandon_host() {
 NvTuringGspResult NvTuringGsp::stop() {
   NvTuringGspResult result;
   stop_host();   // GspRm.md 15.1: the family's channels go before the unload
+  // The unload frees every RM object: what the display could not free (RM refused) goes with it, and its saved PUTs mean nothing to
+  // the next boot.
+  if (display_ != nullptr) display_->abandon();
   detach();
   if (!device_) return result;
   if (device_->running()) {
@@ -259,6 +285,7 @@ NvTuringGspResult NvTuringGsp::resume(NvTuringIrq& irq) {
 NvTuringGsp::~NvTuringGsp() {
   if (running()) stop_host();
   else abandon_host();
+  if (display_ != nullptr) display_->abandon();   // the client it would talk to goes with this object
   detach();
 }
 
@@ -300,7 +327,11 @@ void NvTuringGsp::work(void* context, uint32_t) {
   if (self.device_->drain() != nv_gsp::NvGspRpcStatus::Ok) [[unlikely]] __atomic_fetch_add(&self.drain_failures_, 1, __ATOMIC_RELAXED);
 }
 
-void NvTuringGsp::on_notification(const nv_gsp::NvGspRoutedEvent&) { __atomic_fetch_add(&notifications_, 1, __ATOMIC_RELAXED); }
+void NvTuringGsp::on_notification(const nv_gsp::NvGspRoutedEvent& event) {
+  __atomic_fetch_add(&notifications_, 1, __ATOMIC_RELAXED);
+  // The display's HOTPLUG and DP IRQ events: recorded there, refreshed on its own work (no RM call from this dispatching thread).
+  if (display_ != nullptr) (void)display_->on_rm_event(event);
+}
 
 void NvTuringGsp::on_channel_error(uint32_t channel, const nv_gsp::NvGspRcTriggered&) {
   __atomic_fetch_add(&channel_errors_, 1, __ATOMIC_RELAXED);

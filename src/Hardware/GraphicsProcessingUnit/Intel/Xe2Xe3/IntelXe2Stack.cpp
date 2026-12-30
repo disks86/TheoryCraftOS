@@ -74,6 +74,11 @@ Xe2StackCounters IntelXe2Stack::counters() const {
   out.wedges = load(counters_.wedges);
   out.gt_reset_requests = load(counters_.gt_reset_requests);
   out.client_calls_without_backend = load(counters_.client_calls_without_backend);
+  out.eviction_failures = load(counters_.eviction_failures);
+  out.restore_failures = load(counters_.restore_failures);
+  out.runtime_light = load(counters_.runtime_light);
+  out.runtime_d3cold = load(counters_.runtime_d3cold);
+  out.eu_stall_streams_closed = load(counters_.eu_stall_streams_closed);
   return out;
 }
 
@@ -81,13 +86,11 @@ bool IntelXe2Stack::start(const Xe2PciInfo& pci) {
   if (!parts_.bar0 || !parts_.time || !parts_.allocator) [[unlikely]] return false;
   __atomic_store_n(&wedged_, false, __ATOMIC_RELEASE);
   if (device_.probe(pci)) {
-    // 7.1 step 16: the memory manager of local memory (discrete parts that run; survivability mode has none, 15.6).
-    vram_status_ = VramStatus::NotReady;
-    if (device_.state() == DeviceState::Running && device_.discrete()) {
-      vram_.emplace(*parts_.allocator);
-      vram_status_ = vram_->init(device_.local_memory());
-      if (vram_status_ != VramStatus::Ok) [[unlikely]] vram_.reset();
-    }
+    // 7.1 step 16: the memory manager of local memory (discrete parts that run; survivability mode has none, 15.6), and the kernel's
+    // xe backend over it and the submission backend.
+    make_memory();
+    xe_status_ = 0;
+    if (options_.xe_backend && device_.state() == DeviceState::Running) xe_status_ = make_xe_backend();
     // 7.1 steps 17 and 21 for the SoC-level parts (in survivability mode, the ones 15.6 lets run).
     Xe2ServicesParts sp;
     sp.mmio = device_.mmio();
@@ -103,6 +106,7 @@ bool IntelXe2Stack::start(const Xe2PciInfo& pci) {
     } else {
       services_.reset();   // only for missing parts, which probe() already refused: the device runs without them
     }
+    make_eu_stall();
     return true;
   }
   // probe() undid its own steps (its GTs destroyed their migration contexts); what the stack made for them goes too.
@@ -111,13 +115,87 @@ bool IntelXe2Stack::start(const Xe2PciInfo& pci) {
 }
 
 void IntelXe2Stack::stop() {
+  drop_eu_stall();
   stop_services();
   device_.fini();
   drop_backend();
   // Last: the backend's local-memory objects went with it.
+  drop_vram();
+  vram_status_ = VramStatus::NotReady;
+}
+
+void IntelXe2Stack::drop_vram() {
+  if (visible_vram_.has_value()) visible_vram_->shutdown();
+  visible_vram_.reset();
   if (vram_.has_value()) vram_->shutdown();
   vram_.reset();
+}
+
+void IntelXe2Stack::make_memory() {
   vram_status_ = VramStatus::NotReady;
+  if (device_.state() != DeviceState::Running || !device_.discrete()) return;
+  const Xe2LocalMemory& local = device_.local_memory();
+  const uint64_t page_mask = ~(kVramPageBytes - 1);
+  const uint64_t visible = local.cpu_visible_size & page_mask;
+  vram_.emplace(*parts_.allocator);
+  if (local.small_bar && visible != 0 && visible < local.usable_size) {
+    // 9.1, a small BAR: only [tile offset, + BAR 2 size) is reachable by the CPU. Objects that must be mapped by the CPU are placed
+    // there (its own allocator), everything else in the rest.
+    visible_vram_.emplace(*parts_.allocator);
+    vram_status_ = visible_vram_->init_range(local.tile_offset, visible);
+    if (vram_status_ == VramStatus::Ok) vram_status_ = vram_->init_range(local.tile_offset + visible, (local.usable_size - visible) & page_mask);
+  } else {
+    vram_status_ = vram_->init(local);
+  }
+  if (vram_status_ != VramStatus::Ok) [[unlikely]] {
+    drop_vram();
+  }
+}
+
+// The kernel's xe backend: objects, VMs, binds and exec queues (9, 10) over the submission backend that probe() built, TLB
+// invalidations through each GT's GuC (9.4), local memory through the allocators above with the primary GT's migration VM for its
+// clears and moves (9.8). It is the stack's local-memory client (15.3) unless the owner set another one.
+int32_t IntelXe2Stack::make_xe_backend() {
+  IntelXe2Submission* sub = submission();
+  IntelXe2Tlb* tlb = device_.tlb();
+  if (!sub || !tlb) [[unlikely]] return -intel_mem::err::kNoDev;
+  if (device_.discrete() && !vram()) [[unlikely]] return -intel_mem::err::kNoSpc;   // local memory exists but cannot be managed
+  vm_tlb_.emplace(*tlb);
+  const Xe2Identity& id = device_.identity();
+  const Xe2PatIndices pat = pat_indices(id.graphics_version());
+  Xe2XeBackendParts p;
+  p.identity = &id;
+  p.submission = sub;
+  p.allocator = parts_.allocator;
+  p.time = parts_.time;
+  p.tlb = &*vm_tlb_;
+  p.processes = parts_.processes;
+  p.vram = vram();
+  p.visible_vram = visible_vram();
+  p.migrate = migrate_[0].has_value() && migrate_[0]->ready() ? &*migrate_[0] : nullptr;
+  Xe2XeBackendConfig c;
+  c.table_pat_index = pat.uncached;
+  c.null_pat_index = pat.write_back;
+  c.coherent_walker = device_.page_tables_cached();
+  c.flat_ccs = device_.flat_ccs();
+  c.vram_all_visible = p.visible_vram == nullptr;
+  xe_.emplace(p, c);
+  if (options_.worker) (void)xe_->start_worker();   // false: the deferred work runs from poll()
+  __atomic_store_n(&xe_ptr_, &*xe_, __ATOMIC_RELEASE);
+  IXe2LocalMemoryClient* none = nullptr;
+  IXe2LocalMemoryClient* mine = &*xe_;
+  (void)__atomic_compare_exchange_n(&memory_client_, &none, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  return 0;
+}
+
+void IntelXe2Stack::drop_xe_backend() {
+  if (!xe_.has_value()) return;
+  IXe2LocalMemoryClient* mine = &*xe_;
+  IXe2LocalMemoryClient* none = nullptr;
+  (void)__atomic_compare_exchange_n(&memory_client_, &mine, none, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&xe_ptr_, static_cast<IntelXe2XeBackend*>(nullptr), __ATOMIC_RELEASE);
+  xe_.reset();
+  vm_tlb_.reset();
 }
 
 void IntelXe2Stack::stop_services() {
@@ -128,7 +206,40 @@ void IntelXe2Stack::stop_services() {
   services_.reset();
 }
 
+// 13.3: sampling exists on every part of the family except in a virtual function (the unit drives the physical function), on the
+// primary GT's Xe-cores.
+void IntelXe2Stack::make_eu_stall() {
+  if (device_.state() != DeviceState::Running) return;
+  IntelXe2Gt* gt = device_.gt(Gt::Primary);
+  IntelXe2Mmio* mmio = device_.mmio();
+  IntelXe2Steering* steering = device_.steering();
+  IntelXe2Forcewake* forcewake = device_.forcewake();
+  if (!gt || !mmio || !steering || !forcewake) [[unlikely]] return;
+  eu_stall_.emplace(*mmio, *steering, *forcewake, *parts_.time, device_.identity(), gt->topology(), false);
+  if (!eu_stall_->supported()) {
+    eu_stall_.reset();   // no Xe-cores fused in
+    return;
+  }
+  __atomic_store_n(&eu_stall_ptr_, &*eu_stall_, __ATOMIC_RELEASE);
+}
+
+void IntelXe2Stack::close_eu_stall() {
+  if (IntelXe2EuStall* s = eu_stall(); s && s->is_open()) {
+    (void)s->close();   // a handshake time-out (35.11) still closes the stream
+    bump(counters_.eu_stall_streams_closed);
+  }
+}
+
+void IntelXe2Stack::drop_eu_stall() {
+  close_eu_stall();
+  __atomic_store_n(&eu_stall_ptr_, static_cast<IntelXe2EuStall*>(nullptr), __ATOMIC_RELEASE);
+  eu_stall_.reset();
+}
+
 void IntelXe2Stack::drop_backend() {
+  // The xe backend first: it uses the submission backend (its queues are killed there) and the migration VM. The device calls this
+  // with the GTs down, so no context runs on the page tables it frees.
+  drop_xe_backend();
   __atomic_store_n(&submission_ptr_, static_cast<IntelXe2Submission*>(nullptr), __ATOMIC_RELEASE);
   submission_.reset();
   for (Optional<IntelXe2Migrate>& m : migrate_) {
@@ -140,17 +251,56 @@ void IntelXe2Stack::drop_backend() {
 // 15.3: the GTs and interrupts first, the I2C controller last (suspend step 6); on resume the I2C controller before the interrupts and
 // the GTs (resume steps 4 and 5).
 bool IntelXe2Stack::suspend() {
-  const bool ok = device_.suspend();
-  if (ok) {
-    if (IntelXe2Services* s = services()) s->suspend();
+  if (device_.state() != DeviceState::Running) [[unlikely]] return device_.suspend();   // WrongState, unchanged
+  // Step 4 on discrete parts: local memory does not survive system sleep.
+  IXe2LocalMemoryClient* client = __atomic_load_n(&memory_client_, __ATOMIC_ACQUIRE);
+  evicted_ = false;
+  if (client && device_.discrete()) {
+    if (client->evict_local_memory() != 0) [[unlikely]] {
+      bump(counters_.eviction_failures);
+      // What moved stays valid where it is now; it goes back as at a resume.
+      (void)client->restore_local_memory();
+      return false;
+    }
+    evicted_ = true;
   }
+  close_eu_stall();
+  const bool ok = device_.suspend();
+  if (IntelXe2Services* s = services()) s->suspend();
   return ok;
 }
 
 bool IntelXe2Stack::resume(bool lost_state) {
   if (device_.state() != DeviceState::Suspended) [[unlikely]] return device_.resume(lost_state);   // WrongState, unchanged
   if (IntelXe2Services* s = services()) s->resume(lost_state);
-  return device_.resume(lost_state);
+  if (!device_.resume(lost_state)) [[unlikely]] return false;
+  // Step 6: the buffers that were moved out go back into local memory.
+  IXe2LocalMemoryClient* client = __atomic_load_n(&memory_client_, __ATOMIC_ACQUIRE);
+  if (client && evicted_ && client->restore_local_memory() != 0) [[unlikely]] bump(counters_.restore_failures);
+  evicted_ = false;
+  return true;
+}
+
+Xe2RuntimePath IntelXe2Stack::runtime_suspend() {
+  if (device_.state() != DeviceState::Running) [[unlikely]] return Xe2RuntimePath::Refused;
+  IXe2LocalMemoryClient* client = __atomic_load_n(&memory_client_, __ATOMIC_ACQUIRE);
+  bool d3cold = options_.d3cold_allowed;
+  evicted_ = false;
+  if (d3cold && device_.discrete() && client) {
+    d3cold = client->local_memory_in_use() < options_.d3cold_vram_threshold_bytes;
+    if (d3cold && client->evict_local_memory() != 0) [[unlikely]] {
+      // Not everything left local memory: the power must stay, so the light path keeps it.
+      bump(counters_.eviction_failures);
+      (void)client->restore_local_memory();
+      d3cold = false;
+    }
+    evicted_ = d3cold;
+  }
+  close_eu_stall();
+  (void)device_.suspend();   // a GT that did not stop cleanly is suspended all the same (15.3)
+  if (IntelXe2Services* s = services()) s->suspend();
+  bump(d3cold ? counters_.runtime_d3cold : counters_.runtime_light);
+  return d3cold ? Xe2RuntimePath::D3cold : Xe2RuntimePath::Light;
 }
 
 bool IntelXe2Stack::state_lost() {
@@ -174,6 +324,9 @@ void IntelXe2Stack::poll() {
     if (IntelXe2Gt* gt = device_.gt(g)) gt->pump();
   }
   if (IntelXe2Submission* s = submission()) s->poll();
+  if (!options_.worker) {
+    if (IntelXe2XeBackend* xe = xe_backend()) xe->poll();
+  }
 }
 
 // --- building the backend
@@ -231,6 +384,8 @@ bool IntelXe2Stack::build_migrate(Gt gt) {
   c.system_pat_index = pat.write_back;
   c.mocs = mocs_indices(id.platform).uncached;
   c.coherent_walker = device_.page_tables_cached();
+  // The primary GT's VM carries the batch slots of the kernel xe backend's clear and move jobs.
+  c.batch_slots = gt == Gt::Primary && options_.xe_backend ? options_.migrate_batch_slots : 0;
   return m->initialize(c) == PtStatus::Ok;
 }
 
@@ -288,6 +443,36 @@ intel_uc::UcCtChannel* IntelXe2Stack::guc_ct(Gt gt) {
   IntelXe2Gt* g = device_.gt(gt);
   intel_uc::UcGuc* guc = g ? g->guc() : nullptr;
   return guc ? &guc->ct() : nullptr;
+}
+
+bool IntelXe2Stack::xe_facts_inputs(uint64_t system_memory_bytes, bool observation, Xe2XeFactsInputs* out) {
+  if (out == nullptr || !running()) [[unlikely]] return false;
+  IntelXe2Gt* primary = device_.gt(Gt::Primary);
+  if (primary == nullptr || primary->state() != GtState::Running) [[unlikely]] return false;
+  Xe2XeFactsInputs in;
+  in.identity = device_.identity();
+  in.primary.topology = &primary->topology();
+  in.primary.clock = primary->clock();
+  in.primary.exposed_compute = primary->ccs_mode().ok ? primary->ccs_mode().exposed : 0u;
+  IntelXe2Gt* media = device_.gt(Gt::Media);
+  if (media != nullptr && media->state() == GtState::Running) {
+    in.media.topology = &media->topology();
+    in.media.clock = media->clock();
+  }
+  in.system_memory_bytes = system_memory_bytes;
+  in.local = device_.discrete() ? &device_.local_memory() : nullptr;
+  in.guc_submission = submission() != nullptr;
+  if (in.guc_submission) {
+    const intel_uc::UcVersion v = guc_submission_version(Gt::Primary);
+    in.guc_major = v.major;
+    in.guc_minor = v.minor;
+    in.guc_patch = v.patch;
+  }
+  const intel_uc::UcGuc* guc = primary->guc();
+  if (guc != nullptr) in.hwconfig = guc->hwconfig().table();
+  in.observation = observation;
+  *out = in;
+  return true;
 }
 
 intel_uc::UcVersion IntelXe2Stack::guc_submission_version(Gt gt) {

@@ -113,7 +113,7 @@ class FakeAmdSiGpu {
         std::lock_guard<std::mutex> g(mutex_);
         messages.push_back(static_cast<uint32_t>(v));
         reads_left_ = smc_reply_after;
-        if (gen_ == Gen::Gfx7) arguments.push_back(static_cast<uint32_t>(bar_arg()));
+        arguments.push_back(static_cast<uint32_t>(bar_arg()));
       }
       bar.poke(response_, 0);
     });
@@ -193,7 +193,8 @@ class FakeAmdSiGpu {
   drivertest::RegisterModel bar;
 
  private:
-  uint64_t bar_arg() { return bar.peek(0x290); }
+  // The message argument: SMC_MSG_ARG_0 on GFX7, SMC_SCRATCH0 on GFX6.
+  uint64_t bar_arg() { return bar.peek(gen_ == Gen::Gfx7 ? 0x290 : 0x884); }
   // The next ROM dword (0xFF past the end), with the fake's lock held.
   uint32_t rom_word_locked() {
     uint32_t word = 0;

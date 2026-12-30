@@ -290,6 +290,7 @@ bool AmdNavi3xGcBlock::sw_init() {
   host_config_.chip = config_.chip;
   host_config_.mes_kiq = config_.mes_kiq && config_.firmware->has_mes_kiq;
   host_config_.ring_test_timeout_us = config_.ring_test_timeout_us;
+  host_config_.rs64 = config_.firmware->cp == CpArchitecture::kRs64;
 
   if (!plan_layout(&layout_)) [[unlikely]] {
     destroy();
@@ -424,6 +425,30 @@ void AmdNavi3xGcBlock::destroy() {
   topology_ = KernelQueueTopology{};
   layout_ = Layout{};
   sw_done_ = false;
+}
+
+bool AmdNavi3xGcBlock::reset_ring(uint32_t i, uint32_t* affected) {
+  *affected = 0;
+  if (!running_ || !host_) [[unlikely]] return fail(GcBlockStatus::kNotReady);
+  if (!host_->reset_ring(i, affected)) [[unlikely]] {
+    power_status_ = host_->power_status();
+    return fail(GcBlockStatus::kInit);
+  }
+  status_ = GcBlockStatus::kOk;
+  return true;
+}
+
+bool AmdNavi3xGcBlock::soft_reset() {
+  if (!running_ || !host_ || !init_) [[unlikely]] return fail(GcBlockStatus::kNotReady);
+  // Steps 1 to 9. A timeout leaves the CP halted with the interrupts and safe mode restored, so the restart is still tried: if the
+  // engine came back, the ring tests of 14.7 say so.
+  power_status_ = gfx_soft_reset(gc_, time_, *config_.chip, config_.chip->gfx_pipes);
+  host_->forget_after_reset();
+  // Step 10: 7.3 step 14 again.
+  init_result_ = init_->restart_from(GcStep::kGuiIdleOff);
+  if (!init_result_.ok) [[unlikely]] return fail(GcBlockStatus::kInit);
+  status_ = GcBlockStatus::kOk;
+  return true;
 }
 
 }  // namespace hardware::amd_navi3x

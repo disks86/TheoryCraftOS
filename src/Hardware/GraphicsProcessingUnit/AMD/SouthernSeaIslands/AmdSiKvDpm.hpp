@@ -43,6 +43,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomIntegratedInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmSensors.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVideoClocks.hpp"
@@ -264,7 +265,7 @@ class IAmdSiKvEngineHooks {
 
 enum class KvForcedLevel : uint8_t { Auto, High, Low };
 
-class AmdSiKvDpm {
+class AmdSiKvDpm final : public IAmdSiDpmSensors {
  public:
   // `dividers` gives the engine-PLL post dividers (COMPUTE_ENGINE_PLL_PARAM); `hooks` may be null.
   AmdSiKvDpm(AmdSiRegisterAccess& access, AmdSiSmc& smc, Chip chip, IAmdSiClockDividers& dividers, IAmdSiKvEngineHooks* hooks);
@@ -306,6 +307,12 @@ class AmdSiKvDpm {
   // A copy of the adjusted state and the platform facts taken under the lock (the watermark clocks of 12.1); false while DPM is not
   // enabled (nothing is written then).
   [[nodiscard]] bool snapshot(KvAdjustedState* state, KvPlatform* platform);
+  // IAmdSiDpmSensors: the engine clock of the graphics level TARGET_AND_CURRENT_PROFILE_INDEX.CURR_SCLK_INDEX (SMC 0xC0200014) names (0 for
+  // an index past the levels), the boot UMA clock of IntegratedSystemInfo as the memory clock (the APU has no memory-clock DPM: the same
+  // clock the watermarks of 12.1 use), and the APU temperature register of 15.5.
+  bool dpm_running() override;
+  [[nodiscard]] bool current_clocks(uint32_t* sclk_10khz, uint32_t* mclk_10khz) override;
+  [[nodiscard]] bool temperature(int32_t* millicelsius) override;
 
  private:
   [[nodiscard]] KvDpmStatus send(uint32_t message);

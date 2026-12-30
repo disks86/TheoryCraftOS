@@ -224,6 +224,7 @@ bool AmdNavi3xBringUp::build(const BringUpConfig& config) {
   gc_config_.sdma_instances = sdmas < 2 ? sdmas : 2;
   gc_config_.doorbells = config.doorbells;
   gc_config_.nbio = nbio_.get();
+  gc_config_.kernel_queues_disabled = config.kernel_queues_disabled;
   gc_block_ = UniquePointer<AmdNavi3xGcBlock>::make(allocator_, registers_, mmio_, memory_, *gmc_, static_cast<IIhWritebackSource&>(*this),
                                                     static_cast<IHdpFlush&>(*this), time_, allocator_, gc_config_);
   if (!gc_block_) [[unlikely]] return fail(BringUpError::kNoMemory);
@@ -247,6 +248,7 @@ bool AmdNavi3xBringUp::build(const BringUpConfig& config) {
   mes_config_.osssys_bases = bases_of(*osssys);
   mes_config_.event_log_bytes = config.mes_event_log_bytes;
   mes_config_.doorbells = config.doorbells;
+  mes_config_.kernel_queues_disabled = config.kernel_queues_disabled;
   mes_block_ = UniquePointer<AmdNavi3xMesBlock>::make(allocator_, *gc_block_, mmio_, memory_, static_cast<IIhWritebackSource&>(*this), time_,
                                                       allocator_, mes_config_);
   if (!mes_block_) [[unlikely]] return fail(BringUpError::kNoMemory);
@@ -352,7 +354,7 @@ void AmdNavi3xBringUp::destroy() {
   nbio_ = UniquePointer<AmdNavi3xNbio>();
   psp_images_ = PspImages{};
   firmware_.clear();
-  magic_bytes_ = 0;
+  magic_ = amd_core::ResetMagic();
 }
 
 // --- IBringUpPlatform ----------------------------------------------------------------------------------------------------------------------
@@ -404,22 +406,9 @@ bool AmdNavi3xBringUp::finish_init() {
   return true;
 }
 
-bool AmdNavi3xBringUp::record_reset_magic() {
-  const ConstByteView magic = memory_.reset_magic();
-  if (magic.size() < kResetMagicBytes) [[unlikely]] return false;
-  ByteView(magic_, kResetMagicBytes).copy_from(magic.first(kResetMagicBytes));
-  magic_bytes_ = kResetMagicBytes;
-  return true;
-}
+bool AmdNavi3xBringUp::record_reset_magic() { return magic_.record(memory_.reset_magic()); }
 
-bool AmdNavi3xBringUp::reset_magic_intact() const {
-  if (magic_bytes_ != kResetMagicBytes) return false;
-  const ConstByteView now = memory_.reset_magic();
-  if (now.size() < kResetMagicBytes) return false;
-  bool same = true;
-  for (uint32_t i = 0; i < kResetMagicBytes; ++i) same &= now[i] == magic_[i];
-  return same;
-}
+bool AmdNavi3xBringUp::reset_magic_intact() const { return magic_.matches(memory_.reset_magic()); }
 
 bool AmdNavi3xBringUp::restore_partition_mode() {
   // GC 11 has no compute partition modes: nothing to restore.

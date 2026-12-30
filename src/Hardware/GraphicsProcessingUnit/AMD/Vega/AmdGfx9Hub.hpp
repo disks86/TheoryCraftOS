@@ -34,6 +34,7 @@
 // of the interrupt path).
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKiq.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Vega/AmdGfx9Chip.hpp"
@@ -53,6 +54,7 @@ enum class HubStatus : uint8_t {
   kSemaphoreTimeout,  // engine 17's semaphore was not granted within the usual timeout
   kAckTimeout,        // the invalidation was not acknowledged within the usual timeout
   kDeviceLost,        // the device reads all-ones
+  kKiqFailed,         // the KIQ did not run the flush (busy, no room, its fence never came)
 };
 
 enum class FlushType : uint8_t { kLegacy = 0, kLightweight = 1, kHeavyweight = 2 };
@@ -150,6 +152,12 @@ class AmdGfx9Hub {
   // 9.6 MMIO flush of one VMID through engine 17. `heavyweight_first` issues the FLUSH_TYPE 2 flush before the requested one (Vega 20
   // in an XGMI hive). The semaphore is released whatever happens after it was taken.
   [[nodiscard]] HubStatus flush(uint32_t vmid, FlushType type, bool virtual_function, bool heavyweight_first = false);
+  // 9.6 flush of one VMID through the KIQ (once its ring is ready): one write-then-wait packet on engine 17's REQ / ACK pair with the
+  // same request word and ACK bit as the MMIO flush, which also works while GFXOFF is active. No semaphore is taken (the KIQ path is a
+  // single packet). `write_wait` is the 8.3 MEC gate: without it the request is a KIQ register write followed by KIQ reads of the ACK
+  // register until the bit is set (the usual timeout). `heavyweight_first` as for flush().
+  [[nodiscard]] HubStatus kiq_flush(amd_core::AmdCoreKiq& kiq, uint32_t vmid, FlushType type, bool write_wait, bool heavyweight_first,
+                                    bool can_sleep = true);
   // CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/HI32 of a VMID.
   [[nodiscard]] HubStatus set_context_base(uint32_t vmid, uint64_t pde);
   // 9.6 ring-side flush on engine `engine` (0-17) of this hub.
@@ -170,6 +178,8 @@ class AmdGfx9Hub {
  private:
   void rmw(uint32_t word, uint32_t mask, uint32_t value) { (void)mmio_.update(word, mask, value); }
   [[nodiscard]] HubStatus flush_once(uint32_t vmid, FlushType type, bool semaphore, uint32_t sem, uint32_t req, uint32_t ack);
+  [[nodiscard]] HubStatus kiq_flush_once(amd_core::AmdCoreKiq& kiq, uint32_t vmid, FlushType type, bool write_wait, uint32_t req,
+                                         uint32_t ack, bool can_sleep);
   [[nodiscard]] bool clock_gating_registers(uint32_t* cg, uint32_t* dagb0, uint32_t* dagb1) const;
 
   amd_core::AmdCoreMmio& mmio_;

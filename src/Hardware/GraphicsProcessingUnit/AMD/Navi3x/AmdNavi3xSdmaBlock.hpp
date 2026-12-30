@@ -59,6 +59,7 @@ enum class SdmaBlockStatus : uint8_t {
   kRoute,         // the NBIO doorbell route failed (nbio_status)
   kRingTest,      // a ring test failed (sdma_status, failed_instance)
   kNotReady,      // a stage ran out of order
+  kReset,         // a queue reset request did not clear, or the engine soft reset failed (sdma_status)
 };
 const char* sdma_block_status_name(SdmaBlockStatus status);
 
@@ -102,6 +103,14 @@ class AmdNavi3xSdmaBlock final : public amd_core::IAmdBlock {
   amd_core::AmdCoreRing* ring(uint32_t instance) { return instance < kMaxInstances ? rings_[instance].get() : nullptr; }
   // The CPU words of instance i's ring inside the ring memory (from sw_init on; the ring objects exist from hw_init on).
   ArrayView<uint32_t> ring_memory(uint32_t instance) const;
+
+  // --- Recovery (15.4), on the recovery thread with the kernel ring schedulers stopped.
+  // The per-queue reset of instance `instance`'s kernel queue (SDMAn_QUEUE_RESET_REQ, sdma_queue_reset), then the queue started again from
+  // an empty ring (its write-back slots taken again, which must give the same fence slot; 10.7 steps 2 to 11). kNotReady when the block
+  // does not run, kReset when the reset request did not clear, kStart / kRingTest as hw_init. The ring stays not ready on a failure.
+  [[nodiscard]] bool reset_queue(uint32_t instance);
+  // The SDMA engine soft reset of 15.4 on `instance` (sdma_soft_reset), then its queue started again as reset_queue() does.
+  [[nodiscard]] bool soft_reset(uint32_t instance);
   const GttBuffer& memory() const { return ring_memory_; }
   static uint64_t ring_bytes();
 
@@ -113,6 +122,7 @@ class AmdNavi3xSdmaBlock final : public amd_core::IAmdBlock {
   [[nodiscard]] bool build_rings(amd_core::AmdCoreWriteback& wb);
   // Steps 2 to 11 on every instance; on a failure everything it started is stopped again.
   [[nodiscard]] bool start_all();
+  [[nodiscard]] bool restart_instance(uint32_t instance);
   void stop_all();
   void destroy_rings();
 

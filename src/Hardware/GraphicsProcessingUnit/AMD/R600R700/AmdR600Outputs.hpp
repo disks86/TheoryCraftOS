@@ -58,8 +58,12 @@ struct AmdR600Output {
   uint8_t digital_encoder = 0;
   uint16_t digital_device = 0;
   bool link_b = false;                            // the digital encoder drives link B of its PHY
-  bool external_encoder = false;                  // a path goes through an external encoder or bridge (not driven: status file)
-  bool router = false;                            // a path goes through a DDC/data router (not driven: status file)
+  bool external_encoder = false;                  // a path goes through an external encoder or bridge
+  uint8_t ext_encoder = 0;                        // its ENCODER_OBJECT_ID (the first one of the paths), 0 none
+  uint8_t ext_encoder_enum = 0;                   // its GRAPH_OBJECT_ENUM_ID (1 to 3)
+  bool router = false;                            // a path goes through a DDC/data router
+  amd_radeon::DdcRouter ddc_router;               // the router's expander (valid when the BIOS gives its I2C record and line)
+  amd_radeon::RadeonI2cLines router_bus;          // the DDC line the expander sits on
   bool has_ddc = false;
   amd_radeon::RadeonI2cLines ddc;                 // the DDC line (registers as byte offsets)
   uint8_t hpd = amd_radeon::kAtomNoHpd;           // the hot-plug pin, 0 to 5
@@ -69,6 +73,10 @@ struct AmdR600Output {
   bool displayport() const {
     return connector == amd_radeon::AtomConnector::DisplayPort || connector == amd_radeon::AtomConnector::Edp;
   }
+  // A DP-to-VGA/LVDS bridge (Nutmeg, Travis) sits between the encoder and the connector: the link is DisplayPort whatever the connector.
+  bool dp_bridge() const;
+  // The encoder drives a DisplayPort link (a DP or eDP connector, or a bridge): the sink is reached over AUX.
+  bool dp_link() const { return displayport() || dp_bridge(); }
 };
 
 struct AmdR600Outputs {
@@ -118,10 +126,12 @@ struct AmdR600Mode {
 // returns how many were stored. A base block that is not an EDID (header, checksum) gives none. Duplicates are left out.
 uint32_t edid_modes(ConstByteView edid, ArrayView<AmdR600Mode> out);
 // What the mode set needs from an EDID: a valid base block (header, checksum, not all of its descriptor bytes zero), the input type
-// (byte 20 bit 7: digital) and whether a CTA extension carries the HDMI vendor-specific data block (IEEE OUI 00-0C-03, CTA-861 7.5.4).
+// (byte 20 bit 7: digital), whether a CTA extension carries the HDMI vendor-specific data block (IEEE OUI 00-0C-03, CTA-861 7.5.4) and
+// whether one sets basic audio.
 struct AmdR600EdidSink {
   bool digital = false;
   bool hdmi = false;
+  bool audio = false;   // a CTA extension (revision 2 or later) sets "basic audio" (byte 3 bit 6)
 };
 [[nodiscard]] bool edid_sink(ConstByteView edid, AmdR600EdidSink* out);
 

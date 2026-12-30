@@ -85,6 +85,8 @@ inline constexpr uint32_t kMesSegmentBases = 5;     // segments of each base arr
 // VMIDs the kernel keeps for its own queues by default: 0 (GART) to 7; 8 to 15 are the compute VMIDs of 7.3 step 9.6, which the MES hands
 // out (see the status file: the document says "VMIDs 1 to 15 not reserved by the kernel").
 inline constexpr uint32_t kKernelVmidMask = 0x00FF;
+// With kernel queues disabled (16.5 `amdgpu_user_queue` = 2) the kernel keeps only VMID 0 (the GART): 1 to 15 are the MES's (9.1).
+inline constexpr uint32_t kOnlyGartVmidMask = 0x0001;
 
 struct MesResourceInputs {
   uint32_t scheduler_version_word = 0;    // the scheduler pipe's CP_MES_GP3_LO (7.5 step 6)
@@ -139,6 +141,9 @@ MapPath kernel_queue_map_path(bool mes_running, const amd_core::MesFeatures& fea
 // ME 1, engine 0; gfx: ME 0, engine 4; VMID 0, one queue, the doorbell as a 32-bit slot).
 [[nodiscard]] QueueStatus map_kernel_queues_kiq(amd_core::AmdCoreKiq& kiq, const ChipInfo& chip, ArrayView<const KernelQueueBinding> queues,
                                                 uint64_t cleaner_shader_gpu);
+// One MAP_QUEUES of a kernel queue, without SET_RESOURCES (the queue was mapped before with the resources already set: the re-map after a
+// queue reset of 15.4).
+[[nodiscard]] QueueStatus map_kernel_queue_kiq(amd_core::AmdCoreKiq& kiq, const KernelQueueBinding& queue);
 // 7.5 step 3, scheduler pipe with the KIQ up: MAP_QUEUES with ME 2, engine 5, pipe 0, queue 0, doorbell 0x00B.
 [[nodiscard]] QueueStatus map_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq, uint64_t mqd_gpu, uint64_t wptr_gpu);
 // The reverse at teardown and suspend: UNMAP_QUEUES ACTION 0 (preempt), engine select 5, doorbell 0x00B.

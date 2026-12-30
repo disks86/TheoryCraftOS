@@ -400,6 +400,94 @@ void test_shadow_binding() {
 
 }  // namespace
 
+// The CS-job fields of GfxJob (M3): the GDS words after the VM switch, ACQUIRE_MEM, FRAME_CONTROL per IB, PRE_ENB per IB, the user
+// fence; job_words() bounds what emit_job writes; the refusals.
+void test_cs_fields() {
+  RegisterModel mmio("gc", kBarBytes);
+  AmdNavi3xGc g(mmio, reg::GcHeader::Gc1100);
+  RegisterModel hub_mmio("hub", kBarBytes);
+  AmdNavi3xHub hub(hub_mmio, reg::hub::kGfxhub3_0, HubKind::kGfx, ArrayView<const uint32_t>(reg::kGcSegmentBase, 2));
+  std::vector<uint32_t> ring(512, 0);
+  JobIb ibs[3] = {{0x0000800000400000ull, 8}, {0x0000800000500000ull, 8}, {0x0000800000600000ull, 8}};
+  ibs[0].preemptible = true;
+  ibs[1].secure = true;
+  const uint32_t extra[2] = {type3_header(0x10, 0), 0};
+  GfxJob job;
+  job.hub = &hub;
+  job.vm_engine = 2;
+  job.pde = 0x0000004000000001ull;
+  job.vm_extra = ArrayView<const uint32_t>(extra, 2);
+  job.pipeline_sync = true;
+  job.previous_fence_gpu = 0x0000800000001010ull;
+  job.previous_sequence = 6;
+  job.context_switch = true;
+  job.memory_sync = true;
+  job.per_ib_secure = true;
+  job.ibs = ArrayView<const JobIb>(ibs, 3);
+  job.vmid = 4;
+  job.user_fence = true;
+  job.user_fence_gpu = 0x0000800000002000ull;
+  job.user_fence_value = 0x1234'0000'0042ull;
+  job.fence_gpu = 0x0000800000001020ull;
+  job.sequence = 7;
+  job.fence_flags = amd_core::kFenceFlagInterrupt;
+  amd_core::AmdCorePm4Writer w(ArrayView<uint32_t>(ring.data(), ring.size()), amd_core::CpGeneration::kGfx11);
+  CHECK(emit_job(g, w, job) == SubmitStatus::kOk);
+  // The bound counts the MMHUB semaphore (12 words) that GFXHUB does not take.
+  CHECK(w.written() + 12 == job_words(job));
+  // The VM switch is 17 words; the extra words follow it, then the pipeline sync.
+  CHECK(ring[17] == extra[0] && ring[18] == 0 && ring[19] == type3_header(0x3C, 5));
+  uint32_t at = 19 + 7;
+  CHECK(ring[at] == type3_header(0x28, 1) && ring[at + 1] == 0x81018003u);
+  at += 3;
+  CHECK(ring[at] == type3_header(0x90, 0) && ring[at + 1] == 0);   // begin, not secure (IB 0)
+  at += 2;
+  CHECK(ring[at] == type3_header(0x58, 6) && ring[at + 7] == kAcquireMemGcrAll);
+  at += 8;
+  CHECK(ring[at] == type3_header(0x3F, 2) && ring[at + 3] == (8u | 4u << 24 | 1u << 21));   // PRE_ENB on IB 0 only
+  at += 4;
+  CHECK(ring[at] == type3_header(0x90, 0) && ring[at + 1] == (1u << 28) && ring[at + 2] == type3_header(0x90, 0) && ring[at + 3] == 1u);
+  at += 4;
+  CHECK(ring[at] == type3_header(0x3F, 2) && ring[at + 3] == (8u | 4u << 24));
+  at += 4;
+  CHECK(ring[at] == type3_header(0x90, 0) && ring[at + 1] == (1u << 28 | 1u) && ring[at + 2] == type3_header(0x90, 0) && ring[at + 3] == 0);
+  at += 4;
+  CHECK(ring[at] == type3_header(0x3F, 2));
+  at += 4;
+  // The user fence: 64 bits (DATA_SEL 2), no interrupt; then the ring fence and the frame end.
+  CHECK(ring[at] == type3_header(0x49, 6) && ring[at + 2] == (2u << 29) && ring[at + 3] == 0x00002000 && ring[at + 5] == 0x42 &&
+        ring[at + 6] == 0x1234);
+  at += 8;
+  CHECK(ring[at] == type3_header(0x49, 6) && ring[at + 2] == (1u << 29 | 2u << 24) && ring[at + 5] == 7);
+  at += 8;
+  CHECK(ring[at] == type3_header(0x90, 0) && ring[at + 1] == (1u << 28) && w.written() == at + 2);
+
+  // Refusals: an unaligned or missing user fence, per-IB TMZ together with the job's, a secure or preemptible IB on a compute ring.
+  auto refused = [&](const GfxJob& bad) {
+    std::vector<uint32_t> r(512, 0);
+    amd_core::AmdCorePm4Writer bw(ArrayView<uint32_t>(r.data(), r.size()), amd_core::CpGeneration::kGfx11);
+    return emit_job(g, bw, bad) == SubmitStatus::kBadJob && !bw.ok();
+  };
+  GfxJob bad = job;
+  bad.user_fence_gpu = 0x0000800000002004ull;
+  CHECK(refused(bad));
+  bad = job;
+  bad.user_fence_gpu = 0;
+  CHECK(refused(bad));
+  bad = job;
+  bad.tmz = true;
+  CHECK(refused(bad));
+  bad = job;
+  bad.compute = true;
+  bad.per_ib_secure = false;
+  bad.hub = nullptr;
+  CHECK(refused(bad));   // IB 1 is secure, IB 0 preemptible
+  // A writer one word short of the frame runs out of room.
+  std::vector<uint32_t> small(w.written() - 1, 0);
+  amd_core::AmdCorePm4Writer sw(ArrayView<uint32_t>(small.data(), small.size()), amd_core::CpGeneration::kGfx11);
+  CHECK(emit_job(g, sw, job) == SubmitStatus::kNoRoom);
+}
+
 int main() {
   test_gds_backup();
   test_gfx_job();
@@ -407,6 +495,7 @@ int main() {
   test_ring_tests();
   test_shadow_binding();
   test_clear_state();
+  test_cs_fields();
   if (g_failed) {
     printf("AmdNavi3xSubmitTest: %d failed\n", g_failed);
     return 1;

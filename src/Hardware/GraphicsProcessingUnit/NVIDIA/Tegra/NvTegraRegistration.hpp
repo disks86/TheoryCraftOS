@@ -29,6 +29,8 @@ class NvTegraDrmDevice;
 class NvTegraEngine;
 class NvTegraVideoDevice;
 class NvTegraVic;
+class NvTegraJpegDevice;
+class NvTegraNvencDevice;
 class NvTegraIovaSpace;
 class NvTegraMemoryContexts;
 class INvTegraIommu;
@@ -51,6 +53,12 @@ NvTegraEngine* nv_tegra_engine(driver::IDriverInstance& instance, uint32_t host1
 NvTegraVideoDevice* nv_tegra_video_device(driver::IDriverInstance& instance);
 // The VIC compositor of a running host1x instance (null when it has no VIC engine or its memory ran out).
 NvTegraVic* nv_tegra_vic(driver::IDriverInstance& instance);
+// The JPEG decoding device of a running host1x instance (its NVJPG engine; null when it has none or its memory ran out). The instance's video_codec()
+// offers the NVDEC device only: integration request R23 asks for a second codec device per instance.
+NvTegraJpegDevice* nv_tegra_jpeg_device(driver::IDriverInstance& instance);
+// The H.264 encoding device of a running host1x instance (its NVENC engine; null when it has none or its memory ran out). The instance's
+// video_codec() hands encoding to it.
+NvTegraNvencDevice* nv_tegra_nvenc_device(driver::IDriverInstance& instance);
 // The platform's IOMMUs for the host1x instances started from now on (integration request R5: the IOMMU layer sets it at boot, before the driver host
 // starts instances). Null (the default): no instance uses an IOMMU (9.1, "without an IOMMU").
 void set_nv_tegra_iommu(INvTegraIommu* iommu);

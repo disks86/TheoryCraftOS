@@ -48,6 +48,8 @@ enum class NvTuringGrStatus : uint8_t {
   BadTopology,   // the GPC/TPC/PPC registers describe something outside the chip's maxima (7.3) or contradict each other
   BadArgument,   // a ZBC entry index or format outside its field, firmware that is not loaded
   Timeout,       // GR did not go idle within 2 s (MaxwellPascal 11.4)
+  Firmware,      // FECS refused a method or did not answer it (golden context, NvTuringGrCtx)
+  BadImage,      // the context image FECS saved has no main-image magic (golden context)
 };
 [[nodiscard]] const char* nv_turing_gr_status_name(NvTuringGrStatus status);
 

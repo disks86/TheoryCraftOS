@@ -147,9 +147,10 @@ uint32_t AmdNavi3xInfoHost::ready_rings(uint32_t hw_ip) {
   // A running block has tested every one of its rings (the bring-up fails otherwise).
   AmdNavi3xGcBlock* g = bring_up_.running() ? bring_up_.gc_block() : nullptr;
   AmdNavi3xSdmaBlock* s = bring_up_.running() ? bring_up_.sdma_block() : nullptr;
-  if (hw_ip == d::kAmdgpuHwIpGfx) return g && g->running() ? g->topology().gfx_rings : 0;
-  if (hw_ip == d::kAmdgpuHwIpCompute) return g && g->running() ? g->topology().compute_rings : 0;
-  if (hw_ip == d::kAmdgpuHwIpDma) return s && s->running() ? s->instances() : 0;
+  const QueueMode mode = config_.queue_mode;
+  if (hw_ip == d::kAmdgpuHwIpGfx) return submission_rings(mode, g && g->running() ? g->topology().gfx_rings : 0);
+  if (hw_ip == d::kAmdgpuHwIpCompute) return submission_rings(mode, g && g->running() ? g->topology().compute_rings : 0);
+  if (hw_ip == d::kAmdgpuHwIpDma) return submission_rings(mode, s && s->running() ? s->instances() : 0);
   return 0;
 }
 

@@ -19,7 +19,12 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisters.hpp"
 
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomConstants.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiLeakage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiMc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPcie.hpp"
 #include "Kernel/Thread.hpp"
 
 namespace hardware::amd_si {
@@ -37,11 +42,25 @@ AmdSiDevice::AmdSiDevice(const driver::DriverBindContext& context) : context_(co
 void AmdSiDevice::release() {
   // The fast routine stops seeing the engines first, then the line goes, then the engines stop (15.7) and the windows go back.
   __atomic_store_n(&engines_published_, static_cast<AmdSiEngines*>(nullptr), __ATOMIC_RELEASE);
+  info_ = UniquePointer<AmdSiInfo>();
+  vram_lost_ = 0;
+  recoveries_ = 0;
   detach_interrupt();
   stop_dpm();
+  stop_video();
   kv_dpm_ = UniquePointer<AmdSiKvDpm>();
+  ci_power_ = UniquePointer<AmdSiCiPower>();
+  ci_bios_ = UniquePointer<AmdSiAtomCiPmBios>();
+  si_power_ = UniquePointer<AmdSiSiPower>();
+  si_bios_ = UniquePointer<AmdSiAtomSiPmBios>();
   dividers_ = UniquePointer<AmdSiAtomClockDividers>();
   if (engines_) engines_->stop();
+  // The engines no longer process interrupts: the video sink can go (a VCE block kept for a busy engine is given back with it, bus
+  // mastering being off now).
+  if (engines_) engines_->set_video_interrupts(nullptr);
+  video_ = UniquePointer<AmdSiVideo>();
+  video_clocks_ = UniquePointer<AmdSiVideoClocks>();
+  video_dividers_ = UniquePointer<AmdSiAtomClockDividers>();
   engines_ = UniquePointer<AmdSiEngines>();
   audio_ = UniquePointer<AmdSiAudio>();
   display_ = UniquePointer<AmdSiDisplay>();
@@ -169,31 +188,49 @@ bool AmdSiDevice::bring_up_vbios() {
 }
 
 bool AmdSiDevice::boot_reset() {
-  const driver::DriverServices& services = context_.services;
+  // PowerPlay is not running at this point of the bring-up: a BACO request would do nothing (15.6 step 2), so the method test sees it
+  // inactive and picks the configuration reset.
+  facts_.boot_reset = choose_full_reset(false);
+  const char* first = nullptr;
+  const char* second = nullptr;
+  if (!run_full_reset(facts_.boot_reset, &first, &second)) [[unlikely]] return fail_text(first, second);
+  return true;
+}
+
+FullResetMethod AmdSiDevice::choose_full_reset(bool powerplay_active) {
   const ChipInfo& info = chip_info(facts_.identity.chip);
   FullResetFacts reset;
-  // PowerPlay is not running at this point of the bring-up (and DPM is checklist J5): a BACO request would do nothing (15.6 step 2), so
-  // the method test sees it inactive and picks the configuration reset.
-  reset.powerplay_active = false;
-  reset.powerplay_baco_capability = vbios_->facts().powerplay_baco;
+  reset.powerplay_active = powerplay_active;
+  reset.powerplay_baco_capability = vbios_ && vbios_->loaded() && vbios_->facts().powerplay_baco;
   reset.cc_bif_bx_fusestrap0 = info.apu ? 0 : access_->read(kCcBifBxFusestrap0);
-  facts_.boot_reset = full_reset_method(info, facts_.identity.chip, reset);
-  switch (facts_.boot_reset) {
+  return full_reset_method(info, facts_.identity.chip, reset);
+}
+
+bool AmdSiDevice::run_full_reset(FullResetMethod method, const char** first, const char** second) {
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  switch (method) {
     case FullResetMethod::None:
       return true;
     case FullResetMethod::Baco: {
       AmdSiBaco baco(*access_, facts_.identity.chip);
       const BacoResult result = baco.reset();
       if (result.status != BacoStatus::Done && result.status != BacoStatus::AlreadyInState) [[unlikely]] {
-        return fail_text("BACO reset failed", baco_status_name(result.status));
+        *first = "BACO reset failed";
+        *second = baco_status_name(result.status);
+        return false;
       }
       return true;
     }
     case FullResetMethod::PciConfig: {
       AmdSiRlc rlc(*access_, facts_.identity.chip);
       AmdSiCp cp(*access_, facts_.identity.chip);
-      const PciResetResult result = pci_config_reset(*access_, info, *services.pci, context_.pci_device.address, rlc, cp, display_stop(), nullptr);
-      if (result.status != PciResetStatus::Done) [[unlikely]] return fail_text("reset before init failed", pci_reset_status_name(result.status));
+      const PciResetResult result =
+          pci_config_reset(*access_, info, *context_.services.pci, context_.pci_device.address, rlc, cp, display_stop(), nullptr);
+      if (result.status != PciResetStatus::Done) [[unlikely]] {
+        *first = "reset before init failed";
+        *second = pci_reset_status_name(result.status);
+        return false;
+      }
       return true;
     }
   }
@@ -282,17 +319,60 @@ bool AmdSiDevice::start_engines() {
       return fail("audio endpoints refused");
     }
   }
+  start_video();
   start_dpm();
+  if (!publish_info()) [[unlikely]] return fail("out of memory");
   return true;
 }
 
-// 15.4 / Dpm.md 6: the APUs' DPM from the video BIOS tables, then the performance state.
+// 13.1: UVD and VCE after the engines (they need the GART and the IH), with I2a's clocks. An engine that cannot run (no firmware file,
+// a failed test) is reported by AmdSiVideo and leaves the rest of the device running.
+void AmdSiDevice::start_video() {
+  if (!options_.video || !engines_ || !engines_->running()) return;
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  if (!has_uvd(info) && !has_vce(info)) return;
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  if (!video_) {
+    // GFX7 divides the video clocks with the video BIOS's post dividers (13.3); GFX6 searches the PLL dividers itself (13.2).
+    if (is_gfx7(info) && vbios_) {
+      video_dividers_ = UniquePointer<AmdSiAtomClockDividers>::make(allocator, vbios_->interpreter(), vbios_->atom_image());
+      if (!video_dividers_) [[unlikely]] return;
+    }
+    const uint32_t reference = vbios_ ? vbios_->facts().reference_10khz : 0;
+    video_clocks_ = UniquePointer<AmdSiVideoClocks>::make(allocator, *access_, info, reference, video_dividers_ ? video_dividers_.get() : nullptr);
+    if (!video_clocks_) [[unlikely]] return;
+    VideoSetup setup;
+    setup.access = access_.get();
+    setup.info = &info;
+    setup.chip = facts_.identity.chip;
+    setup.allocator = &allocator;
+    setup.gart = &engines_->gart();
+    setup.firmware = context_.services.firmware;
+    setup.clocks = video_clocks_.get();
+    setup.gating = &engines_->gating();
+    setup.engines = engines_.get();
+    setup.gb_addr_config = engines_->gfx_config().gb_addr_config;
+    video_ = UniquePointer<AmdSiVideo>::make(allocator, setup);
+    if (!video_) [[unlikely]] return;
+    engines_->set_video_interrupts(video_.get());
+  }
+  (void)video_->start();   // each engine's report says how it went
+}
+
+void AmdSiDevice::stop_video() {
+  if (video_) video_->stop();
+}
+
+// 15.4 / Dpm.md 6: the APUs' DPM from the video BIOS tables, then the performance state; Dpm.md 5.9 on Bonaire and Hawaii.
 void AmdSiDevice::start_dpm() {
   const ChipInfo& info = chip_info(facts_.identity.chip);
   if (!options_.dpm) return;
+  if (!info.apu && is_gfx7(info)) {
+    start_ci_dpm();
+    return;
+  }
   if (!info.apu) {
-    // The discrete parts' DPM (J5d / J5e2) is not implemented: they stay at the firmware's clocks, and the status says so rather than "off".
-    dpm_status_ = "not implemented on discrete parts (firmware clocks)";
+    start_si_dpm();
     return;
   }
   if (!vbios_ || !vbios_->loaded()) [[unlikely]] {
@@ -357,7 +437,333 @@ void AmdSiDevice::start_dpm() {
   dpm_status_ = "running";
 }
 
+// Dpm.md 5.9 and 5.1 on Bonaire and Hawaii: the inputs of every table from the video BIOS and the registers, the start-up, then the
+// PowerPlay performance state (the battery state on a board without one).
+void AmdSiDevice::start_ci_dpm() {
+  if (!vbios_ || !vbios_->loaded()) [[unlikely]] {
+    dpm_status_ = "no video BIOS";
+    return;
+  }
+  if (!firmware_ || !firmware_->image(FirmwareKind::Smc).present()) [[unlikely]] {
+    dpm_status_ = "no SMC firmware";
+    return;
+  }
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  const amd_atom::AmdAtomImage& image = vbios_->atom_image();
+  amd_atom::AtomFirmwareInfo firmware_info;
+  if (amd_atom::read_firmware_info(image, &firmware_info) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no FirmwareInfo";
+    return;
+  }
+  if (!dividers_) dividers_ = UniquePointer<AmdSiAtomClockDividers>::make(allocator, vbios_->interpreter(), image);
+  if (!ci_bios_) ci_bios_ = UniquePointer<AmdSiAtomCiPmBios>::make(allocator, vbios_->interpreter(), image, *access_, firmware_info.capability);
+  if (!ci_power_) ci_power_ = UniquePointer<AmdSiCiPower>::make(allocator, *access_, *smc_, facts_.identity.chip, nullptr);
+  // The setup and the PowerPlay reader are several KB each: off the stack.
+  UniquePointer<CiPowerSetup> setup = UniquePointer<CiPowerSetup>::make(allocator);
+  UniquePointer<amd_atom::AmdAtomPowerPlay> powerplay = UniquePointer<amd_atom::AmdAtomPowerPlay>::make(allocator);
+  if (!dividers_ || !ci_bios_ || !ci_power_ || !setup || !powerplay) [[unlikely]] {
+    dpm_status_ = "out of memory";
+    return;
+  }
+  if (powerplay->open(image) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no PowerPlay table";
+    return;
+  }
+  CiDpmInputs& in = setup->inputs;
+  in.chip = facts_.identity.chip;
+  in.device_id = facts_.identity.device;
+  in.revision = facts_.identity.revision;
+  if (const CiDpmStatus s = ci_powerplay_from_bios(*powerplay, allocator, &in.powerplay); s != CiDpmStatus::Ok) [[unlikely]] {
+    dpm_status_ = ci_dpm_status_name(s);
+    return;
+  }
+  // 5.5: the leakage voltages into the dependency tables.
+  AmdSiAtomLeakageBios leakage(vbios_->interpreter(), image);
+  ci_patch_leakage(&in.powerplay,
+                   ci_leakage_voltages(leakage, in.powerplay, (in.powerplay.platform_caps & amd_atom::pplib::ATOM_PP_PLATFORM_CAP_EVV) != 0));
+  // The options of 2.1 / 5.1 (memory-clock DPM off on 0x6658 with the older MC microcode), then the rails and pins the BIOS gives.
+  const AmdSiFirmwareImage& mc = firmware_->image(FirmwareKind::Mc);
+  const bool old_mc = mc.present() && mc.legacy() && mc.word_count() == legacy_words(in.chip, FirmwareKind::Mc);
+  in.options = ci_default_options(in.chip, in.device_id, old_mc);
+  in.options.sclk_spread = in.options.mclk_spread = image.data_table(amd_atom::data::kASIC_InternalSS_Info).present();
+  CiVoltageSetup voltages;
+  if (const CiPowerStatus s = ci_voltage_setup(image, in.powerplay, &voltages); s != CiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = ci_power_status_name(s);
+    return;
+  }
+  ci_apply_voltage_setup(voltages, &in);
+  if (const CiPowerStatus s = ci_gpio_pins(image, in.powerplay.platform_caps, &setup->pins); s != CiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = ci_power_status_name(s);
+    return;
+  }
+  ci_apply_gpio_pins(setup->pins, &in);
+  // The boot clocks and voltages (FirmwareInfo) and link (PCIE_LC_SPEED_CNTL / PCIE_LC_LINK_WIDTH_CNTL), the system's PCIe generations.
+  const VbiosFacts facts = vbios_->facts();
+  in.boot = CiBootState{firmware_info.boot_sclk_10khz, firmware_info.boot_mclk_10khz, firmware_info.boot_vddc_mv, firmware_info.boot_vddci_mv,
+                        firmware_info.boot_mvddc_mv, 0, 0};
+  uint32_t speed = 0, width = 0;
+  (void)access_->indirect_read(IndirectSpace::Pcie, reg::gfx7::kPcieLcSpeedCntl, &speed);
+  (void)access_->indirect_read(IndirectSpace::Pcie, reg::gfx7::kPcieLcLinkWidthCntl, &width);
+  CiBootLink link;
+  link.sclk_10khz = in.boot.sclk_10khz;
+  link.mclk_10khz = in.boot.mclk_10khz;
+  link.pcie_gen = static_cast<uint8_t>(reg::gfx7::kPcieLcSpeedCntl_LcCurrentDataRate.take(speed));
+  link.pcie_lanes = ci_lanes_from_link_width((width & reg::gfx7::kPcieLcLinkWidthCntl_LcLinkWidthRdMask) >>
+                                             reg::gfx7::kPcieLcLinkWidthCntl_LcLinkWidthRdShift);
+  uint32_t max_speed = 1;
+  if (context_.services.pci) {
+    AmdSiPcie pcie(*access_, info, *context_.services.pci, context_.pci_device.address);
+    const uint32_t gpu = pcie.max_link_speed(context_.pci_device.address);
+    const Optional<PciAddress> bridge = pcie.upstream_bridge();
+    const uint32_t upstream = bridge ? pcie.max_link_speed(*bridge) : gpu;
+    max_speed = gpu < upstream ? gpu : upstream;
+  }
+  if (const CiPowerStatus s = ci_power_states(*powerplay, link, ci_system_gen_mask(max_speed), &setup->states); s != CiPowerStatus::Ok)
+      [[unlikely]] {
+    dpm_status_ = ci_power_status_name(s);
+    return;
+  }
+  const CiPowerStates& states = setup->states;
+  in.pcie = states.pcie;
+  if (states.has_boot && states.boot.level_count != 0) {
+    in.boot.state_sclk_10khz = states.boot.levels[0].sclk_10khz;
+    in.boot.state_mclk_10khz = states.boot.levels[0].mclk_10khz;
+  }
+  in.spll_reference_10khz = facts.reference_10khz;
+  in.mpll_reference_10khz = facts.memory_reference_10khz != 0 ? facts.memory_reference_10khz : facts.reference_10khz;
+  // The clock registers the levels start from.
+  namespace g7 = reg::gfx7;
+  CiClockRegisters& r = in.clocks;
+  r.spll_func_cntl = access_->smc_read(g7::kCgSpllFuncCntl);
+  r.spll_func_cntl_2 = access_->smc_read(g7::kCgSpllFuncCntl2);
+  r.spll_func_cntl_3 = access_->smc_read(g7::kCgSpllFuncCntl3);
+  r.spll_func_cntl_4 = access_->smc_read(g7::kCgSpllFuncCntl4);
+  r.spll_spread = access_->smc_read(g7::kCgSpllSpreadSpectrum);
+  r.spll_spread_2 = access_->smc_read(g7::kCgSpllSpreadSpectrum2);
+  r.dll_cntl = access_->read(g7::kDllCntl);
+  r.mclk_pwrmgt_cntl = access_->read(g7::kMclkPwrmgtCntl);
+  r.mpll_ad_func_cntl = access_->read(g7::kMpllAdFuncCntl);
+  r.mpll_dq_func_cntl = access_->read(g7::kMpllDqFuncCntl);
+  r.mpll_func_cntl = access_->read(g7::kMpllFuncCntl);
+  r.mpll_func_cntl_1 = access_->read(g7::kMpllFuncCntl1);
+  r.mpll_func_cntl_2 = access_->read(g7::kMpllFuncCntl2);
+  r.mpll_ss1 = access_->read(g7::kMpllSs1);
+  r.mpll_ss2 = access_->read(g7::kMpllSs2);
+  in.memory.mc_seq_misc0 = facts_.mc_seq_misc0;
+  in.memory.mc_seq_misc5 = access_->read(g7::kMcSeqMisc5);
+  in.memory.mc_seq_misc6 = access_->read(g7::kMcSeqMisc6);
+  in.memory.mc_seq_misc7 = access_->read(g7::kMcSeqMisc7);
+  in.memory.dpg_pipe_stutter_control = access_->read(g7::kDpgPipeStutterControl);
+  // No display configuration reaches DPM yet (I1d): the start-up assumes none, as the drivers' NoDisplay does.
+  in.memory.active_crtcs = 0;
+  // 5.6: the MC register table; a failure turns dynamic AC timing off.
+  const McBoard board{Generation::Gfx7, in.device_id, in.revision};
+  setup->dynamic_ac_timing = mc_prepare_register_table(*access_, image, board, allocator, &setup->mc) == McRegisterStatus::Ok;
+  // 5.11: the internal thermal sensor and the fan.
+  const uint8_t thermal = powerplay->header().thermal.type;
+  setup->thermal_protection = thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_CISLANDS ||
+                              thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_EMC2103_WITH_INTERNAL ||
+                              thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_ADT7473_WITH_INTERNAL;
+  if (const ThermalStatus s = fan_parameters_from_powerplay(*powerplay, &setup->fan); s != ThermalStatus::Ok) [[unlikely]] {
+    dpm_status_ = thermal_status_name(s);
+    return;
+  }
+  setup->xclk_10khz = smc_->timer_reference_khz(facts.reference_khz()) / 10;
+  CiPowerStatus s = ci_power_->enable(*setup, firmware_->image(FirmwareKind::Smc), *ci_bios_, *dividers_);
+  if (s == CiPowerStatus::Ok) {
+    const CiPowerState& run = states.has_performance ? states.performance : states.battery;
+    CiAdjustInputs adjust;
+    adjust.ac_power = true;
+    adjust.dc_max_sclk_10khz = in.powerplay.dc_max_sclk_10khz;
+    adjust.dc_max_mclk_10khz = in.powerplay.dc_max_mclk_10khz;
+    s = ci_power_->set_power_state(run, adjust);
+    if (s != CiPowerStatus::Ok) [[unlikely]] (void)ci_power_->disable();
+  }
+  if (s != CiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = s == CiPowerStatus::DpmFailed      ? ci_dpm_status_name(ci_power_->dpm_error())
+                  : s == CiPowerStatus::ThermalFailed ? thermal_status_name(ci_power_->thermal_error())
+                                                      : ci_power_status_name(s);
+    return;
+  }
+  dpm_status_ = "running";
+}
+
+// SouthernSeaIslands.md 15.4 and Dpm.md 1.3 / 4.8 on Tahiti, Pitcairn, Cape Verde, Oland and Hainan: the facts of the SMC tables from the
+// video BIOS (PowerPlay with the leakage patch of 4.9, VOLTAGE_OBJECT_INFO, FirmwareInfo's boot values, the MC register table of 4.10) and
+// the registers, the start-up, then the PowerPlay performance state (the battery state on a board without one).
+void AmdSiDevice::start_si_dpm() {
+  if (!vbios_ || !vbios_->loaded()) [[unlikely]] {
+    dpm_status_ = "no video BIOS";
+    return;
+  }
+  if (!firmware_ || !firmware_->image(FirmwareKind::Smc).present()) [[unlikely]] {
+    dpm_status_ = "no SMC firmware";
+    return;
+  }
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  allocators::IAllocator& allocator = *context_.services.allocator;
+  const amd_atom::AmdAtomImage& image = vbios_->atom_image();
+  amd_atom::AtomFirmwareInfo firmware_info;
+  if (amd_atom::read_firmware_info(image, &firmware_info) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no FirmwareInfo";
+    return;
+  }
+  if (!si_bios_) si_bios_ = UniquePointer<AmdSiAtomSiPmBios>::make(allocator, vbios_->interpreter(), image, *access_, firmware_info.capability);
+  if (!si_power_) si_power_ = UniquePointer<AmdSiSiPower>::make(allocator, *access_, *smc_, facts_.identity.chip, facts_.identity.device, nullptr);
+  // The setup (with the MC register table), the states and the PowerPlay reader are several KB each: off the stack.
+  UniquePointer<SiPowerSetup> setup = UniquePointer<SiPowerSetup>::make(allocator);
+  UniquePointer<SiPowerStates> states = UniquePointer<SiPowerStates>::make(allocator);
+  UniquePointer<amd_atom::AmdAtomPowerPlay> powerplay = UniquePointer<amd_atom::AmdAtomPowerPlay>::make(allocator);
+  if (!si_bios_ || !si_power_ || !setup || !states || !powerplay) [[unlikely]] {
+    dpm_status_ = "out of memory";
+    return;
+  }
+  if (powerplay->open(image) != amd_atom::AtomError::None) [[unlikely]] {
+    dpm_status_ = "no PowerPlay table";
+    return;
+  }
+  SiDpmFacts& f = setup->facts;
+  f.chip = facts_.identity.chip;
+  f.device_id = facts_.identity.device;
+  f.revision = facts_.identity.revision;
+  if (const CiDpmStatus s = ci_powerplay_from_bios(*powerplay, allocator, &f.powerplay); s != CiDpmStatus::Ok) [[unlikely]] {
+    dpm_status_ = ci_dpm_status_name(s);
+    return;
+  }
+  // 4.9: the leakage voltages of ids 0xFF01..0xFF04 into the dependency tables and the DC limit.
+  AmdSiAtomLeakageBios leakage_bios(vbios_->interpreter(), image);
+  const LeakageList leakage = si_leakage_vddc(leakage_bios);
+  (void)si_patch_dependency_table(&f.powerplay.vddc_on_sclk, leakage);
+  (void)si_patch_dependency_table(&f.powerplay.vddc_on_mclk, leakage);
+  f.powerplay.dc_max_vddc = si_level_vddc(f.powerplay.dc_max_vddc, leakage);
+  // The voltage tables.
+  SiVoltageSetup voltages;
+  if (const SiPowerStatus s = si_voltage_setup(image, f.powerplay, &voltages); s != SiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = si_power_status_name(s);
+    return;
+  }
+  si_apply_voltage_setup(voltages, &f);
+  f.options.sclk_spread = f.options.mclk_spread = image.data_table(amd_atom::data::kASIC_InternalSS_Info).present();
+  // The boot link (PCIE_LC_SPEED_CNTL / PCIE_LC_LINK_WIDTH_CNTL through the PCIe port space) and the system's PCIe generations.
+  namespace g6 = reg::gfx6;
+  uint32_t speed = 0, width = 0;
+  (void)access_->indirect_read(IndirectSpace::PciePort, g6::kPcieLcSpeedCntl, &speed);
+  (void)access_->indirect_read(IndirectSpace::PciePort, g6::kPcieLcLinkWidthCntl, &width);
+  const uint8_t boot_gen = static_cast<uint8_t>(g6::kPcieLcSpeedCntl_LcCurrentDataRate.take(speed));
+  f.pcie_lanes = ci_lanes_from_link_width((width & g6::kPcieLcLinkWidthCntl_LcLinkWidthRdMask) >> g6::kPcieLcLinkWidthCntl_LcLinkWidthRdShift);
+  uint32_t max_speed = 1;
+  if (context_.services.pci) {
+    AmdSiPcie pcie(*access_, info, *context_.services.pci, context_.pci_device.address);
+    const uint32_t gpu = pcie.max_link_speed(context_.pci_device.address);
+    const Optional<PciAddress> bridge = pcie.upstream_bridge();
+    const uint32_t upstream = bridge ? pcie.max_link_speed(*bridge) : gpu;
+    max_speed = gpu < upstream ? gpu : upstream;
+  }
+  f.system_gen_mask = ci_system_gen_mask(max_speed);
+  // The PowerPlay states with the boot values of FirmwareInfo.
+  const SiBootValues boot{firmware_info.boot_sclk_10khz, firmware_info.boot_mclk_10khz, firmware_info.boot_vddc_mv, firmware_info.boot_vddci_mv,
+                          firmware_info.boot_mvddc_mv, boot_gen};
+  if (const SiPowerStatus s = si_power_states(*powerplay, boot, f.system_gen_mask, leakage, states.get()); s != SiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = si_power_status_name(s);
+    return;
+  }
+  if (const SiPowerStatus s = si_apply_power_states(*states, boot_gen, &f); s != SiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = si_power_status_name(s);
+    return;
+  }
+  // The references and the clock registers the levels start from.
+  const VbiosFacts facts = vbios_->facts();
+  f.spll_reference_10khz = facts.reference_10khz;
+  f.mpll_reference_10khz = facts.memory_reference_10khz != 0 ? facts.memory_reference_10khz : facts.reference_10khz;
+  CiClockRegisters& r = f.clocks;
+  r.spll_func_cntl = access_->read(g6::kCgSpllFuncCntl);
+  r.spll_func_cntl_2 = access_->read(g6::kCgSpllFuncCntl2);
+  r.spll_func_cntl_3 = access_->read(g6::kCgSpllFuncCntl3);
+  r.spll_func_cntl_4 = access_->read(g6::kCgSpllFuncCntl4);
+  r.spll_spread = access_->read(g6::kCgSpllSpreadSpectrum);
+  r.spll_spread_2 = access_->read(g6::kCgSpllSpreadSpectrum2);
+  r.dll_cntl = access_->read(g6::kDllCntl);
+  r.mclk_pwrmgt_cntl = access_->read(g6::kMclkPwrmgtCntl);
+  r.mpll_ad_func_cntl = access_->read(g6::kMpllAdFuncCntl);
+  r.mpll_dq_func_cntl = access_->read(g6::kMpllDqFuncCntl);
+  r.mpll_func_cntl = access_->read(g6::kMpllFuncCntl);
+  r.mpll_func_cntl_1 = access_->read(g6::kMpllFuncCntl1);
+  r.mpll_func_cntl_2 = access_->read(g6::kMpllFuncCntl2);
+  r.mpll_ss1 = access_->read(g6::kMpllSs1);
+  r.mpll_ss2 = access_->read(g6::kMpllSs2);
+  f.mc_seq_misc0 = facts_.mc_seq_misc0;
+  f.memory = dpm_memory_type(f.mc_seq_misc0);
+  f.mc_seq_misc5 = access_->read(g6::kMcSeqMisc5);
+  f.mc_seq_misc6 = access_->read(g6::kMcSeqMisc6);
+  f.mc_seq_misc7 = access_->read(g6::kMcSeqMisc7);
+  f.mc_arb_ramcfg = access_->read(g6::kMcArbRamcfg);
+  uint32_t density = 0;
+  f.stutter_threshold = mclk_stutter_threshold(f.device_id, f.mc_seq_misc0, read_memory_density(*access_, &density) ? density : 0, true);
+  f.max_cu = si_max_cu(f.chip, f.device_id);
+  const amd_atom::AtomPplibHeader& header = powerplay->header();
+  f.backbias_response_time = header.backbias_time != 0 ? header.backbias_time : kSiBackbiasResponseDefault;
+  // The thermal controller of the board (4.11) and the fan.
+  const uint8_t thermal = header.thermal.type;
+  setup->thermal_protection = thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_SISLANDS ||
+                              thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_EMC2103_WITH_INTERNAL ||
+                              thermal == amd_atom::pplib::ATOM_PP_THERMALCONTROLLER_ADT7473_WITH_INTERNAL;
+  f.thermal_protect = setup->thermal_protection ? SiThermalProtect::Internal : SiThermalProtect::None;
+  if (const ThermalStatus s = fan_parameters_from_powerplay(*powerplay, &setup->fan); s != ThermalStatus::Ok) [[unlikely]] {
+    dpm_status_ = thermal_status_name(s);
+    return;
+  }
+  // PowerTune from the PowerPlay header and the CAC leakage table's voltages.
+  SiPowerTunePowerPlay& tune = setup->powertune;
+  tune.tdp_limit = header.tdp_limit;
+  tune.near_tdp_limit = header.near_tdp_limit;
+  tune.sq_ramping_threshold = header.sq_ramping_threshold;
+  tune.cac_leakage = header.cac_leakage;
+  tune.tdp_od_limit = header.tdp_od_limit;
+  tune.load_line_slope = header.load_line_slope;
+  setup->leakage_vddc_count = f.powerplay.cac_count < kCiDependencyEntries ? f.powerplay.cac_count : kCiDependencyEntries;
+  for (uint32_t i = 0; i < setup->leakage_vddc_count; ++i) setup->leakage_vddc[i] = f.powerplay.cac[i].vddc;
+  setup->voltage_response_time_us = header.voltage_time;
+  // 4.10: the MC register table; a failure turns dynamic AC timing off.
+  const McBoard board{Generation::Gfx6, f.device_id, f.revision};
+  setup->dynamic_ac_timing = mc_prepare_register_table(*access_, image, board, allocator, &setup->mc) == McRegisterStatus::Ok;
+  setup->xclk_10khz = smc_->timer_reference_khz(facts.reference_khz()) / 10;
+  setup->boot = states->boot;
+  SiPowerStatus s = si_power_->enable(*setup, firmware_->image(FirmwareKind::Smc), *si_bios_);
+  if (s == SiPowerStatus::Ok) {
+    // No display configuration reaches DPM yet (I1d): the change assumes none, as the start-up's NoDisplay does.
+    const SiStateRequest& run = states->has_performance ? states->performance : states->battery;
+    SiChangeInputs inputs;
+    inputs.adjust.ac_power = true;
+    s = si_power_->set_power_state(run, inputs);
+    if (s != SiPowerStatus::Ok) [[unlikely]] (void)si_power_->disable();
+  }
+  if (s != SiPowerStatus::Ok) [[unlikely]] {
+    dpm_status_ = s == SiPowerStatus::DpmFailed      ? si_dpm_status_name(si_power_->dpm_error())
+                  : s == SiPowerStatus::ThermalFailed ? thermal_status_name(si_power_->thermal_error())
+                                                      : si_power_status_name(s);
+    return;
+  }
+  dpm_status_ = "running";
+}
+
 BandwidthClockStatus AmdSiDevice::watermark_clocks(WatermarkClocks* out) {
+  if (AmdSiSiPower* power = si_power()) {
+    SiPowerState state;
+    if (power->snapshot(&state)) {
+      DpmLevelClocks levels[kSiMaxPerformanceLevels];
+      for (uint32_t i = 0; i < state.level_count; ++i) levels[i] = DpmLevelClocks{state.levels[i].sclk_10khz, state.levels[i].mclk_10khz};
+      return watermark_clocks_from_levels(ArrayView<const DpmLevelClocks>(levels, state.level_count), out);
+    }
+  }
+  if (AmdSiCiPower* power = ci_power()) {
+    CiPowerState state;
+    if (power->snapshot(&state)) {
+      DpmLevelClocks levels[kCiStateLevels];
+      for (uint32_t i = 0; i < state.level_count; ++i) levels[i] = DpmLevelClocks{state.levels[i].sclk_10khz, state.levels[i].mclk_10khz};
+      return watermark_clocks_from_levels(ArrayView<const DpmLevelClocks>(levels, state.level_count), out);
+    }
+  }
   if (AmdSiKvDpm* dpm = kv_dpm()) {
     KvAdjustedState state;
     KvPlatform platform;
@@ -367,9 +773,90 @@ BandwidthClockStatus AmdSiDevice::watermark_clocks(WatermarkClocks* out) {
   return watermark_clocks_current(facts.default_sclk_10khz, facts.default_mclk_10khz, out);
 }
 
+IAmdSiDpmSensors* AmdSiDevice::running_sensors() {
+  if (AmdSiKvDpm* dpm = kv_dpm()) return dpm;
+  if (AmdSiCiPower* power = ci_power()) return power;
+  if (AmdSiSiPower* power = si_power()) return power;
+  return nullptr;
+}
+
+// Section 17's facts of the running engines.
+InfoFacts AmdSiDevice::info_facts() {
+  namespace g7 = reg::gfx7;
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  InfoFacts f;
+  f.identity = facts_.identity;
+  f.internal_revision = facts_.internal_revision;
+  f.external_revision = facts_.external_revision;
+  f.memory = facts_.memory;
+  f.vram_bytes = facts_.vram_bytes;
+  f.vram_lost = vram_lost_;
+  // 9.1: the layout the engines were started with (the options were accepted, so the size is a valid one).
+  (void)vm_space_layout(options_.engine.vm_size_gib, &f.vm);
+  // 15.5: the reference clock and the registers the timer rule reads.
+  if (vbios_ && vbios_->loaded()) {
+    const VbiosFacts& v = vbios_->facts();
+    f.reference_khz = v.reference_khz();
+    f.default_sclk_10khz = v.default_sclk_10khz;
+    f.default_mclk_10khz = v.default_mclk_10khz;
+  }
+  if (info.generation == Generation::Gfx6) {
+    f.cg_clkpin_cntl = access_->read(g6::kCgClkpinCntl);
+    f.cg_clkpin_cntl_2 = access_->read(g6::kCgClkpinCntl2);
+  } else if (info.apu) {
+    f.general_pwrmgt = access_->smc_read(g7::kGeneralPwrmgt);
+  } else {
+    f.cg_clkpin_cntl = access_->smc_read(g7::kCgClkpinCntl);
+  }
+  if (engines_ && engines_->running()) {
+    const EngineReport& report = engines_->report();
+    f.mc_arb_ramcfg = report.mc_arb_ramcfg;
+    f.mc_shared_chmap = report.mc_shared_chmap;
+    f.gfx = engines_->gfx_config();
+    // What the kernel's own buffers hold: the CPU-visible window less its free space (the firmware's reservation included), and the GART
+    // range less what map_buffer() has not handed out.
+    AmdSiVram& vram = engines_->vram();
+    const uint64_t visible = vram.visible_bytes();
+    const uint64_t free = vram.free_bytes();
+    f.visible_vram_bytes = visible;
+    f.vram_pinned = f.visible_pinned = free < visible ? visible - free : 0;
+    AmdSiGart& gart = engines_->gart();
+    const uint64_t gart_free = gart.free_bytes();
+    f.gtt_bytes = gart.bytes();
+    f.gtt_pinned = gart_free < f.gtt_bytes ? f.gtt_bytes - gart_free : 0;
+    // start() succeeded only with every ring and IB test passed (7.11): the graphics ring, two compute rings (GFX6 CP rings 1 and 2, GFX7
+    // the two MEC queues) and both DMA engines.
+    f.engines_running = true;
+    f.gfx_ring_ready = true;
+    f.compute_rings_ready = 2;
+    f.dma_rings_ready = kDmaEngineCount;
+  }
+  return f;
+}
+
+// After a start or a resume: the facts, the VBIOS and the running DPM's sensors handed to the INFO device (made at the first call).
+bool AmdSiDevice::publish_info() {
+  if (!info_) {
+    info_ = UniquePointer<AmdSiInfo>::make(*context_.services.allocator, *access_, firmware_.get());
+    if (!info_) [[unlikely]] return false;
+  }
+  info_->set_facts(info_facts());
+  if (vbios_ && vbios_->loaded()) {
+    info_->set_vbios(vbios_->image(), &vbios_->strings(), vbios_->facts().firmware_revision);
+  } else {
+    info_->set_vbios(ConstByteView(), nullptr, 0);
+  }
+  info_->set_dpm_sensors(running_sensors());
+  return true;
+}
+
 void AmdSiDevice::stop_dpm() {
+  // The INFO device stops reading the sensors before DPM goes.
+  if (info_) info_->set_dpm_sensors(nullptr);
   if (kv_dpm_ && kv_dpm_->enabled()) (void)kv_dpm_->disable();
-  if (kv_dpm_) dpm_status_ = "off";
+  if (ci_power_ && ci_power_->enabled()) (void)ci_power_->disable();
+  if (si_power_ && si_power_->enabled()) (void)si_power_->disable();
+  if (kv_dpm_ || ci_power_ || si_power_) dpm_status_ = "off";
 }
 
 void AmdSiDevice::stop() {
@@ -379,15 +866,100 @@ void AmdSiDevice::stop() {
   status_ = "stopped";
 }
 
+void AmdSiDevice::quiesce() {
+  if (audio_) audio_->shutdown();
+  stop_dpm();
+  stop_video();
+  __atomic_store_n(&engines_published_, static_cast<AmdSiEngines*>(nullptr), __ATOMIC_RELEASE);
+}
+
 bool AmdSiDevice::suspend() {
   if (!started_ || !engines_ || !engines_->running()) return true;   // a probe keeps nothing in the device
   // 15.7: interrupts off, engines halted, RLC stopped, VM off; every buffer goes back (video memory is assumed lost).
-  if (audio_) audio_->shutdown();
-  stop_dpm();
-  __atomic_store_n(&engines_published_, static_cast<AmdSiEngines*>(nullptr), __ATOMIC_RELEASE);
+  quiesce();
   engines_->stop();
+  // The INFO device answers "not running" (no rings, no acceleration) until the resume.
+  if (info_) info_->set_facts(info_facts());
   status_ = "suspended";
   return true;
+}
+
+const char* recovery_status_name(RecoveryStatus status) {
+  switch (status) {
+    case RecoveryStatus::NotRunning: return "not running";
+    case RecoveryStatus::NotHung: return "not hung";
+    case RecoveryStatus::SoftReset: return "soft reset";
+    case RecoveryStatus::FullReset: return "full reset";
+    case RecoveryStatus::Failed: return "failed";
+  }
+  return "unknown";
+}
+
+uint32_t AmdSiDevice::current_hangs() {
+  return detect_hangs(chip_info(facts_.identity.chip).generation, read_hang_status(*access_));
+}
+
+RecoveryResult AmdSiDevice::recover(uint32_t extra_hangs) {
+  RecoveryResult result;
+  if (!started_ || !engines_ || !engines_->running()) return result;
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  result.hangs = current_hangs() | (extra_hangs & kHangAll);
+  if (result.hangs == 0) {
+    result.status = RecoveryStatus::NotHung;
+    return result;
+  }
+  ++recoveries_;
+  // Nothing above the engines may touch them while they are reset, and the fast routine stops seeing them. The soft reset runs while the
+  // engines' memory is still mapped (a stuck engine's last accesses land in it); the engines then give it back and start again.
+  quiesce();
+  {
+    AmdSiRlc rlc(*access_, facts_.identity.chip);
+    AmdSiCp cp(*access_, facts_.identity.chip);
+    result.soft = soft_reset(*access_, info, result.hangs, rlc, cp, display_stop(), &engines_->gating());
+  }
+  engines_->stop();
+  if (result.soft.reset_done && resume()) {
+    result.hangs_after = current_hangs();
+    if (result.hangs_after == 0) {
+      result.status = RecoveryStatus::SoftReset;
+      return result;
+    }
+    quiesce();
+    engines_->stop();
+  }
+  // 15.6: the soft reset did not help. DPM is stopped, so BACO is not "supported" (15.6 step 1): the configuration reset, or none on the
+  // APUs (amdgpu performs no full reset there and initialises again).
+  engines_->stop();
+  result.full_reset = true;
+  result.full = choose_full_reset(false);
+  const char* first = nullptr;
+  const char* second = nullptr;
+  if (!run_full_reset(result.full, &first, &second)) [[unlikely]] {
+    status_text_.clear();
+    (void)status_text_.append(first);
+    (void)status_text_.append(": ");
+    (void)status_text_.append(second);
+    status_ = status_text_.c_str();
+    if (info_) info_->set_facts(info_facts());
+    result.status = RecoveryStatus::Failed;
+    return result;
+  }
+  if (!resume()) [[unlikely]] {
+    if (info_) info_->set_facts(info_facts());
+    result.status = RecoveryStatus::Failed;
+    return result;
+  }
+  result.hangs_after = current_hangs();
+  if (result.hangs_after != 0) [[unlikely]] {
+    quiesce();
+    engines_->stop();
+    if (info_) info_->set_facts(info_facts());
+    status_ = "still hung after a full reset";
+    result.status = RecoveryStatus::Failed;
+    return result;
+  }
+  result.status = RecoveryStatus::FullReset;
+  return result;
 }
 
 bool AmdSiDevice::resume() {
@@ -428,7 +1000,14 @@ bool AmdSiDevice::resume() {
     status_ = "audio endpoints refused";
     return false;
   }
+  start_video();
   start_dpm();
+  // 15.7: video memory was lost with the suspend; the INFO device counts it.
+  ++vram_lost_;
+  if (!publish_info()) [[unlikely]] {
+    status_ = "out of memory";
+    return false;
+  }
   status_ = "running";
   return true;
 }

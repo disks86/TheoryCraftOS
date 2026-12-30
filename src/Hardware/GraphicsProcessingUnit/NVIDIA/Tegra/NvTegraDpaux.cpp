@@ -284,7 +284,7 @@ int NvTegraDpaux::transfer(NvTegraAuxMessage& m) {
     case 2: m.reply = NvTegraAuxReply::Defer; break;
     case 4: m.reply = NvTegraAuxReply::I2cNack; break;
     case 8: m.reply = NvTegraAuxReply::I2cDefer; break;
-    default: return E::kEio;   // no other reply type exists
+    default: [[unlikely]] return E::kEio;   // no other reply type exists
   }
   if (m.size == 0 || m.reply != NvTegraAuxReply::Ack) return 0;
   if (!is_read) return static_cast<int>(m.size);

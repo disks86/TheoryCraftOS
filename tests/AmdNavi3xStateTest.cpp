@@ -343,6 +343,24 @@ void test_rings() {
   AmdCorePm4Writer w(ArrayView<uint32_t>(buf.data(), buf.size()), CpGeneration::kGfx11);
   CHECK(emit_register_writes(w, sc.writes()) && w.written() == 5);   // one SET_CONTEXT_REG of 3
   CHECK(buf[0] == hardware::amd_core::pm4::type3_header(0x69, 3) && buf[1] == 0x1BA && buf[2] == 0x4020);
+  {
+    // User-config registers past 0x31000 (the attribute ring's SPI_GS_THROTTLE_CNTL1 at 0x31110): one SET_UCONFIG_REG with offset
+    // 0x444; an offset past the space (0x3FFFF) is refused.
+    RegList hi(ArrayView<RegWrite>(storage, 16));
+    hi.add(hardware::amd_core::pm4::RegisterSpace::kUconfig, 0x444, 0x12355123u);
+    hi.add(hardware::amd_core::pm4::RegisterSpace::kUconfig, 0x445, 0x0001544Du);
+    std::vector<uint32_t> hb(8, 0);
+    AmdCorePm4Writer hw(ArrayView<uint32_t>(hb.data(), hb.size()), CpGeneration::kGfx11);
+    CHECK(emit_register_writes(hw, hi.writes()) && hw.written() == 4);
+    CHECK(hb[0] == hardware::amd_core::pm4::type3_header(0x79, 2) && hb[1] == 0x444 && hb[2] == 0x12355123u && hb[3] == 0x0001544Du);
+    RegList past(ArrayView<RegWrite>(storage, 16));
+    past.add(hardware::amd_core::pm4::RegisterSpace::kUconfig, 0x4000, 1);
+    AmdCorePm4Writer pw(ArrayView<uint32_t>(hb.data(), hb.size()), CpGeneration::kGfx11);
+    CHECK(!emit_register_writes(pw, past.writes()) && !pw.ok());
+    std::vector<uint32_t> tiny(2, 0);
+    AmdCorePm4Writer tw(ArrayView<uint32_t>(tiny.data(), tiny.size()), CpGeneration::kGfx11);
+    CHECK(!emit_register_writes(tw, hi.writes()));   // no room
+  }
   RegList cs(ArrayView<RegWrite>(storage, 16));
   CHECK(scratch_registers(Scratch{32, 1024, 0x0123456700ull}, true, cs) && find<r::ComputeTmpringSize>(cs) == 0x4020 &&
         find<r::ComputeDispatchScratchBaseLo>(cs) == 0x01234567);

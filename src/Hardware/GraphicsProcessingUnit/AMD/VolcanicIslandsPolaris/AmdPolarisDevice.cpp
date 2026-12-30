@@ -206,6 +206,7 @@ void AmdPolarisDevice::start_graphics() {
   chip.info = &chip_info(facts_.identity.chip);
   chip.gfx = gfx_;
   chip.raster = engines_->constants().raster.first();
+  chip.row_size_kib = engines_->constants().row_size_kib;   // (the 2D surfaces of multisampling)
   graphics_ = UniquePointer<AmdPolarisGraphicsDevice>::make(allocator, allocator, chip, *graphics_queue_);
   // Without it the instance still drives the display and the probe; graphics_device() stays null.
   if (!graphics_ || !graphics_->initialize()) [[unlikely]] {

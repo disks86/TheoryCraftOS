@@ -48,6 +48,45 @@ constexpr uint32_t kMaxLiterals = 64;
 constexpr uint32_t kMaxNesting = 64;   // IF levels (one bit each in Translator::else_seen_)
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
+// Vertex input formats (UscVertexFormat, numbered as graphics::VertexFormat).
+enum class VType : uint8_t { Float, Unorm8, Snorm8, Uint8, Sint8, Unorm16, Snorm16, Uint16, Sint16, Half, Uint32, Sint32 };
+constexpr uint32_t kFirstPacked = static_cast<uint32_t>(UscVertexFormat::Bgra8Unorm);
+constexpr bool vertex_packed(UscVertexFormat f) { return static_cast<uint32_t>(f) >= kFirstPacked; }
+constexpr VType vertex_type(UscVertexFormat f) { return vertex_packed(f) ? VType::Unorm8 : static_cast<VType>(static_cast<uint32_t>(f) / 4); }
+constexpr uint32_t vertex_components(UscVertexFormat f) {
+  if (f == UscVertexFormat::Rg11B10Float || f == UscVertexFormat::Bgrx8Unorm) return 3;
+  return vertex_packed(f) ? 4 : static_cast<uint32_t>(f) % 4 + 1;
+}
+constexpr bool vertex_integer(UscVertexFormat f) {
+  if (f == UscVertexFormat::Rgb10A2Uint) return true;
+  if (vertex_packed(f)) return false;
+  const VType t = vertex_type(f);
+  return t == VType::Uint8 || t == VType::Sint8 || t == VType::Uint16 || t == VType::Sint16 || t == VType::Uint32 || t == VType::Sint32;
+}
+// Whether the program converts the input (everything but 32-bit floats and integers, which are read where the PDS put them).
+constexpr bool vertex_converts(UscVertexFormat f) {
+  if (vertex_packed(f)) return true;
+  const VType t = vertex_type(f);
+  return t != VType::Float && t != VType::Uint32 && t != VType::Sint32;
+}
+constexpr uint32_t vertex_field_bits(VType t) {
+  switch (t) {
+    case VType::Unorm8: case VType::Snorm8: case VType::Uint8: case VType::Sint8: return 8;
+    case VType::Unorm16: case VType::Snorm16: case VType::Uint16: case VType::Sint16: case VType::Half: return 16;
+    default: return 32;
+  }
+}
+// The divisors of the normalised fields as floats, and their reciprocals rounded to nearest (2^n - 1 for unorm, 2^(n-1) - 1 for snorm).
+struct NormDivisor {
+  uint32_t bits;
+  uint32_t divisor, reciprocal;
+};
+constexpr NormDivisor kUnormDivisors[] = {{2, 0x40400000u, 0x3EAAAAABu}, {8, 0x437F0000u, 0x3B808081u}, {10, 0x447FC000u, 0x3A802008u},
+                                          {16, 0x477FFF00u, 0x37800080u}};
+constexpr NormDivisor kSnormDivisors[] = {{8, 0x42FE0000u, 0x3C010204u}, {16, 0x46FFFE00u, 0x38000100u}};
+constexpr uint32_t kF32NegOne = 0xBF800000u;
+constexpr uint32_t kF32Rebias = 112u << 23;   // (127 - 15) << 23: a 5-bit exponent of bias 15 moved to the bias 127 of binary32
+
 // An operand: a register and the source modifiers asked for (absolute value first, then negation).
 struct Opnd {
   Regbank bank = Regbank::kSpecial;
@@ -306,8 +345,9 @@ enum class Fail : uint8_t { None, Unsupported, TooLarge, OutOfMemory, Parse, Int
 class Translator {
  public:
   Translator(allocators::IAllocator& allocator, const gcn::TgsiShader& program, const gpu::ShaderOptions& options, const UscColourFormat* formats,
-             gpu::ShaderBinary& out)
-      : allocator_(allocator), p_(program), options_(options), formats_(formats), out_(out), groups_(allocator) {}
+             const UscVertexFormat* inputs, uint32_t added_point_size, ArrayView<const gpu::ShaderLink> flat_outputs, gpu::ShaderBinary& out)
+      : allocator_(allocator), p_(program), options_(options), formats_(formats), inputs_(inputs), added_point_size_(added_point_size),
+        flat_outputs_(flat_outputs), out_(out), groups_(allocator) {}
 
   [[nodiscard]] gpu::ShaderError run();
 
@@ -364,6 +404,11 @@ class Translator {
   bool sign(const Opnd& d, const Opnd& x);
   bool uvsw(uint32_t address, const Opnd& value, bool last);
   bool wdf();
+  // Vertex inputs (compile_vertex): the conversion of IN[i] from its memory format into its four temporaries.
+  [[nodiscard]] bool convert_input(uint32_t input);
+  bool field(const Opnd& d, const Opnd& raw, uint32_t offset, uint32_t bits, bool is_signed);
+  bool divide_exact(const Opnd& d, const Opnd& x, uint32_t divisor_bits, uint32_t reciprocal_bits);
+  bool small_float(const Opnd& d, const Opnd& magnitude, uint32_t mantissa_bits);
   // TEX / TXB / TXL: one SMP backend group, WDF, then the moves to the destination.
   bool texture(const gcn::TgsiInst& inst);
   // Conditional execution (UscSemantics section 9): IF / UIF, ELSE, ENDIF on the execution-mask counter.
@@ -379,6 +424,9 @@ class Translator {
   const gcn::TgsiShader& p_;
   const gpu::ShaderOptions& options_;
   const UscColourFormat* formats_;   // kMaxColourTargets entries
+  const UscVertexFormat* inputs_;    // gcn::TgsiShader::kMaxInputs entries
+  uint32_t added_point_size_;        // vertex: the point size written in place of the program's (float bits), kNone for the program's own
+  ArrayView<const gpu::ShaderLink> flat_outputs_;   // vertex: the outputs (by semantic and index) laid out after the others
   gpu::ShaderBinary& out_;
   List<UscGroup> groups_;
   Fail fail_ = Fail::None;
@@ -394,12 +442,20 @@ class Translator {
   uint32_t outputs_written_ = 0;
   uint32_t constant_rows_ = 0;
   uint32_t attributes_ = 0;
+  uint32_t converted_ = 0;   // vertex: bit i, IN[i] is converted into its temporaries by the prologue
   // Varying slots: per input (fragment) or output (vertex), kNone for none.
   uint32_t slot_[gcn::TgsiShader::kMaxOutputs] = {};
   uint32_t slots_ = 0;
+  uint32_t flat_slots_ = 0;   // vertex: the last flat_slots_ slots are the outputs flat_outputs_ names
   uint32_t point_size_output_ = kNone;
+  bool point_size_ = false;   // vertex: the UVS has a point size (the program's PSIZE output or added_point_size_)
   uint32_t depth_output_ = kNone;   // fragment: the POSITION output whose z is the depth fed back through DEPTHF
   bool perspective_ = false;
+  // Fragment: the POSITION input (kNone without one), the components the program may read (bit c, from every swizzle that names it), and
+  // the coefficient set its z is iterated into (kNone when z is not read).
+  uint32_t position_input_ = kNone;
+  uint32_t position_reads_ = 0;
+  uint32_t z_set_ = kNone;
   // Conditional execution: the temporary holding the instance's mask count (kNone without IF / UIF), the IF nesting depth and, per level,
   // whether its ELSE was seen (bit n for depth n + 1).
   uint32_t mask_register_ = kNone;
@@ -450,11 +506,20 @@ bool Translator::fetch(const gcn::TgsiSrc& s, uint32_t component, Opnd* out) {
     case TgsiFile::In:
       if (s.index >= p_.inputs) [[unlikely]] return fail(Fail::Parse, "IN index past its declaration");
       if (p_.fragment) {
-        if (slot_[s.index] == kNone) [[unlikely]] return fail(Fail::Unsupported, "the fragment position and face inputs are not translated yet");
+        if (slot_[s.index] == kNone && s.index != position_input_) [[unlikely]]
+          return fail(Fail::Unsupported, "the fragment face input is not translated yet");
         o = make_reg(Regbank::kTemp, in_base_ + 4u * s.index + c);
       } else {
-        o = make_reg(Regbank::kVtxin, 4u * s.index + c);
         attributes_ |= 1u << s.index;
+        const UscVertexFormat f = inputs_[s.index];
+        if (c >= vertex_components(f)) {
+          // A component the format does not have: 0, the fourth 1 (an integer format's integer 1).
+          o = constant(c < 3 ? 0u : vertex_integer(f) ? 1u : kF32One);
+        } else if (converted_ & (1u << s.index)) {
+          o = make_reg(Regbank::kTemp, in_base_ + 4u * s.index + c);
+        } else {
+          o = make_reg(Regbank::kVtxin, 4u * s.index + c);
+        }
       }
       break;
     case TgsiFile::Const:
@@ -1044,9 +1109,25 @@ bool Translator::layout() {
   if (p_.fragment) {
     for (uint32_t i = 0; i < p_.inputs; ++i) {
       const gcn::TgsiSemantic sem = p_.input_semantic[i];
-      if (sem == gcn::TgsiSemantic::Position || sem == gcn::TgsiSemantic::Face) continue;   // refused when read (fetch)
+      if (sem == gcn::TgsiSemantic::Face) continue;   // refused when read (fetch)
+      if (sem == gcn::TgsiSemantic::Position) {
+        if (position_input_ != kNone) [[unlikely]] return fail(Fail::Parse, "two fragment position inputs");
+        position_input_ = i;
+        continue;
+      }
       slot_[i] = slots_++;
       perspective_ |= !p_.input_flat[i];
+    }
+    if (position_input_ != kNone) {
+      // The components any source names (a swizzle entry counts whatever the write mask, so z and w are iterated only when a source names them).
+      for (const gcn::TgsiInst& inst : p_.instructions) {
+        for (uint32_t k = 0; k < inst.src_count && k < 3; ++k) {
+          const gcn::TgsiSrc& s = inst.src[k];
+          if (s.file != TgsiFile::In || s.index != position_input_) continue;
+          for (uint8_t c : s.swizzle) position_reads_ |= 1u << (c & 3u);
+        }
+      }
+      if (position_reads_ & 4u) z_set_ = 1 + 4 * slots_;
     }
     for (uint32_t i = 0; i < p_.outputs; ++i) {
       const gcn::TgsiSemantic sem = p_.output_semantic[i];
@@ -1059,21 +1140,34 @@ bool Translator::layout() {
         return fail(Fail::Unsupported, "a fragment output other than a colour or the depth (POSITION)");
     }
   } else {
-    for (uint32_t i = 0; i < p_.outputs; ++i) {
-      const gcn::TgsiSemantic sem = p_.output_semantic[i];
-      if (sem == gcn::TgsiSemantic::Position) continue;
-      if (sem == gcn::TgsiSemantic::PointSize) {
-        point_size_output_ = i;
-        continue;
+    // The varyings in two runs, each in declaration order: first those the fragment program interpolates, then those it reads flat
+    // (flat_outputs_), as the PPP takes the f32_linear values of STATE_VARYING0 before the f32_flat ones.
+    for (uint32_t run = 0; run < 2; ++run) {
+      for (uint32_t i = 0; i < p_.outputs; ++i) {
+        const gcn::TgsiSemantic sem = p_.output_semantic[i];
+        if (sem == gcn::TgsiSemantic::Position) continue;
+        if (sem == gcn::TgsiSemantic::PointSize) {
+          point_size_output_ = i;
+          continue;
+        }
+        bool flat = false;
+        for (const gpu::ShaderLink& l : flat_outputs_) flat |= l.semantic == sem && l.semantic_index == p_.output_semantic_index[i];
+        if (flat != (run == 1)) continue;
+        slot_[i] = slots_++;
+        flat_slots_ += flat ? 1u : 0u;
       }
-      slot_[i] = slots_++;
     }
-    const uint32_t uvs = 4 + 4 * slots_ + (point_size_output_ != kNone ? 1 : 0);
+    point_size_ = point_size_output_ != kNone || added_point_size_ != kNone;
+    const uint32_t uvs = 4 + 4 * slots_ + (point_size_ ? 1 : 0);
     if (uvs > kUscVertexOutputs) [[unlikely]] return fail(Fail::TooLarge, "more vertex outputs than the UVS holds");
+  }
+  if (!p_.fragment) {
+    for (uint32_t i = 0; i < p_.inputs; ++i)
+      if (vertex_converts(inputs_[i])) converted_ |= 1u << i;
   }
   out_base_ = 4 * p_.temps;
   in_base_ = out_base_ + 4 * p_.outputs;
-  scratch_base_ = in_base_ + (p_.fragment ? 4 * p_.inputs : 0);
+  scratch_base_ = in_base_ + (p_.fragment || converted_ != 0 ? 4 * p_.inputs : 0);
   temporaries_ = scratch_base_ + kUscScratchRegisters;
   for (const gcn::TgsiInst& inst : p_.instructions) {
     if (inst.op == TgsiOp::If || inst.op == TgsiOp::Uif) {
@@ -1109,7 +1203,15 @@ bool Translator::layout() {
 bool Translator::prologue() {
   // Every instance starts in the program's outermost level: mask count 0 (Pe is 1 when an instance starts).
   if (mask_register_ != kNone && !mov(make_reg(Regbank::kTemp, mask_register_), constant(0))) return false;
-  if (!p_.fragment) return true;
+  if (!p_.fragment) {
+    for (uint32_t i = 0; i < p_.inputs; ++i) {
+      if (!(converted_ & (1u << i))) continue;
+      scratch_used_ = 0;
+      if (!convert_input(i)) return false;
+    }
+    scratch_used_ = 0;
+    return true;
+  }
   bool any = false;
   for (uint32_t i = 0; i < p_.inputs; ++i) {
     if (slot_[i] == kNone) continue;
@@ -1131,6 +1233,31 @@ bool Translator::prologue() {
     if (!emit(s)) return false;
     any = true;
   }
+  if (position_input_ != kNone) {
+    // The fragment's position: x and y from the special registers x_p / y_p, z and w iterated (1D, without perspective) from their sets.
+    const uint32_t base = in_base_ + 4u * position_input_;
+    if (!mov(make_reg(Regbank::kTemp, base), make_reg(Regbank::kSpecial, static_cast<uint32_t>(Sr::kXP))) ||
+        !mov(make_reg(Regbank::kTemp, base + 1), make_reg(Regbank::kSpecial, static_cast<uint32_t>(Sr::kYP))))
+      return false;
+    const uint32_t sets[2] = {z_set_, (position_reads_ & 8u) ? 0u : kNone};
+    for (uint32_t k = 0; k < 2; ++k) {
+      if (sets[k] == kNone) continue;
+      Spec s;
+      PartSpec& be = s.phase[kUscPhaseBackend];
+      be.present = true;
+      be.set = BitSet::kBackend;
+      be.variant = static_cast<uint32_t>(BackendVariant::kFitr);
+      be.add(usc_value(BackendField::kPFitr, 0u));
+      be.add(usc_value(BackendField::kDrc, 0u));
+      be.add(usc_value(BackendField::kIterMode, IterMode::kPixel));
+      be.add(usc_value(BackendField::kSatFitr, 0u));
+      be.add(usc_value(BackendField::kCountFitr, 1u));
+      s.src[0] = make_reg(Regbank::kCoeff, 4u * sets[k]);
+      s.src[3] = make_reg(Regbank::kTemp, base + 2 + k);
+      if (!emit(s)) return false;
+      any = true;
+    }
+  }
   if (!any) return true;
   return wdf();
 }
@@ -1145,6 +1272,133 @@ bool Translator::wdf() {
   s.phase[0].set = BitSet::kCtrl;
   s.phase[0].variant = static_cast<uint32_t>(CtrlVariant::kWdf);
   return emit(s);
+}
+
+// The field of `bits` bits at bit `offset` of `raw`, zero- or sign-extended.
+bool Translator::field(const Opnd& d, const Opnd& raw, uint32_t offset, uint32_t bits, bool is_signed) {
+  if (bits >= 32) return mov(d, raw);
+  if (is_signed) {
+    // Up to the top, then arithmetically down.
+    const uint32_t left = 32 - offset - bits;
+    Opnd up = raw;
+    if (left != 0) {
+      up = scratch();
+      if (!shift(up, raw, constant(left), Shift2Op::kLsl)) return false;
+    }
+    return shift(d, up, constant(32 - bits), Shift2Op::kAsrTwb);
+  }
+  const uint32_t mask = (1u << bits) - 1;
+  if (offset == 0) return logical(d, raw, constant(mask), LogicalOp::kAnd);
+  if (offset + bits == 32) return shift(d, raw, constant(offset), Shift2Op::kShr);
+  const Opnd down = scratch();
+  return shift(down, raw, constant(offset), Shift2Op::kShr) && logical(d, down, constant(mask), LogicalOp::kAnd);
+}
+
+// d = x / divisor, correctly rounded: q = x r, then q + (x - q divisor) r (r the reciprocal rounded to nearest).
+bool Translator::divide_exact(const Opnd& d, const Opnd& x, uint32_t divisor_bits, uint32_t reciprocal_bits) {
+  const Opnd q = scratch(), residual = scratch();
+  return mul(q, x, constant(reciprocal_bits)) && mad(residual, q, constant(divisor_bits | kF32NegZero), x) && mad(d, residual, constant(reciprocal_bits), q);
+}
+
+// A float of a 5-bit exponent (bias 15) and `mantissa_bits` bits of mantissa, without its sign, to binary32 (see UscVertexFormat).
+bool Translator::small_float(const Opnd& d, const Opnd& magnitude, uint32_t mantissa_bits) {
+  const Opnd placed = scratch(), normal = scratch(), denormal = scratch(), special = scratch();
+  const Opnd below = scratch(), finite = scratch(), above = scratch();
+  const uint32_t denormal_scale = (113u - mantissa_bits) << 23;   // 2^(-14 - m)
+  return shift(placed, magnitude, constant(23 - mantissa_bits), Shift2Op::kLsl) &&
+         imadd(normal, placed, constant(1), constant(kF32Rebias), false) &&
+         unpack(denormal, magnitude, PckFormat::kU32) && mul(denormal, denormal, constant(denormal_scale)) &&
+         logical(special, placed, constant(0x7F800000u), LogicalOp::kOr) &&
+         // exponent field 0: the denormal; 31: infinity or NaN; else the normal value.
+         imadd(below, magnitude, constant(1), constant(0u - (1u << mantissa_bits)), true) &&
+         select(finite, below, TstOp::kGez, TstType::kS32, normal, denormal) &&
+         imadd(above, magnitude, constant(1), constant(0u - (31u << mantissa_bits)), true) &&
+         select(d, above, TstOp::kGez, TstType::kS32, special, finite);
+}
+
+bool Translator::convert_input(uint32_t input) {
+  const UscVertexFormat f = inputs_[input];
+  const VType t = vertex_type(f);
+  attributes_ |= 1u << input;   // (fetched by the vertex PDS program whether or not the program reads it)
+  for (uint32_t c = 0; c < vertex_components(f); ++c) {
+    scratch_used_ = 0;
+    const Opnd d = make_reg(Regbank::kTemp, in_base_ + 4u * input + c);
+    Opnd raw = make_reg(Regbank::kVtxin, 4u * input);
+    uint32_t offset = 0, bits = 0;
+    enum class Kind : uint8_t { Unorm, Snorm, Uint, Sint, Half, SmallFloat } kind = Kind::Unorm;
+    switch (f) {
+      case UscVertexFormat::Bgra8Unorm:
+      case UscVertexFormat::Bgrx8Unorm: {
+        constexpr uint32_t kByte[4] = {2, 1, 0, 3};   // B, G, R, A in memory read as (R, G, B, A)
+        offset = 8 * kByte[c];
+        bits = 8;
+        break;
+      }
+      case UscVertexFormat::Rgb10A2Unorm:
+      case UscVertexFormat::Rgb10A2Uint:
+        offset = 10 * c;
+        bits = c == 3 ? 2 : 10;
+        kind = f == UscVertexFormat::Rgb10A2Uint ? Kind::Uint : Kind::Unorm;
+        break;
+      case UscVertexFormat::Rg11B10Float:
+        offset = 11 * c;
+        bits = c == 2 ? 10 : 11;
+        kind = Kind::SmallFloat;
+        break;
+      default: {
+        bits = vertex_field_bits(t);
+        const uint32_t position = c * bits;
+        raw = make_reg(Regbank::kVtxin, 4u * input + position / 32);
+        offset = position % 32;
+        switch (t) {
+          case VType::Unorm8: case VType::Unorm16: kind = Kind::Unorm; break;
+          case VType::Snorm8: case VType::Snorm16: kind = Kind::Snorm; break;
+          case VType::Uint8: case VType::Uint16: kind = Kind::Uint; break;
+          case VType::Sint8: case VType::Sint16: kind = Kind::Sint; break;
+          case VType::Half: kind = Kind::Half; break;
+          default: return fail(Fail::Internal, "a vertex format that needs no conversion");
+        }
+        break;
+      }
+    }
+    bool ok = true;
+    switch (kind) {
+      case Kind::Unorm:
+      case Kind::Snorm: {
+        const bool snorm = kind == Kind::Snorm;
+        const NormDivisor* divisor = nullptr;
+        for (const NormDivisor& n : snorm ? ArrayView<const NormDivisor>(kSnormDivisors) : ArrayView<const NormDivisor>(kUnormDivisors))
+          if (n.bits == bits) divisor = &n;
+        if (divisor == nullptr) [[unlikely]] return fail(Fail::Internal, "a normalised field width without its divisor");
+        const Opnd value = scratch(), as_float = scratch();
+        ok = field(value, raw, offset, bits, snorm) && unpack(as_float, value, snorm ? PckFormat::kS32 : PckFormat::kU32);
+        if (snorm) {
+          const Opnd quotient = scratch();
+          ok = ok && divide_exact(quotient, as_float, divisor->divisor, divisor->reciprocal) &&
+               minmax(d, quotient, constant(kF32NegOne), TstType::kF32, true);   // (the most negative value is -1, as the one above it)
+        } else {
+          ok = ok && divide_exact(d, as_float, divisor->divisor, divisor->reciprocal);
+        }
+        break;
+      }
+      case Kind::Uint:
+      case Kind::Sint: ok = field(d, raw, offset, bits, kind == Kind::Sint); break;
+      case Kind::SmallFloat: {
+        const Opnd value = scratch();
+        ok = field(value, raw, offset, bits, false) && small_float(d, value, bits - 5);
+        break;
+      }
+      case Kind::Half: {
+        const Opnd h = scratch(), magnitude = scratch(), value = scratch(), sign = scratch(), placed = scratch();
+        ok = field(h, raw, offset, 16, false) && logical(magnitude, h, constant(0x7FFFu), LogicalOp::kAnd) && small_float(value, magnitude, 10) &&
+             logical(sign, h, constant(0x8000u), LogicalOp::kAnd) && shift(placed, sign, constant(16), Shift2Op::kLsl) &&
+             logical(d, value, placed, LogicalOp::kOr);
+        break;
+      }
+    }
+    if (!ok || fail_ != Fail::None) return false;
+  }
+  return true;
 }
 
 // TEX / TXB / TXL (UscSemantics section 10, SMP): S0 the image state (four shared registers), S1 the first of the coordinates (consecutive
@@ -1238,16 +1492,20 @@ bool Translator::epilogue() {
   const bool standalone = options_.standalone;
   if (!p_.fragment) {
     // Every component of every output, in UVS order; the last one ends the task.
-    struct Write { uint32_t address; uint32_t reg; };
+    struct Write { uint32_t address; Opnd value; };
     Write writes[kUscVertexOutputs];
     uint32_t n = 0;
     for (uint32_t i = 0; i < p_.outputs; ++i) {
       const gcn::TgsiSemantic sem = p_.output_semantic[i];
       if (sem == gcn::TgsiSemantic::PointSize) continue;
       const uint32_t base = sem == gcn::TgsiSemantic::Position ? 0u : 4u + 4u * slot_[i];
-      for (uint32_t c = 0; c < 4; ++c) writes[n++] = Write{base + c, out_base_ + 4u * i + c};
+      for (uint32_t c = 0; c < 4; ++c) writes[n++] = Write{base + c, make_reg(Regbank::kTemp, out_base_ + 4u * i + c)};
     }
-    if (point_size_output_ != kNone) writes[n++] = Write{4u + 4u * slots_, out_base_ + 4u * point_size_output_};
+    if (added_point_size_ != kNone) {
+      writes[n++] = Write{4u + 4u * slots_, constant(added_point_size_)};   // (in place of the program's own)
+    } else if (point_size_output_ != kNone) {
+      writes[n++] = Write{4u + 4u * slots_, make_reg(Regbank::kTemp, out_base_ + 4u * point_size_output_)};
+    }
     // Ascending UVS addresses.
     for (uint32_t i = 1; i < n; ++i) {
       for (uint32_t j = i; j > 0 && writes[j - 1].address > writes[j].address; --j) {
@@ -1257,7 +1515,7 @@ bool Translator::epilogue() {
       }
     }
     for (uint32_t i = 0; i < n; ++i) {
-      if (!uvsw(writes[i].address, make_reg(Regbank::kTemp, writes[i].reg), standalone && i + 1 == n)) return false;
+      if (!uvsw(writes[i].address, writes[i].value, standalone && i + 1 == n)) return false;
     }
     if (n == 0 && standalone) {
       Spec s;
@@ -1268,7 +1526,7 @@ bool Translator::epilogue() {
       s.end = true;
       return emit(s);
     }
-    out_.metadata.target[usc_target::kVertexOutputs] = 4 + 4 * slots_ + (point_size_output_ != kNone ? 1 : 0);
+    out_.metadata.target[usc_target::kVertexOutputs] = 4 + 4 * slots_ + (point_size_ ? 1 : 0);
     return true;
   }
   // Fragment: COLOR[k] to target k (COLOR0 to every target with FS_COLOR0_WRITES_ALL_CBUFS). The targets take the pixel output registers in
@@ -1642,14 +1900,23 @@ bool Translator::finish() {
   m.target[usc_target::kTemporaries] = temporaries_;
   m.target[usc_target::kSharedRegisters] = m.uniform_count;
   m.target[usc_target::kVertexInputs] = p_.fragment ? 0 : 4 * p_.inputs;
-  m.target[usc_target::kPointSizeOffset] = (!p_.fragment && point_size_output_ != kNone) ? 4 + 4 * slots_ : kNone;
+  m.target[usc_target::kPointSizeOffset] = (!p_.fragment && point_size_) ? 4 + 4 * slots_ : kNone;
   m.target[usc_target::kVaryingSlots] = slots_;
-  m.target[usc_target::kCoefficients] = p_.fragment && slots_ != 0 ? 4 * (1 + 4 * slots_) : 0;
-  m.target[usc_target::kCoefficientW] = p_.fragment && perspective_ ? 0 : kNone;
+  m.target[usc_target::kFlatSlots] = p_.fragment ? 0 : flat_slots_;
+  const bool position_w = (position_reads_ & 8u) != 0;
+  uint32_t sets = slots_ != 0 ? 1 + 4 * slots_ : position_w ? 1 : 0;
+  if (z_set_ != kNone) sets = z_set_ + 1;
+  m.target[usc_target::kCoefficients] = p_.fragment ? 4 * sets : 0;
+  m.target[usc_target::kCoefficientW] = p_.fragment && (perspective_ || position_w) ? 0 : kNone;
+  m.target[usc_target::kCoefficientZ] = p_.fragment ? z_set_ : kNone;
   m.target[usc_target::kGroups] = assembly.groups;
   m.target[usc_target::kDepthFeedback] = depth_output_ != kNone ? 1u : 0u;
   m.target[usc_target::kTextureStateBase] = texture_first_;
   m.target[usc_target::kTextureCount] = texture_count_;
+  uint32_t plain_2d = 0;
+  for (uint32_t i = 0; i < gcn::TgsiShader::kMaxSamplers; ++i)
+    plain_2d |= ((samplers_used_ >> i & 1u) != 0 && p_.sampler_target[i] == gcn::TgsiShader::kTarget2D ? 1u : 0u) << i;
+  m.target[usc_target::kTextureTargets2D] = plain_2d;
   return true;
 }
 
@@ -1680,24 +1947,18 @@ gpu::ShaderError Translator::run() {
 
 }  // namespace
 
-gpu::ShaderError PvrRogueShaderBackend::compile(const gpu::ShaderSource& source, const gpu::ShaderOptions& options, gpu::ShaderBinary& out) const {
-  constexpr UscColourFormat kAllF32[kMaxColourTargets] = {};
-  return compile_for_targets(source, options, ArrayView<const UscColourFormat>(kAllF32, kMaxColourTargets), out);
-}
+namespace {
 
-gpu::ShaderError PvrRogueShaderBackend::compile_for_targets(const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
-                                                            ArrayView<const UscColourFormat> formats, gpu::ShaderBinary& out) const {
+gpu::ShaderError compile_program(allocators::IAllocator& allocator, const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
+                                 ArrayView<const UscColourFormat> formats, ArrayView<const UscVertexFormat> inputs, uint32_t point_size,
+                                 ArrayView<const gpu::ShaderLink> flat_outputs, gpu::ShaderBinary& out) {
   out.message = "";
   out.line = 0;
   out.metadata = gpu::ShaderMetadata{};
-  if (!supports(source.stage)) [[unlikely]] {
+  if (source.stage != gpu::ShaderBackendStage::Vertex && source.stage != gpu::ShaderBackendStage::Fragment) [[unlikely]] {
     out.message = "the USC backend compiles vertex and fragment programs";
     return gpu::ShaderError::BadArgument;
   }
-  gcn::TgsiShader storage(allocator_);
-  gpu::ShaderError error;
-  const gcn::TgsiShader* program = gpu::shader_parsed_source(allocator_, source, storage, out, &error);
-  if (!program) [[unlikely]] return error;
   UscColourFormat chosen[kMaxColourTargets] = {};
   for (uint32_t t = 0; t < kMaxColourTargets; ++t) {
     const UscColourFormat* f = formats.try_at(t);
@@ -1713,8 +1974,60 @@ gpu::ShaderError PvrRogueShaderBackend::compile_for_targets(const gpu::ShaderSou
     out.message = "fewer colour target formats than colour targets";
     return gpu::ShaderError::BadArgument;
   }
-  Translator translator(allocator_, *program, options, chosen, out);
+  UscVertexFormat vertex[gcn::TgsiShader::kMaxInputs];
+  for (UscVertexFormat& f : vertex) f = UscVertexFormat::Float4;
+  for (uint32_t i = 0; i < gcn::TgsiShader::kMaxInputs; ++i) {
+    const UscVertexFormat* f = inputs.try_at(i);
+    if (f == nullptr) break;
+    if (static_cast<uint32_t>(*f) >= kUscVertexFormats) [[unlikely]] {
+      out.message = "a vertex input format the USC backend does not know";
+      return gpu::ShaderError::BadArgument;
+    }
+    vertex[i] = *f;
+  }
+  if (inputs.size() > gcn::TgsiShader::kMaxInputs) [[unlikely]] {
+    out.message = "more vertex input formats than TGSI inputs";
+    return gpu::ShaderError::BadArgument;
+  }
+  gcn::TgsiShader storage(allocator);
+  gpu::ShaderError error;
+  const gcn::TgsiShader* program = gpu::shader_parsed_source(allocator, source, storage, out, &error);
+  if (!program) [[unlikely]] return error;
+  Translator translator(allocator, *program, options, chosen, vertex, point_size, flat_outputs, out);
   return translator.run();
+}
+
+}  // namespace
+
+uint32_t usc_vertex_format_bytes(UscVertexFormat format) {
+  const uint32_t value = static_cast<uint32_t>(format);
+  if (value >= kUscVertexFormats) return 0;
+  if (vertex_packed(format)) return 4;
+  const uint32_t field = vertex_field_bits(vertex_type(format)) / 8;
+  return field * vertex_components(format);
+}
+
+gpu::ShaderError PvrRogueShaderBackend::compile(const gpu::ShaderSource& source, const gpu::ShaderOptions& options, gpu::ShaderBinary& out) const {
+  constexpr UscColourFormat kAllF32[kMaxColourTargets] = {};
+  return compile_program(allocator_, source, options, ArrayView<const UscColourFormat>(kAllF32, kMaxColourTargets), ArrayView<const UscVertexFormat>(), kNone,
+                         ArrayView<const gpu::ShaderLink>(), out);
+}
+
+gpu::ShaderError PvrRogueShaderBackend::compile_for_targets(const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
+                                                            ArrayView<const UscColourFormat> formats, gpu::ShaderBinary& out) const {
+  return compile_program(allocator_, source, options, formats, ArrayView<const UscVertexFormat>(), kNone, ArrayView<const gpu::ShaderLink>(), out);
+}
+
+gpu::ShaderError PvrRogueShaderBackend::compile_vertex(const gpu::ShaderSource& source, const gpu::ShaderOptions& options,
+                                                       ArrayView<const UscVertexFormat> inputs, gpu::ShaderBinary& out, bool point_size,
+                                                       uint32_t point_size_bits, ArrayView<const gpu::ShaderLink> flat_outputs) const {
+  if (source.stage != gpu::ShaderBackendStage::Vertex) [[unlikely]] {
+    out.message = "vertex input formats are for vertex programs";
+    return gpu::ShaderError::BadArgument;
+  }
+  constexpr UscColourFormat kAllF32[kMaxColourTargets] = {};
+  return compile_program(allocator_, source, options, ArrayView<const UscColourFormat>(kAllF32, kMaxColourTargets), inputs,
+                         point_size ? point_size_bits : kNone, flat_outputs, out);
 }
 
 bool usc_build_end_of_tile(uint32_t targets, uint32_t first_shared, ByteBuffer& code) {

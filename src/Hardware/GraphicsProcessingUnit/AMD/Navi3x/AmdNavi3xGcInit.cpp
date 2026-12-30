@@ -107,10 +107,33 @@ void AmdNavi3xGcInit::fini() {
 }
 
 bool AmdNavi3xGcInit::suspend() {
-  if (!initialised() || suspended_) [[unlikely]] return false;
+  if (done_ == 0 || suspended_) [[unlikely]] return false;
   undo_from(done_);
   suspended_ = true;
   return true;
+}
+
+GcInitResult AmdNavi3xGcInit::restart_from(GcStep first) {
+  if (!initialised() || suspended_) [[unlikely]] return GcInitResult{false, GcStep::kCount};
+  uint32_t from = plan_.count;
+  for (uint32_t i = 0; i < plan_.count; ++i) {
+    // (the plan keeps the order of the GcStep values)
+    if (static_cast<uint8_t>(plan_.steps[i]) >= static_cast<uint8_t>(first)) {
+      from = i;
+      break;
+    }
+  }
+  done_ = from;
+  for (uint32_t i = from; i < plan_.count; ++i) {
+    const GcStep step = plan_.steps[i];
+    if (!steps_.run(step)) [[unlikely]] {
+      for (uint32_t j = i; j > from; --j) steps_.undo(plan_.steps[j - 1]);
+      done_ = from;
+      return GcInitResult{false, step};
+    }
+    done_ = i + 1;
+  }
+  return GcInitResult{};
 }
 
 GcInitResult AmdNavi3xGcInit::resume() {

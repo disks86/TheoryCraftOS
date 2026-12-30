@@ -71,6 +71,9 @@ bool NvTuringInstance::suspend() {
   suspended_chipset_ = identity_.decoded42.chipset;
   // 15.2. When GSP-RM cannot be suspended it is unloaded instead (or reset, when it could not be brought down): resume() then boots it
   // cold.
+  // The display first: it uses the host's VRAM, BAR1 and interrupt path (resume() brings it up again with the host).
+  display_.reset();
+  display_bios_.reset();
   // The host without GSP-RM: the kernel channels finish what they were given, then it stops (its channels do not survive: K2).
   if (host_ && host_->running()) (void)host_->suspend();
   bool keep = false;
@@ -93,6 +96,7 @@ bool NvTuringInstance::resume() {
 
 void NvTuringInstance::poll() {
   if (irq_.has_value()) irq_.value().poll();
+  if (gsp_display_) gsp_display_->service();
 }
 
 // 15: function level reset, then the GPU's own boot again (7.1). MSI is programmed only later in start(), so nothing is lost here.
@@ -127,6 +131,13 @@ bool NvTuringInstance::bring_up() {
     return refuse("resume: another chip answers than before the suspend");
   const NvTuringChip& chip = *identity_.chip;
   dma_bits_ = nv_turing_platform(chip).dma_bits;
+  // The SM 7.x compiler of this chip (ShaderIsa unit, DriverArchitecture.md 4.4), made once: a resume refuses another chip (above).
+  if (!backend_.has_value() && services.allocator != nullptr) {
+    nv_isa::Generation generation;
+    if (nv_isa::generation_for_chipset(identity_.decoded42.chipset, &generation) && generation.encoder == nv_isa::Encoder::Sm70) {
+      backend_.emplace(*services.allocator, generation);
+    }
+  }
 
   // 4. 7.1: the GPU's own boot.
   const NvTuringBringUpStatus boot = nv_turing_wait_firmware_boot(chip, *bar0_, *services.time);
@@ -233,6 +244,92 @@ void NvTuringInstance::start_host() {
   }
   const NvTuringVprResult& vpr = host_->vpr();
   set_host_status(nullptr, vpr.locked && vpr.image_missing ? "running; VRAM partly locked by VPR (no scrubber image)" : "running");
+  start_display();
+}
+
+void NvTuringInstance::add_display_status(const char* step, const char* text) {
+  uint32_t used = 0;
+  append(display_status_buffer_, sizeof(display_status_buffer_), &used, status_);
+  append(display_status_buffer_, sizeof(display_status_buffer_), &used, "; display: ");
+  if (step != nullptr) {
+    append(display_status_buffer_, sizeof(display_status_buffer_), &used, step);
+    append(display_status_buffer_, sizeof(display_status_buffer_), &used, ": ");
+  }
+  append(display_status_buffer_, sizeof(display_status_buffer_), &used, text);
+  status_ = display_status_buffer_;
+}
+
+void NvTuringInstance::add_gsp_display_status() {
+  if (!gsp_display_ || !gsp_) return;
+  if (gsp_display_->running()) {
+    add_display_status(nullptr, gsp_display_->lit() ? "running through GSP-RM" : "running through GSP-RM; no monitor lit");
+    return;
+  }
+  add_display_status(nv_turing_gsp_display_step_name(gsp_display_->step()), nv_evo::nv_evo_status_name(gsp_->display_result()));
+}
+
+void NvTuringInstance::start_display() {
+  const driver::DriverServices& services = context_.services;
+  const NvTuringChip& chip = *identity_.chip;
+  // Section 12: no display (GA100), or one only GSP-RM drives; 5.6: fused off.
+  if (!nv_turing_host_display_classes(chip).has_value()) return;
+  if (display_fused_off_) {
+    add_display_status(nullptr, "fused off");
+    return;
+  }
+  if (services.registers == nullptr || !bars_.bar1.valid()) {
+    add_display_status(nullptr, "not started: no CPU mapping of BAR1");
+    return;
+  }
+  allocators::IAllocator& allocator = *services.allocator;
+  // VideoBios.md 6: the image the GPU shadowed (PRAMIN) or the PROM.
+  ByteBuffer rom(allocator);
+  const NvTuringGspStatus shadowed = nv_turing_shadow_vbios(*bar0_, identity_.decoded42.chipset, allocator, rom);
+  if (shadowed != NvTuringGspStatus::Ok) [[unlikely]] {
+    add_display_status("VBIOS", nv_turing_gsp_status_name(shadowed));
+    return;
+  }
+  display_bios_ = UniquePointer<NvTuringDisplayBios>::make(allocator, allocator, chip, *bar0_, *services.time);
+  if (!display_bios_) [[unlikely]] {
+    add_display_status(nullptr, "out of memory");
+    return;
+  }
+  nv_vbios::NvVbiosPciIds ids;
+  ids.vendor = context_.pci_device.vendor_id;
+  ids.device = context_.pci_device.device_id;
+  const uint32_t subsystem = config_.read32(0x2c);   // PCI subsystem vendor 15:0, device 31:16 (the DCB quirks match on them)
+  ids.subsystem_vendor = static_cast<uint16_t>(subsystem);
+  ids.subsystem_device = static_cast<uint16_t>(subsystem >> 16);
+  const NvTuringVbiosStatus loaded = display_bios_->load(rom.view(), ids);
+  if (loaded != NvTuringVbiosStatus::Ok) [[unlikely]] {
+    add_display_status("VBIOS", nv_turing_vbios_status_name(loaded));
+    display_bios_.reset();
+    return;
+  }
+  bar1_aperture_.set(services.registers, bars_.bar1.base, bars_.bar1.bytes);
+  display_ = UniquePointer<NvTuringHostDisplay>::make(allocator, *host_, bar1_aperture_);
+  if (!display_) [[unlikely]] {
+    add_display_status(nullptr, "out of memory");
+    display_bios_.reset();
+    return;
+  }
+  NvTuringDisplayConfig config;
+  config.allocator = &allocator;
+  config.bar0 = bar0_;
+  config.time = services.time;
+  config.irq = &irq_.value();
+  config.bios = display_bios_.get();
+  config.chip = &chip;
+  config.vram_bytes = host_->vram().size;
+  config.name = name_;
+  const nv_evo::NvEvoStatus started = display_->start(config);
+  if (started != nv_evo::NvEvoStatus::Ok) [[unlikely]] {
+    add_display_status(nv_turing_display_step_name(display_->step()), nv_evo::nv_evo_status_name(started));
+    display_.reset();
+    display_bios_.reset();
+    return;
+  }
+  add_display_status(nullptr, display_->display()->lit() ? "running" : "running; no monitor lit");
 }
 
 void NvTuringInstance::set_gsp_status(const char* reason) {
@@ -275,6 +372,7 @@ bool NvTuringInstance::start_gsp() {
       const NvTuringGspResult resumed = gsp_->resume(irq_.value());
       if (resumed.ok()) {
         status_ = "running GSP-RM";
+        add_gsp_display_status();
         return true;
       }
       if (gsp_->running()) (void)gsp_->stop();
@@ -306,9 +404,13 @@ bool NvTuringInstance::start_gsp() {
   }
   make_video();
   gsp_->set_video(video_engine_ ? video_engine_.get() : nullptr);
+  // 5.6 and section 12: the display through GSP-RM only where there is one (not GA100, not fused off).
+  if (identity_.chip->display && !display_fused_off_ && !gsp_display_) gsp_display_ = UniquePointer<NvTuringGspDisplay>::make(*services.allocator);
+  gsp_->set_display(identity_.chip->display && !display_fused_off_ && gsp_display_ ? gsp_display_.get() : nullptr);
   const NvTuringGspResult started = gsp_->start(irq_.value());
   if (started.ok()) {
     status_ = "running GSP-RM";
+    add_gsp_display_status();
     return true;
   }
   if (started.status == NvTuringGspStatus::Boot && gsp_->device() == nullptr) {
@@ -329,7 +431,10 @@ bool NvTuringInstance::start_gsp() {
 
 void NvTuringInstance::tear_down(bool keep_suspended_gsp) {
   running_ = false;
-  // The host first: it needs BAR0, BAR2 and the interrupt path.
+  // The display first: it uses the host's VRAM and BAR1 and the interrupt path.
+  display_.reset();
+  display_bios_.reset();
+  // The host next: it needs BAR0, BAR2 and the interrupt path.
   if (host_) host_->stop();
   // GSP-RM next: it needs BAR0 and takes its vector off the interrupt path.
   if (gsp_) {

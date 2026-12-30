@@ -434,6 +434,8 @@ CiDpmStatus ci_default_dpm_tables(const CiDpmInputs& in, CiTables* out) {
   };
   if (!distinct(pp.vddc_on_sclk, &out->sclk, kCiGraphicsLevels)) [[unlikely]] return CiDpmStatus::TooManyLevels;
   if (!distinct(pp.vddc_on_mclk, &out->mclk, kCiMemoryLevels)) [[unlikely]] return CiDpmStatus::TooManyLevels;
+  if (in.overdrive_sclk_10khz != 0) out->sclk.levels[out->sclk.count - 1].value = in.overdrive_sclk_10khz;
+  if (in.overdrive_mclk_10khz != 0) out->mclk.levels[out->mclk.count - 1].value = in.overdrive_mclk_10khz;
   // Step 2: the six PCIe levels (generation, lanes).
   const CiPcieCaps& c = in.pcie;
   const uint16_t first_lanes = in.chip == Chip::Bonaire ? c.powersave_max_lanes : c.powersave_min_lanes;
@@ -531,9 +533,9 @@ CiDpmStatus Builder::voltage_tables() {
   const bool gpio = in.options.voltage_control == CiVoltageControl::Gpio;
   const Rail rails[] = {
       {in.vddc, gpio, dt::kVddcLevelCount, dt::kVddcLevel, dt::kVddcLevelStride, kCiVddcLevels, dt::kSmioMaskVddcVid},
-      {in.vddci, gpio && in.options.vddci_controlled, dt::kVddciLevelCount, dt::kVddciLevel, dt::kVddciLevelStride, kCiVddciLevels,
+      {in.vddci, in.options.vddci_control == CiVoltageControl::Gpio, dt::kVddciLevelCount, dt::kVddciLevel, dt::kVddciLevelStride, kCiVddciLevels,
        dt::kSmioMaskVddciVid},
-      {in.mvdd, gpio && in.options.mvdd_controlled, dt::kMvddLevelCount, dt::kMvddLevel, dt::kMvddLevelStride, kCiMvddLevels, dt::kSmioMaskMvddVid},
+      {in.mvdd, in.options.mvdd_control == CiVoltageControl::Gpio, dt::kMvddLevelCount, dt::kMvddLevel, dt::kMvddLevelStride, kCiMvddLevels, dt::kSmioMaskMvddVid},
   };
   for (const Rail& r : rails) {
     if (r.table.count > r.slots) [[unlikely]] return CiDpmStatus::TooManyLevels;
@@ -1126,11 +1128,66 @@ CiDpmStatus AmdSiCiDpm::upload(const CiDpmInputs& in, const CiTables& t) {
   containment_ = 0;
   cac_enabled_ = false;
   mclk_mask_ = t.mclk.enabled_mask();
+  sclk_mask_ = t.sclk.enabled_mask();
   mclk_level0_cleared_ = false;
   uvd_on_ = vce_on_ = false;
   uvd_mask_ = vce_mask_ = 0;
   vce_boot_level_ = 0;
   uploaded_ = true;
+  return CiDpmStatus::Ok;
+}
+
+CiDpmStatus AmdSiCiDpm::upload_levels(const CiTables& t, bool graphics, bool memory) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!uploaded_) [[unlikely]] return CiDpmStatus::NotUploaded;
+  const ConstByteView dpm(t.dpm, sizeof(t.dpm));
+  static_assert(dt::kGraphicsLevel % 4 == 0 && dt::kMemoryLevel % 4 == 0);
+  if (graphics) {
+    if (smc_.write_ram(dpm_table_ + dt::kGraphicsLevel, dpm.subview(dt::kGraphicsLevel, dt::kGraphicsLevelElements * dt::kGraphicsLevelStride)) !=
+            SmcStatus::Ok ||
+        smc_.write_ram_bytes(dpm_table_ + dt::kGraphicsDpmLevelCount, dpm.subview(dt::kGraphicsDpmLevelCount, 1)) != SmcStatus::Ok) [[unlikely]] {
+      return CiDpmStatus::SmcFailed;
+    }
+  }
+  if (memory) {
+    if (smc_.write_ram(dpm_table_ + dt::kMemoryLevel, dpm.subview(dt::kMemoryLevel, dt::kMemoryLevelElements * dt::kMemoryLevelStride)) !=
+            SmcStatus::Ok ||
+        smc_.write_ram_bytes(dpm_table_ + dt::kMemoryDpmLevelCount, dpm.subview(dt::kMemoryDpmLevelCount, 1)) != SmcStatus::Ok) [[unlikely]] {
+      return CiDpmStatus::SmcFailed;
+    }
+  }
+  if ((graphics || memory) && smc_.write_ram(arbiter_table_, ConstByteView(t.arbiter, sizeof(t.arbiter))) != SmcStatus::Ok) [[unlikely]] {
+    return CiDpmStatus::SmcFailed;
+  }
+  return CiDpmStatus::Ok;
+}
+
+CiDpmStatus AmdSiCiDpm::set_enabled_masks(uint32_t sclk_mask, uint32_t mclk_mask) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!uploaded_) [[unlikely]] return CiDpmStatus::NotUploaded;
+  if (sclk_mask != 0) {
+    if (const CiDpmStatus s = send(msg::kSCLKDPM_SetEnabledMask, sclk_mask); s != CiDpmStatus::Ok) [[unlikely]] return s;
+    sclk_mask_ = sclk_mask;
+  }
+  if (!options_.mclk_dpm || mclk_mask == 0) return CiDpmStatus::Ok;
+  // ci_generate_dpm_level_enable_mask: while UVD runs, memory level 0 stays off (and is given back when UVD stops).
+  uint32_t mask = mclk_mask;
+  mclk_level0_cleared_ = false;
+  if (uvd_on_ && (mask & 1) != 0) {
+    mask &= ~1u;
+    mclk_level0_cleared_ = true;
+  }
+  if (mask == 0) return CiDpmStatus::Ok;
+  if (const CiDpmStatus s = send(msg::kMCLKDPM_SetEnabledMask, mask); s != CiDpmStatus::Ok) [[unlikely]] return s;
+  mclk_mask_ = mask;
+  return CiDpmStatus::Ok;
+}
+
+CiDpmStatus AmdSiCiDpm::write_soft_register(uint32_t offset, uint32_t value) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!uploaded_) [[unlikely]] return CiDpmStatus::NotUploaded;
+  if ((offset & 3) != 0 || offset > smc::ci::SMU7_SoftRegisters::kSize - 4) [[unlikely]] return CiDpmStatus::NoFirmwareTable;
+  if (smc_.write_ram_word(soft_registers_ + offset, value) != SmcStatus::Ok) [[unlikely]] return CiDpmStatus::SmcFailed;
   return CiDpmStatus::Ok;
 }
 

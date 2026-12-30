@@ -45,6 +45,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xIh.hpp"
 #include "Kernel/Sync.hpp"
+#include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
 
 namespace hardware::amd_navi1x {
@@ -81,6 +82,7 @@ struct InterruptsSetup {
   bool psp_loads_firmware = true;
   uint32_t sdma_instances = 2;
   bool power_sources = false;   // 15.6: also the THM, ROM_SMUIO CTF and MP1 sources (add_power_sources)
+  ArrayView<const uint8_t> display_sources;   // 12: the display's sources on IH client DCE 0x04 (display_irq_sources)
 };
 
 enum class InterruptsStatus : uint8_t {

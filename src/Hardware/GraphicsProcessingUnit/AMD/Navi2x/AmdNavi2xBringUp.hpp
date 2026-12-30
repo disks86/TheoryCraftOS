@@ -37,12 +37,13 @@
 //           platform's load_smu_firmware only checks that it did on a discrete chip.
 // The PSP and the SMU join the list when the caller hands them over (BringUpConfig::firmware); without them the sequencer is told the
 // PSP does not load firmware and only the first three blocks run. The graphics-core block (AmdNavi2xGcBlock, BringUpConfig::gc) follows
-// the SMU (7.1 step 4: the display's place between them is empty) and takes its ring slots from this bring-up's write-back page, which
+// the display block and takes its ring slots from this bring-up's write-back page, which
 // is attached to it once the GMC's hardware init made the page. The SDMA block (AmdNavi2xSdmaBlock, BringUpConfig::sdma) follows the GC
 // block; it reaches the NBIO doorbell range and the SMU's GFXOFF holds through sdma_platform(). Both need the firmware blocks (the PSP
 // loads their images). The VCN / JPEG block (AmdNavi2xVcnBlock, BringUpConfig::vcn) follows SDMA; its rings are reached through the
-// bus window the GMC's software init places when BringUpConfig::bus_window asks for it. The display block takes its place of 18 once
-// it exists.
+// bus window the GMC's software init places when BringUpConfig::bus_window asks for it. The display block (AmdNavi2xDisplayBlock,
+// BringUpConfig::display) sits between the SMU and the graphics core (7.1 step 4); it takes the DMCUB file and the PSP version from the
+// PSP block through display_platform(). The sequencer suspends it first and resumes it last (15.7 step 2).
 //
 // S0ix (15.7): the PSP is neither suspended nor loaded again (it is always-on hardware); the SMU suspends and resumes with the S0ix
 // reason, so its plan of 15.10 applies (Van Gogh keeps its features, Yellow Carp and Raphael skip PrepareMp1ForUnload).
@@ -60,6 +61,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xNbio23.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xNbio72.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xDisplayBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xFirmwareBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xGcBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xSdmaBlock.hpp"
@@ -102,6 +104,7 @@ enum class BringUpError : uint8_t {
   kSdma,             // the SDMA block's ring memory, start or ring test (its step() and sdma_status() say which)
   kGc,               // the graphics-core block: a buffer, a 7.3 step, a ring or IB test (its step(), gfx_status() and cp_status() say which)
   kVcn,              // the VCN block: a buffer, a start, a ring or IB test (its step(), engine_status() and ring_status() say which)
+  kDisplay,          // the display block: the DMCUB file, a buffer, the engine's start, suspend or resume (its step() and engine_report())
 };
 const char* bring_up_error_name(BringUpError error);
 
@@ -139,6 +142,7 @@ struct BringUpConfig {
   // DMA memory given to the engines by bus address. Not on a VF.
   bool bus_window = false;
   AmdNavi2xVcnBlock* vcn = nullptr;   // after SDMA; built over vcn_platform() and memory(); needs `firmware` and `bus_window`
+  AmdNavi2xDisplayBlock* display = nullptr;   // after the SMU; built over display_platform() and memory(); needs `firmware`
 };
 
 class AmdNavi2xBringUp final : private amd_core::IBringUpPlatform {
@@ -188,6 +192,8 @@ class AmdNavi2xBringUp final : private amd_core::IBringUpPlatform {
   ISdmaPlatform& sdma_platform() { return sdma_platform_; }
   // What the VCN block needs (13): the SMU's VCN and JPEG power messages, the PSP block's VCN image and SRAM load, the bus window.
   IVcnPlatform& vcn_platform() { return vcn_platform_; }
+  // What the display block needs (12): the PSP block's DMCUB file and the PSP version.
+  IDisplayPlatform& display_platform() { return display_platform_; }
   const amd_core::McLayout& windows() const { return windows_; }
   amd_core::AmdCoreWriteback* writeback() { return writeback_ ? writeback_.get() : nullptr; }
   amd_core::AmdCoreIhRing* ih_ring0() { return ring0_ ? ring0_.get() : nullptr; }
@@ -292,6 +298,16 @@ class AmdNavi2xBringUp final : private amd_core::IBringUpPlatform {
     uint32_t holds_ = 0;   // holds the SMU took for the SDMA rings
   };
 
+  class DisplayPlatform final : public IDisplayPlatform {
+   public:
+    explicit DisplayPlatform(AmdNavi2xBringUp& up) : up_(up) {}
+    ConstByteView dmcub_file() const override;
+    uint32_t psp_version() const override;
+
+   private:
+    AmdNavi2xBringUp& up_;
+  };
+
   class VcnPlatform final : public IVcnPlatform {
    public:
     explicit VcnPlatform(AmdNavi2xBringUp& up) : up_(up) {}
@@ -307,8 +323,8 @@ class AmdNavi2xBringUp final : private amd_core::IBringUpPlatform {
   };
 
   static constexpr uint32_t kPspIndex = 3;   // the PSP's place in the block list (after IH)
-  static constexpr uint32_t kSlots = 8;      // COMMON, GMC, IH, PSP, SMU, GC, SDMA, VCN (the display's place is not filled yet)
-  static constexpr uint32_t kGcSlot = 5, kSdmaSlot = 6, kVcnSlot = 7;
+  static constexpr uint32_t kSlots = 9;      // COMMON, GMC, IH, PSP, SMU, DISPLAY, GC, SDMA, VCN
+  static constexpr uint32_t kDisplaySlot = 5, kGcSlot = 6, kSdmaSlot = 7, kVcnSlot = 8;
 
   // --- IBringUpPlatform
   [[nodiscard]] bool allocate_mc_scratch_page() override;
@@ -347,14 +363,16 @@ class AmdNavi2xBringUp final : private amd_core::IBringUpPlatform {
   SmuBlock smu_block_{*this};
   SdmaPlatform sdma_platform_{*this};
   VcnPlatform vcn_platform_{*this};
+  DisplayPlatform display_platform_{*this};
   // The block list of 1.4 for GFX10.3 as far as it exists, by place; the PSP's, GC's and SDMA's places are filled from the configuration.
   // init() hands the sequencer the filled places in this order (list_), so a block's index there is its place minus the empty ones
   // before it (gc_index_, sdma_index_).
-  amd_core::IAmdBlock* slots_[kSlots] = {&common_block_, &gmc_block_, &ih_block_, nullptr, &smu_block_, nullptr, nullptr, nullptr};
+  amd_core::IAmdBlock* slots_[kSlots] = {&common_block_, &gmc_block_, &ih_block_, nullptr, &smu_block_, nullptr, nullptr, nullptr, nullptr};
   amd_core::IAmdBlock* list_[kSlots] = {};
   int32_t gc_index_ = -1;
   int32_t sdma_index_ = -1;
   int32_t vcn_index_ = -1;
+  int32_t display_index_ = -1;
   bool bus_window_ = false;   // GMC software init placed the bus window
   UniquePointer<amd_core::AmdCoreBringUp> sequencer_;
 

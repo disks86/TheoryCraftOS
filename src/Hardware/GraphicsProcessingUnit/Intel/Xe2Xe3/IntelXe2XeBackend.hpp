@@ -28,6 +28,15 @@
 // are purged when an allocation finds its region full: their memory is given back and object_purged() reports it; a purged object gets
 // new, cleared memory at its next map.
 //
+// Moving memory (9.8). A backed object moves to the other region by kernel copy jobs on the same migration queue: new memory there,
+// the contents copied chunk by chunk (with flat CCS the CCS goes with it: saved to system memory when leaving local memory, put back
+// when it returns, cleared when nothing was saved), then every VM's mappings of the object pointed at the new memory with a TLB
+// invalidation, and only then the old memory given back. An object moves only while it is idle: no exec job unfinished in a VM that
+// maps it and no stale record of it. Moves happen for a PREFETCH to the other region (the bind waits for its VM's exec jobs like an
+// unmap), when local memory is full (idle objects whose placement allows system memory are evicted to it, after the purgeable ones),
+// and for suspend (15.3 step 4: every object in local memory goes to system memory whatever its placement, and comes back at resume
+// step 6) through IXe2LocalMemoryClient.
+//
 // Address spaces. Each VM has its own page tables (scratch entries with SCRATCH_PAGE), an ASID for range invalidation, and the list of
 // its mappings (one record per mapping, so a later unmap of a whole record never cuts a large page: an unmap that would is done by
 // unmapping the records it touches and mapping their remaining parts again). Fault mode is refused: this unit has no page-fault
@@ -107,6 +116,20 @@ class Xe2GucVmTlb final : public IXe2VmTlb {
   IntelXe2Tlb& tlb_;
 };
 
+// The memory side of 15.3 for the stack (IntelXe2Stack::set_local_memory_client): suspend step 4 and resume step 6.
+class IXe2LocalMemoryClient {
+ public:
+  // Every buffer in local memory to system memory. 0, or a negated errno with what could not move still in local memory.
+  [[nodiscard]] virtual int32_t evict_local_memory() = 0;
+  // What evict_local_memory() moved, back into local memory. 0, or the first negated errno (those objects stay valid in system memory).
+  [[nodiscard]] virtual int32_t restore_local_memory() = 0;
+  // Bytes of local memory the objects hold (the D3cold threshold of runtime suspend).
+  virtual uint64_t local_memory_in_use() = 0;
+
+ protected:
+  ~IXe2LocalMemoryClient() = default;
+};
+
 struct Xe2XeBackendParts {
   const Xe2Identity* identity = nullptr;
   IntelXe2Submission* submission = nullptr;
@@ -132,9 +155,10 @@ struct Xe2XeBackendConfig {
 struct Xe2XeBackendCounters {
   uint64_t objects = 0, purged = 0, vms = 0, binds = 0, bind_failures = 0, execs = 0, exec_failures = 0, tlb_invalidations = 0;
   uint64_t tlb_failures = 0, clears = 0, user_fences = 0, user_fence_failures = 0, deferred = 0, remaps = 0;
+  uint64_t moves = 0, move_failures = 0, copies = 0, evictions = 0, suspend_evictions = 0, suspend_restores = 0;
 };
 
-class IntelXe2XeBackend final : public intel_mem::IIntelMemXeBackend, public IXe2JobListener {
+class IntelXe2XeBackend final : public intel_mem::IIntelMemXeBackend, public IXe2JobListener, public IXe2LocalMemoryClient {
  public:
   IntelXe2XeBackend(const Xe2XeBackendParts& parts, const Xe2XeBackendConfig& config);
   ~IntelXe2XeBackend();
@@ -144,7 +168,7 @@ class IntelXe2XeBackend final : public intel_mem::IIntelMemXeBackend, public IXe
   // The user-fence wake-ups of the IntelMemXeDevice built over this backend (it is made after the backend). Before the first job.
   void set_events(intel_mem::IntelMemXeUserFenceEvents* events) { __atomic_store_n(&events_, events, __ATOMIC_RELEASE); }
   // Starts the worker thread (false: there is none, and poll() must be called).
-  bool start_worker();
+  [[nodiscard]] bool start_worker();
   void stop_worker();
   // Runs the deferred work in the caller: jobs whose fences have signalled, user fences, finished jobs and dead VMs.
   void poll();
@@ -171,13 +195,24 @@ class IntelXe2XeBackend final : public intel_mem::IIntelMemXeBackend, public IXe
   // IXe2JobListener
   void job_signalled(uint64_t token, uint64_t fence, bool failed) override;
 
+  // IXe2LocalMemoryClient
+  [[nodiscard]] int32_t evict_local_memory() override;
+  [[nodiscard]] int32_t restore_local_memory() override;
+  uint64_t local_memory_in_use() override;
+
   // For tests and the status of the device.
   struct ObjectInfo {
-    bool backed = false, local = false, purged = false;
+    bool backed = false, local = false, purged = false, evicted = false;
     uint64_t size = 0;
+    uint32_t ccs_buffers = 0;     // saved CCS chunks (flat CCS, while in system memory)
     uint32_t mappings = 0;
   };
   [[nodiscard]] bool object_info(uint64_t token, ObjectInfo* out);
+  // The kernel's view of an object in system memory, for a client inside the kernel (the 3D device, IntelXe2RenderQueue): its
+  // chunks in order, kXeSystemChunkBytes each (the last one shorter). Only for an object whose placement is system memory alone
+  // and that is never made purgeable: such an object is never moved or purged, so the views stay valid until destroy_object().
+  // False (and `out` emptied) for an unknown or unbacked object, one that may live in local memory, or when `out` cannot grow.
+  [[nodiscard]] bool kernel_chunks(uint64_t token, List<ByteView>& out);
   struct VmInfo {
     uint32_t asid = 0;
     uint64_t root = 0;            // the root table's bus address
@@ -206,6 +241,14 @@ class IntelXe2XeBackend final : public intel_mem::IIntelMemXeBackend, public IXe
   [[nodiscard]] int32_t back_object_locked(const SharedPointer<Object>& object, uint32_t region);
   [[nodiscard]] int32_t allocate_system_locked(Object& object);
   [[nodiscard]] int32_t allocate_local_locked(const SharedPointer<Object>& object);
+  [[nodiscard]] int32_t allocate_local_blocks_locked(Object& object);
+  [[nodiscard]] bool evict_for_locked(const Object& wanted);
+  [[nodiscard]] int32_t move_object_locked(const SharedPointer<Object>& held, bool to_local, bool wait);
+  [[nodiscard]] int32_t object_busy_locked(const Object& object) const;
+  template <typename Build>
+  [[nodiscard]] int32_t submit_mover_locked(const SharedPointer<Object>& keep, Build&& build,
+                                            SharedPointer<intel_mem::IntelMemDmaFence>* out);
+  [[nodiscard]] int32_t wait_mover_locked(const List<SharedPointer<intel_mem::IntelMemDmaFence>>& fences);
   [[nodiscard]] bool purge_locked(bool local);
   [[nodiscard]] int32_t clear_local_locked(const SharedPointer<Object>& object);
   [[nodiscard]] bool take_slot_locked(uint32_t* slot);

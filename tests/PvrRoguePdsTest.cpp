@@ -339,9 +339,47 @@ void test_vertex() {
   CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::Halted);
   CHECK(m.unified[0] == 0xE000 && m.unified[3] == 0xE003 && m.doutu.size() == 1 && m.doutu[0] == doutu);
 
+  // Byte addresses and strides that are not multiples of 4 (DDMAD's address has no alignment shift): each fetched dword holds the bytes
+  // from base + index * stride on, little-endian, whatever the address's low bits; the program is the same shape as for aligned ones.
+  {
+    PdsVertex odd;
+    odd.attribute_count = 3;
+    odd.attributes[0] = {0x60001, 6, 1, 0, false, 1};   // two bytes a vertex from byte 1 of the element, stride 6
+    odd.attributes[1] = {0x70003, 3, 2, 1, false, 1};   // stride 3, from an address with both low bits set
+    odd.attributes[2] = {0x80002, 10, 1, 3, true, 2};   // per instance, divided
+    odd.task = usc_task(0x3000, 4);
+    CHECK(pds_build_vertex(PdsTarget{}, odd, &p) == PdsStatus::Ok);
+    for (uint32_t vtx : {0u, 1u, 2u, 5u, 7u}) {
+      for (uint32_t inst : {0u, 3u, 4u}) {
+        m = model_for(p);
+        m.ptemps[0] = vtx;
+        m.ptemps[1] = inst;
+        m.memory = {};
+        // Every byte of the three buffers is its own low address byte plus a tag, so a fetch can be checked byte for byte.
+        auto byte_at = [](uint64_t a) { return static_cast<uint32_t>((a ^ (a >> 8) ^ (a >> 16)) & 0xFF); };
+        for (uint64_t base : {0x60000ull, 0x70000ull, 0x80000ull}) {
+          for (uint64_t a = base; a < base + 256; a += 4) {
+            m.memory[a] = byte_at(a) | byte_at(a + 1) << 8 | byte_at(a + 2) << 16 | byte_at(a + 3) << 24;
+          }
+        }
+        auto dword_at = [&](uint64_t a) { return byte_at(a) | byte_at(a + 1) << 8 | byte_at(a + 2) << 16 | byte_at(a + 3) << 24; };
+        CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::Halted);
+        const uint64_t a0 = 0x60001 + 6ull * vtx, a1 = 0x70003 + 3ull * vtx, a2 = 0x80002 + 10ull * (inst / 2);
+        CHECK(m.unified[0] == dword_at(a0) && m.unified[1] == dword_at(a1) && m.unified[2] == dword_at(a1 + 4) && m.unified[3] == dword_at(a2));
+      }
+    }
+    // A fetch whose last dword runs past the memory the model has is a memory fault, as it would be on an unmapped page.
+    m = model_for(p);
+    m.ptemps[0] = 0;
+    m.ptemps[1] = 0;
+    m.memory = {};
+    m.memory[0x60000] = 0;   // (0x60001 .. 0x60004 straddles 0x60000 and 0x60004)
+    CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::BadMemory);
+  }
+
   // Bad attributes.
   PdsVertex bad = v;
-  bad.attributes[1].address = 0x20002;
+  bad.attributes[1].address = uint64_t{1} << 40;   // past the 40-bit address
   CHECK(pds_build_vertex(PdsTarget{}, bad, &p) == PdsStatus::Invalid && p.code_words == 0);
   bad = v;
   bad.attributes[0].stride = 0x10000;
@@ -515,6 +553,87 @@ void test_random_round_trip() {
   }
 }
 
+// The coefficient-loading program: one DOUTI per iteration with its source word in the data segment, the last one with ISSUE, then HALT; the
+// words checked bit by bit against the DOUT_FIELDS_DOUTI_SRC / _SRC0 rows of the packing table (typed here, not taken from the header).
+uint64_t douti_by_hand(uint32_t dest, uint32_t f32_offset, uint32_t size, uint32_t model, bool perspective, bool sprite, bool bias, bool issue) {
+  return uint64_t{issue} << 63 | uint64_t{dest} << 54 | uint64_t{bias} << 27 | uint64_t{model} << 24 | uint64_t{sprite} << 23 | uint64_t{size} << 18 |
+         uint64_t{perspective} << 16 | uint64_t{f32_offset} << 8 | f32_offset;
+}
+
+PdsIterator it_default() { return PdsIterator{}; }
+
+void test_coefficient_loading() {
+  using pds_isa::DoutiShademodel;
+  using pds_isa::DoutiSize;
+  for (bool ext : {false, true}) {
+    PdsTarget target;
+    target.dout_ext = ext;
+    PdsIterator it[3];
+    it[0] = PdsIterator{0, 0, DoutiSize::k1d, DoutiShademodel::kGouraud, false, false, false};   // W
+    it[1] = PdsIterator{1, 2, DoutiSize::k4d, DoutiShademodel::kGouraud, true, false, false};    // a perspective vec4
+    it[2] = PdsIterator{5, 10, DoutiSize::k4d, DoutiShademodel::kFlatVertex2, false, false, false};   // a flat one, the last vertex
+    PdsProgram p;
+    CHECK(pds_build_coefficient_loading(target, ArrayView<const PdsIterator>(it, 3), &p) == PdsStatus::Ok);
+    CHECK(p.code_words == 4 && p.data_words == 6 && p.temps == 0 && p.slot_count == 3);
+    fakepvr::FakePds m = model_for(p, ext);
+    CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::Halted);
+    CHECK(m.douti.size() == 3 && m.doutu.empty() && m.data_writes == 3 && m.last_issue_count == 1 && m.last_issue_on_final);
+    if (m.douti.size() == 3) {
+      CHECK(m.douti[0] == douti_by_hand(0, 0, 0, 3, false, false, false, false));
+      CHECK(m.douti[1] == douti_by_hand(1, 2, 3, 3, true, false, false, false));
+      CHECK(m.douti[2] == douti_by_hand(5, 10, 3, 2, false, false, false, true));
+    }
+    // The DOUT words: opcode 0xF, DSTDOUT DOUTI (4).
+    for (uint32_t i = 0; i < 3; ++i) CHECK((p.code[i] >> 28) == 0xF && (p.code[i] & 7u) == 4);
+    // Patch an iteration (the provoking vertex changes): the model sees the new word.
+    uint32_t data[kPdsConstRegisters] = {};
+    for (uint32_t i = 0; i < p.data_words; ++i) data[i] = p.data[i];
+    uint64_t word = 0;
+    PdsIterator first = it[2];
+    first.shademodel = DoutiShademodel::kFlatVertex0;
+    CHECK(pds_douti_word(first, true, &word) == PdsStatus::Ok && word == douti_by_hand(5, 10, 3, 0, false, false, false, true));
+    CHECK(pds_patch(p, PdsSlotKind::DoutiSource, 2, word, ArrayView<uint32_t>(data)) == PdsStatus::Ok);
+    m = model_for(p, ext);
+    for (uint32_t i = 0; i < p.data_words; ++i) m.constants[i] = data[i];
+    CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::Halted && m.douti.size() == 3 && m.douti[2] == word);
+  }
+  // Point sprites and the depth bias bit.
+  uint64_t word = 0;
+  PdsIterator sprite{3, 0, pds_isa::DoutiSize::k2d, pds_isa::DoutiShademodel::kGouraud, false, true, false};
+  CHECK(pds_douti_word(sprite, false, &word) == PdsStatus::Ok && word == douti_by_hand(3, 0, 1, 3, false, true, false, false));
+  PdsIterator z{0, 2, pds_isa::DoutiSize::k1d, pds_isa::DoutiShademodel::kGouraud, false, false, true};
+  CHECK(pds_douti_word(z, true, &word) == PdsStatus::Ok && word == douti_by_hand(0, 2, 0, 3, false, false, true, true));
+  // The largest program: kPdsMaxIterators iterations.
+  PdsIterator many[kPdsMaxIterators + 1];
+  for (uint32_t i = 0; i <= kPdsMaxIterators; ++i) many[i] = PdsIterator{i, 2 * i, pds_isa::DoutiSize::k1d, pds_isa::DoutiShademodel::kGouraud};
+  PdsProgram p;
+  CHECK(pds_build_coefficient_loading(PdsTarget{}, ArrayView<const PdsIterator>(many, kPdsMaxIterators), &p) == PdsStatus::Ok);
+  CHECK(p.code_words == kPdsMaxIterators + 1 && p.data_words == 2 * kPdsMaxIterators);
+  fakepvr::FakePds m = model_for(p);
+  CHECK(m.run(p.code, p.code_words) == fakepvr::FakePds::Result::Halted && m.douti.size() == kPdsMaxIterators && m.last_issue_count == 1);
+  // Refusals: no iteration, too many, a DEST or offset past its field, sets running past DEST's range, a value that is not an enumerator.
+  CHECK(pds_build_coefficient_loading(PdsTarget{}, ArrayView<const PdsIterator>(), &p) == PdsStatus::Invalid && p.code_words == 0);
+  CHECK(pds_build_coefficient_loading(PdsTarget{}, ArrayView<const PdsIterator>(many, kPdsMaxIterators + 1), &p) == PdsStatus::Invalid);
+  PdsIterator bad = it_default();
+  bad.dest = 256;
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Invalid);
+  bad.dest = 253;
+  bad.size = pds_isa::DoutiSize::k4d;   // sets 253 .. 256
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Invalid);
+  bad.dest = 252;
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Ok);
+  bad.f32_offset = 256;
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Invalid);
+  bad.f32_offset = 255;
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Ok);
+  bad.size = static_cast<pds_isa::DoutiSize>(4);
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Invalid);
+  bad.size = pds_isa::DoutiSize::k1d;
+  bad.shademodel = static_cast<pds_isa::DoutiShademodel>(4);
+  CHECK(pds_douti_word(bad, false, &word) == PdsStatus::Invalid);
+  CHECK(pds_build_coefficient_loading(PdsTarget{}, ArrayView<const PdsIterator>(&bad, 1), &p) == PdsStatus::Invalid && p.code_words == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +644,7 @@ int main() {
   test_compute();
   test_vertex();
   test_data_upload();
+  test_coefficient_loading();
   test_builder_limits();
   test_random_round_trip();
   if (g_failed) {

@@ -117,7 +117,18 @@ struct VideoClockResult {
   uint32_t failed_register = 0;   // the register whose handshake or status poll timed out (0 otherwise)
 };
 
-class AmdSiVideoClocks {
+// What the video engines (AmdSiVideo) need of the clocks: AmdSiVideoClocks, or a test's model.
+class IAmdSiVideoClockControl {
+ public:
+  [[nodiscard]] virtual VideoClockResult set_uvd_clocks(uint32_t vclk_10khz, uint32_t dclk_10khz) = 0;
+  [[nodiscard]] virtual VideoClockResult set_vce_clocks(uint32_t evclk_10khz, uint32_t ecclk_10khz) = 0;
+
+ protected:
+  IAmdSiVideoClockControl() = default;
+  ~IAmdSiVideoClockControl() = default;
+};
+
+class AmdSiVideoClocks final : public IAmdSiVideoClockControl {
  public:
   // `reference_10khz`: the PLL reference of the video BIOS (FirmwareInfo usCoreReferenceClock, VbiosFacts::reference_10khz), used on GFX6.
   // `dividers`: the post-divider source, used on GFX7 (may be null on GFX6).
@@ -127,9 +138,9 @@ class AmdSiVideoClocks {
   AmdSiVideoClocks& operator=(const AmdSiVideoClocks&) = delete;
 
   // UVD: GFX6 13.2 (UPLL), GFX7 13.3 (VCLK then DCLK; a DCLK failure leaves VCLK programmed, as the reference does).
-  [[nodiscard]] VideoClockResult set_uvd_clocks(uint32_t vclk_10khz, uint32_t dclk_10khz);
+  [[nodiscard]] VideoClockResult set_uvd_clocks(uint32_t vclk_10khz, uint32_t dclk_10khz) override;
   // VCE: GFX6 13.2 (VCEPLL: evclk, ecclk), GFX7 13.3 (ECLK = ecclk; evclk is not used on GFX7).
-  [[nodiscard]] VideoClockResult set_vce_clocks(uint32_t evclk_10khz, uint32_t ecclk_10khz);
+  [[nodiscard]] VideoClockResult set_vce_clocks(uint32_t evclk_10khz, uint32_t ecclk_10khz) override;
 
  private:
   struct Pll;

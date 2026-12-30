@@ -241,12 +241,20 @@ class AmdGfx9Gmc {
   // 9.7: the fault interrupts of every hub.
   [[nodiscard]] GmcStatus set_fault_interrupts(bool enable);
 
-  // 9.6: flush one VMID on one hub (or every hub), with the Vega 20 hive heavyweight flush first.
+  // 9.6: flush one VMID on one hub (or every hub), with the Vega 20 hive heavyweight flush first. Through the KIQ once one is
+  // attached (AmdGfx9Hub::kiq_flush), else through MMIO engine 17.
   [[nodiscard]] HubStatus flush_vmid(uint32_t vmid, HubId id, FlushType type);
   [[nodiscard]] HubStatus flush_vmid_all_hubs(uint32_t vmid, FlushType type);
-  // 9.6 PASID flush by the register walk (without the KIQ): every VMID 1-15 whose ATC_VMID0_PASID_MAPPING is VALID with this PASID
-  // is flushed on GFXHUB, or on every hub when `all_hubs`. `flushed` (may be null) receives the VMID mask.
+  // 9.6 PASID flush. With a KIQ attached: INVALIDATE_TLBS (PASID, FLUSH_TYPE, ALL_HUB) and its fence on the KIQ ring, preceded by the
+  // same request with FLUSH_TYPE 2 on a Vega 20 hive; `flushed` is then 0 (the CP resolves the PASID). Without the KIQ: the register
+  // walk, every VMID 1-15 whose ATC_VMID0_PASID_MAPPING is VALID with this PASID flushed on GFXHUB, or on every hub when `all_hubs`;
+  // `flushed` (may be null) receives the VMID mask.
   [[nodiscard]] HubStatus flush_pasid(uint32_t pasid, FlushType type, bool all_hubs, uint32_t* flushed = nullptr);
+  // 9.6: the KIQ the flushes go through once its ring is ready (the bring-up attaches it at the end of a successful init or resume,
+  // which on a VF is "at run time"; it detaches it before its fini). `write_wait` is the 8.3 MEC gate (mec_write_wait_supported). Null
+  // detaches; a detach waits for a flush that is using the KIQ.
+  void attach_kiq(amd_core::AmdCoreKiq* kiq, bool write_wait);
+  bool kiq_attached();
   // Whether the Vega 20 hive rule applies (set by read_xgmi()).
   bool hive_heavyweight_first() const { return chip_ == Chip::kVega20 && xgmi_nodes_ > 1; }
 
@@ -263,6 +271,9 @@ class AmdGfx9Gmc {
   AmdGfx9Hub mm0_;
   AmdGfx9Hub mm1_;
   kernel::Mutex hdp_mutex_;
+  kernel::Mutex kiq_mutex_;                  // guards kiq_ and is held while a flush uses it
+  amd_core::AmdCoreKiq* kiq_ = nullptr;
+  bool kiq_write_wait_ = false;
 };
 
 }  // namespace hardware::amd_gfx9

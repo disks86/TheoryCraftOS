@@ -18,7 +18,8 @@
 
 // A PCI bus with one R600/R700 function for the registration tests of the R600/R700 unit (docs/Hardware/AMD/R600R700.md 1.2, 4): the
 // id dword, the class dword, the subsystem ids at 0x2C, a capability list (AGP 0x02, PCI Express 0x10), the memory BARs, and a count of
-// configuration writes (the probe must make none) and of accesses to other functions. It also lends the register model of BAR 2 to
+// configuration writes (the probe must make none) and of accesses to other functions. Capability registers (0x40 and up) keep what is
+// written, so an MSI capability (PciMsi) reads back its message and enable bit. It also lends the register model of BAR 2 to
 // the unit through IRegisterSpaceSource, so the unit is driven through the registry as on the machine (DriverArchitecture.md 3.14).
 #pragma once
 #include <stdint.h>
@@ -50,6 +51,11 @@ class FakeAmdR600Pci final : public hardware::IPciBus, public hardware::driver::
   void set_command(uint16_t command) {
     std::lock_guard<std::mutex> g(lock_);
     config_[1] = (config_[1] & 0xFFFF0000u) | command;
+  }
+  // A configuration dword set directly (no write counted): capability fields such as the MSI message control.
+  void poke(uint16_t offset, uint32_t value) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (offset <= 0xFC && (offset & 3) == 0) config_[offset >> 2] = value;
   }
   uint16_t command() const { std::lock_guard<std::mutex> g(lock_); return static_cast<uint16_t>(config_[1]); }
   // Memory decoding was off at some point (the BAR probe).
@@ -104,6 +110,10 @@ class FakeAmdR600Pci final : public hardware::IPciBus, public hardware::driver::
     if (offset == 0x04) {
       config_[1] = (config_[1] & 0xFFFF0000u) | (value & 0xFFFFu);
       if ((value & 0x2u) == 0) decode_off_ = true;
+      return;
+    }
+    if (offset >= 0x40 && offset <= 0xFC && (offset & 3) == 0) {
+      config_[offset >> 2] = value;
       return;
     }
     if (offset < 0x10 || offset >= 0x28 || (offset & 3) != 0) return;

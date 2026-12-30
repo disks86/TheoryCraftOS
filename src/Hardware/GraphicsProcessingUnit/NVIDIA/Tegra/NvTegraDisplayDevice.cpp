@@ -124,7 +124,7 @@ bool NvTegraDisplayDevice::mode_info(uint32_t index, hardware::DisplayMode* out)
 }
 
 const NvTegraSinkMode* NvTegraDisplayDevice::mode(uint32_t connector, uint32_t index) const {
-  if (connector >= output_count_ || index >= connectors_[connector]->mode_count) return nullptr;
+  if (connector >= output_count_ || index >= connectors_[connector]->mode_count) [[unlikely]] return nullptr;
   return &connectors_[connector]->modes[index];
 }
 
@@ -365,7 +365,7 @@ bool NvTegraDisplayDevice::refresh_connectors() {
 
 bool NvTegraDisplayDevice::mode_available(uint32_t connector, uint32_t width, uint32_t height) const {
   kernel::ScopedMutex guard(mutex_);
-  if (connector >= output_count_) return false;
+  if (connector >= output_count_) [[unlikely]] return false;
   const Connector& c = *connectors_[connector];
   for (uint32_t i = 0; i < c.mode_count; ++i) {
     if (c.modes[i].mode.hdisplay == width && c.modes[i].mode.vdisplay == height) return true;

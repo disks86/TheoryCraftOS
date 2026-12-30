@@ -168,6 +168,7 @@ void AmdR600Device::start_gpu() {
   run.image = display_.opened() ? &display_.image() : nullptr;
   run.pci = services.pci;
   run.address = pci.address;
+  run.events = &display_events_;
   run.msi = setup_interrupts();
   if (runtime_.start(run) == AmdR600RuntimeStatus::Ok) {
     // 4. The thread half, then the routine (an interrupt that came during the start-up was polled by its waits).
@@ -206,8 +207,33 @@ void AmdR600Device::light_display() {
   in.memory.mc_address = runtime_.running() ? runtime_.asic()->address_map().layout.vram_start : firmware_mc_;
   in.memory.bus_address = context_.services.pci->memory_bar(pci.address, AmdR600Chip::kFramebufferBar);
   in.memory.vram_bytes = memory_.vram_bytes;
+  in.audio = runtime_.running() ? runtime_.audio() : nullptr;
+  detach_hotplug();
   display_status_ = display_.light(in);
   runtime_.set_crtc_objects(display_status_ == AmdR600DisplayStatus::Ok ? display_.kms() : nullptr);
+  attach_hotplug();
+}
+
+void AmdR600Device::DisplayEvents::set(AmdR600Kms* kms) {
+  kernel::ScopedMutex guard(lock_);
+  kms_ = kms;
+}
+
+void AmdR600Device::DisplayEvents::hotplug(uint32_t pins) {
+  kernel::ScopedMutex guard(lock_);
+  if (kms_ != nullptr) (void)kms_->hotplug(pins);
+}
+
+void AmdR600Device::attach_hotplug() {
+  AmdR600Kms* kms = display_status_ == AmdR600DisplayStatus::Ok ? display_.kms() : nullptr;
+  if (kms == nullptr || !runtime_.running() || runtime_.asic() == nullptr) return;
+  kms->enable_hotplug(runtime_.asic()->irq_counts());
+  display_events_.set(kms);
+}
+
+void AmdR600Device::detach_hotplug() {
+  display_events_.set(nullptr);
+  if (AmdR600Kms* kms = display_.kms(); kms != nullptr) kms->disable_hotplug();
 }
 
 bool AmdR600Device::setup_interrupts() {
@@ -216,7 +242,7 @@ bool AmdR600Device::setup_interrupts() {
   constexpr uint64_t kMsiAddressBase = 0xFEE00000u, kMsiMaxDestination = 0xFF;
   driver::IInterruptLines* lines = context_.services.interrupts;
   if (!lines) return false;
-  const uint64_t destination = kernel::core_hardware_id(0);
+  const uint64_t destination = destination_.has_value() ? destination_.value() : kernel::core_hardware_id(0);
   if (destination > kMsiMaxDestination) [[unlikely]] return false;
   if (!message_.has_value()) {
     message_ = lines->allocate_message_line();
@@ -312,6 +338,7 @@ void AmdR600Device::stop_gpu() {
   if (graphics_backend_) graphics_backend_->detach();
 #endif
   runtime_.set_crtc_objects(nullptr);
+  detach_hotplug();
   display_.stop_screen();
   stop_interrupts();
   work_.stop();
@@ -330,6 +357,7 @@ bool AmdR600Device::suspend() {
   if (!started_) return true;
   // 7.2: the display off, then the suspend order of the generation (the interpreter stays for the post at resume).
   runtime_.set_crtc_objects(nullptr);
+  detach_hotplug();
   display_.stop_screen();
   if (runtime_.running()) (void)runtime_.suspend();   // a failed step leaves the chip to the resume path's post
   status_ = "suspended";

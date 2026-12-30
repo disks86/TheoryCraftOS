@@ -132,6 +132,81 @@ CpFirmwareVersions AmdNavi2xPsp::cp_versions() const {
   return v;
 }
 
+namespace {
+
+// The word after the common header of a parsed file (the feature of a standalone PSP v1 file); 0 when the file ends there.
+uint32_t word_after_header(ConstByteView file) {
+  if (file.size() < amd_fw::kCommonHeaderBytes) [[unlikely]] return 0;
+  ByteReader reader(file.subview(amd_fw::kCommonHeaderBytes));
+  const uint32_t value = reader.le32();
+  return reader.ok() ? value : 0;
+}
+
+}  // namespace
+
+PspFileVersions AmdNavi2xPsp::file_versions() const {
+  using amd_core::InfoFirmware;
+  PspFileVersions out;
+  out.cp = cp_versions();
+  out.sdma_version = version(FwFile::kSdma).version;
+  const auto from = [&](FwFile f, InfoFirmware which) {
+    const FirmwareVersion v = version(f);
+    if (v.present) out.set(which, v.version, v.feature);
+  };
+  // The graphics images: ucode_version and the v1 header's feature version. GC 10.3 loads one MEC image for both MECs.
+  from(FwFile::kMe, InfoFirmware::kMe);
+  from(FwFile::kPfp, InfoFirmware::kPfp);
+  from(FwFile::kCe, InfoFirmware::kCe);
+  from(FwFile::kMec, InfoFirmware::kMec1);
+  from(FwFile::kMec, InfoFirmware::kMec2);
+  from(FwFile::kSdma, InfoFirmware::kSdma);
+  from(FwFile::kSmc, InfoFirmware::kSmc);
+  from(FwFile::kVcn, InfoFirmware::kVcn);
+  from(FwFile::kDmcub, InfoFirmware::kDmcub);   // feature 0 (dmcub_psp_image)
+  if (version(FwFile::kRlc).present) {
+    from(FwFile::kRlc, InfoFirmware::kRlc);
+    // The v2.1 save/restore lists and the v2.3 RLCP / RLCV parts, where the file carries them.
+    if (!rlc_.restore_cntl.empty()) out.set(InfoFirmware::kRlcSrlc, rlc_.restore_cntl_version, rlc_.restore_cntl_feature);
+    if (!rlc_.restore_gpm.empty()) out.set(InfoFirmware::kRlcSrlg, rlc_.restore_gpm_version, rlc_.restore_gpm_feature);
+    if (!rlc_.restore_srm.empty()) out.set(InfoFirmware::kRlcSrls, rlc_.restore_srm_version, rlc_.restore_srm_feature);
+    if (!rlc_.rlcp.empty()) out.set(InfoFirmware::kRlcp, rlc_.rlcp_version, rlc_.rlcp_feature);
+    if (!rlc_.rlcv.empty()) out.set(InfoFirmware::kRlcv, rlc_.rlcv_version, rlc_.rlcv_feature);
+  }
+  // sOS: a v1 container gives the header version and the word after the header (the container's feature version); a v2 container
+  // the sOS descriptor's version as both.
+  if (version(FwFile::kSos).present) {
+    const amd_fw::FirmwareImage& sos = sos_.image(amd_fw::PspImage::Sos);
+    if (sos_.header.header_major == 1) {
+      out.set(InfoFirmware::kSos, sos_.header.ucode_version, sos_.feature_version);
+    } else {
+      out.set(InfoFirmware::kSos, sos.version, sos.version);
+    }
+  }
+  // The standalone v1 files: the header version and the word after the header.
+  const auto standalone = [&](FwFile f, InfoFirmware which) {
+    if (version(f).present) out.set(which, version(f).version, word_after_header(file(f)));
+  };
+  standalone(FwFile::kToc, InfoFirmware::kToc);
+  standalone(FwFile::kCap, InfoFirmware::kCap);
+  // The TA descriptors: their version as both. ASD comes from its own file where there is one (APUs), else from the TA container.
+  if (version(FwFile::kTa).present) {
+    struct Ta {
+      amd_fw::TaImage image;
+      InfoFirmware which;
+    };
+    static constexpr Ta kTas[] = {{amd_fw::TaImage::Asd, InfoFirmware::kAsd},       {amd_fw::TaImage::Xgmi, InfoFirmware::kTaXgmi},
+                                  {amd_fw::TaImage::Ras, InfoFirmware::kTaRas},       {amd_fw::TaImage::Hdcp, InfoFirmware::kTaHdcp},
+                                  {amd_fw::TaImage::Dtm, InfoFirmware::kTaDtm},       {amd_fw::TaImage::Rap, InfoFirmware::kTaRap},
+                                  {amd_fw::TaImage::SecureDisplay, InfoFirmware::kTaSecureDisplay}};
+    for (const Ta& ta : kTas) {
+      const amd_fw::FirmwareImage& image = ta_.image(ta.image);
+      if (image.present()) out.set(ta.which, image.version, image.version);
+    }
+  }
+  standalone(FwFile::kAsd, InfoFirmware::kAsd);
+  return out;
+}
+
 PspFwStatus AmdNavi2xPsp::read(FwFile which, const char* name, bool required, bool* found) {
   *found = false;
   FixedString<64> path;

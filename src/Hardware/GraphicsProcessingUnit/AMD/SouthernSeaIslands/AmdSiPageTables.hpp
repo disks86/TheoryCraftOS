@@ -69,6 +69,8 @@ class AmdSiGart {
   uint64_t table() const { return table_; }
   uint64_t start() const { return start_; }
   uint64_t bytes() const { return bytes_; }
+  // What map_buffer() has not handed out (0 before create()): the GTT usage of the INFO query is bytes() minus this.
+  uint64_t free_bytes();
 
   // Enters system memory at bus address `bus` for `bytes` at the GART address `gpu` (both page aligned), then flushes context 0. The bus
   // address must fit 40 bits (section 4). AlreadyMapped when an entry of the range is not 0.
@@ -76,7 +78,9 @@ class AmdSiGart {
   // Writes 0 to the entries of the range, then flushes context 0.
   [[nodiscard]] TableResult unmap(uint64_t gpu, uint64_t bytes);
   // A GART address for `bytes` (rounded up to pages) taken from the range and mapped to `bus`; empty when the range is full or the map fails.
-  [[nodiscard]] Optional<uint64_t> map_buffer(uint64_t bus, uint64_t bytes, bool snooped);
+  // `alignment` (a power of two, at least a page) aligns the GART address: the UVD and VCE buffers use it to stay inside one 256 MiB segment
+  // and to meet VCE 1.0's 32 KiB rule (VideoCodecs.md 9.1).
+  [[nodiscard]] Optional<uint64_t> map_buffer(uint64_t bus, uint64_t bytes, bool snooped, uint64_t alignment = kPageBytes);
   // Unmaps and gives back what map_buffer() returned.
   [[nodiscard]] bool unmap_buffer(uint64_t gpu);
   // The entry of the page holding `gpu`.

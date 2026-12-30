@@ -25,11 +25,22 @@
 // polled: request R5), then IntelXe2Stack::start (7.1 steps 4 to 22 with the submission backend). A failure at any point gives back
 // what was taken, in reverse: the stack, the line, MSI, the command register as it was.
 //
-// suspend()/resume() are 15.3 without a power loss (a resume the device refuses leaves the instance failed: the host drops it and the
-// function is offered again, which is the re-probe 15.3 asks for after D3cold). stop() is the removal of 7.1 with the FLR of 15.5.
+// suspend()/resume() are 15.3 through the stack: the local memory of a discrete part evicted first (a failure refuses the sleep and
+// the device keeps running), and on resume a power loss (read from the GGTT) handled by restoring the GGTT from its copies; a resume
+// the device refuses leaves the instance failed: the host drops it and the function is offered again, the re-probe of 15.3. Runtime
+// suspend has no call in IDriverInstance; IntelXe2Stack::runtime_suspend is there for a host that adds one. stop() is the removal of
+// 7.1 with the FLR of 15.5.
 //
 // probe() (IGpuProbe): the platform, the memory (usable local memory on discrete parts, stolen memory on integrated ones) and the
 // temperature, which is -1: the pcode replies that carry it are not in the document (K7, gap "Thermal and monitoring").
+//
+// shader_backend() is the EU unit's compiler for the generation and stepping read from the device (11.6, 1.6), from the end of start()
+// to stop(); none in survivability mode and on Crescent Island, which has no render engine.
+//
+// graphics_device() is the 3D device (IntelXe2Graphics: the render queue and IntelXe2GraphicsDevice over the stack's kernel xe
+// backend), made at the end of start() on a part with a render engine and a shader compiler, kept across suspend and resume, and
+// destroyed first in stop() and whenever the instance gives the stack back. None on AArch64 (request R11), in survivability mode and
+// on Crescent Island.
 //
 // status() is a static text: "running", "running (polled)", "survivability mode", "suspended", "wedged", "failed: <step>",
 // "not bound: <reason>".
@@ -38,6 +49,9 @@
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Graphics.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RenderQueue.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2ShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Stack.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/ArrayView.hpp"
@@ -93,6 +107,13 @@ class IntelXe2Instance final : public driver::IDriverInstance, private IXe2Wedge
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return usable() ? &probe_ : nullptr; }
+  // 11.6 through the EU unit (IntelXe2ShaderBackend.hpp): made once the device runs, none in survivability mode or on Crescent Island.
+  gpu::IShaderBackend* shader_backend() override { return shaders_.backend(); }
+  // 11 through IntelXe2Graphics (x86-64 only, see the header comment).
+  graphics::IGraphicsDevice* graphics_device() override;
+  // Why there is no graphics_device(): NotReady without a render engine, compiler or xe backend (and always on AArch64), otherwise
+  // the status the queue or the device was refused with. Ok while it exists.
+  Xe2RenderStatus graphics_status() const { return graphics_status_; }
 
   // Running, or stopped in survivability mode (the probe still names the part).
   bool usable() const;
@@ -115,6 +136,11 @@ class IntelXe2Instance final : public driver::IDriverInstance, private IXe2Wedge
   const char* status_ = "not started";
   driver::MmioRegisterSpace bar0_storage_;
   UniquePointer<IntelXe2Stack> stack_;
+  IntelXe2ShaderCompiler shaders_;
+#if !defined(__aarch64__)
+  IntelXe2Graphics graphics_;
+#endif
+  Xe2RenderStatus graphics_status_ = Xe2RenderStatus::NotReady;
   Optional<PciMsi> msi_;
   uint32_t line_ = 0;
   bool line_attached_ = false;

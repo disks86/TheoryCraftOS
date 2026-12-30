@@ -167,10 +167,16 @@ MemStatus emit_vertex_elements(IntelMemCommandWriter& w, ArrayView<const VertexE
     if (e.edge_flag && i + 1u != count) [[unlikely]] return MemStatus::BadArgument;
     if (e.kind == VertexElement::Kind::SystemValues) {
       if (!e.vertex_id && !e.instance_id) [[unlikely]] return MemStatus::BadArgument;
+      const bool from_buffer = e.instance_id && e.instance_id_from_buffer;
+      if (from_buffer && (e.buffer >= PipelineLimits::kVertexBuffers || e.offset >= kMaxVertexPitch)) [[unlikely]] return MemStatus::BadArgument;
       p.set(ve::kValid, 1, base);
       p.set(ve::kSourceElementFormat, format::kR32g32Uint, base);
+      if (from_buffer) {
+        p.set(ve::kVertexBufferIndex, e.buffer, base);
+        p.set(ve::kSourceElementOffset, e.offset, base);
+      }
       p.set(ve::kComponent0Control, e.vertex_id ? vcc::kStoreVid : vcc::kStore0, base);
-      p.set(ve::kComponent1Control, e.instance_id ? vcc::kStoreIid : vcc::kStore0, base);
+      p.set(ve::kComponent1Control, from_buffer ? vcc::kStoreSrc : e.instance_id ? vcc::kStoreIid : vcc::kStore0, base);
       p.set(ve::kComponent2Control, vcc::kStore0, base);
       p.set(ve::kComponent3Control, vcc::kStore0, base);
       plans[i] = VertexFetch{format::kR32g32Uint, 0, true, VertexFixup::None, false};
@@ -182,7 +188,8 @@ MemStatus emit_vertex_elements(IntelMemCommandWriter& w, ArrayView<const VertexE
       return MemStatus::BadArgument;
     const uint32_t one = f.integer ? vcc::kStore1Int : vcc::kStore1Fp;
     // Integer3 fetches four components from memory but the fourth belongs to the next element: w is forced to 1.
-    const uint32_t fetched = f.fixup == VertexFixup::Integer3 ? 3u : f.components;
+    // (w_one: the same for a format whose fourth component is not wanted.)
+    const uint32_t fetched = f.fixup == VertexFixup::Integer3 || (e.w_one && f.components > 3) ? 3u : f.components;
     p.set(ve::kVertexBufferIndex, e.buffer, base);
     p.set(ve::kValid, 1, base);
     p.set(ve::kSourceElementFormat, f.format, base);

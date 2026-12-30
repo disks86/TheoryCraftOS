@@ -552,6 +552,14 @@ Xe2SubmitStatus IntelXe2Submission::create_queue(const Xe2QueueDesc& desc, uint6
   return insert_queue(queue, token);
 }
 
+Xe2SubmitStatus IntelXe2Submission::create_kernel_queue(const Xe2QueueDesc& desc, uint64_t* token) {
+  if (!token || desc.group != Xe2GroupRole::None || desc.width != 1) [[unlikely]] return Xe2SubmitStatus::BadArgument;
+  SharedPointer<Queue> queue;
+  const Xe2SubmitStatus made = make_queue(desc, true, &queue);
+  if (made != Xe2SubmitStatus::Ok) [[unlikely]] return made;
+  return insert_queue(queue, token);
+}
+
 SharedPointer<IntelXe2Submission::Queue> IntelXe2Submission::find_queue(uint64_t token) {
   kernel::ScopedMutex guard(mutex_);
   SharedPointer<Queue>* q = queues_.find(token);

@@ -32,6 +32,7 @@
 #include "FakeAmdEvergreenCypressBoard.hpp"
 #include "FakeAmdEvergreenPowerPlay.hpp"
 #include "FakeAmdEvergreenSumoBios.hpp"
+#include "FakeAmdEvergreenTrinityBios.hpp"
 #include "FakeAmdRadeonAtom.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenGraphicsBackend.hpp"
@@ -965,7 +966,11 @@ namespace cyb = drivertest::evergreen_cypress;
 struct DpmBoard {
   explicit DpmBoard(uint16_t device = kCypress, const cyb::BiosOptions& options = cyb::BiosOptions())
       : b(chip(device)), model(b.gpu.mmio, b.gpu.chip.smc_sram_bytes()) {
-    cyb::smc_table_locations(b.files, b.gpu.chip);
+    if (device == kCayman) {
+      cyb::ni_smc_table_locations(b.files, b.gpu.chip);   // the six tables of the Cayman header (15.7.2)
+    } else {
+      cyb::smc_table_locations(b.files, b.gpu.chip);
+    }
     b.reload_firmware();
     atom.table(10, 1, 1);   // SetEngineClock and SetMemoryClock for the profile method's fall-back
     atom.table(11, 1, 1);
@@ -1113,6 +1118,117 @@ void sumo_dpm_bring_up(uint16_t device) {
   }
 }
 
+// 15.7.4 Trinity DPM on Aruba: set up and enabled at step 8, late-enabled after the ring tests (graphics clock and power gating, the
+// thermal range), the state choice through the device, disabled at suspend and stop, enabled again at resume; without an engine PLL,
+// with the option off or with a BIOS that has no IntegratedSystemInfo crev 7 the profile method runs and the device runs.
+void trinity_dpm_bring_up() {
+  namespace tb = drivertest::evergreen_trinity;
+  constexpr uint32_t kDpmCntl = 0x1F100, kThermalIntCtrl = 0x738, kProfileIndex = 0x684;
+  auto prepare = [](FakeAmdEvergreenBoard& b, drivertest::FakeAmdRadeonAtom& atom, const std::vector<uint8_t>& bios) {
+    atom.table(10, 1, 1);
+    atom.table(11, 1, 1);
+    b.platform.bios = bios;
+    b.platform.runner = &atom;
+  };
+  {
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    tb::TrinitySmu smu(b.gpu.mmio);
+    drivertest::FakeAmdRadeonAtom atom;
+    prepare(b, atom, tb::trinity_bios());
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start());
+    CHECK(dev.trinity_pm() != nullptr && dev.trinity_pm()->enabled() && dev.pm() == nullptr && dev.sumo_pm() == nullptr);
+    CHECK(dev.trinity_pm_status() == TnPmStatus::Ok && (smu.get(kDpmCntl) & 1) != 0);
+    CHECK(dev.trinity_last_change() == TnPmStatus::Ok && dev.trinity_pm()->current_state() == 2);   // performance (no balanced state)
+    CHECK((b.gpu.mmio.peek(kThermalIntCtrl) & 0xFFFF) == (169u | (139u << 8)));
+    CHECK(dev.current_sclk_10khz() == dev.trinity_pm()->current_levels().levels[0].sclk_10khz);
+    CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && dev.trinity_last_change() == TnPmStatus::Unchanged);
+    CHECK(dev.suspend());
+    CHECK((smu.get(kDpmCntl) & 1) == 0 && !dev.trinity_pm()->enabled());
+    CHECK(dev.trinity_apply() == TnPmStatus::NotEnabled);
+    CHECK(dev.resume());
+    CHECK(dev.trinity_pm() != nullptr && dev.trinity_pm()->enabled() && (smu.get(kDpmCntl) & 1) != 0);
+    CHECK(dev.trinity_pm()->current_state() == 2);
+    dev.stop();
+    CHECK((smu.get(kDpmCntl) & 1) == 0);
+    b.device = nullptr;
+  }
+  {
+    // VCE encoding with the Trinity DPM: the BIOS's VCE state raises the levels, ECCLK follows (through the engine PLL into
+    // CG_ECLK_CNTL); without the rings (suspended) nothing is driven, after resume VCE can be turned on again.
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    tb::TrinitySmu smu(b.gpu.mmio);
+    drivertest::FakeAmdRadeonAtom atom;
+    prepare(b, atom, tb::trinity_bios_powerplay(tb::trinity_vce_powerplay(), 4));
+    add_vce_firmware(b, {0x01000014, 0x01000017});
+    b.vce.expected_key = 0x101;
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && dev.vce_ready() && dev.trinity_pm() != nullptr && dev.trinity_pm()->vce_available());
+    CHECK(dev.trinity_pm()->current_levels().levels[0].sclk_10khz == 15700);
+    b.platform.pll.clocks.clear();
+    const size_t eclk_writes = b.gpu.mmio.writes_to(0x620).size();
+    CHECK(dev.trinity_set_vce_active(true) == TnPmStatus::Ok && dev.trinity_last_change() == TnPmStatus::Ok);
+    CHECK(dev.trinity_pm()->current_levels().levels[0].sclk_10khz == 60000);
+    bool asked = false;
+    for (const uint32_t clock : b.platform.pll.clocks) asked = asked || clock == 40000;
+    CHECK(asked && b.gpu.mmio.writes_to(0x620).size() > eclk_writes);
+    CHECK(dev.trinity_set_vce_active(false) == TnPmStatus::Ok && dev.trinity_pm()->current_levels().levels[0].sclk_10khz == 15700);
+    CHECK(b.platform.pll.clocks.back() == 0);   // ECCLK to 0 when idle
+    CHECK(dev.suspend() && dev.trinity_set_vce_active(true) == TnPmStatus::NotEnabled);
+    CHECK(dev.resume() && dev.vce_ready() && dev.trinity_set_vce_active(true) == TnPmStatus::Ok);
+    dev.stop();
+    b.device = nullptr;
+  }
+  {
+    // Without VCE firmware the rings never run: VCE cannot be turned on.
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    tb::TrinitySmu smu(b.gpu.mmio);
+    drivertest::FakeAmdRadeonAtom atom;
+    prepare(b, atom, tb::trinity_bios_powerplay(tb::trinity_vce_powerplay(), 4));
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && !dev.vce_ready() && dev.trinity_set_vce_active(true) == TnPmStatus::NoVce);
+    dev.stop();
+    b.device = nullptr;
+  }
+  {
+    // Resume where DPM does not come back (level 0 never reached): the profile method takes over.
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    tb::TrinitySmu smu(b.gpu.mmio);
+    drivertest::FakeAmdRadeonAtom atom;
+    prepare(b, atom, tb::trinity_bios());
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && dev.trinity_pm() != nullptr);
+    CHECK(dev.suspend());
+    b.gpu.mmio.poke(kProfileIndex, 1u << 4);
+    CHECK(dev.resume());
+    CHECK(dev.trinity_pm() == nullptr && dev.trinity_pm_status() == TnPmStatus::EnableFailed && dev.pm() != nullptr);
+    dev.stop();
+    b.device = nullptr;
+  }
+  for (int variant = 0; variant < 3; ++variant) {
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    tb::TrinitySmu smu(b.gpu.mmio);
+    drivertest::FakeAmdRadeonAtom atom;
+    prepare(b, atom, variant == 2 ? tb::trinity_bios(tb::InfoOptions(), false) : tb::trinity_bios());
+    if (variant == 0) b.platform.has_engine_pll = false;
+    auto setup = b.setup();
+    if (variant == 1) setup.dpm_option = DpmOption::Off;
+    AmdEvergreenDevice dev(b.gpu.chip, setup);
+    b.device = &dev;
+    CHECK(dev.start() && dev.trinity_pm() == nullptr && dev.pm() != nullptr);
+    CHECK((smu.get(kDpmCntl) & 1) == 0);
+    if (variant == 0) CHECK(dev.trinity_pm_status() == TnPmStatus::SetupFailed);
+    if (variant == 1) CHECK(dev.trinity_pm_status() == TnPmStatus::NotEnabled);
+    if (variant == 2) CHECK(dev.trinity_pm_status() == TnPmStatus::NoSystemInfo);
+    dev.stop();
+    b.device = nullptr;
+  }
+}
+
 // The ways the DPM is not used on a Cypress-DPM chip: the option off, the SMC firmware missing, an enable the SMC refuses, a BIOS the
 // DPM cannot use (no FirmwareInfo 2.x): the profile method runs each time, and the device runs.
 void dpm_not_used() {
@@ -1158,11 +1274,110 @@ void dpm_not_used() {
     d.b.device = nullptr;
   }
   {
-    // BTC is not the Cypress DPM: the profile method, the DPM controller never made.
+    // BTC (15.7.1) runs on the Cypress DPM controller with the BTC additions: started, ULV entered with the first state choice, and the
+    // K13 suspend / resume steps (DPM disabled with DisableULV, enabled again on resume).
+    cyb::BiosOptions o;
+    o.btc = true;
+    DpmBoard d(kBarts, o);
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cypress_pm() != nullptr && dev.cypress_pm()->enabled() && dev.pm() == nullptr && d.dpm_running());
+    CHECK(dev.cypress_pm()->engine()->btc() && dev.cypress_pm()->btc_board().ulv && dev.cypress_pm()->engine()->dynamic_ac_timing());
+    CHECK(dev.dpm_last_change() == CyPmStatus::Ok && dev.cypress_pm()->engine()->ulv_enabled());
+    CHECK(d.model.count(0x62) == 1);   // EnableULV
+    d.model.clear_messages();
+    CHECK(dev.suspend() && !d.dpm_running() && !dev.cypress_pm()->enabled() && d.model.count(0x63) >= 1);   // DisableULV
+    CHECK(dev.resume() && dev.cypress_pm() != nullptr && dev.cypress_pm()->enabled() && d.dpm_running());
+    CHECK(dev.cypress_pm()->engine()->btc() && dev.cypress_pm()->engine()->ulv_enabled());
+    dev.stop();
+    CHECK(!d.dpm_running());
+    d.b.device = nullptr;
+  }
+  {
+    // A BTC board whose BIOS has no PowerPlay version 4 table: init still runs (no dependency tables), the DPM comes up.
     DpmBoard d(kBarts);
     AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
     d.b.device = &dev;
-    CHECK(dev.start() && dev.cypress_pm() == nullptr && dev.cypress_pm_status() == CyPmStatus::NotEnabled && dev.pm() != nullptr);
+    CHECK(dev.start() && dev.cypress_pm() != nullptr && dev.cypress_pm_status() == CyPmStatus::Ok && dev.cypress_pm()->engine()->btc());
+    CHECK(!dev.cypress_pm()->btc_board().ulv && dev.cypress_pm()->btc_tables().vddc_on_sclk.count == 0);
+    dev.stop();
+    d.b.device = nullptr;
+  }
+}
+
+// 15.7.2 with the NI DPM (K10): on Cayman with DPM selected the AmdEvergreenCaymanPm runs instead of the profile method: started at step 8,
+// late-enabled and its first state chosen after the ring tests, INFO's clocks and the watermark clocks from it, disabled at suspend and
+// stop, enabled again at resume (the K13 steps); the profile method takes over when it does not start or does not resume.
+void cayman_dpm_bring_up() {
+  cyb::BiosOptions o;
+  o.cayman = true;
+  {
+    DpmBoard d(kCayman, o);
+    FakeAmdEvergreenBoard& b = d.b;
+    const uint64_t device_before = b.arena.live_device_allocations(), heap_before = b.arena.live_heap_allocations();
+    {
+      AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+      b.device = &dev;
+      CHECK(dev.start());
+      CHECK(dev.cayman_pm() != nullptr && dev.cayman_pm()->enabled() && dev.pm() == nullptr && dev.cypress_pm() == nullptr);
+      CHECK(dev.cayman_pm_status() == NiPmStatus::Ok && d.dpm_running());
+      CHECK(dev.cayman_pm()->board().tdp_limit == 100 && dev.cayman_pm()->board().leakage.count == 4);
+      // After the ring tests: the first state choice (no CRTC: the single-display balanced state, NoDisplay; the switch order sends the switch twice, the second after the TDP limits).
+      CHECK(dev.cayman_last_change() == NiPmStatus::Ok && dev.cayman_pm()->current_state() == 1 && !dev.pm_deferred());
+      CHECK(d.model.count(cyb::kMsgSwitch) == 2 && d.model.count(cyb::kMsgNoDisplay) >= 2);
+      // INFO reports the level CURRENT_STATE_INDEX names; the watermark clocks are the state's top and bottom levels.
+      d.model.set_level(2);
+      CHECK(dev.current_sclk_10khz() == 45000 && dev.current_mclk_10khz() == 90000);
+      d.model.set_level(0);
+      CHECK(dev.current_sclk_10khz() == 15700 && dev.current_mclk_10khz() == 30000);
+      WatermarkClocks high, low;
+      dev.display_clocks(&high, &low);
+      CHECK(high.sclk_khz == 450000 && low.sclk_khz == 157000);
+      CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && dev.cayman_last_change() == NiPmStatus::Unchanged);
+      CHECK(dev.cayman_pm()->set_user_state(CyUserState::Performance) == NiPmStatus::Ok && dev.cayman_pm()->current_state() == 4);
+      // A CRTC the firmware lit: the state choice waits.
+      b.gpu.mmio.poke(0x6E70, 1);
+      CHECK(dev.cayman_apply() == NiPmStatus::Unchanged && dev.pm_deferred());
+      // Suspend and resume (15.8: no reset on the Cayman path; DPM disabled at step 1, enabled again before the start-up).
+      d.model.clear_messages();
+      CHECK(dev.suspend());
+      CHECK(!d.dpm_running() && !dev.cayman_pm()->enabled() && dev.cayman_apply() == NiPmStatus::NotEnabled);
+      CHECK(dev.resume());
+      CHECK(dev.cayman_pm() != nullptr && dev.cayman_pm()->enabled() && d.dpm_running() && !dev.pm_deferred());
+      CHECK(dev.cayman_pm()->current_state() == 4 && d.model.count(cyb::kMsgSwitch) == 2);
+      // A resume whose enable fails: the profile method.
+      CHECK(dev.suspend());
+      d.model.set_refuse(cyb::kMsgNoDisplay, true);
+      CHECK(dev.resume() && dev.running());
+      CHECK(dev.cayman_pm() == nullptr && dev.pm() != nullptr && dev.cayman_pm_status() == NiPmStatus::EnableFailed);
+      d.model.set_refuse(cyb::kMsgNoDisplay, false);
+      dev.stop();
+      CHECK(dev.start() && dev.cayman_pm() != nullptr && d.dpm_running());
+      dev.stop();
+      CHECK(!d.dpm_running() && (b.gpu.mmio.peek(defs::kSmcIo) & defs::kSmcIoRstN) == 0);
+      b.device = nullptr;
+    }
+    CHECK(b.arena.live_device_allocations() == device_before && b.arena.live_heap_allocations() == heap_before);
+    CHECK(d.model.sram.bad_accesses() == 0);
+  }
+  {
+    // DPM off by option: the profile method on Cayman.
+    DpmBoard d(kCayman, o);
+    AmdEvergreenDeviceSetup setup = d.b.setup();
+    setup.dpm_option = DpmOption::Off;
+    AmdEvergreenDevice dev(d.b.gpu.chip, setup);
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cayman_pm() == nullptr && dev.cayman_pm_status() == NiPmStatus::NotEnabled && dev.pm() != nullptr);
+    dev.stop();
+    d.b.device = nullptr;
+  }
+  {
+    // The SMC refuses NoDisplay at the start: the profile method, the device runs.
+    DpmBoard d(kCayman, o);
+    d.model.set_refuse(cyb::kMsgNoDisplay, true);
+    AmdEvergreenDevice dev(d.b.gpu.chip, d.b.setup());
+    d.b.device = &dev;
+    CHECK(dev.start() && dev.cayman_pm() == nullptr && dev.cayman_pm_status() == NiPmStatus::EnableFailed && dev.pm() != nullptr);
     dev.stop();
     d.b.device = nullptr;
   }
@@ -1308,6 +1523,8 @@ int main() {
   dpm_not_used();
   sumo_dpm_bring_up(kSumo);
   sumo_dpm_bring_up(0x9802);   // Palm
+  trinity_dpm_bring_up();
+  cayman_dpm_bring_up();
   dpm_allocation_failures();
 #if defined(AMD_EVERGREEN_GRAPHICS_DEVICE)
   for (const uint16_t d : {kCypress, kSumo, kCayman}) graphics_over_device(d);

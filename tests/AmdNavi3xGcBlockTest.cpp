@@ -460,6 +460,77 @@ void test_sdma() {
   CHECK(strcmp(sdma_block_status_name(SdmaBlockStatus::kRingTest), "SDMA ring test failed") == 0);
 }
 
+// 15.4 through the blocks: the per-queue reset of a kernel ring, the GFX soft reset with the CP restarted from 7.3 step 14, a soft reset
+// whose restart fails (the block still suspends and tears down), the SDMA queue reset and engine soft reset with the queue started again.
+void test_recovery() {
+  Device d;
+  uint32_t affected = 0xFF;
+  CHECK(!d.gcb.reset_ring(0, &affected) && d.gcb.status() == GcBlockStatus::kNotReady && affected == 0);
+  CHECK(!d.gcb.soft_reset() && d.gcb.status() == GcBlockStatus::kNotReady);
+  CHECK(!d.sdmab.reset_queue(0) && !d.sdmab.soft_reset(0) && d.sdmab.status() == SdmaBlockStatus::kNotReady);
+  CHECK(d.bringup.init().ok);
+  // The queue models: MAP_QUEUES loads a fresh MQD (the engine reads from word 0), the KIQ's own HQD likewise when it is programmed.
+  d.cp(0).on_packet = [&d](const std::vector<uint32_t>& p) {
+    if (p.size() < 3 || ((p[0] >> 8) & 0xFF) != 0xA2) return;
+    for (uint32_t i = 0; i < d.gcb.ring_count(); ++i)
+      if (doorbell::slot(d.gcb.host_ring(i)->slot.doorbell_index) << 2 == p[2]) d.cp(i + 1).restart();
+  };
+  d.gc_regs.define(at<gcr::CpHqdActive>()).on_write([&d](uint64_t v) {
+    if (v == 1) d.cp(0).restart();
+  });
+  d.gc_regs.define(at<gcr::CpVmidReset>()).self_clearing(~uint64_t{0}, 3);
+  // Per-queue reset of the gfx ring and of a compute ring: each programmed again and tested.
+  const size_t maps = d.cp(0).packets_of(0xA2).size();
+  CHECK(d.gcb.reset_ring(0, &affected) && affected == 1u && d.gcb.ring(0)->ready() && d.cp(1).packets_of(0x79).size() == 2);
+  CHECK(d.gcb.reset_ring(2, &affected) && affected == 4u && d.gcb.ring(2)->ready() && d.cp(0).packets_of(0xA2).size() == maps + 2);
+  CHECK(!d.gcb.reset_ring(3, &affected) && d.gcb.status() == GcBlockStatus::kInit);
+  // GFX soft reset: GRBM_SOFT_RESET pulsed with the CP / GFX bits, the CP halted, then 14.1 onwards: the KIQ started again, every
+  // kernel queue mapped again (no SET_RESOURCES missing: the KIQ is new) and tested.
+  d.gc_regs.clear_log();
+  const size_t maps2 = d.cp(0).packets_of(0xA2).size();
+  CHECK(d.gcb.soft_reset() && d.gcb.status() == GcBlockStatus::kOk && d.gcb.power_status() == PowerStatus::kOk);
+  const std::vector<uint64_t> grbm = d.gc_regs.writes_to(at<gcr::GrbmSoftReset>());
+  CHECK(grbm.size() >= 2 && (grbm[grbm.size() - 2] & 1u) != 0 && (grbm.back() & 1u) == 0);
+  CHECK(d.cp(0).packets_of(0xA2).size() == maps2 + d.gcb.ring_count() && d.cp(0).packets_of(0xA0).size() == 2);
+  for (uint32_t i = 0; i < d.gcb.ring_count(); ++i) CHECK(d.gcb.ring(i)->ready());
+  CHECK(d.gc_regs.writes_to(at<gcr::CpRbDoorbellRangeLower>()).size() == 1 && d.gcb.running());
+  // A restart that fails at the ring tests: reported; the block still suspends (the steps still done are undone) and tears down.
+  d.cp(3).stalled = true;
+  CHECK(!d.gcb.soft_reset() && d.gcb.status() == GcBlockStatus::kInit && d.gcb.init_result().failed == GcStep::kRingTests);
+  d.cp(3).stalled = false;
+  // SDMA: the reset request clears when the engine took it; the queue starts again from an empty ring and passes its test.
+  for (uint32_t i = 0; i < 2; ++i) {
+    d.gc_regs.define(Device::sdma_instance_at<gcr::Sdma0QueueResetReq>(i)).on_write([&d, i](uint64_t v) {
+      if (v != 0) {
+        d.sdma(i).restart();
+        d.gc_regs.poke(Device::sdma_instance_at<gcr::Sdma0QueueResetReq>(i), 0);
+      }
+    });
+  }
+  d.gc_regs.define(at<gcr::GrbmSoftReset>()).on_write([&d](uint64_t v) {
+    for (uint32_t i = 0; i < 2; ++i)
+      if (v & (1u << (23 + i))) d.sdma(i).restart();
+  });
+  const uint32_t writes0 = d.sdma(0).writes;
+  CHECK(d.sdmab.reset_queue(0) && d.sdmab.ring(0)->ready() && d.sdma(0).writes == writes0 + 1);
+  CHECK(d.gc_regs.writes_to(Device::sdma_instance_at<gcr::Sdma0QueueResetReq>(0)).back() == 1);
+  const uint32_t writes1 = d.sdma(1).writes;
+  d.gc_regs.clear_log();
+  CHECK(d.sdmab.soft_reset(1) && d.sdmab.ring(1)->ready() && d.sdma(1).writes == writes1 + 1);
+  CHECK((d.gc_regs.writes_to(at<gcr::GrbmSoftReset>()).front() & (1u << 24)) != 0);
+  // A reset request that never clears: kReset, the ring not ready.
+  d.gc_regs.define(Device::sdma_instance_at<gcr::Sdma0QueueResetReq>(0)).on_write([](uint64_t) {});
+  d.gc_regs.poke(Device::sdma_instance_at<gcr::Sdma0QueueResetReq>(0), 1);
+  CHECK(!d.sdmab.reset_queue(0) && d.sdmab.status() == SdmaBlockStatus::kReset && !d.sdmab.ring(0)->ready());
+  CHECK(!d.sdmab.reset_queue(2) && d.sdmab.status() == SdmaBlockStatus::kNotReady);
+  // An engine that does not answer after the reset: the ring test fails.
+  d.sdma(1).stalled = true;
+  CHECK(!d.sdmab.soft_reset(1) && d.sdmab.status() == SdmaBlockStatus::kRingTest && d.sdmab.failed_instance() == 1);
+  d.bringup.fini();
+  check_released(d, __LINE__);
+  CHECK(d.arena.live_device_allocations() == 0);
+}
+
 void test_refusals() {
   {  // Stages out of order.
     Device d;
@@ -561,6 +632,7 @@ int main() {
   test_one_ring();
   test_hung_ring();
   test_sdma();
+  test_recovery();
   test_refusals();
   test_out_of_memory();
   if (g_failed != 0) {

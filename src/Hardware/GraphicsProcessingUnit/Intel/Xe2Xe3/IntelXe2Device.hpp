@@ -116,10 +116,15 @@ class IntelXe2Device final : private IXe2WedgeSink, private IXe2InterruptSink {
   [[nodiscard]] bool probe(const Xe2PciInfo& pci);
   // Removal: every GT unloaded, interrupts off, the GGTT and the scratch page given back, then the FLR of 15.5 if asked for.
   void fini();
-  // 15.3 for the GTs (the display and memory eviction are their units'). resume(true) after a power loss fails with DeviceStep::Ggtt
-  // and leaves the device Suspended: the GGTT contents are gone and the owner re-probes the device.
+  // 15.3 for the GTs (the display is its unit's, the eviction of local memory the memory backend's: IntelXe2Stack). resume(true)
+  // after a power loss (D3cold) runs resume steps 1 to 3 first: on a discrete part the pcode ready wait (6.5, 180 s) and the
+  // local-memory check of 7.1 step 6, then the GGTT written again from its copies (IntelXe2Ggtt::restore) and invalidated. A failure
+  // there leaves the device Suspended with DeviceStep::Survivability, LocalMemory or Ggtt, and the owner re-probes it. Then, after
+  // any resume, step 2's RC_CONTROL = RC_STATE = 0 and step 5's restart of each GT (IntelXe2Gt::resume).
   [[nodiscard]] bool suspend();
   [[nodiscard]] bool resume(bool lost_state);
+  // Resumes after a power loss that restored the GGTT (counted for the status).
+  uint32_t ggtt_restores() const { return __atomic_load_n(&ggtt_restores_, __ATOMIC_RELAXED); }
 
   // The interrupt line's handler (14.4). False: the interrupt was not this device's.
   bool handle_interrupt();
@@ -196,6 +201,7 @@ class IntelXe2Device final : private IXe2WedgeSink, private IXe2InterruptSink {
   Xe2Stolen stolen_;
   bool flat_ccs_ = false;
   bool preproduction_ = false;
+  uint32_t ggtt_restores_ = 0;
   bool page_tables_cached_ = false;
   uint8_t state_ = static_cast<uint8_t>(DeviceState::Off);
   DeviceStep failed_step_ = DeviceStep::None;

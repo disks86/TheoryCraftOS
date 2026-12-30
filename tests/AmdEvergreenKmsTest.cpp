@@ -23,7 +23,9 @@
 // nothing is there, DAC load detection on a forced probe, the DisplayPort DPCD), the mode checks, the mode-set order of RadeonKmsCore
 // 12.6, the refusals (unsupported output, nothing connected, a bad surface or CRTC, a failing table that leaves the CRTC off, a
 // DisplayPort link that does not train), disable, suspend and resume, the watermark view the power management reads, the screen (mode
-// list, drawing into the surface, connector info), and the lock under several threads.
+// list, drawing into the surface, connector info), the lock under several threads, and the outputs behind the Nutmeg and Travis DP
+// bridges and another external encoder (ExternalEncoderControl's INIT, DDC_SETUP, ENCODER_SETUP, ENABLE, DISABLE and DACLOAD_DETECTION,
+// the bridge's DPCD and EDID over its AUX, the Nutmeg's fixed link rate, the panel mode, the Travis D3 order).
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,6 +39,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenKms.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenScreen.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomParams.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.hpp"
 
 using namespace hardware;
 using namespace hardware::amd_evergreen;
@@ -49,7 +52,7 @@ static int g_failed = 0;
 
 namespace {
 
-constexpr uint32_t kDvi = 0, kHdmi = 1, kDp = 2, kVga = 3;
+constexpr uint32_t kDvi = 0, kHdmi = 1, kDp = 2, kVga = 3, kLvds = 4;
 
 AmdEvergreenChip chip(uint16_t device) {
   AmdEvergreenChip out;
@@ -57,13 +60,51 @@ AmdEvergreenChip chip(uint16_t device) {
   return out;
 }
 
+// An I2C GPIO expander (the DDC router): registers 0..3 at one address; reads are "write the register, read a byte", writes "register,
+// value". Every transfer is logged; `present` false fails them.
+class FakeExpander final : public hardware::II2cBus {
+ public:
+  uint8_t address = 0x20;
+  uint8_t regs[4] = {0, 0, 0, 0xFF};
+  bool present = true;
+  uint32_t transfers = 0;
+  bool transfer(ArrayView<Message> messages) override {
+    ++transfers;
+    if (!present) return false;
+    uint8_t reg = 0;
+    for (Message& m : messages) {
+      if (m.address != address) return false;
+      if (!m.read && m.data.size() == 1) {
+        reg = m.data[0] & 3;
+      } else if (!m.read && m.data.size() == 2) {
+        regs[m.data[0] & 3] = m.data[1];
+      } else if (m.read && m.data.size() == 1) {
+        m.data[0] = regs[reg];
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
 struct Links final : IAmdEvergreenDisplayLinks {
   FakeEdidSink ddc_sink[kMaxOutputs];
   FakeDpcdSink dpcd;
   FakeEdidSink aux_edid;
+  FakeExpander expander;
+  // The AUX channels: the DisplayPort's by default; the tests add a bridge's.
+  FakeDpcdSink* aux_of[kMaxOutputs] = {};
+  FakeEdidSink* aux_i2c_of[kMaxOutputs] = {};
+  uint32_t routed_output = kMaxOutputs;   // the output whose router line is the expander
+  Links() {
+    aux_of[kDp] = &dpcd;
+    aux_i2c_of[kDp] = &aux_edid;
+  }
   II2cBus* ddc(uint32_t output) override { return output < kMaxOutputs ? &ddc_sink[output] : nullptr; }
-  IDpcdAux* aux(uint32_t output) override { return output == kDp ? &dpcd : nullptr; }
-  II2cBus* aux_i2c(uint32_t output) override { return output == kDp ? &aux_edid : nullptr; }
+  IDpcdAux* aux(uint32_t output) override { return output < kMaxOutputs ? aux_of[output] : nullptr; }
+  II2cBus* aux_i2c(uint32_t output) override { return output < kMaxOutputs ? aux_i2c_of[output] : nullptr; }
+  II2cBus* router(uint32_t output) override { return output == routed_output ? &expander : nullptr; }
 };
 
 struct Clocks final : IAmdEvergreenDisplayClocks {
@@ -82,17 +123,18 @@ std::vector<uint8_t> hdmi_edid() {
 }
 
 struct Rig {
-  FakeAmdEvergreenGpu gpu{chip(0x6898)};
+  FakeAmdEvergreenGpu gpu;
   FakeAmdRadeonAtom atom;
   DmaArena arena{8u << 20};
   Links links;
-  std::vector<uint8_t> bios = evergreen_board_image();
+  std::vector<uint8_t> bios;
   amd_atom::AmdAtomImage image;
   amd_atom::AtomDisplayPaths paths;
   AmdEvergreenOutputs outputs;
   AmdEvergreenKmsConfig config;
 
-  Rig() {
+  explicit Rig(uint16_t device = 0x6898, const BoardOptions& board = BoardOptions()) : gpu(chip(device)), bios(evergreen_board_image(board)) {
+    atom.table(cmd::kExternalEncoderControl, 2, 3);
     for (uint32_t t : {cmd::kEnableCRTC, cmd::kBlankCRTC, cmd::kEnableCRTCMemReq, cmd::kEnableScaler, cmd::kSetCRTCOverScan,
                        cmd::kDAC1EncoderControl, cmd::kDAC2EncoderControl, cmd::kUpdateCRTCDoubleBufferRegisters, cmd::kEnableYUV,
                        cmd::kEnableSpreadSpectrumOnPPLL})
@@ -118,7 +160,7 @@ struct Rig {
     for (FakeEdidSink& s : links.ddc_sink) s.present = !s.edid.empty();
     links.aux_edid.edid = hdmi_edid();
     if (image.open(ConstByteView(bios.data(), bios.size())) != amd_atom::AtomError::None) ++g_failed;
-    if (read_outputs(image, gpu.chip, BoardIds{0x6898, 0, 0}, paths, &outputs) != OutputsStatus::Ok) ++g_failed;
+    if (read_outputs(image, gpu.chip, BoardIds{device, 0, 0}, paths, &outputs) != OutputsStatus::Ok) ++g_failed;
     if (!read_kms_config(image, gpu.chip, &config)) ++g_failed;
   }
   void plug(uint32_t pin, bool on) { gpu.mmio.poke(0x601C + 0xC * pin, on ? 2 : 0); }
@@ -143,6 +185,12 @@ size_t count_runs(const FakeAmdRadeonAtom& atom, uint32_t index) {
 DisplayTiming mode_1080p() {
   DisplayTiming list[8];
   const std::vector<uint8_t> e = hdmi_edid();
+  (void)edid_timings(ConstByteView(e.data(), e.size()), ArrayView<DisplayTiming>(list, 8));
+  return list[0];
+}
+
+DisplayTiming vga_timing_of(const std::vector<uint8_t>& e) {
+  DisplayTiming list[8];
   (void)edid_timings(ConstByteView(e.data(), e.size()), ArrayView<DisplayTiming>(list, 8));
   return list[0];
 }
@@ -182,6 +230,11 @@ void test_config_and_depth() {
   d.lcd_misc = amd_radeon::atom::def::kAtomPanelMisc888rgb;
   CHECK(sink_bpc(chip(0x6738), d, 70000, false) == 8);
   CHECK(strcmp(kms_status_name(KmsStatus::NoLink), "DisplayPort link not possible") == 0);
+  // The DP VCO of the DCE6 audio DTO: Aruba's raw default display clock, 600 MHz below 539 MHz (none given included); none before DCE6.
+  CHECK(r.config.dp_vco_10khz == 0);
+  CHECK(dp_vco_of(chip(0x9900), 0) == 60000 && dp_vco_of(chip(0x9900), 53899) == 60000);
+  CHECK(dp_vco_of(chip(0x9900), 53900) == 53900 && dp_vco_of(chip(0x9900), 62500) == 62500 && dp_vco_of(chip(0x9900), 80000) == 80000);
+  CHECK(dp_vco_of(chip(0x6738), 60000) == 0 && dp_vco_of(chip(0x6718), 0) == 0 && dp_vco_of(chip(0x68E0), 60000) == 0);
 }
 
 void test_init_and_detect() {
@@ -311,12 +364,57 @@ void test_mode_set() {
   kms.suspend();
   r.plug(1, false);
   CHECK(kms.resume() == KmsStatus::NotConnected && !kms.crtc_enabled(0));
-  // An output behind a router is not driven.
+  // An output behind a router without an I2C record is not driven.
   AmdEvergreenOutputs routed = r.outputs;
   routed.outputs[kHdmi].router = true;
   AmdEvergreenKms other(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, routed, r.config);
   r.plug(1, true);
   CHECK(other.detect(kHdmi, true) && other.set_mode(kHdmi, 0, m, surface(1920, 1080)) == KmsStatus::Unsupported);
+  CHECK(r.links.expander.transfers == 0);
+  // A usable router: its DDC path (pins 0x03, state 0x01) before the EDID read, its clock/data path (pins 0x0C, state 0x04) in the
+  // mode set's prepare; the pins become outputs (direction bits cleared), the other bits are kept.
+  amd_radeon::DdcRouter router;
+  router.valid = true, router.address = 0x20;
+  router.ddc_valid = true, router.ddc_mux_pins = 0x03, router.ddc_mux_state = 0x01;
+  router.cd_valid = true, router.cd_mux_pins = 0x0C, router.cd_mux_state = 0x04;
+  routed.outputs[kHdmi].ddc_router = router;
+  routed.outputs[kHdmi].router_lines.valid = true;
+  CHECK(routed.outputs[kHdmi].router_usable() && routed.outputs[kHdmi].drivable());
+  r.links.routed_output = kHdmi;
+  r.links.expander.regs[1] = 0xF0;
+  {
+    AmdEvergreenKms routed_kms(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, routed, r.config);
+    const uint32_t edid_reads = r.links.ddc_sink[kHdmi].transfers;
+    CHECK(routed_kms.detect(kHdmi, true) && routed_kms.router_errors() == 0);
+    CHECK(r.links.expander.regs[3] == 0xFC && r.links.expander.regs[1] == 0xF1 && r.links.ddc_sink[kHdmi].transfers > edid_reads);
+    CHECK(routed_kms.set_mode(kHdmi, 0, m, surface(1920, 1080)) == KmsStatus::Ok);
+    CHECK(r.links.expander.regs[3] == 0xF0 && r.links.expander.regs[1] == 0xF5);
+    routed_kms.shutdown();
+  }
+  {
+    // Without a clock/data record the mode set leaves the router alone.
+    AmdEvergreenOutputs ddc_only = routed;
+    ddc_only.outputs[kHdmi].ddc_router.cd_valid = false;
+    AmdEvergreenKms routed_kms(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, ddc_only, r.config);
+    CHECK(routed_kms.detect(kHdmi, true));
+    const uint32_t before = r.links.expander.transfers;
+    CHECK(routed_kms.set_mode(kHdmi, 0, m, surface(1920, 1080)) == KmsStatus::Ok && r.links.expander.transfers == before);
+    routed_kms.shutdown();
+  }
+  {
+    // The router does not answer: the DDC read is skipped (the pin still says a sink is there), the error counted, and the mode set's
+    // prepare fails.
+    r.links.expander.present = false;
+    AmdEvergreenKms routed_kms(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, routed, r.config);
+    const uint32_t edid_reads = r.links.ddc_sink[kHdmi].transfers;
+    CHECK(routed_kms.detect(kHdmi, true) && routed_kms.router_errors() == 1 && r.links.ddc_sink[kHdmi].transfers == edid_reads);
+    CHECK(routed_kms.set_mode(kHdmi, 0, m, surface(1920, 1080)) != KmsStatus::Ok);
+    // No router line at all for a usable router: the same.
+    r.links.expander.present = true;
+    r.links.routed_output = kMaxOutputs;
+    CHECK(routed_kms.detect(kHdmi, true) && routed_kms.router_errors() == 2);
+    routed_kms.shutdown();
+  }
   kms.shutdown();
   for (uint32_t pin = 0; pin < 3; ++pin) CHECK(r.gpu.mmio.peek(0x6024 + 0xC * pin) == 0);
 }
@@ -430,6 +528,258 @@ void test_threads() {
   CHECK(ok == 40 && bad.load() == 0);
 }
 
+// The runs of ExternalEncoderControl with one action (byte 3 of the 2.3 form).
+std::vector<FakeAmdRadeonAtom::Run> external_runs(const FakeAmdRadeonAtom& atom, uint32_t action) {
+  std::vector<FakeAmdRadeonAtom::Run> v;
+  for (const auto& run : atom.of(cmd::kExternalEncoderControl))
+    if (FakeAmdRadeonAtom::u8(run, 3) == action) v.push_back(run);
+  return v;
+}
+int first_action(const FakeAmdRadeonAtom& atom, uint32_t index, uint32_t action, size_t from = 0) {
+  for (size_t i = from; i < atom.runs.size(); ++i)
+    if (atom.runs[i].index == index && FakeAmdRadeonAtom::u8(atom.runs[i], 3) == action) return static_cast<int>(i);
+  return -1;
+}
+int last_action(const FakeAmdRadeonAtom& atom, uint32_t index, uint32_t action) {
+  for (size_t i = atom.runs.size(); i > 0; --i)
+    if (atom.runs[i - 1].index == index && FakeAmdRadeonAtom::u8(atom.runs[i - 1], 3) == action) return static_cast<int>(i - 1);
+  return -1;
+}
+
+// A bridge's DPCD 1.1 with the given rate code and lane count, its link status locked so that training succeeds.
+void bridge_dpcd(FakeDpcdSink& d, uint8_t rate, uint8_t lanes) {
+  d.dpcd[0x000] = 0x11;
+  d.dpcd[0x001] = rate;
+  d.dpcd[0x002] = static_cast<uint8_t>(0x80 | lanes);
+  d.dpcd[0x003] = 0x00;
+  d.dpcd[0x202] = 0x77;
+  d.dpcd[0x203] = 0x77;
+  d.dpcd[0x204] = 0x01;
+}
+
+std::vector<uint8_t> vga_edid() {
+  EdidBuilder e(false);
+  e.base_dtd(0, 65000, 1024, 24, 136, 320, 768, 3, 6, 38, false, false);
+  return e.build();
+}
+std::vector<uint8_t> panel_edid() {
+  EdidBuilder e;
+  e.base_dtd(0, 76000, 1366, 48, 32, 194, 768, 3, 6, 32, false, false);
+  return e.build();
+}
+
+// RadeonKmsCore 12.10-12.12, Platform 5 and AtomBios.md 12.8/12.10 on a Sumo (DCE4.1, the IGPs these bridges sit on) with the bridges
+// board: a Nutmeg DP-to-VGA (one lane, its DPCD saying 1.62 Gbit/s) and a Travis DP-to-LVDS (two lanes at 2.7 Gbit/s).
+void test_bridges() {
+  namespace def = amd_radeon::atom::def;
+  BoardOptions board;
+  board.bridges = true;
+  Rig r(0x9640, board);
+  CHECK(r.outputs.count == 5 && r.outputs.outputs[kVga].bridge == OutputBridge::Nutmeg && r.outputs.outputs[kLvds].bridge == OutputBridge::Travis);
+  FakeDpcdSink nutmeg, travis;
+  FakeEdidSink vga_monitor, panel;
+  bridge_dpcd(nutmeg, 0x06, 1);
+  bridge_dpcd(travis, 0x0A, 2);
+  vga_monitor.edid = vga_edid();
+  panel.edid = panel_edid();
+  r.links.aux_of[kVga] = &nutmeg, r.links.aux_i2c_of[kVga] = &vga_monitor;
+  r.links.aux_of[kLvds] = &travis, r.links.aux_i2c_of[kLvds] = &panel;
+  // The EDID reads each DDC_SETUP preceded, and the BIOS_0 bits the bridge's load detection reports.
+  uint32_t monitor_reads_at_setup = 0xFFFF;
+  uint32_t load_bits = 0;
+  const uint32_t bios0 = amd_radeon::AmdRadeonBios::scratch_register(r.gpu.chip.radeon(), 0);
+  uint32_t d3_at_disable = 0xFF;
+  auto adjust = r.atom.answer;
+  r.atom.answer = [&](uint32_t index, amd_radeon::AtomArgs& args, std::vector<uint8_t>& scratch) {
+    adjust(index, args, scratch);
+    if (index == cmd::kExternalEncoderControl && args.view()[3] == def::kExternalEncoderActionV3DdcSetup) {
+      monitor_reads_at_setup = vga_monitor.transfers;
+    }
+    if (index == cmd::kExternalEncoderControl && args.view()[3] == def::kExternalEncoderActionV3DacloadDetection) {
+      r.gpu.mmio.poke(bios0, load_bits);
+    }
+    if (index == cmd::kUNIPHYTransmitterControl && args.view()[3] == def::kAtomTransmitterActionDisable) {
+      d3_at_disable = travis.dpcd[0x600];
+    }
+  };
+  AmdEvergreenKms kms(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, r.outputs, r.config);
+  kms.initialize();
+  kms.set_clocks(WatermarkClocks{1000000, 725000}, WatermarkClocks{1000000, 725000});
+  // Start-up: the ENCODER_INIT of both bridges with their connector ids (and the transmitter INIT of every DIG).
+  const auto inits = external_runs(r.atom, def::kExternalEncoderActionV3EncoderInit);
+  CHECK(inits.size() == 2);
+  if (inits.size() == 2) {
+    CHECK(FakeAmdRadeonAtom::u16(inits[0], 0) == r.outputs.outputs[kVga].connector_object_id);
+    CHECK(FakeAmdRadeonAtom::u16(inits[1], 0) == r.outputs.outputs[kLvds].connector_object_id);
+    CHECK(FakeAmdRadeonAtom::u8(inits[0], 2) == def::kExternalEncoderConfigV3Encoder1 && FakeAmdRadeonAtom::u8(inits[0], 4) == 0);
+  }
+  CHECK(count_runs(r.atom, cmd::kUNIPHYTransmitterControl) == 5);
+
+  // The VGA monitor behind the Nutmeg: DDC_SETUP (2.7 Gbit/s, the one lane), then its EDID over the bridge's AUX; an analog sink.
+  r.atom.runs.clear();
+  CHECK(kms.detect(kVga, false) && kms.connected(kVga) && !kms.digital_sink(kVga));
+  const auto setups = external_runs(r.atom, def::kExternalEncoderActionV3DdcSetup);
+  CHECK(setups.size() == 1 && monitor_reads_at_setup == 0 && vga_monitor.transfers > 0);
+  if (setups.size() == 1) {
+    CHECK(FakeAmdRadeonAtom::u8(setups[0], 2) == (def::kExternalEncoderConfigV3Encoder1 | def::kExternalEncoderConfigV3Dplinkrate270ghz));
+    CHECK(FakeAmdRadeonAtom::u8(setups[0], 4) == def::kAtomEncoderModeDp && FakeAmdRadeonAtom::u8(setups[0], 5) == 1);
+  }
+  CHECK(r.links.ddc_sink[kVga].transfers == 0);   // the GPIO DDC line is not the bridge's
+  uint8_t edid[512];
+  CHECK(kms.copy_edid(kVga, ByteView(edid, sizeof edid)) == 128);
+  DisplayTiming modes[16];
+  CHECK(kms.modes(kVga, ArrayView<DisplayTiming>(modes, 16)) == 1 && modes[0].hdisplay == 1024 && modes[0].clock_khz == 65000);
+  // The Nutmeg runs at 2.7 Gbit/s whatever its DPCD says: one lane carries 90 MHz at 24 bits per pixel, so 1080p does not fit.
+  CHECK(kms.check_mode(kVga, modes[0]) == ModeCheck::Ok && kms.check_mode(kVga, mode_1080p()) == ModeCheck::NoLink);
+  // The mode set.
+  r.atom.runs.clear();
+  CHECK(kms.set_mode(kVga, 0, modes[0], surface(1024, 768)) == KmsStatus::Ok);
+  CHECK(kms.last_link_trained() && kms.crtc_enabled(0));
+  CHECK(nutmeg.dpcd[0x100] == 0x0A && nutmeg.dpcd[0x101] == 0x81);   // 2.7 Gbit/s, one lane, enhanced framing
+  const auto select = r.atom.of(cmd::kSelectCRTCSource);
+  CHECK(select.size() == 1 && !select.empty() && FakeAmdRadeonAtom::u8(select[0], 2) == def::kAtomEncoderModeCrt);
+  const auto adjusts = r.atom.of(cmd::kAdjustDisplayPll);
+  CHECK(!adjusts.empty() && FakeAmdRadeonAtom::u8(adjusts[0], 5) == 0x22 && FakeAmdRadeonAtom::u8(adjusts[0], 3) == def::kAtomEncoderModeDp);
+  // DPMS on: DIG SETUP, SETUP_PANEL_MODE with internal DP1 (DPCD 0x00D bit 0 clear), the bridge's ENCODER_SETUP, the transmitter enable,
+  // training, video on, the bridge's ENABLE last.
+  const int dig_setup = first_action(r.atom, cmd::kDIGxEncoderControl, def::kAtomEncoderCmdSetup);
+  const int panel_mode = first_action(r.atom, cmd::kDIGxEncoderControl, def::kAtomEncoderCmdSetupPanelMode);
+  const int bridge_setup = first_action(r.atom, cmd::kExternalEncoderControl, def::kExternalEncoderActionV3EncoderSetup);
+  const int enable = first_action(r.atom, cmd::kUNIPHYTransmitterControl, def::kAtomTransmitterActionEnable);
+  const int bridge_on = last_action(r.atom, cmd::kExternalEncoderControl, def::kAtomEnable);
+  CHECK(dig_setup >= 0 && panel_mode > dig_setup && bridge_setup > panel_mode && enable > bridge_setup && bridge_on > enable);
+  CHECK(bridge_on == static_cast<int>(r.atom.runs.size()) - 1);
+  if (panel_mode >= 0) CHECK(FakeAmdRadeonAtom::u8(r.atom.runs[static_cast<size_t>(panel_mode)], 4) == 0x11);
+  if (bridge_on >= 0) {
+    const auto& run = r.atom.runs[static_cast<size_t>(bridge_on)];
+    CHECK(FakeAmdRadeonAtom::u16(run, 0) == 6500 && FakeAmdRadeonAtom::u8(run, 5) == 1 && FakeAmdRadeonAtom::u8(run, 6) == 2);
+  }
+  // Off: the bridge's DISABLE before the transmitter's; a VGA bridge takes D3 before the transmitter is off.
+  r.atom.runs.clear();
+  CHECK(kms.disable(0) == KmsStatus::Ok);
+  const int bridge_off = first_action(r.atom, cmd::kExternalEncoderControl, def::kAtomDisable);
+  const int tx_off = first_action(r.atom, cmd::kUNIPHYTransmitterControl, def::kAtomTransmitterActionDisable);
+  CHECK(bridge_off >= 0 && tx_off > bridge_off && nutmeg.dpcd[0x600] == 2);
+  // The eDP configuration bit set: internal DP2, and the alternate scrambler reset written for training.
+  nutmeg.dpcd[0x00D] = 0x01;
+  CHECK(kms.detect(kVga, true));
+  r.atom.runs.clear();
+  CHECK(kms.set_mode(kVga, 0, modes[0], surface(1024, 768)) == KmsStatus::Ok);
+  const int dp2 = first_action(r.atom, cmd::kDIGxEncoderControl, def::kAtomEncoderCmdSetupPanelMode);
+  CHECK(dp2 >= 0);
+  if (dp2 >= 0) CHECK(FakeAmdRadeonAtom::u8(r.atom.runs[static_cast<size_t>(dp2)], 4) == 0x01);
+  CHECK(nutmeg.dpcd[0x10A] == 1);
+  CHECK(kms.disable(0) == KmsStatus::Ok);
+  nutmeg.dpcd[0x00D] = 0;
+
+  // No EDID behind the bridge: an unforced probe finds nothing (no load detection); a forced one asks the bridge's DACLOAD_DETECTION,
+  // whose BIOS_0 CRT2 bits decide.
+  vga_monitor.present = false;
+  r.atom.runs.clear();
+  CHECK(!kms.detect(kVga, false) && external_runs(r.atom, def::kExternalEncoderActionV3DacloadDetection).empty());
+  load_bits = def::kAtomS0Crt2Mask;
+  CHECK(kms.detect(kVga, true) && !kms.digital_sink(kVga) && external_runs(r.atom, def::kExternalEncoderActionV3DacloadDetection).size() == 1);
+  CHECK(kms.modes(kVga, ArrayView<DisplayTiming>(modes, 16)) >= 1 && modes[0].hdisplay == 640);   // the fallback modes
+  load_bits = def::kAtomS0Crt1Mask;   // another device's load
+  CHECK(!kms.detect(kVga, true));
+  vga_monitor.present = true;
+  // A DDC_SETUP that fails: the read is skipped and counted.
+  r.atom.runs.clear();
+  r.atom.fail_run = 0;
+  const uint32_t reads = vga_monitor.transfers;
+  CHECK(!kms.detect(kVga, false) && kms.bridge_errors() == 1 && vga_monitor.transfers == reads);
+  CHECK(kms.last_atom_error() == amd_radeon::AtomCall::Failed);
+  r.atom.fail_run = -1;
+  // A bridge whose AUX does not answer: the EDID is not there either, and no mode fits a link that cannot be known.
+  nutmeg.present = false;
+  vga_monitor.present = false;
+  load_bits = def::kAtomS0Crt2Mask;
+  CHECK(kms.detect(kVga, true) && kms.check_mode(kVga, fallback_timings()[0]) == ModeCheck::NoLink);
+  CHECK(kms.set_mode(kVga, 0, fallback_timings()[0], surface(640, 480)) == KmsStatus::BadMode);
+  nutmeg.present = true;
+  vga_monitor.present = true;
+  CHECK(kms.detect(kVga, true));
+
+  // The panel behind the Travis: no BIOS panel, its EDID over the bridge's AUX.
+  CHECK(kms.detect(kLvds, false) && kms.digital_sink(kLvds));
+  CHECK(kms.modes(kLvds, ArrayView<DisplayTiming>(modes, 16)) == 1 && modes[0].hdisplay == 1366);
+  r.atom.runs.clear();
+  CHECK(kms.set_mode(kLvds, 1, modes[0], surface(1366, 768)) == KmsStatus::Ok && kms.last_link_trained());
+  CHECK(travis.dpcd[0x100] == 0x06 && travis.dpcd[0x101] == 0x82);   // 76 MHz at 24 bits per pixel: two lanes at 1.62 Gbit/s
+  const auto travis_select = r.atom.of(cmd::kSelectCRTCSource);
+  CHECK(!travis_select.empty() && FakeAmdRadeonAtom::u8(travis_select[0], 2) == def::kAtomEncoderModeLvds);
+  CHECK(last_action(r.atom, cmd::kExternalEncoderControl, def::kAtomEnable) >= 0);
+  CHECK(first_action(r.atom, cmd::kUNIPHYTransmitterControl, def::kAtomTransmitterActionLcdBlon) >= 0);
+  // Off: a Travis driving a panel before DCE5 takes D3 only after the transmitter is off.
+  d3_at_disable = 0xFF;
+  CHECK(kms.disable(1) == KmsStatus::Ok);
+  CHECK(d3_at_disable == 1 && travis.dpcd[0x600] == 2);
+  // A mode the bridge's link cannot carry (one lane at 1.62 Gbit/s carries 54 MHz).
+  bridge_dpcd(travis, 0x06, 1);
+  CHECK(kms.detect(kLvds, true));
+  DisplayTiming fast = modes[0];
+  fast.clock_khz = 120000;
+  CHECK(kms.check_mode(kLvds, fast) == ModeCheck::NoLink);
+  kms.shutdown();
+
+  // ExternalEncoderControl 2.1 has no DDC_SETUP action: nothing runs and the EDID is read all the same.
+  Rig old(0x9640, board);
+  old.atom.table(cmd::kExternalEncoderControl, 2, 1);
+  old.links.aux_of[kVga] = &nutmeg, old.links.aux_i2c_of[kVga] = &vga_monitor;
+  AmdEvergreenKms k2(old.gpu.hw, old.atom, old.arena, old.image, old.links, nullptr, old.outputs, old.config);
+  const uint32_t before = vga_monitor.transfers;
+  CHECK(k2.detect(kVga, false) && vga_monitor.transfers > before && old.atom.of(cmd::kExternalEncoderControl).empty());
+  // On a DCE4 discrete chip RadeonKmsCore runs no ENCODER_INIT or ENCODER_SETUP; DDC_SETUP and ENABLE still run.
+  Rig cypress(0x6898, board);
+  cypress.links.aux_of[kVga] = &nutmeg, cypress.links.aux_i2c_of[kVga] = &vga_monitor;
+  AmdEvergreenKms k3(cypress.gpu.hw, cypress.atom, cypress.arena, cypress.image, cypress.links, nullptr, cypress.outputs, cypress.config);
+  k3.initialize();
+  k3.set_clocks(WatermarkClocks{1000000, 725000}, WatermarkClocks{1000000, 725000});
+  CHECK(external_runs(cypress.atom, def::kExternalEncoderActionV3EncoderInit).empty());
+  CHECK(k3.detect(kVga, false) && external_runs(cypress.atom, def::kExternalEncoderActionV3DdcSetup).size() == 1);
+  CHECK(k3.set_mode(kVga, 0, vga_timing_of(vga_edid()), surface(1024, 768)) == KmsStatus::Ok);
+  CHECK(external_runs(cypress.atom, def::kExternalEncoderActionV3EncoderSetup).empty() &&
+        external_runs(cypress.atom, def::kAtomEnable).size() == 1);
+  k3.shutdown();
+  // A bridge ExternalEncoderControl cannot address is listed but refused.
+  AmdEvergreenOutputs bad = r.outputs;
+  bad.outputs[kVga].bridge_enum = 0;
+  AmdEvergreenKms k4(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, bad, r.config);
+  (void)k4.detect(kVga, true);
+  CHECK(k4.set_mode(kVga, 0, fallback_timings()[0], surface(640, 480)) == KmsStatus::Unsupported);
+}
+
+// Another external encoder (not a DP bridge) on the HDMI path of a Cypress: the connector's own rules detect it, the encoder mode is
+// the connector's, and the external encoder's ENABLE and DISABLE run in the DPMS order with the TMDS lanes.
+void test_other_external_encoder() {
+  namespace def = amd_radeon::atom::def;
+  Rig r;
+  AmdEvergreenOutputs outputs = r.outputs;
+  outputs.outputs[kHdmi].bridge = OutputBridge::Other;
+  outputs.outputs[kHdmi].bridge_encoder = 0x0E;
+  outputs.outputs[kHdmi].bridge_enum = 2;
+  AmdEvergreenKms kms(r.gpu.hw, r.atom, r.arena, r.image, r.links, nullptr, outputs, r.config);
+  kms.initialize();
+  kms.set_clocks(WatermarkClocks{1000000, 725000}, WatermarkClocks{1000000, 725000});
+  r.plug(1, true);
+  CHECK(kms.detect(kHdmi, true) && r.links.ddc_sink[kHdmi].transfers > 0);
+  CHECK(external_runs(r.atom, def::kExternalEncoderActionV3DdcSetup).empty());
+  r.atom.runs.clear();
+  CHECK(kms.set_mode(kHdmi, 0, mode_1080p(), surface(1920, 1080)) == KmsStatus::Ok);
+  const int on = last_action(r.atom, cmd::kExternalEncoderControl, def::kAtomEnable);
+  CHECK(on >= 0 && on > first_action(r.atom, cmd::kUNIPHYTransmitterControl, def::kAtomTransmitterActionEnable));
+  if (on >= 0) {
+    const auto& run = r.atom.runs[static_cast<size_t>(on)];
+    CHECK(FakeAmdRadeonAtom::u8(run, 2) == def::kExternalEncoderConfigV3Encoder2 && FakeAmdRadeonAtom::u8(run, 5) == 4);
+    CHECK(FakeAmdRadeonAtom::u8(run, 4) == def::kAtomEncoderModeDvi && FakeAmdRadeonAtom::u16(run, 0) == 14850);
+  }
+  const auto adjusts = r.atom.of(cmd::kAdjustDisplayPll);
+  CHECK(!adjusts.empty() && FakeAmdRadeonAtom::u8(adjusts[0], 5) == 0);   // not a DP bridge
+  r.atom.runs.clear();
+  CHECK(kms.disable(0) == KmsStatus::Ok && first_action(r.atom, cmd::kExternalEncoderControl, def::kAtomDisable) >= 0);
+  kms.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -440,6 +790,8 @@ int main() {
   test_displayport();
   test_screen();
   test_threads();
+  test_bridges();
+  test_other_external_encoder();
   if (g_failed) {
     printf("AmdEvergreenKmsTest: %d failed\n", g_failed);
     return 1;

@@ -56,14 +56,79 @@ const char* ggtt_status_name(GgttStatus status) {
     case GgttStatus::Ok: return "ok";
     case GgttStatus::BadArgument: return "bad argument";
     case GgttStatus::NotInitialised: return "GGTT not initialised";
+    case GgttStatus::NoCopy: return "no copy of the entries";
   }
   return "?";
+}
+
+IntelXe2Ggtt::IntelXe2Ggtt(IntelXe2Mmio& mmio, const Xe2GgttConfig& config) : mmio_(mmio), config_(config) {
+  if (config_.shadow_allocator != nullptr) shadows_.emplace(*config_.shadow_allocator);
+}
+
+bool IntelXe2Ggtt::add_shadow_locked(uint64_t start, uint64_t bytes) {
+  if (!shadows_.has_value()) return true;
+  SharedPointer<Shadow> shadow = SharedPointer<Shadow>::make(*config_.shadow_allocator, *config_.shadow_allocator);
+  if (!shadow || !shadow->entries.resize(bytes / kGgttPageBytes)) [[unlikely]] return false;
+  for (uint64_t& e : shadow->entries) e = scratch_entry_;
+  return shadows_->put(start, shadow);
+}
+
+List<uint64_t>* IntelXe2Ggtt::shadow_locked(uint64_t address, uint64_t* index) {
+  if (!shadows_.has_value()) return nullptr;
+  uint64_t start = 0;
+  const Optional<RangeAllocator<kAllocations>::Range> range = space_.allocation_containing(address);
+  if (range.has_value()) {
+    start = range.value().start;
+  } else {
+    bool found = false;
+    for (uint32_t i = 0; i < reserved_count_ && !found; ++i) {
+      const Reserved& r = reserved_[i];
+      if (address >= r.start && address - r.start < r.bytes) {
+        start = r.start;
+        found = true;
+      }
+    }
+    if (!found) return nullptr;
+  }
+  SharedPointer<Shadow>* shadow = shadows_->find(start);
+  if (!shadow) [[unlikely]] return nullptr;
+  *index = (address - start) / kGgttPageBytes;
+  return &(*shadow)->entries;
+}
+
+uint64_t IntelXe2Ggtt::copied_entry(uint64_t address) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!shadows_.has_value()) return 0;
+  uint64_t index = 0;
+  List<uint64_t>* entries = shadow_locked(address & ~kPageMask, &index);
+  const uint64_t* e = entries ? entries->get(index) : nullptr;
+  return e ? *e : scratch_entry_;
+}
+
+GgttStatus IntelXe2Ggtt::restore() {
+  kernel::ScopedMutex lock(mutex_);
+  if (usable_end_ == 0) [[unlikely]] return GgttStatus::NotInitialised;
+  if (!shadows_.has_value()) [[unlikely]] return GgttStatus::NoCopy;
+  // 9.2: no entry is left non-present; then what each range held.
+  scratch_fill_locked(0, config_.size_bytes / kGgttPageBytes);
+  ObjectCursor cursor;
+  for (bool more = shadows_->first(&cursor); more; more = shadows_->next(&cursor)) {
+    const auto* element = shadows_->element(cursor);
+    const uint64_t start = element->key;
+    uint64_t at = start;
+    for (const uint64_t entry : element->value->entries) {
+      if (entry != scratch_entry_) write_entry_locked(at, entry);
+      at += kGgttPageBytes;
+    }
+  }
+  return GgttStatus::Ok;
 }
 
 GgttStatus IntelXe2Ggtt::init() {
   kernel::ScopedMutex lock(mutex_);
   usable_end_ = 0;
   reserved_count_ = 0;
+  if (shadows_.has_value()) shadows_->clear();
   const uint64_t size = config_.size_bytes;
   const uint64_t end = size < kGgttTop ? size : kGgttTop;
   const bool bad_size = size == 0 || size > kGgttMaxBytes || (size & kPageMask) != 0;
@@ -81,14 +146,26 @@ Optional<uint64_t> IntelXe2Ggtt::allocate(uint64_t bytes, uint64_t alignment) {
   kernel::ScopedMutex lock(mutex_);
   if (usable_end_ == 0 || bytes == 0 || bytes > kGgttMaxBytes || alignment < kGgttPageBytes) [[unlikely]] return {};
   const uint64_t rounded = (bytes + kPageMask) & ~kPageMask;
-  return space_.allocate(rounded, alignment);
+  const Optional<uint64_t> address = space_.allocate(rounded, alignment);
+  if (!address.has_value()) return address;
+  if (!add_shadow_locked(address.value(), rounded)) [[unlikely]] {
+    (void)space_.release(address.value());
+    return {};
+  }
+  return address;
 }
 
 bool IntelXe2Ggtt::reserve(uint64_t address, uint64_t bytes) {
   kernel::ScopedMutex lock(mutex_);
   if (usable_end_ == 0 || bytes == 0 || ((address | bytes) & kPageMask) != 0) [[unlikely]] return false;
   if (reserved_count_ >= kReservations) [[unlikely]] return false;
-  if (!space_.reserve(address, bytes)) [[unlikely]] return false;
+  // The copy first: a reservation cannot be undone.
+  if (shadows_.has_value() && shadows_->contains(address)) [[unlikely]] return false;
+  if (!add_shadow_locked(address, bytes)) [[unlikely]] return false;
+  if (!space_.reserve(address, bytes)) [[unlikely]] {
+    if (shadows_.has_value()) (void)shadows_->remove(address);
+    return false;
+  }
   reserved_[reserved_count_++] = {address, bytes};
   return true;
 }
@@ -99,6 +176,7 @@ bool IntelXe2Ggtt::release(uint64_t address) {
   if (!range.has_value() || range.value().start != address) [[unlikely]] return false;
   // Pointed at the scratch page before the range can be handed out again.
   scratch_fill_locked(address, range.value().bytes / kGgttPageBytes);
+  if (shadows_.has_value()) (void)shadows_->remove(address);
   return space_.release(address);
 }
 
@@ -140,10 +218,13 @@ GgttStatus IntelXe2Ggtt::map(uint64_t address, ArrayView<const uint64_t> pages, 
   for (const uint64_t page : pages) {
     if (!ggtt_entry(page, device_memory, pat_index, 0, &entry)) [[unlikely]] return GgttStatus::BadArgument;
   }
+  uint64_t index = 0;
+  List<uint64_t>* copy = shadow_locked(address, &index);   // the whole run lies in this one range (checked above)
   uint64_t at = address;
   for (const uint64_t page : pages) {
     (void)ggtt_entry(page, device_memory, pat_index, 0, &entry);
     write_entry_locked(at, entry);
+    if (copy) (*copy)[index++] = entry;
     at += kGgttPageBytes;
   }
   return GgttStatus::Ok;
@@ -162,9 +243,12 @@ GgttStatus IntelXe2Ggtt::map_contiguous(uint64_t address, uint64_t physical, uin
       [[unlikely]] {
     return GgttStatus::BadArgument;
   }
+  uint64_t index = 0;
+  List<uint64_t>* copy = shadow_locked(address, &index);
   for (uint64_t i = 0; i < count; ++i) {
     (void)ggtt_entry(physical + i * kGgttPageBytes, device_memory, pat_index, 0, &entry);
     write_entry_locked(address + i * kGgttPageBytes, entry);
+    if (copy) (*copy)[index + i] = entry;
   }
   return GgttStatus::Ok;
 }
@@ -175,6 +259,10 @@ GgttStatus IntelXe2Ggtt::unmap(uint64_t address, uint64_t count) {
   if (count == 0 || count > kGgttMaxBytes / kGgttPageBytes || (address & kPageMask) != 0) [[unlikely]] return GgttStatus::BadArgument;
   if (!inside_allocation_locked(address, count * kGgttPageBytes)) [[unlikely]] return GgttStatus::BadArgument;
   scratch_fill_locked(address, count);
+  uint64_t index = 0;
+  if (List<uint64_t>* copy = shadow_locked(address, &index)) {
+    for (uint64_t i = 0; i < count; ++i) (*copy)[index + i] = scratch_entry_;
+  }
   return GgttStatus::Ok;
 }
 

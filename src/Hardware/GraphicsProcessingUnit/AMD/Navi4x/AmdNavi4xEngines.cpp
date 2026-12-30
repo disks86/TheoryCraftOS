@@ -103,7 +103,11 @@ AmdNavi4xEngines::AmdNavi4xEngines(AmdNavi4xMmio& mmio, amd_core::AmdCoreMmio& c
       lsdma_(mmio, amd_core::IpVersion{}),
       athub_(mmio),
       gart_saved_(allocator),
-      video_file_(allocator) {}
+      video_file_(allocator),
+      recovery_(cs_, static_cast<IAmdNavi4xRingRecoveryHost&>(*this)),
+      cs_(allocator, mmio, memory_.tlb(), mmio.time(), static_cast<IAmdNavi4xCsHost&>(*this)) {
+  memory_.tlb().set_gfxoff(&gfxoff_);   // 15.2: a direct GFXHUB flush keeps the core on
+}
 
 AmdNavi4xCpRing* AmdNavi4xEngines::compute_ring(uint32_t index) const {
   return index < compute_count_ && compute_[index] ? compute_[index].get() : nullptr;
@@ -131,7 +135,10 @@ EngineEvents AmdNavi4xEngines::events() const {
   e.ras = __atomic_load_n(&ras_, __ATOMIC_RELAXED);
   e.ecc_queries = __atomic_load_n(&ecc_queries_, __ATOMIC_RELAXED);
   e.fatal_events = athub_.events();
-  e.reset_requested = athub_.fatal();
+  e.ring_reset_failed = __atomic_load_n(&ring_reset_failed_, __ATOMIC_ACQUIRE);
+  e.reset_requested = athub_.fatal() || e.ring_reset_failed;
+  e.queue_recoveries = recovery_.queue_recoveries();
+  e.pipe_recoveries = recovery_.pipe_recoveries();
   return e;
 }
 
@@ -440,7 +447,7 @@ EngineStep AmdNavi4xEngines::parse_firmware(EngineReport& r) {
 
 EngineStep AmdNavi4xEngines::common_up(EngineReport& r) {
   // 15.3 (every Navi 4x is a discrete card). False only without a PCIE block, where ASPM stays as the firmware set it.
-  (void)program_aspm(mmio_, false);
+  (void)program_aspm(mmio_, inputs_.pcie);
   clear_no_soft_reset_strap(mmio_);
   program_hdp_remap(mmio_, hdp_);
   if (!set_doorbell_aperture(mmio_, true)) [[unlikely]] return fail(EngineStep::kCommon, r);
@@ -623,7 +630,7 @@ EngineStep AmdNavi4xEngines::rlc_up(EngineReport& r) {
   }
   if (!clear_state_.program(mmio_)) [[unlikely]] return fail(EngineStep::kRlc, r);
   if (direct) {
-    rlc_start(mmio_, config_.gfxoff);
+    rlc_start(mmio_, gfxoff_used());
   } else {
     rlc_enable_srm(mmio_);
   }
@@ -674,6 +681,14 @@ EngineStep AmdNavi4xEngines::cp_up(bool resume, EngineReport& r) {
     return fail(EngineStep::kMes, r);
   }
   mes_up_ = true;
+  // 6.7 / 9.4: TLB flush requests go through the firmware from now on (MISC on the pipe amd_core routes it to; INV_TLBS when the
+  // firmware offers it).
+  {
+    amd_core::AmdCoreMes* misc = amd_core::mes_pipe_for(amd_core::MesCommand::kMisc, unified_mes_) == amd_core::MesPipe::kKiq
+                                     ? mes_->kiq()
+                                     : mes_->scheduler();
+    memory_.tlb().set_firmware(misc, feature_gates().mes_pasid_tlb_flush ? mes_->kiq() : nullptr);
+  }
   // Steps 7 and 8.
   return kernel_rings_up(resume, r);
 }
@@ -806,6 +821,7 @@ void AmdNavi4xEngines::gfx_down() {
   if (!gfx_started_) return;
   set_cp_fault_interrupts(mmio_, false);
   unmap_kernel_rings();
+  memory_.tlb().set_firmware(nullptr, nullptr);   // flushes are direct again before the MES goes
   if (mes_) mes_->stop();
   mes_up_ = false;
   gfx_halt(mmio_);
@@ -846,7 +862,34 @@ void AmdNavi4xEngines::release_buffers() {
   compute_count_ = 0;
 }
 
+FeatureGates AmdNavi4xEngines::feature_gates() const {
+  amd_navi4x::FirmwareVersions v;
+  v.me = versions_.me;
+  v.pfp = versions_.pfp;
+  v.mec = versions_.mec;
+  v.sdma = versions_.sdma;
+  v.mes = mes_ ? mes_->version_word(kMesPipeScheduler) : 0;   // 8.1 compares the scheduler version word's low bits
+  v.unified_mes = unified_mes_;
+  v.virtual_function = false;
+  return amd_navi4x::feature_gates(v);
+}
+
+bool AmdNavi4xEngines::gfxoff_used() const {
+  // 15.2: GFXOFF needs the PMFW with FEATURE_GFXOFF enabled; the configuration may keep it off.
+  return config_.gfxoff && smu() && smu()->gfxoff_supported();
+}
+
+void AmdNavi4xEngines::gfxoff_up() {
+  if (!gfxoff_used()) return;
+  gfxoff_.attach(*smu_);
+  (void)gfxoff_.release_bring_up();   // attached just above: cannot be kNotAttached; a refused Allow leaves the core on (counted)
+}
+
 void AmdNavi4xEngines::stop() {
+  // Submissions end first (ENODEV for what is queued or in flight): the rings go below.
+  cs_.stop();
+  // The core kept on for the teardown's register accesses (15.2).
+  gfxoff_.detach();
   // Out of BACO first: the blocks below are told to stop through registers of a powered chip.
   if (runtime_suspended_ && smu_) (void)smu_->exit_baco(inputs_.bios_scratch0);
   runtime_suspended_ = false;
@@ -883,6 +926,8 @@ EngineStep AmdNavi4xEngines::start(const EngineInputs& inputs, driver::IFirmware
   }
   inputs_ = inputs;
   config_ = config;
+  __atomic_store_n(&gpu_resets_, inputs.gpu_resets, __ATOMIC_RELAXED);
+  __atomic_store_n(&ring_reset_failed_, false, __ATOMIC_RELAXED);
   inputs_.memory_training = inputs.memory_training && config.load == FirmwareLoad::kPsp;   // the PSP bootloader trains
   vram_access_.set_vram_bytes(inputs.vram_bytes);
   lsdma_.set_version(inputs.lsdma);
@@ -941,6 +986,8 @@ EngineStep AmdNavi4xEngines::start(const EngineInputs& inputs, driver::IFirmware
   set_selfring_aperture(mmio_, true, inputs.doorbell_bus);
   selfring_ = true;
   running_ = true;
+  gfxoff_up();   // 18 step 12: once everything works
+  cs_up();
   return EngineStep::kNone;
 }
 
@@ -1008,6 +1055,10 @@ EngineStep AmdNavi4xEngines::runtime_resume(EngineReport* report) {
 
 EngineStep AmdNavi4xEngines::suspend_blocks(EngineReport& r) {
   // Reverse of 7.2: SDMA, GFX (interrupts, kernel queues through MES, MES, halts, GUI idle, GFXHUB powered off), PSP, IH, GMC, SoC.
+  // Submitted jobs finish first and emission stops; queued jobs wait for the resume (15.5).
+  cs_.suspend(config_.suspend_drain_us);
+  // The core kept on first (15.2): the teardown writes its registers.
+  gfxoff_.detach();
   if (video_) video_->suspend();   // its jobs failed, the tiles powered down while the SMU still runs
   sdma_down();
   gfx_down();
@@ -1075,7 +1126,103 @@ EngineStep AmdNavi4xEngines::resume_blocks(bool from_baco, EngineReport& r) {
   set_selfring_aperture(mmio_, true, inputs_.doorbell_bus);
   selfring_ = true;
   running_ = true;
+  gfxoff_up();
+  // 15.5: video memory is taken as lost across a suspend; the rings came back empty, so what was left in flight is cancelled.
+  __atomic_fetch_add(&vram_losses_, 1, __ATOMIC_RELAXED);
+  cs_.resume();
   return EngineStep::kNone;
+}
+
+int AmdNavi4xEngines::host_runtime_resume() {
+  // A submission wakes the GPU from runtime suspend (BACO) first.
+  if (!runtime_suspended_) return running_ ? 0 : amd_core::uapi_err::kEnodev;
+  return runtime_resume() == EngineStep::kNone ? 0 : kCsEio;
+}
+
+void AmdNavi4xEngines::cs_up() {
+  if (!config_.command_submission) return;
+  AmdNavi4xCpRing* compute[kMaxKernelComputeRings] = {};
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < compute_count_; ++i) {
+    if (AmdNavi4xCpRing* ring = compute_ring(i)) compute[n++] = ring;
+  }
+  CsDeviceConfig c;
+  c.cleaner_shader = feature_gates().cleaner_shader;
+  c.enforce_isolation = config_.enforce_isolation;
+  c.timeouts = config_.job_timeouts;
+  c.timeout = &recovery_;   // 15.4: a hung kernel ring is reset rather than lost
+  // A failure leaves submissions off (cs_device() null; INFO accel_working 0): the engines themselves work.
+  (void)cs_.start(gfx_ring(), ArrayView<AmdNavi4xCpRing* const>(compute, n), c);
+}
+
+// --- 15.4 recovery of a hung kernel ring ------------------------------------------------------------------------------------------------------
+
+Optional<KernelRingSlot> AmdNavi4xEngines::slot_of(const AmdNavi4xCpRing& ring) const {
+  // Where kernel_rings_up() mapped it: the graphics ring on pipe 0 queue 0, compute ring i on compute_ring_pipe / compute_ring_queue.
+  if (gfx_ && gfx_.get() == &ring) return KernelRingSlot{gfx_.get(), 0, 0};
+  for (uint32_t i = 0; i < compute_count_; ++i) {
+    if (compute_[i] && compute_[i].get() == &ring) return KernelRingSlot{compute_[i].get(), compute_ring_pipe(i), compute_ring_queue(i)};
+  }
+  return {};
+}
+
+ResetMethod AmdNavi4xEngines::reset_method() const {
+  // 8.1: the register forms need ME >= 2660 and MEC >= 2920 (never on a VF), the MES RESET message MES >= 0x8D.
+  const FeatureGates gates = feature_gates();
+  ResetMethod method;
+  method.kernel_queue_reset = gates.kernel_queue_reset;
+  method.mes_queue_reset = gates.mes_queue_reset;
+  return method;
+}
+
+QueueResetStatus AmdNavi4xEngines::recovery_reset_queue(AmdNavi4xCpRing& ring) {
+  const Optional<KernelRingSlot> slot = slot_of(ring);
+  if (!slot || !running_ || !mes_ || !mes_->running()) [[unlikely]] return QueueResetStatus::kBadQueue;
+  // The register forms and the restore write graphics-core registers: the core is kept on for them (15.2).
+  GfxOffHold hold(gfxoff_used() ? &gfxoff_ : nullptr);
+  if (!hold.ok()) [[unlikely]] return QueueResetStatus::kSafeMode;
+  ResetContext context{mmio_, banks_, gfx_index_, safe_mode_};
+  return recover_kernel_ring(context, *mes_, *slot, reset_method());
+}
+
+uint32_t AmdNavi4xEngines::recovery_pipe_rings(const AmdNavi4xCpRing& ring, ArrayView<AmdNavi4xCpRing*> out) {
+  const Optional<KernelRingSlot> hung = slot_of(ring);
+  if (!hung) [[unlikely]] return 0;
+  uint32_t count = 0;
+  if (ring.kind() == CpRingKind::kGfx) {
+    if (count < out.size()) out[count++] = gfx_.get();   // one kernel graphics ring (pipe 0)
+    return count;
+  }
+  for (uint32_t i = 0; i < compute_count_; ++i) {
+    if (compute_[i] && compute_ring_pipe(i) == hung->pipe && count < out.size()) out[count++] = compute_[i].get();
+  }
+  return count;
+}
+
+QueueResetStatus AmdNavi4xEngines::recovery_reset_pipe(AmdNavi4xCpRing& ring) {
+  const Optional<KernelRingSlot> hung = slot_of(ring);
+  if (!hung || !running_ || !mes_ || !mes_->running()) [[unlikely]] return QueueResetStatus::kBadQueue;
+  // 15.4: the pipe resets are register forms, behind the same firmware gate as the queue's register form.
+  if (!reset_method().kernel_queue_reset) return QueueResetStatus::kUnsupported;
+  KernelRingSlot slots[kMaxRingsPerPipe];
+  uint32_t count = 0;
+  if (ring.kind() == CpRingKind::kGfx) {
+    slots[count++] = *hung;
+  } else {
+    for (uint32_t i = 0; i < compute_count_; ++i) {
+      if (compute_[i] && compute_ring_pipe(i) == hung->pipe && count < kMaxRingsPerPipe) {
+        slots[count++] = KernelRingSlot{compute_[i].get(), compute_ring_pipe(i), compute_ring_queue(i)};
+      }
+    }
+  }
+  GfxOffHold hold(gfxoff_used() ? &gfxoff_ : nullptr);
+  if (!hold.ok()) [[unlikely]] return QueueResetStatus::kSafeMode;
+  ResetContext context{mmio_, banks_, gfx_index_, safe_mode_};
+  const ArrayView<const KernelRingSlot> view(slots, count);
+  if (ring.kind() == CpRingKind::kGfx) return recover_gfx_pipe(context, *mes_, *hung, view);
+  // The compute pipe restarts at the MEC firmware's start address (8.3), checked through CP_MEC_RS64_INSTR_PNTR.
+  if (!files_) [[unlikely]] return QueueResetStatus::kBadQueue;
+  return recover_compute_pipe(context, *mes_, hung->pipe, files_->mec_image.start_address, view);
 }
 
 }  // namespace hardware::amd_navi4x

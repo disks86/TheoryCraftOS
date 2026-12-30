@@ -400,3 +400,158 @@ for name in ['BaseClockAc', 'GameClockAc']:
 s += ['', '}  // namespace hardware::amd_navi4x::smu14', '']
 open(os.path.join(root, 'AmdNavi4xSmuTables.hpp'), 'w').write('\n'.join(s))
 print('wrote the %d-byte combined power-play table layout' % pp_bytes)
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# AmdNavi4xGfxRegisters.hpp: the 3D-state registers the graphics device (AmdNavi4xGraphicsDevice, AmdNavi4xGdState) writes, with their
+# fields, the enumerations it uses and the resource descriptor words, from docs/Hardware/AMD/Navi4x.Registers.md. Only the registers
+# named in GFX_REGISTERS are emitted; each must be in the companion (a "same fields as X" row takes X's fields).
+regdoc = open(os.path.join(repo, 'docs/Hardware/AMD/Navi4x.Registers.md')).read()
+GFX_REGISTERS = '''
+SPI_SHADER_PGM_RSRC3_PS SPI_SHADER_PGM_RSRC4_PS SPI_SHADER_PGM_LO_PS SPI_SHADER_PGM_HI_PS SPI_SHADER_PGM_RSRC1_PS SPI_SHADER_PGM_RSRC2_PS
+SPI_SHADER_USER_DATA_PS_0 SPI_SHADER_REQ_CTRL_PS SPI_SHADER_USER_ACCUM_PS_0 SPI_SHADER_GS_OUT_CONFIG_PS
+SPI_SHADER_PGM_RSRC3_GS SPI_SHADER_PGM_RSRC4_GS SPI_SHADER_PGM_LO_ES SPI_SHADER_PGM_HI_ES SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+SPI_SHADER_USER_DATA_GS_0 SPI_SHADER_USER_ACCUM_ESGS_0 SPI_SHADER_PGM_RSRC3_HS SPI_SHADER_PGM_HI_LS SPI_SHADER_USER_ACCUM_LSHS_0
+DB_RENDER_CONTROL DB_DEPTH_VIEW DB_DEPTH_VIEW1 DB_RENDER_OVERRIDE DB_RENDER_OVERRIDE2 DB_DEPTH_SIZE_XY DB_Z_INFO DB_STENCIL_INFO
+DB_Z_READ_BASE DB_Z_READ_BASE_HI DB_Z_WRITE_BASE DB_Z_WRITE_BASE_HI DB_STENCIL_READ_BASE DB_STENCIL_READ_BASE_HI DB_STENCIL_WRITE_BASE
+DB_STENCIL_WRITE_BASE_HI DB_GL1_INTERFACE_CONTROL DB_MEM_TEMPORAL DB_VIEWPORT_CONTROL DB_SPI_VRS_CENTER_LOCATION DB_SHADER_CONTROL
+DB_DEPTH_CONTROL DB_STENCIL_CONTROL DB_STENCIL_REF DB_STENCIL_OPVAL DB_STENCIL_READ_MASK DB_STENCIL_WRITE_MASK DB_HTILE_SURFACE
+DB_COUNT_CONTROL TA_BC_BASE_ADDR TA_BC_BASE_ADDR_HI SC_MEM_TEMPORAL SC_MEM_SPEC_READ
+PA_SC_SCREEN_SCISSOR_TL PA_SC_SCREEN_SCISSOR_BR PA_SC_WINDOW_OFFSET PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR PA_SC_CLIPRECT_RULE
+PA_SC_EDGERULE PA_SU_HARDWARE_SCREEN_OFFSET PA_SC_GENERIC_SCISSOR_TL PA_SC_GENERIC_SCISSOR_BR PA_SC_VPORT_SCISSOR_0_TL
+PA_SC_VPORT_SCISSOR_0_BR PA_SC_SCREEN_EXTENT_CONTROL PA_SC_TILE_STEERING_OVERRIDE PA_SC_VRS_INFO CB_RMI_GL2_CACHE_CONTROL
+VGT_MULTI_PRIM_IB_RESET_INDX CB_BLEND_RED CB_BLEND_GREEN CB_BLEND_BLUE CB_BLEND_ALPHA PA_CL_GB_VERT_CLIP_ADJ PA_CL_GB_VERT_DISC_ADJ
+PA_CL_GB_HORZ_CLIP_ADJ PA_CL_GB_HORZ_DISC_ADJ PA_CL_VPORT_XSCALE PA_CL_VPORT_XOFFSET PA_CL_VPORT_YSCALE PA_CL_VPORT_YOFFSET
+PA_CL_VPORT_ZSCALE PA_CL_VPORT_ZOFFSET PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0 SPI_PS_INPUT_CNTL_0 SPI_PS_IN_CONTROL SPI_INTERP_CONTROL_0
+SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT SPI_BARYC_CNTL SPI_PS_INPUT_ENA SPI_PS_INPUT_ADDR
+SPI_BARYC_SSAA_CNTL SPI_TMPRING_SIZE SX_PS_DOWNCONVERT_CONTROL SX_PS_DOWNCONVERT SX_BLEND_OPT_CONTROL CB_BLEND0_CONTROL
+PA_CL_POINT_X_RAD PA_CL_POINT_Y_RAD PA_CL_POINT_SIZE PA_CL_POINT_CULL_RAD GE_MAX_OUTPUT_PER_SUBGROUP PA_CL_CLIP_CNTL PA_CL_VTE_CNTL
+PA_CL_VS_OUT_CNTL PA_SU_SC_MODE_CNTL PA_CL_NANINF_CNTL PA_SU_LINE_STIPPLE_CNTL PA_SU_LINE_STIPPLE_SCALE PA_SU_PRIM_FILTER_CNTL
+PA_SU_SMALL_PRIM_FILTER_CNTL PA_CL_NGG_CNTL PA_SU_OVER_RASTERIZATION_CNTL PA_STEREO_CNTL CB_TARGET_MASK CB_SHADER_MASK CB_COLOR_CONTROL
+PA_SU_POINT_SIZE PA_SU_POINT_MINMAX PA_SU_LINE_CNTL VGT_HOS_MAX_TESS_LEVEL VGT_HOS_MIN_TESS_LEVEL PA_SC_MODE_CNTL_0 PA_SC_MODE_CNTL_1
+GE_SE_ENHANCE GE_IA_ENHANCE GE_WD_ENHANCE VGT_SHADER_STAGES_EN VGT_REUSE_OFF VGT_DRAW_PAYLOAD_CNTL VGT_GS_MAX_VERT_OUT
+VGT_GS_INSTANCE_CNT GE_NGG_SUBGRP_CNTL VGT_TESS_DISTRIBUTION PA_SU_POLY_OFFSET_DB_FMT_CNTL PA_SC_HIZ_INFO PA_SC_HIS_INFO
+PA_SC_LINE_CNTL PA_SC_AA_CONFIG PA_SU_VTX_CNTL PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1 PA_SC_AA_MASK_X0Y0_X1Y0
+PA_SC_AA_MASK_X0Y1_X1Y1 PA_SC_BINNER_OUTPUT_TIMEOUT_COUNTER PA_SC_BINNER_CNTL_0 PA_SC_BINNER_CNTL_1 PA_SC_BINNER_CNTL_2
+PA_SC_NGG_MODE_CNTL PA_SC_SHADER_CONTROL CB_COLOR0_BASE CB_COLOR0_VIEW CB_COLOR0_VIEW2 CB_COLOR0_ATTRIB CB_COLOR0_FDCC_CONTROL
+CB_COLOR0_ATTRIB2 CB_COLOR0_ATTRIB3 CB_COLOR0_BASE_EXT CB_COLOR0_INFO CB_MEM0_INFO
+VGT_PRIMITIVE_TYPE VGT_INDEX_TYPE GE_MIN_VTX_INDX GE_INDX_OFFSET GE_MULTI_PRIM_IB_RESET_EN GE_GS_THROTTLE GE_MAX_VTX_INDX
+VGT_INSTANCE_BASE_ID GE_CNTL GE_STEREO_CNTL GE_USER_VGPR_EN VGT_PRIMITIVEID_EN GE_VRS_RATE GE_POS_RING_BASE GE_POS_RING_SIZE
+GE_PRIM_RING_BASE GE_PRIM_RING_SIZE VGT_PRIMITIVEID_RESET PA_SU_LINE_STIPPLE_VALUE PA_SC_LINE_STIPPLE_STATE SPI_GS_THROTTLE_CNTL1
+SPI_GS_THROTTLE_CNTL2 SPI_ATTRIBUTE_RING_BASE SPI_ATTRIBUTE_RING_SIZE SPI_GRP_LAUNCH_GUARANTEE_ENABLE SPI_GRP_LAUNCH_GUARANTEE_CTRL
+TA_CS_BC_BASE_ADDR TA_CS_BC_BASE_ADDR_HI
+'''.split()
+DESCRIPTOR_WORDS = ['SQ_BUF_RSRC_WORD1', 'SQ_BUF_RSRC_WORD3', 'SQ_IMG_SAMP_WORD0', 'SQ_IMG_SAMP_WORD1', 'SQ_IMG_SAMP_WORD2',
+                    'SQ_IMG_SAMP_WORD3', 'SQ_IMG_RSRC_WORD1', 'SQ_IMG_RSRC_WORD2', 'SQ_IMG_RSRC_WORD3', 'SQ_IMG_RSRC_WORD4',
+                    'SQ_IMG_RSRC_WORD5', 'SQ_IMG_RSRC_WORD6']
+ENUMERATIONS = ['BlendOp', 'CBMode', 'ColorFormat', 'CombFunc', 'CompareFrag', 'SPI_SHADER_FORMAT', 'SPI_SHADER_EX_FORMAT',
+                'SurfaceNumber', 'SurfaceSwap', 'VGT_DI_PRIM_TYPE', 'VGT_INDEX_TYPE_MODE', 'VGT_EVENT_TYPE', 'ZFormat', 'ZOrder',
+                'StencilFormat', 'FLOAT_MODE', 'GFX11_FORMAT', 'SQ_BUF_RSRC_WORD3__OOB_SELECT', 'SQ_IMG_RSRC_WORD3__BC_SWIZZLE']
+
+gfx_rows = {}
+enum_rows = {}
+in_enums = False
+for line in regdoc.splitlines():
+    if line.startswith('## ') or line.startswith('### '):
+        in_enums = 'numerations' in line
+        continue
+    m = re.match(r'^\| 0x([0-9A-Fa-f]+) \| (\w+) \| (.*) \|$', line)
+    if m:
+        gfx_rows.setdefault(m.group(2), (int(m.group(1), 16), m.group(3)))
+        continue
+    m = re.match(r'^\| (\w+) \| (\d+ = .*) \|$', line)
+    if m and in_enums:
+        enum_rows[m.group(1)] = m.group(2)
+
+
+def gfx_fields(name, depth=0):
+    offset, text = gfx_rows[name]
+    same = re.match(r'^same fields as (\w+)$', text)
+    if same:
+        assert depth < 4, name
+        return gfx_fields(same.group(1), depth + 1)
+    if text.startswith('(whole register'):
+        return []
+    fields = []
+    for part in text.split('; '):
+        fm = re.match(r'^`(\w+)` \[(\d+)(?::(\d+))?\]', part.strip())
+        assert fm, (name, part)
+        hi = int(fm.group(2))
+        lo = int(fm.group(3)) if fm.group(3) else hi
+        fields.append((fm.group(1), lo, hi - lo + 1))
+    return fields
+
+
+def space_of(offset):
+    if 0xB000 <= offset < 0xC000:
+        return 'kSh'
+    if 0x28000 <= offset < 0x30000:
+        return 'kContext'
+    if 0x30000 <= offset < 0x40000:
+        return 'kUconfig'
+    raise AssertionError('register 0x%X is not in a SET_*_REG space' % offset)
+
+
+g = [LICENSE, '',
+     '// The 3D-state registers of GC 12.0.x that the graphics device writes, with their fields, the enumerations it uses and the',
+     '// resource descriptor words, from docs/Hardware/AMD/Navi4x.Registers.md. Generated by generate_registers.py beside this file:',
+     '// change the document or the script\'s lists and generate again; do not edit this file.',
+     '//',
+     '// A register is its byte offset and its SET_*_REG space (SH 0xB000, context 0x28000, user config 0x30000); dword() is the index',
+     '// amd_core::AmdCorePm4Writer::set_registers takes. Fields are driver::RegisterField {shift, bits}; RESERVED fields are left out.',
+     '#pragma once',
+     '#include <stdint.h>',
+     '#include "Hardware/Driver/RegisterSpace.hpp"',
+     '#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.hpp"',
+     '',
+     'namespace hardware::amd_navi4x::gfx {',
+     '',
+     'using Field = driver::RegisterField;',
+     'using Space = amd_core::pm4::RegisterSpace;',
+     '',
+     'struct GfxReg {',
+     '  uint32_t offset;   // bytes',
+     '  Space space;',
+     '  constexpr uint32_t dword() const { return offset / 4; }',
+     '};',
+     '']
+emitted = 0
+for name in GFX_REGISTERS:
+    assert name in gfx_rows, 'register %s is not in Navi4x.Registers.md' % name
+    offset, _ = gfx_rows[name]
+    pn = pascal(name)
+    g.append('inline constexpr GfxReg k%s{0x%05X, Space::%s};' % (pn, offset, space_of(offset)))
+    for fname, lo, bits in gfx_fields(name):
+        if fname.startswith('RESERVED') or bits == 32:
+            continue
+        g.append('inline constexpr Field k%s_%s{%d, %d};' % (pn, pascal(fname), lo, bits))
+    emitted += 1
+assert len(set(GFX_REGISTERS)) == len(GFX_REGISTERS), 'duplicate in GFX_REGISTERS'
+g += ['', 'inline constexpr uint32_t kGfxRegisterCount = %d;' % emitted, '',
+      '// The resource descriptor words (Navi4x.Registers.md "Resource descriptor words"): fields only, by word.',
+      'namespace desc {']
+for name in DESCRIPTOR_WORDS:
+    assert name in gfx_rows, 'descriptor word %s is not in Navi4x.Registers.md' % name
+    pn = pascal(name)
+    for fname, lo, bits in gfx_fields(name):
+        if fname.startswith('RESERVED') or bits == 32:
+            continue
+        g.append('inline constexpr Field k%s_%s{%d, %d};' % (pn, pascal(fname), lo, bits))
+g += ['}  // namespace desc', '', '// The enumerations, as kEnumName_ValueName.', 'namespace enums {']
+for enum in ENUMERATIONS:
+    assert enum in enum_rows, 'enumeration %s is not in Navi4x.Registers.md' % enum
+    seen = set()
+    enum_name = enum if '_' not in enum else pascal(enum)
+    for item in enum_rows[enum].split('; '):
+        em = re.match(r'^(\d+) = `(\w+)`$', item.strip())
+        assert em, (enum, item)
+        raw = em.group(2)
+        if raw.startswith(enum + '_'):
+            raw = raw[len(enum) + 1:]
+        value_name = pascal(raw)
+        if value_name in seen:
+            continue
+        seen.add(value_name)
+        g.append('inline constexpr uint32_t k%s_%s = %s;' % (enum_name, value_name, em.group(1)))
+g += ['}  // namespace enums', '', '}  // namespace hardware::amd_navi4x::gfx', '']
+open(os.path.join(root, 'AmdNavi4xGfxRegisters.hpp'), 'w').write('\n'.join(g))
+print('wrote %d graphics registers' % emitted)

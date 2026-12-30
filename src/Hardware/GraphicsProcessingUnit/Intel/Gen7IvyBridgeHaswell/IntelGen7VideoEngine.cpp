@@ -17,6 +17,9 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7VideoEngine.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Commands.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7L3.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7State.hpp"
 
 namespace hardware::intel_gen7 {
 
@@ -26,6 +29,7 @@ namespace {
 
 constexpr uint64_t kPage = 4096;
 constexpr uint32_t kTileRows = 32;
+constexpr uint32_t kRenderSetupBytes = 4096;
 
 uint64_t page_round(uint64_t bytes) { return (bytes + kPage - 1) & ~(kPage - 1); }
 uint32_t round_up(uint32_t value, uint32_t to) { return (value + to - 1u) / to * to; }
@@ -170,6 +174,13 @@ bool IntelGen7VideoEngine::initialize() {
 }
 
 void IntelGen7VideoEngine::release_all() {
+  for (Gen7VideoRenderContext*& c : render_contexts_) {
+    if (c == nullptr) continue;
+    if (c->image.handle != 0 || c->image.ggtt != 0) device_.release_object(c->image);
+    if (c->setup.handle != 0 || c->setup.ggtt != 0) device_.release_object(c->setup);
+    *c = Gen7VideoRenderContext{};
+    c = nullptr;
+  }
   if (ppgtt_) ppgtt_->shutdown();
   ppgtt_ = UniquePointer<IntelGen7Ppgtt>();
   addresses_ = UniquePointer<RangeAllocator<1024>>();
@@ -268,6 +279,99 @@ Gen7VideoFailure IntelGen7VideoEngine::run(const Gen7VideoBuffer& batch, Gen7Con
     return Gen7VideoFailure::SubmitRefused;
   }
   if (device_.wait(Engine::Video, fence, kVideoWaitUs) != driver::FenceStatus::Done) [[unlikely]] {
+    __atomic_add_fetch(&failed_jobs_, uint64_t{1}, __ATOMIC_ACQ_REL);
+    return Gen7VideoFailure::JobFailed;
+  }
+  return Gen7VideoFailure::None;
+}
+
+bool IntelGen7VideoEngine::create_render_context(Gen7VideoRenderContext& context, Gen7VideoFailure* failure) {
+  // (Under space_lock_ from the check on: the objects are released here, not through release_render_context().)
+  const auto refuse = [&](Gen7VideoFailure f) {
+    if (context.image.handle != 0 || context.image.ggtt != 0) device_.release_object(context.image);
+    if (context.setup.handle != 0 || context.setup.ggtt != 0) device_.release_object(context.setup);
+    context = Gen7VideoRenderContext{};
+    if (failure != nullptr) *failure = f;
+    return false;
+  };
+  if (context.valid()) [[unlikely]] return refuse(Gen7VideoFailure::Refused);
+  kernel::ScopedMutex lock(space_lock_);
+  if (!ready_) [[unlikely]] return refuse(Gen7VideoFailure::NotReady);
+  IntelGen7DefaultContext* golden = device_.default_context();
+  if (golden == nullptr) [[unlikely]] return refuse(Gen7VideoFailure::NotReady);
+  Gen7VideoRenderContext** slot = nullptr;
+  for (Gen7VideoRenderContext*& c : render_contexts_)
+    if (c == nullptr && slot == nullptr) slot = &c;
+  if (slot == nullptr) [[unlikely]] return refuse(Gen7VideoFailure::Refused);
+  // The image, started as the golden image.
+  MemStatus s = device_.allocate_object(golden->image_bytes(), Gen7Usage::ContextImage, &context.image);
+  if (s == MemStatus::Ok) {
+    s = golden->fill_new_image(context.image.cpu.first(golden->image_bytes()));
+    driver::dma_clean(context.image.cpu);
+  }
+  if (s != MemStatus::Ok) [[unlikely]] return refuse(Gen7VideoFailure::OutOfMemory);
+  // The start-up batch: the L3 split for media (the URB and the data cluster the media block messages go through), GPGPU selected.
+  L3Needs needs;
+  needs.urb = true;
+  needs.data_cluster = true;
+  uint32_t l3 = 0;
+  if (choose_l3_config(variant_, default_l3_weights(variant_, needs), &l3) != MemStatus::Ok) [[unlikely]] return refuse(Gen7VideoFailure::Refused);
+  s = device_.allocate_object(kRenderSetupBytes, Gen7Usage::Shared, &context.setup);
+  if (s != MemStatus::Ok) [[unlikely]] return refuse(Gen7VideoFailure::OutOfMemory);
+  ArrayView<uint32_t> words;
+  if (!context.setup.cpu.first(kRenderSetupBytes).try_cast<uint32_t>(&words)) [[unlikely]] return refuse(Gen7VideoFailure::Refused);
+  context.tlb_scratch_ggtt = device_.scratch_ggtt() + 128u;
+  IntelGen7StateEmitter emitter(variant_, context.tlb_scratch_ggtt, ScratchTarget{device_.scratch_ggtt() + 256u, true});
+  intel_mem::IntelMemCommandWriter w{words};
+  StartupOptions options;
+  options.compute_only = true;
+  options.l3_config = l3;
+  s = emitter.context_startup(w, options);
+  if (s == MemStatus::Ok && (!w.emit(mi::kBatchBufferEnd) || !w.pad_to(2))) [[unlikely]] s = MemStatus::NoSpace;
+  if (s != MemStatus::Ok) [[unlikely]] return refuse(Gen7VideoFailure::Refused);
+  driver::dma_clean(context.setup.cpu);
+  context.image_valid = false;
+  context.l3_generation = 0;
+  *slot = &context;
+  return true;
+}
+
+void IntelGen7VideoEngine::release_render_context(Gen7VideoRenderContext& context) {
+  kernel::ScopedMutex lock(space_lock_);
+  // A context shutdown() already released is no longer listed (and holds nothing).
+  for (Gen7VideoRenderContext*& c : render_contexts_) {
+    if (c != &context) continue;
+    if (context.image.handle != 0 || context.image.ggtt != 0) device_.release_object(context.image);
+    if (context.setup.handle != 0 || context.setup.ggtt != 0) device_.release_object(context.setup);
+    c = nullptr;
+  }
+  context = Gen7VideoRenderContext{};
+}
+
+Gen7VideoFailure IntelGen7VideoEngine::run_render(const Gen7VideoBuffer& batch, Gen7VideoRenderContext& context, Gen7ContextHangState& hang) {
+  kernel::ScopedMutex run(run_lock_);
+  if (!usable() || !batch.valid() || !context.valid()) [[unlikely]] return Gen7VideoFailure::NotReady;
+  batch.memory.clean();
+  const Gen7Batch batches[2] = {{context.setup.ggtt, intel_mem::BatchMode::Privileged}, {batch.address, intel_mem::BatchMode::User}};
+  Gen7Submit request;
+  request.engine = Engine::Render;
+  request.batches = ArrayView<const Gen7Batch>(batches);
+  request.space = ppgtt_.get();
+  request.context_image = context.image.ggtt;
+  request.context_image_valid = context.image_valid;
+  request.l3_generation = &context.l3_generation;
+  request.hang = &hang;
+  uint64_t fence = 0;
+  __atomic_add_fetch(&jobs_, uint64_t{1}, __ATOMIC_ACQ_REL);
+  const MemStatus s = device_.submit(request, &fence);
+  if (s != MemStatus::Ok) [[unlikely]] {
+    __atomic_add_fetch(&failed_jobs_, uint64_t{1}, __ATOMIC_ACQ_REL);
+    return Gen7VideoFailure::SubmitRefused;
+  }
+  // The engine saves the context into the image at the next switch: from now on it is valid.
+  context.image_valid = true;
+  if (device_.wait(Engine::Render, fence, kVideoWaitUs) != driver::FenceStatus::Done) [[unlikely]] {
+    context.image_valid = false;   // a reset does not save it
     __atomic_add_fetch(&failed_jobs_, uint64_t{1}, __ATOMIC_ACQ_REL);
     return Gen7VideoFailure::JobFailed;
   }

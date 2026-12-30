@@ -23,6 +23,10 @@
 //    controls, any format whose name the format table gives as channels and a type, the index buffer, the base vertex;
 //  - the vertex stage: the VS kernel in SIMD4x2 (two vertices a thread, ExecutionUnitIsa 11.12.8) on the EU model of
 //    FakeIntelEuShaderMachine.hpp, its VUE taken from the URB writes; with the stage off the fetched elements are the VUE;
+//  - the geometry stage of 11.8 (the driver's stream-output kernel): with 3DSTATE_GS enabled, one GS thread per list primitive on
+//    the thread model of FakeIntelGen6Gs.hpp, with the SVBI payload of 3DSTATE_GS_SVB_INDEX (index 0 advanced by the post-increment
+//    value after every thread), the streamed vertex buffer writes to the GS binding table's buffer surfaces, the output vertices taken
+//    from the URB entries the thread completed (rows to VUE slots) and assembled as the topology of their DW2; only lists go in;
 //  - clip (trivial accept and reject only: a primitive that needs real clipping fails the model), the perspective divide, the SF
 //    viewport transform, the drawing rectangle origin;
 //  - primitive assembly (lists, strips, fans, the RECTLIST of 11.10, points and lines), culling by front winding: the winding is that
@@ -33,14 +37,33 @@
 //  - the pixel stage: the SIMD8 kernel per pair of 2x2 subspans (the payload of ExecutionUnitIsa 11.12.5: r0, r1 with the subspans and
 //    the dispatched pixel mask, the barycentric registers of each enabled mode, source depth and W, push constants at the dispatch GRF
 //    start, then the setup data), with a sampler that reads the bound SURFACE_STATE and SAMPLER_STATE (linear, X and Y tiling, the
-//    gen4 2D mip layout of 9.8, nearest and linear filters, the wrap modes, the LOD from the subspan's derivatives);
+//    gen4 2D mip layout of 9.8, nearest and linear filters, the wrap modes, the LOD from the subspan's derivatives; single-level 2D
+//    arrays and cubes with their layers QPitch apart, the face a cube direction picks, and volumes in the gen4 3D layout, filtered
+//    between slices);
 //  - the output merger: the render target write's binding table entry, BLEND_STATE (factors, functions, clamps, write disables, the
-//    alpha test), COLOR_CALC_STATE's constant, unorm and sRGB 8-bit targets in linear, X- or Y-tiled memory;
+//    alpha test), COLOR_CALC_STATE's constant, unorm and sRGB 8-bit targets in linear, X- or Y-tiled memory; unblended targets of
+//    32-bit float or 8-bit unorm channels (R32_FLOAT, R8_UNORM: the device's copies of depth and stencil memory);
 //  - depth: the test and the write (DEPTH_STENCIL_STATE, the CC viewport's depth range), early before the pixel kernel unless it kills
 //    or computes depth; the HiZ depth clear of 11.7 sets the value of CLEAR_PARAMS. Depth is kept per depth buffer address in a
-//    logical store (the HiZ and Y-tiled bytes are the hardware's business); resolves leave it as it is.
-// What the model does not have (stencil, multisampling, the geometry stage, stream output, clipping against the planes, stipples,
-// logic ops, dual-source blending, SIMD16 and SIMD32 pixel kernels) fails the run with a message instead of drawing something.
+//    logical store (the HiZ and Y-tiled bytes are the hardware's business): a depth resolve writes it into the D32 buffer's Y-tiled
+//    memory (a 4x buffer's samples at their interleaved positions), a HiZ resolve reads it back from there (what was written into
+//    the memory without HiZ becomes the depth).
+//  - stencil: the separate W-tiled buffer of 3DSTATE_STENCIL_BUFFER read and written in memory by the W layout of 9.7, the test before
+//    the depth test with DEPTH_STENCIL_STATE's functions, operations and masks (the back-face set when double-sided) and
+//    COLOR_CALC_STATE's references, at the same early or late point as depth; with `swizzle` its bytes are swizzled as Y tiling's.
+//  - 4x multisampling (3DSTATE_MULTISAMPLE, 3DSTATE_SAMPLE_MASK, the rasterisation mode SF and WM must agree on, WM's dispatch mode):
+//    with ON_PATTERN a triangle or rectangle covers the samples at the positions 3DSTATE_MULTISAMPLE gives (1/16 pixel from the
+//    pixel's upper-left corner, the pixel location CENTER), with OFF_PIXEL a pixel is all or nothing by its centre and every sample
+//    takes the centre's depth; the sample mask; depth and stencil per sample (the depth store keeps four values a pixel, the stencil
+//    bytes are at the interleaved position of the sample in the W-tiled buffer); the kernel once per pixel (PERPIXEL) at the centre;
+//    each covered sample of a 4x render target written at its interleaved position (11.11: sample S of pixel (X, Y) at
+//    X' = ((X & ~1) << 1) | ((S & 1) << 1) | (X & 1), Y' = ((Y & ~1) << 1) | (S & 2) | (Y & 1)), blended with that sample's colour;
+//    alpha to coverage as the interface's rule (the first round(alpha * 4) samples, status file: the hardware's pattern is not in the
+//    document); PS_DEPTH_COUNT counts samples. Sampling a multisampled surface fails (the device reads one as a single-sampled
+//    surface of twice the size).
+// What the model does not have (per-sample dispatch, centroid and sample barycentrics on a multisampled draw, ON_PATTERN lines and
+// points, the geometry stage, stream output, clipping against the planes, stipples, logic ops, dual-source blending, SIMD16 and SIMD32
+// pixel kernels) fails the run with a message instead of drawing something.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -49,6 +72,7 @@
 #include <string>
 #include <vector>
 #include "FakeIntelEuShaderMachine.hpp"
+#include "FakeIntelGen6Gs.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuCompaction.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuGeneration.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6CommandTables.hpp"
@@ -184,20 +208,49 @@ inline Vec4 decode_element(const FormatDesc& d, const uint8_t* bytes) {
   return out;
 }
 
-// Where byte `x_bytes` of row `y` of a surface is (9.7).
-inline uint64_t tiled_address(uint64_t base, uint32_t pitch, bool tiled, bool y_major, uint32_t x_bytes, uint32_t y) {
+// Where byte `x_bytes` of row `y` of a surface is (9.7), with the bit-6 swizzle of 9.6 when `swizzle` (the memory controller's: X
+// replaces bit 6 of the offset by bit 6 ^ bit 9 ^ bit 10, Y by bit 6 ^ bit 9; the base is page aligned).
+inline uint64_t tiled_address(uint64_t base, uint32_t pitch, bool tiled, bool y_major, uint32_t x_bytes, uint32_t y, bool swizzle = false) {
   if (!tiled) return base + uint64_t(y) * pitch + x_bytes;
+  uint64_t offset = 0;
   if (!y_major) {
     const uint64_t tile = uint64_t(y / 8u) * (pitch / 512u) + x_bytes / 512u;
-    return base + tile * 4096u + (y % 8u) * 512u + x_bytes % 512u;
+    offset = tile * 4096u + (y % 8u) * 512u + x_bytes % 512u;
+    if (swizzle) offset ^= (((offset >> 9) ^ (offset >> 10)) & 1u) << 6;
+  } else {
+    const uint64_t tile = uint64_t(y / 32u) * (pitch / 128u) + x_bytes / 128u;
+    offset = tile * 4096u + ((x_bytes % 128u) / 16u) * 512u + (y % 32u) * 16u + x_bytes % 16u;
+    if (swizzle) offset ^= ((offset >> 9) & 1u) << 6;
   }
-  const uint64_t tile = uint64_t(y / 32u) * (pitch / 128u) + x_bytes / 128u;
-  return base + tile * 4096u + ((x_bytes % 128u) / 16u) * 512u + (y % 32u) * 16u + x_bytes % 16u;
+  return base + offset;
 }
 
 struct Stats {
-  uint32_t draws = 0, primitives = 0, culled = 0, vs_threads = 0, ps_threads = 0, pixels = 0, depth_failed = 0, hiz_clears = 0;
+  uint32_t draws = 0, primitives = 0, culled = 0, vs_threads = 0, ps_threads = 0, pixels = 0, depth_failed = 0, stencil_failed = 0, hiz_clears = 0, depth_resolves = 0, hiz_resolves = 0;
   uint32_t samples = 0;
+  uint32_t counter_stores = 0, depth_count_writes = 0, timestamp_writes = 0;
+  uint32_t multisampled_draws = 0, sample_writes = 0;   // draws with 4 samples; colour writes into a 4x target, one per sample
+  uint32_t gs_threads = 0, svb_index_commands = 0, svb_surface_reads = 0, svb_writes = 0;
+};
+
+// 11.11: where sample `s` of pixel (x, y) of a 4x interleaved surface is in its single-sampled view.
+inline void ims_position(uint32_t x, uint32_t y, uint32_t s, uint32_t* px, uint32_t* py) {
+  *px = ((x & ~1u) << 1) | ((s & 1u) << 1) | (x & 1u);
+  *py = ((y & ~1u) << 1) | (s & 2u) | (y & 1u);
+}
+
+// The statistics registers of 11.10 (64 bits each: low dword at the address, high at address + 4) and what increments them: IA
+// vertices and primitives with 3DSTATE_VF_STATISTICS on, VS invocations per vertex the enabled VS shades with its statistics bit, clipper
+// invocations per primitive reaching the clipper and clipper primitives per primitive not rejected with CLIP's statistics bit, PS
+// invocations per pixel dispatched to the kernel with WM's statistics bit, and the depth count per pixel that passes the depth test and
+// is written (whatever the statistics bits say), GS invocations per GS thread and GS primitives per primitive it completes with GS's
+// statistics bit, and with its SO statistics bit SO_PRIM_STORAGE_NEEDED per GS thread with the SVBI payload and SO_NUM_PRIMS_WRITTEN
+// per such thread whose primitive fitted (index 0 plus the post-increment value within the maximum: the room test of 11.8 step 2; an
+// assumption of the model, status file).
+enum : uint32_t {
+  kRegSoPrimStorageNeeded = 0x2280, kRegSoNumPrimsWritten = 0x2288, kRegIaVertices = 0x2310, kRegIaPrimitives = 0x2318,
+  kRegVsInvocations = 0x2320, kRegGsInvocations = 0x2328, kRegGsPrimitives = 0x2330, kRegClInvocations = 0x2338,
+  kRegClPrimitives = 0x2340, kRegPsInvocations = 0x2348, kRegPsDepth = 0x2350,
 };
 
 class Pipeline {
@@ -233,18 +286,47 @@ class Pipeline {
 
   const std::string& error() const { return error_; }
   Stats stats;
+  bool swizzle = false;   // 9.6: the memory controller swizzles bit 6 of X- and Y-tiled surfaces (the engine's swizzling())
+  std::map<uint32_t, uint64_t> counters;   // by register (kReg*)
+  uint64_t timestamp_ticks = 0x1000;       // the 80 ns counter a write-timestamp post-sync operation stores (36 bits), +1000 per write
 
-  // The logical depth value at (x, y) of the depth buffer at `address` (NaN where nothing wrote it).
-  float depth_at(uint32_t address, uint32_t x, uint32_t y) const {
+  // The logical depth value at (x, y), sample `s`, of the depth buffer at `address` (NaN where nothing wrote it).
+  float depth_at(uint32_t address, uint32_t x, uint32_t y, uint32_t s = 0) const {
     auto it = depth_.find(address);
-    if (it == depth_.end() || x >= it->second.width || y >= it->second.height) return NAN;
-    return it->second.values[size_t(y) * it->second.width + x];
+    if (it == depth_.end() || x >= it->second.width || y >= it->second.height || s >= it->second.samples) return NAN;
+    return it->second.values[(size_t(y) * it->second.width + x) * it->second.samples + s];
+  }
+  // The stencil value at (x, y), sample `s`, of the W-tiled stencil buffer at `address` (-1 when none was bound there or the byte is not
+  // in memory). A 4x buffer keeps the sample at its interleaved position.
+  int stencil_at(uint32_t address, uint32_t x, uint32_t y, uint32_t s = 0) {
+    auto it = stencil_pitches_.find(address);
+    if (it == stencil_pitches_.end() || s >= it->second.samples) return -1;
+    uint32_t px = x, py = y;
+    if (it->second.samples == 4) ims_position(x, y, s, &px, &py);
+    uint8_t v = 0;
+    if (!mem_.read(w_tiled_address(address, it->second.pitch, px, py, swizzle), &v, 1)) return -1;
+    return v;
+  }
+  // 9.7: a W tile is 64 x 64 one-byte pixels and counts 128 bytes of pitch; inside it the byte offset is u[5:3] v[5:2] u[2] v[1] u[1]
+  // v[0] u[0] (most significant first) for the pixel's position (u, v) in the tile. With `swizzle` the memory controller's bit-6 swizzle
+  // in the mode of Y tiling (bit 6 ^= bit 9: the reference driver's CPU stencil mapping; status file, "W tiling and the swizzle").
+  static uint64_t w_tiled_address(uint64_t base, uint32_t pitch, uint32_t x, uint32_t y, bool swizzle = false) {
+    const uint64_t tile = uint64_t(y / 64u) * (pitch / 128u) + x / 64u;
+    const uint32_t u = x % 64u, v = y % 64u;
+    const uint32_t in_tile = ((u >> 3) & 7u) << 9 | ((v >> 2) & 15u) << 5 | ((u >> 2) & 1u) << 4 | ((v >> 1) & 1u) << 3 |
+                             ((u >> 1) & 1u) << 2 | (v & 1u) << 1 | (u & 1u);
+    uint64_t offset = tile * 4096u + in_tile;
+    if (swizzle) offset ^= ((offset >> 9) & 1u) << 6;
+    return base + offset;
   }
 
  private:
   struct DepthStore {
-    uint32_t width = 0, height = 0;
-    std::vector<float> values;
+    uint32_t width = 0, height = 0, samples = 1;
+    std::vector<float> values;   // (y * width + x) * samples + sample
+  };
+  struct StencilBuffer {
+    uint32_t pitch = 0, samples = 1;
   };
   struct Kernel {
     std::vector<Placed> code;
@@ -293,9 +375,56 @@ class Pipeline {
   }
 
   // ---------------------------------------------------------------- the commands
+  bool write64(uint64_t address, uint64_t value) {
+    if (!mem_.write(address, &value, 8)) return fail("a post-sync write outside GPU memory");
+    return true;
+  }
   bool command(const uint32_t* c, uint32_t n) {
     const uint32_t h = c[0];
-    if ((h >> 29) == 0) return true;   // MI commands: nothing the pixels depend on
+    if ((h >> 29) == 0) {
+      // MI_STORE_REGISTER_MEM (11.10): 32 bits of a register; the statistics registers are 64-bit pairs.
+      if (((h >> 23) & 0x3Fu) == 0x24) {
+        if (n != 3) return fail("MI_STORE_REGISTER_MEM of the wrong length");
+        if (!((h >> 22) & 1u)) return fail("MI_STORE_REGISTER_MEM without the GGTT bit (11.10)");
+        const uint32_t reg = c[1] & ~3u, address = c[2] & ~3u;
+        const bool high = (reg & 4u) != 0;
+        auto it = counters.find(reg & ~7u);
+        const uint64_t v = it == counters.end() ? 0 : it->second;
+        const uint32_t word = high ? uint32_t(v >> 32) : uint32_t(v);
+        const uint32_t known[] = {kRegSoPrimStorageNeeded, kRegSoNumPrimsWritten, kRegIaVertices, kRegIaPrimitives, kRegVsInvocations, kRegGsInvocations,
+                                  kRegGsPrimitives, kRegClInvocations, kRegClPrimitives, kRegPsInvocations, kRegPsDepth};
+        bool is_known = false;
+        for (uint32_t k : known) is_known |= k == (reg & ~7u);
+        if (!is_known) return fail("MI_STORE_REGISTER_MEM of a register the model does not have");
+        if (!mem_.write(address, &word, 4)) return fail("MI_STORE_REGISTER_MEM outside GPU memory");
+        ++stats.counter_stores;
+      }
+      return true;   // the other MI commands: nothing the pixels depend on
+    }
+    if (same(h, cmd::x3dstate_vf_statistics::kHeader)) {
+      vf_statistics_ = take(c, n, cmd::x3dstate_vf_statistics::kStatisticsEnable) != 0;
+      return true;
+    }
+    if ((h >> 16) == 0x7A00) {
+      // PIPE_CONTROL: the post-sync operation (dword 1 bits 15:14) to the qword at dword 2 (bits 31:3; bit 2 the GGTT).
+      if (n < 4) return fail("a short PIPE_CONTROL");
+      const uint32_t op = (c[1] >> 14) & 3u;
+      const uint64_t address = c[2] & ~7u;
+      if (op != 0 && !((c[2] >> 2) & 1u)) return fail("a PIPE_CONTROL post-sync write without the GGTT bit");
+      if (op == 2) {
+        if (!((c[1] >> 13) & 1u)) return fail("a depth-count write without a depth stall (11.10)");
+        ++stats.depth_count_writes;
+        return write64(address, counters[kRegPsDepth]);
+      }
+      if (op == 3) {
+        ++stats.timestamp_writes;
+        const uint64_t t = timestamp_ticks & ((uint64_t(1) << 36) - 1u);
+        timestamp_ticks += 1000;
+        return write64(address, t);
+      }
+      if (op == 1) return n >= 5 ? write64(address, uint64_t(c[3]) | uint64_t(c[4]) << 32) : mem_.write(address, &c[3], 4) ? true : fail("a post-sync write outside GPU memory");
+      return true;
+    }
     if (same(h, cmd::pipeline_select::kHeader)) {
       media_ = (h & 3u) != 0;
       return true;
@@ -323,6 +452,7 @@ class Pipeline {
     if (same(h, cmd::x3dstate_binding_table_pointers::kHeader)) {
       namespace s = cmd::x3dstate_binding_table_pointers;
       if (take(c, n, s::kVsBindingTableChange)) vs_bt_ = offset(c, n, s::kPointerToVsBindingTable);
+      if (take(c, n, s::kGsBindingTableChange)) gs_bt_ = offset(c, n, s::kPointerToGsBindingTable);
       if (take(c, n, s::kPsBindingTableChange)) ps_bt_ = offset(c, n, s::kPointerToPsBindingTable);
       return true;
     }
@@ -348,6 +478,15 @@ class Pipeline {
     }
     if (same(h, cmd::x3dstate_gs::kHeader)) {
       gs_enabled_ = take(c, n, cmd::x3dstate_gs::kEnable) != 0;
+      gs_.assign(c, c + n);
+      return true;
+    }
+    if (same(h, cmd::x3dstate_gs_svb_index::kHeader)) {
+      namespace s = cmd::x3dstate_gs_svb_index;
+      const uint32_t index = take(c, n, s::kIndexNumber);
+      svbi_[index] = take(c, n, s::kStreamedVertexBufferIndex);
+      svbi_max_[index] = take(c, n, s::kMaximumIndex);
+      ++stats.svb_index_commands;
       return true;
     }
     if (same(h, cmd::x3dstate_clip::kHeader)) {
@@ -374,6 +513,20 @@ class Pipeline {
       depth_width_ = take(c, n, d::kWidth) + 1u;
       depth_height_ = take(c, n, d::kHeight) + 1u;
       depth_lod_ = take(c, n, d::kLod);
+      separate_stencil_ = take(c, n, d::kSeparateStencilBufferEnable) != 0;
+      depth_pitch_ = take(c, n, d::kSurfacePitch) + 1u;
+      depth_tiled_y_ = take(c, n, d::kTiledSurface) != 0 && take(c, n, d::kTileWalk) == d::kTileWalk_TilewalkYmajor;
+      return true;
+    }
+    if (same(h, cmd::x3dstate_stencil_buffer::kHeader)) {
+      namespace sb = cmd::x3dstate_stencil_buffer;
+      stencil_pitch_ = take(c, n, sb::kSurfacePitch) + 1u;
+      stencil_address_ = offset(c, n, sb::kSurfaceBaseAddress);
+      if (stencil_address_ != 0) {
+        if ((stencil_address_ & 0xFFFu) != 0 || stencil_pitch_ % 128u != 0) return fail("a stencil buffer that is not W-tile aligned (9.7)");
+        // (3DSTATE_MULTISAMPLE comes before the depth buffer commands, 11.4: the samples of the pass)
+        stencil_pitches_[stencil_address_] = StencilBuffer{stencil_pitch_, ms_samples_};
+      }
       return true;
     }
     if (same(h, cmd::x3dstate_clear_params::kHeader)) {
@@ -436,8 +589,21 @@ class Pipeline {
       return true;
     }
     if (same(h, cmd::x3dstate_multisample::kHeader)) {
-      if (take(c, n, cmd::x3dstate_multisample::kNumberOfMultisamples) != cmd::x3dstate_multisample::kNumberOfMultisamples_Numsamples1)
-        return fail("multisampling (not modelled)");
+      namespace m = cmd::x3dstate_multisample;
+      const uint32_t count = take(c, n, m::kNumberOfMultisamples);
+      if (count != m::kNumberOfMultisamples_Numsamples1 && count != m::kNumberOfMultisamples_Numsamples4) return fail("a sample count other than 1 or 4");
+      if (take(c, n, m::kPixelLocation) != m::kPixelLocation_Center) return fail("the upper-left pixel location (not modelled)");
+      ms_samples_ = count == m::kNumberOfMultisamples_Numsamples4 ? 4u : 1u;
+      const cmd::Field xs[4] = {m::kSample0XOffset, m::kSample1XOffset, m::kSample2XOffset, m::kSample3XOffset};
+      const cmd::Field ys[4] = {m::kSample0YOffset, m::kSample1YOffset, m::kSample2YOffset, m::kSample3YOffset};
+      for (uint32_t k = 0; k < 4; ++k) {
+        ms_x_[k] = float(take(c, n, xs[k])) / 16.0f;
+        ms_y_[k] = float(take(c, n, ys[k])) / 16.0f;
+      }
+      return true;
+    }
+    if (same(h, cmd::x3dstate_sample_mask::kHeader)) {
+      sample_mask_ = take(c, n, cmd::x3dstate_sample_mask::kSampleMask);
       return true;
     }
     if (same(h, cmd::x3dprimitive::kHeader)) return draw(c, n);
@@ -578,6 +744,9 @@ class Pipeline {
   struct Surface {
     uint32_t type = 7, format = 0, base = 0, width = 1, height = 1, pitch = 0, depth = 1, mip_count = 0, min_lod = 0;
     uint32_t x_offset = 0, y_offset = 0, valign = 2;
+    uint32_t min_array = 0;   // the view's first layer (RENDER_SURFACE_STATE minimum array element)
+    uint32_t faces = 0;       // the six cube face enables
+    uint32_t samples = 1;     // NumberOfMultisamples: 1 or 4 (interleaved)
     bool tiled = false, y_major = false;
     FormatDesc f;
   };
@@ -599,9 +768,18 @@ class Pipeline {
     o.pitch = r::kSurfacePitch.take(s[3]) + 1u;
     o.depth = r::kDepth.take(s[3]) + 1u;
     o.min_lod = r::kSurfaceMinLod.take(s[4]);
+    o.min_array = r::kMinimumArrayElement.take(s[4]);
+    o.faces = r::kCubeFaceEnablePositiveX.take(s[0]) | r::kCubeFaceEnableNegativeX.take(s[0]) << 1 | r::kCubeFaceEnablePositiveY.take(s[0]) << 2 |
+              r::kCubeFaceEnableNegativeY.take(s[0]) << 3 | r::kCubeFaceEnablePositiveZ.take(s[0]) << 4 | r::kCubeFaceEnableNegativeZ.take(s[0]) << 5;
     o.x_offset = r::kXOffset.take(s[5]) * 4u;
     o.y_offset = r::kYOffset.take(s[5]) * 2u;
     o.valign = r::kSurfaceVerticalAlignment.take(s[5]) ? 4u : 2u;
+    const uint32_t count = r::kNumberOfMultisamples.take(s[4]);
+    if (count != r::kNumberOfMultisamples_Multisamplecount1 && count != r::kNumberOfMultisamples_Multisamplecount4)
+      return fail("a surface sample count other than 1 or 4");
+    o.samples = count == r::kNumberOfMultisamples_Multisamplecount4 ? 4u : 1u;
+    if (o.samples == 4 && (o.type != 1 || !o.tiled || o.mip_count != 0 || o.min_lod != 0 || o.depth != 1))
+      return fail("a multisampled surface that is not a tiled single-level 2D surface (9.8)");
     if (o.type != 7 && !describe_format(static_cast<uint16_t>(o.format), &o.f)) return fail("a surface format the model does not have");
     if (o.type != 7 && o.tiled && ((o.base & 0xFFFu) != 0 || o.pitch % (o.y_major ? 128u : 512u) != 0))
       return fail("a tiled surface that is not tile aligned");
@@ -620,16 +798,40 @@ class Pipeline {
     *x = align_up(minify(s.width, 1), 4u);
     for (uint32_t l = 2; l < level; ++l) *y += align_up(minify(s.height, l), s.valign);
   }
-  uint64_t texel_address(const Surface& s, uint32_t level, uint32_t x, uint32_t y) const {
-    uint32_t lx = 0, ly = 0;
-    level_origin(s, level, &lx, &ly);
-    const uint32_t bpe = s.f.bits / 8u;
-    return tiled_address(s.base, s.pitch, s.tiled, s.y_major, (s.x_offset + lx + x) * bpe, s.y_offset + ly + y);
+  // Where layer `layer` (a 2D array's layer or a cube's face, counted from layer 0 of the surface) or slice `layer` of a volume's level
+  // starts, relative to the level's origin (9.8): arrays and cubes stack their layers QPitch = h0 + h1 + 11 j rows apart (hl the level's
+  // height aligned to j); a volume's level l holds its slices in a grid 2^l wide, each align(Wl, 4) x align(Hl, j), the levels one
+  // below the other.
+  static void layer_origin(const Surface& s, uint32_t level, uint32_t layer, uint32_t* x, uint32_t* y) {
+    if (s.type == 2) {
+      uint32_t row = 0;
+      for (uint32_t k = 0; k < level; ++k) {
+        const uint32_t across = 1u << k;
+        row += align_up(minify(s.height, k), s.valign) * ((minify(s.depth, k) + across - 1u) / across);
+      }
+      const uint32_t across = 1u << level;
+      *x = align_up(minify(s.width, level), 4u) * (layer % across);
+      *y = row + align_up(minify(s.height, level), s.valign) * (layer / across);
+      return;
+    }
+    const uint32_t qpitch = align_up(s.height, s.valign) + align_up(minify(s.height, 1), s.valign) + 11u * s.valign;
+    *x = 0;
+    *y = layer * qpitch;
   }
-  bool fetch_texel(const Surface& s, uint32_t level, uint32_t x, uint32_t y, Vec4* out) {
+  uint64_t texel_address(const Surface& s, uint32_t level, uint32_t x, uint32_t y, uint32_t layer = 0) const {
+    uint32_t lx = 0, ly = 0, zx = 0, zy = 0;
+    if (s.type == 2) layer_origin(s, level, layer, &lx, &ly);
+    else {
+      level_origin(s, level, &lx, &ly);
+      if (layer) layer_origin(s, level, layer, &zx, &zy);
+    }
+    const uint32_t bpe = s.f.bits / 8u;
+    return tiled_address(s.base, s.pitch, s.tiled, s.y_major, (s.x_offset + lx + zx + x) * bpe, s.y_offset + ly + zy + y, swizzle);
+  }
+  bool fetch_texel(const Surface& s, uint32_t level, uint32_t x, uint32_t y, Vec4* out, uint32_t layer = 0) {
     uint8_t bytes[16] = {};
     const uint32_t bpe = s.f.bits / 8u;
-    if (bpe == 0 || bpe > 16 || !mem_.read(texel_address(s, level, x, y), bytes, bpe)) return fail("a texel outside GPU memory");
+    if (bpe == 0 || bpe > 16 || !mem_.read(texel_address(s, level, x, y, layer), bytes, bpe)) return fail("a texel outside GPU memory");
     *out = decode_element(s.f, bytes);
     return true;
   }
@@ -689,31 +891,93 @@ class Pipeline {
     for (uint32_t c = 0; c < 4; ++c) out->v[c] = as_float(b[1 + c]);
     return true;
   }
-  bool texel(const Surface& s, const SamplerState& ss, uint32_t level, int32_t x, int32_t y, Vec4* out) {
+  bool texel(const Surface& s, const SamplerState& ss, uint32_t level, int32_t x, int32_t y, Vec4* out, uint32_t layer = 0) {
     uint32_t wx = 0, wy = 0;
     const uint32_t w = minify(s.width, level), h = minify(s.height, level);
     if (!wrap(ss.wrap[0], x, w, &wx) || !wrap(ss.wrap[1], y, h, &wy)) return border(ss, out);
-    return fetch_texel(s, level, wx, wy, out);
+    return fetch_texel(s, level, wx, wy, out, layer);
   }
-  bool filter_level(const Surface& s, const SamplerState& ss, uint32_t level, bool linear, float u, float v, Vec4* out) {
+  bool filter_level(const Surface& s, const SamplerState& ss, uint32_t level, bool linear, float u, float v, Vec4* out, uint32_t layer = 0) {
     const float w = float(minify(s.width, level)), h = float(minify(s.height, level));
     const float x = ss.non_normalized ? u : u * w, y = ss.non_normalized ? v : v * h;
-    if (!linear) return texel(s, ss, level, int32_t(floorf(x)), int32_t(floorf(y)), out);
+    if (!linear) return texel(s, ss, level, int32_t(floorf(x)), int32_t(floorf(y)), out, layer);
     const float fx = x - 0.5f, fy = y - 0.5f;
     const int32_t x0 = int32_t(floorf(fx)), y0 = int32_t(floorf(fy));
     const float ax = fx - floorf(fx), ay = fy - floorf(fy);
     Vec4 t[4];
-    if (!texel(s, ss, level, x0, y0, &t[0]) || !texel(s, ss, level, x0 + 1, y0, &t[1]) || !texel(s, ss, level, x0, y0 + 1, &t[2]) ||
-        !texel(s, ss, level, x0 + 1, y0 + 1, &t[3]))
+    if (!texel(s, ss, level, x0, y0, &t[0], layer) || !texel(s, ss, level, x0 + 1, y0, &t[1], layer) ||
+        !texel(s, ss, level, x0, y0 + 1, &t[2], layer) || !texel(s, ss, level, x0 + 1, y0 + 1, &t[3], layer))
       return false;
     for (uint32_t c = 0; c < 4; ++c)
       out->v[c] = (t[0].v[c] * (1 - ax) + t[1].v[c] * ax) * (1 - ay) + (t[2].v[c] * (1 - ax) + t[3].v[c] * ax) * ay;
     return true;
   }
-  bool sample_one(const Surface& s, const SamplerState& ss, float u, float v, float lod, Vec4* out) {
-    if (s.type != 1 && s.type != 0) return fail("a texture other than 1D or 2D (not modelled)");
-    if (s.depth != 1) return fail("an array texture (not modelled)");
+  // The face a cube direction picks (the axis of the largest magnitude, x before y before z on a tie; +X, -X, +Y, -Y, +Z, -Z) and the
+  // point on it, 0..1 across (the cube-map table: s = (sc / |ma| + 1) / 2, t = (tc / |ma| + 1) / 2). False for the zero direction.
+  static bool cube_face(float x, float y, float z, uint32_t* face, float* u, float* v) {
+    const float ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
+    float ma, sc, tc;
+    if (ax >= ay && ax >= az) *face = x >= 0 ? 0 : 1, ma = ax, sc = x >= 0 ? -z : z, tc = -y;
+    else if (ay >= az) *face = y >= 0 ? 2 : 3, ma = ay, sc = x, tc = y >= 0 ? z : -z;
+    else *face = z >= 0 ? 4 : 5, ma = az, sc = z >= 0 ? x : -x, tc = -y;
+    if (!(ma > 0)) return false;
+    *u = (sc / ma + 1) * 0.5f;
+    *v = (tc / ma + 1) * 0.5f;
+    return true;
+  }
+  // One lookup in a single-level array, cube or volume at its level 0: an array's layer is r rounded to the nearest and clamped to the
+  // view's layers; a cube's face and point come from (u, v, r), each face filtered alone (its modes CLAMP: the device does not ask for
+  // seamless filtering); a volume's slices are filtered like the other two axes, with r's own address mode.
+  bool sample_layered(const Surface& s, const SamplerState& ss, float u, float v, float r, bool linear, Vec4* out) {
+    if (s.mip_count != 0 || s.min_lod != 0) return fail("a mipmapped array, cube or volume (not modelled)");
+    if (s.type == 3) {
+      if (s.faces != 0x3Fu) return fail("a cube without all six faces enabled");
+      if (ss.wrap[0] != sst::texture_coordinate_mode::kClamp || ss.wrap[1] != sst::texture_coordinate_mode::kClamp ||
+          ss.wrap[2] != sst::texture_coordinate_mode::kClamp)
+        return fail("cube address modes other than CLAMP (seamless filtering is not modelled)");
+      uint32_t face = 0;
+      float fu = 0.5f, fv = 0.5f;
+      if (!cube_face(u, v, r, &face, &fu, &fv)) face = 0;
+      return filter_level(s, ss, 0, linear, fu, fv, out, s.min_array + face);
+    }
+    if (s.type == 1) {
+      float l = floorf(r + 0.5f);
+      const float top = float(s.depth - 1u);
+      l = l < 0 ? 0 : (l > top ? top : l);
+      return filter_level(s, ss, 0, linear, u, v, out, s.min_array + uint32_t(l));
+    }
+    const float d = ss.non_normalized ? r : r * float(s.depth);
+    if (!linear) {
+      uint32_t z = 0;
+      if (!wrap(ss.wrap[2], int32_t(floorf(d)), s.depth, &z)) return border(ss, out);
+      return filter_level(s, ss, 0, false, u, v, out, z);
+    }
+    const float fz = d - 0.5f;
+    const int32_t z0 = int32_t(floorf(fz));
+    const float az = fz - floorf(fz);
+    Vec4 a, b;
+    uint32_t z = 0;
+    if (wrap(ss.wrap[2], z0, s.depth, &z)) {
+      if (!filter_level(s, ss, 0, true, u, v, &a, z)) return false;
+    } else if (!border(ss, &a)) {
+      return false;
+    }
+    if (wrap(ss.wrap[2], z0 + 1, s.depth, &z)) {
+      if (!filter_level(s, ss, 0, true, u, v, &b, z)) return false;
+    } else if (!border(ss, &b)) {
+      return false;
+    }
+    for (uint32_t c = 0; c < 4; ++c) out->v[c] = a.v[c] * (1 - az) + b.v[c] * az;
+    return true;
+  }
+  bool sample_one(const Surface& s, const SamplerState& ss, float u, float v, float lod, Vec4* out, float r = 0) {
+    if (s.type > 3) return fail("a texture of a surface type the model does not have");
     if (integer_format(s.f)) return fail("filtering an integer texture");
+    if (s.type == 3 || s.type == 2 || s.depth != 1) {
+      lod += ss.bias;
+      lod = lod < ss.min_lod ? ss.min_lod : (lod > ss.max_lod ? ss.max_lod : lod);
+      return sample_layered(s, ss, u, v, r, ((lod <= 0.0f) ? ss.mag : ss.min) != 0, out);
+    }
     lod += ss.bias;
     lod = lod < ss.min_lod ? ss.min_lod : (lod > ss.max_lod ? ss.max_lod : lod);
     const bool magnify = lod <= 0.0f;
@@ -764,6 +1028,7 @@ class Pipeline {
     Surface s;
     SamplerState ss;
     if (!surface(stage.binding_table, bti, &s)) return false;
+    if (s.samples != 1) return fail("a sampler message on a multisampled surface (not modelled: the multisample load message)");
     if (type != 7 && !sampler_state(stage.samplers, sampler, &ss)) return false;
     const uint32_t n = in.exec_size, base = m.first_channel(in);
     uint32_t enabled = 0;
@@ -796,7 +1061,7 @@ class Pipeline {
           float l = lod[c];
           if (type == 1) l += as_float(param(4, c));
           if (type == 2) l = as_float(param(4, c));
-          if (!sample_one(s, ss, as_float(param(0, c)), as_float(param(1, c)), l, &out)) return false;
+          if (!sample_one(s, ss, as_float(param(0, c)), as_float(param(1, c)), l, &out, as_float(param(2, c)))) return false;
           break;
         }
         case 7: {
@@ -861,6 +1126,7 @@ class Pipeline {
     }
     const Kernel* k = kernel(uint64_t(instruction_base_) + offset(vs_.data(), n, v::kKernelStartPointer));
     if (!k) return false;
+    if (take(vs_.data(), n, v::kStatisticsEnable)) counters[kRegVsInvocations] += inputs.size();
     const uint32_t grf = take(vs_.data(), n, v::kDispatchGrfStartRegisterForUrbData);
     const uint32_t read_offset = take(vs_.data(), n, v::kVertexUrbEntryReadOffset), read_length = take(vs_.data(), n, v::kVertexUrbEntryReadLength);
     if (take(vs_.data(), n, v::kSingleVertexDispatch)) return fail("single-vertex VS dispatch (not modelled)");
@@ -1022,8 +1288,28 @@ class Pipeline {
   bool draw(const uint32_t* c, uint32_t n) {
     namespace p = cmd::x3dprimitive;
     if (media_) return fail("3DPRIMITIVE in the media pipeline");
-    if (gs_enabled_) return fail("the geometry stage (not modelled)");
     if (sf_.empty() || wm_.empty()) return fail("a draw before 3DSTATE_SF and 3DSTATE_WM");
+    {
+      // 11.4: SF and WM carry the same rasterisation mode, OFF_PIXEL for one sample; the dispatch mode PERSAMPLE for one sample (the
+      // required encoding), PERPIXEL for a 4x target shaded per pixel (per-sample dispatch is not modelled).
+      namespace s = cmd::x3dstate_sf;
+      namespace w = cmd::x3dstate_wm;
+      const uint32_t mode = sf_field(s::kMultisampleRasterizationMode);
+      if (mode != wm_field(w::kMultisampleRasterizationMode)) return fail("SF and WM disagree on the multisample rasterisation mode (11.4)");
+      if (mode != s::kMultisampleRasterizationMode_MsrastmodeOffPixel && mode != s::kMultisampleRasterizationMode_MsrastmodeOnPattern)
+        return fail("a multisample rasterisation mode other than OFF_PIXEL and ON_PATTERN (not modelled)");
+      const uint32_t dispatch = wm_field(w::kMultisampleDispatchMode);
+      if (ms_samples_ == 1) {
+        if (mode != s::kMultisampleRasterizationMode_MsrastmodeOffPixel) return fail("ON_PATTERN with one sample (11.4: OFF_PIXEL)");
+        if (dispatch != w::kMultisampleDispatchMode_MsdispmodePersample) return fail("PERPIXEL dispatch with one sample (11.4: PERSAMPLE)");
+      } else {
+        if (dispatch != w::kMultisampleDispatchMode_MsdispmodePerpixel) return fail("per-sample dispatch (not modelled)");
+        if (wm_field(w::kBarycentricInterpolationMode) & 0x36u) return fail("centroid or sample barycentrics on a multisampled draw (not modelled)");
+        if (wm_field(w::kPositionXyOffsetSelect) != w::kPositionXyOffsetSelect_PosoffsetNone) return fail("a position offset (not modelled)");
+        ++stats.multisampled_draws;
+      }
+      if (!depth_null_ && ms_samples_ == 4 && depth_lod_ != 0) return fail("a multisampled depth buffer with a LOD (9.8: single level)");
+    }
     const uint32_t topology = take(c, n, p::kPrimitiveTopologyType);
     const bool random = take(c, n, p::kVertexAccessType) == p::kVertexAccessType_Random;
     const uint32_t count = take(c, n, p::kVertexCountPerInstance), start = take(c, n, p::kStartVertexLocation);
@@ -1031,6 +1317,20 @@ class Pipeline {
     const int32_t base_vertex = int32_t(take(c, n, p::kBaseVertexLocation));
     if (instances == 0) return fail("an instance count of 0");
     ++stats.draws;
+    if (vf_statistics_) {
+      namespace t = sst::x3d_prim_topo_type;
+      uint64_t prims = 0;
+      switch (topology) {
+        case t::kPointlist: prims = count; break;
+        case t::kLinelist: prims = count / 2; break;
+        case t::kLinestrip: prims = count >= 2 ? count - 1 : 0; break;
+        case t::kTrilist: case t::kRectlist: prims = count / 3; break;
+        case t::kTristrip: case t::kTrifan: prims = count >= 3 ? count - 2 : 0; break;
+        default: break;
+      }
+      counters[kRegIaVertices] += uint64_t(count) * instances;
+      counters[kRegIaPrimitives] += prims * instances;
+    }
     for (uint32_t inst = 0; inst < instances; ++inst) {
       std::vector<std::vector<Vec4>> fetched(count);
       for (uint32_t k = 0; k < count; ++k) {
@@ -1048,9 +1348,124 @@ class Pipeline {
       }
       std::vector<Vertex> verts;
       if (!vertex_stage(fetched, verts)) return false;
+      if (gs_enabled_) {
+        if (!geometry_stage(topology, verts)) return false;
+        continue;
+      }
       for (Vertex& v : verts)
         if (!transform(v)) return false;
       if (!assemble(topology, verts)) return false;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------- the geometry stage (11.8)
+  // The GS binding table's buffer surfaces and GPU memory, for the thread model's streamed vertex buffer writes.
+  class SvbTargets final : public fake_gen6_gs::SvbTargets {
+   public:
+    explicit SvbTargets(Pipeline& p) : p_(p) {}
+    bool surface(uint32_t binding, fake_gen6_gs::SvbSurface* out) override {
+      namespace r = sst::render_surface_state;
+      uint32_t entry = 0, d[4] = {};
+      if (!p_.read32(uint64_t(p_.surface_base_) + p_.gs_bt_ + 4u * binding, &entry)) return false;
+      if (!p_.read_dwords(uint64_t(p_.surface_base_) + (entry & ~31u), d, 4)) return false;
+      if (r::kSurfaceType.take(d[0]) != r::kSurfaceType_SurftypeBuffer) return false;
+      uint32_t components = 0;
+      switch (r::kSurfaceFormat.take(d[0])) {
+        case fmt::kR32Float: components = 1; break;
+        case fmt::kR32g32Float: components = 2; break;
+        case fmt::kR32g32b32Float: components = 3; break;
+        case fmt::kR32g32b32a32Float: components = 4; break;
+        default: return false;
+      }
+      out->base = d[1];
+      out->entries = (r::kWidth.take(d[2]) | r::kHeight.take(d[2]) << 7 | r::kDepth.take(d[3]) << 20) + 1u;
+      out->pitch = r::kSurfacePitch.take(d[3]) + 1u;
+      out->components = components;
+      ++p_.stats.svb_surface_reads;
+      return true;
+    }
+    bool write(uint64_t address, const void* data, uint32_t bytes) override {
+      ++p_.stats.svb_writes;
+      return p_.mem_.write(address, data, bytes);
+    }
+
+   private:
+    Pipeline& p_;
+  };
+
+  bool geometry_stage(uint32_t topology, std::vector<Vertex>& verts) {
+    namespace g = cmd::x3dstate_gs;
+    namespace t = sst::x3d_prim_topo_type;
+    const uint32_t n = uint32_t(gs_.size());
+    auto field = [&](cmd::Field f) { return take(gs_.data(), n, f); };
+    uint32_t per = 0;
+    switch (topology) {
+      case t::kPointlist: per = 1; break;
+      case t::kLinelist: per = 2; break;
+      case t::kTrilist: per = 3; break;
+      default: return fail("a strip, fan or rectangle into the geometry stage (not modelled)");
+    }
+    if (!field(g::kSingleProgramFlow) || !field(g::kVectorMaskEnable)) return fail("a GS without single program flow and vector mask enable (11.8)");
+    if (field(g::kVertexUrbEntryReadOffset) != 0) return fail("a GS URB read offset (not modelled)");
+    const uint32_t read_length = field(g::kVertexUrbEntryReadLength), grf = field(g::kDispatchGrfStartRegisterForUrbData);
+    const bool svbi = field(g::kSvbiPayloadEnable) != 0;
+    if (read_length == 0) return fail("a GS read length of 0");
+    if (svbi && grf < 2) return fail("the SVBI payload in r1 under the GS URB data");
+    const Kernel* k = kernel(uint64_t(instruction_base_) + offset(gs_.data(), n, g::kKernelStartPointer));
+    if (!k) return false;
+    SvbTargets targets(*this);
+    for (uint32_t first = 0; first + per <= verts.size(); first += per) {
+      fake_gen6_gs::GsPayload payload;
+      payload.r0_dw2 = topology;
+      payload.svbi_enabled = svbi;
+      for (uint32_t i = 0; i < 4; ++i) payload.svbi[i] = svbi_[i];
+      payload.max_index = svbi_max_[0];
+      payload.grf_start = grf;
+      payload.read_length = read_length;
+      for (uint32_t v = 0; v < per; ++v) {
+        std::vector<uint32_t> d;
+        for (const Vec4& slot : verts[first + v].vue)
+          for (uint32_t c = 0; c < 4; ++c) d.push_back(as_bits(slot.v[c]));
+        payload.vertices.push_back(d);
+      }
+      ++stats.gs_threads;
+      if (!gs_.empty() && field(g::kStatisticsEnable)) counters[kRegGsInvocations] += 1;
+      if (!gs_thread_.run(k->code, payload, targets)) return fail("GS: " + gs_thread_.error);
+      if (svbi && field(g::kSoStatisticsEnable)) {
+        counters[kRegSoPrimStorageNeeded] += 1;
+        const uint32_t step = field(g::kSvbiPostIncrementEnable) ? field(g::kSvbiPostIncrementValue) : 0u;
+        if (uint64_t(svbi_[0]) + step <= svbi_max_[0]) counters[kRegSoNumPrimsWritten] += 1;
+      }
+      if (svbi && field(g::kSvbiPostIncrementEnable)) svbi_[0] += field(g::kSvbiPostIncrementValue);
+      // The completed entries: rows to slots, primitives from their start and end bits, assembled as the topology of DW2.
+      std::vector<Vertex> out;
+      uint32_t out_topology = 0;
+      bool open = false;
+      for (const fake_gen6_gs::OutputVertex& o : gs_thread_.outputs) {
+        Vertex v;
+        v.vue.resize(o.rows.size() / 4u);
+        for (size_t i = 0; i < v.vue.size(); ++i)
+          for (uint32_t c = 0; c < 4; ++c) v.vue[i].v[c] = as_float(o.rows[i * 4u + c]);
+        if (v.vue.size() < 2) return fail("a GS output vertex without a position");
+        const bool start = (o.dw2 >> 1) & 1u, end = o.dw2 & 1u;
+        if (start) {
+          if (open) return fail("a GS primitive started inside another");
+          open = true;
+          out.clear();
+          out_topology = (o.dw2 >> 2) & 0x1Fu;
+        }
+        if (!open) return fail("a GS output vertex outside a primitive");
+        out.push_back(v);
+        if (end) {
+          open = false;
+          if (!gs_.empty() && field(g::kStatisticsEnable)) counters[kRegGsPrimitives] += 1;
+          for (Vertex& x : out)
+            if (!transform(x)) return false;
+          if (!assemble(out_topology, out)) return false;
+        }
+      }
+      if (open) return fail("a GS thread ended with its primitive open");
     }
     return true;
   }
@@ -1130,6 +1545,11 @@ class Pipeline {
     Vertex* v[3] = {a, b, c};
     bool rejected = false;
     if (!rect && !clip_test(v, count, &rejected)) return false;
+    const bool clip_statistics = !clip_.empty() && take(clip_.data(), uint32_t(clip_.size()), cmd::x3dstate_clip::kStatisticsEnable);
+    if (clip_statistics) {
+      ++counters[kRegClInvocations];
+      if (!rejected) ++counters[kRegClPrimitives];
+    }
     if (rejected) return true;
     // Culling and the facing of triangles: the winding as the vertices appear in window coordinates (y down).
     bool back = false;
@@ -1182,11 +1602,23 @@ class Pipeline {
     const Vertex* v[3] = {};
     const std::vector<Attribute>* attrs = nullptr;
   };
-  // Per pixel: the linear (screen) weights of the primitive's vertices.
+  // Per pixel: the linear (screen) weights of the primitive's vertices at the centre, the samples it covers (bit s: sample s; 1 with
+  // one sample) and the depth of the primitive at each.
   struct Covered {
     int32_t x = 0, y = 0;
     float l[3] = {};
+    uint32_t coverage = 1;
+    float z[4] = {};
   };
+  uint32_t all_samples() const { return (1u << ms_samples_) - 1u; }
+  bool on_pattern() const { return ms_samples_ == 4 && sf_field(cmd::x3dstate_sf::kMultisampleRasterizationMode) == cmd::x3dstate_sf::kMultisampleRasterizationMode_MsrastmodeOnPattern; }
+  // A pixel all or nothing by its centre: every sample covered, at the centre's depth.
+  void cover_whole(const Raster& r, Covered* cv) const {
+    cv->coverage = all_samples();
+    float z = 0;
+    for (uint32_t k = 0; k < r.count; ++k) z += cv->l[k] * r.v[k]->z;
+    for (float& v : cv->z) v = z;
+  }
 
   bool rasterize_triangle(const Raster& r, const Box& box, bool rect) {
     const Vertex& a = *r.v[0];
@@ -1214,33 +1646,47 @@ class Pipeline {
     y0 = y0 > box.y0 ? y0 : box.y0;
     x1 = x1 < box.x1 ? x1 : box.x1;
     y1 = y1 < box.y1 ? y1 : box.y1;
-    // Edge functions positive inside, whatever the winding; the top-left rule for centres on an edge.
+    // Edge functions positive inside, whatever the winding; the top-left rule for centres (and samples) on an edge.
     const Vertex* e[3] = {r.v[0], r.v[1], r.v[2]};
     const float sign = area > 0 ? 1.0f : -1.0f;
+    const auto edges = [&](float px, float py, float (&l)[3]) {
+      bool inside = true;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const Vertex& p = *e[(k + 1) % 3];
+        const Vertex& q = *e[(k + 2) % 3];
+        // The edge opposite vertex k, oriented so that the inside is positive.
+        const float dx = (q.x - p.x) * sign, dy = (q.y - p.y) * sign;
+        const float f = dx * (py - p.y) - dy * (px - p.x);
+        l[k] = f;
+        const bool top_left = (dy == 0.0f && dx > 0.0f) || dy < 0.0f;
+        if (!rect) inside = inside && (f > 0.0f || (f == 0.0f && top_left));
+      }
+      if (rect) inside = px >= minx && px < maxx && py >= miny && py < maxy;
+      const float total = l[0] + l[1] + l[2];
+      for (float& w : l) w /= total;
+      return inside;
+    };
+    const bool pattern = on_pattern();
     for (int32_t y = y0; y <= y1; ++y)
       for (int32_t x = x0; x <= x1; ++x) {
-        const float px = float(x) + 0.5f, py = float(y) + 0.5f;
-        float l[3];
-        bool inside = true;
-        for (uint32_t k = 0; k < 3; ++k) {
-          const Vertex& p = *e[(k + 1) % 3];
-          const Vertex& q = *e[(k + 2) % 3];
-          // The edge opposite vertex k, oriented so that the inside is positive.
-          const float dx = (q.x - p.x) * sign, dy = (q.y - p.y) * sign;
-          const float f = dx * (py - p.y) - dy * (px - p.x);
-          l[k] = f;
-          const bool top_left = (dy == 0.0f && dx > 0.0f) || dy < 0.0f;
-          if (!rect) inside = inside && (f > 0.0f || (f == 0.0f && top_left));
-        }
-        if (rect) {
-          inside = px >= minx && px < maxx && py >= miny && py < maxy;
-        }
-        if (!inside) continue;
         Covered cv;
         cv.x = x;
         cv.y = y;
-        const float total = l[0] + l[1] + l[2];
-        for (uint32_t k = 0; k < 3; ++k) cv.l[k] = l[k] / total;
+        const bool centre = edges(float(x) + 0.5f, float(y) + 0.5f, cv.l);
+        if (!pattern) {
+          if (!centre) continue;
+          cover_whole(r, &cv);
+        } else {
+          // ON_PATTERN: the samples at 3DSTATE_MULTISAMPLE's positions, each with the primitive's depth there.
+          cv.coverage = 0;
+          for (uint32_t s = 0; s < 4; ++s) {
+            float l[3];
+            if (!edges(float(x) + ms_x_[s], float(y) + ms_y_[s], l)) continue;
+            cv.coverage |= 1u << s;
+            cv.z[s] = l[0] * a.z + l[1] * b.z + l[2] * c.z;
+          }
+          if (cv.coverage == 0) continue;
+        }
         pixels.push_back(cv);
       }
     return shade(r, pixels);
@@ -1253,6 +1699,7 @@ class Pipeline {
     if (dx == 0 && dy == 0) return true;
     if (sf_field(cmd::x3dstate_sf::kLastPixelEnable)) return fail("the last pixel of lines (not modelled)");
     if (sf_field(cmd::x3dstate_sf::kAntialiasingEnable)) return fail("antialiased lines (not modelled)");
+    if (on_pattern()) return fail("multisampled lines (ON_PATTERN, not modelled)");
     const bool xmajor = fabsf(dx) >= fabsf(dy);
     std::vector<Covered> pixels;
     // A one-pixel-wide parallelogram along the major axis: the centres in [start, end) of the major axis whose minor distance from
@@ -1269,6 +1716,7 @@ class Pipeline {
         cv.y = y;
         cv.l[0] = 1.0f - t;
         cv.l[1] = t;
+        cover_whole(r, &cv);
         pixels.push_back(cv);
       }
     return shade(r, pixels);
@@ -1280,6 +1728,7 @@ class Pipeline {
     float width = float(sf_field(s::kPointWidth)) / 8.0f;
     if (sf_field(s::kPointWidthSource) == s::kPointWidthSource_Vertex) width = a.vue.empty() ? 1.0f : a.vue[0].v[3];
     if (!(width > 0)) return true;
+    if (on_pattern()) return fail("multisampled points (ON_PATTERN, not modelled)");
     std::vector<Covered> pixels;
     const float x0 = a.x - width / 2, x1 = a.x + width / 2, y0 = a.y - width / 2, y1 = a.y + width / 2;
     for (int32_t y = box.y0; y <= box.y1; ++y)
@@ -1290,6 +1739,7 @@ class Pipeline {
         cv.x = x;
         cv.y = y;
         cv.l[0] = 1.0f;
+        cover_whole(r, &cv);
         pixels.push_back(cv);
       }
     return shade(r, pixels);
@@ -1303,10 +1753,11 @@ class Pipeline {
       return nullptr;
     }
     DepthStore& d = depth_[depth_address_];
-    if (d.width != depth_width_ || d.height != depth_height_) {
+    if (d.width != depth_width_ || d.height != depth_height_ || d.samples != ms_samples_) {
       d.width = depth_width_;
       d.height = depth_height_;
-      d.values.assign(size_t(d.width) * d.height, NAN);
+      d.samples = ms_samples_;
+      d.values.assign(size_t(d.width) * d.height * d.samples, NAN);
     }
     return &d;
   }
@@ -1330,16 +1781,46 @@ class Pipeline {
     }
     return false;
   }
+  struct StencilFace {
+    uint32_t function = 0, fail = 0, depth_fail = 0, pass = 0, test_mask = 0xFF, write_mask = 0xFF, reference = 0;
+  };
   struct DepthState {
     bool test = false, write = false;
     uint32_t function = 0;
     float min = 0, max = 1;
+    bool stencil_test = false, stencil_write = false;
+    StencilFace front, back;   // back: the front's unless double-sided
   };
   bool depth_state(DepthState* out) {
     namespace ds = sst::depth_stencil_state;
     uint32_t d[3];
     if (!read_dwords(uint64_t(dynamic_base_) + depth_stencil_, d, 3)) return false;
-    if (ds::kStencilTestEnable.take(d[0]) || ds::kStencilBufferWriteEnable.take(d[0])) return fail("stencil (not modelled)");
+    out->stencil_test = ds::kStencilTestEnable.take(d[0]) != 0;
+    out->stencil_write = ds::kStencilBufferWriteEnable.take(d[0]) != 0;
+    if (out->stencil_test || out->stencil_write) {
+      if (!separate_stencil_ || stencil_address_ == 0) return fail("stencil without a separate stencil buffer (11.7)");
+      uint32_t calc = 0;
+      if (!read_dwords(uint64_t(dynamic_base_) + color_calc_, &calc, 1)) return false;
+      StencilFace& f = out->front;
+      f.function = ds::kStencilTestFunction.take(d[0]);
+      f.fail = ds::kStencilFailOp.take(d[0]);
+      f.depth_fail = ds::kStencilPassDepthFailOp.take(d[0]);
+      f.pass = ds::kStencilPassDepthPassOp.take(d[0]);
+      f.test_mask = ds::kStencilTestMask.take(d[1]);
+      f.write_mask = ds::kStencilWriteMask.take(d[1]);
+      f.reference = sst::color_calc_state::kStencilReferenceValue.take(calc);
+      out->back = f;
+      if (ds::kDoubleSidedStencilEnable.take(d[0])) {
+        StencilFace& b = out->back;
+        b.function = ds::kBackfaceStencilTestFunction.take(d[0]);
+        b.fail = ds::kBackfaceStencilFailOp.take(d[0]);
+        b.depth_fail = ds::kBackfaceStencilPassDepthFailOp.take(d[0]);
+        b.pass = ds::kBackfaceStencilPassDepthPassOp.take(d[0]);
+        b.test_mask = ds::kBackfaceStencilTestMask.take(d[1]);
+        b.write_mask = ds::kBackfaceStencilWriteMask.take(d[1]);
+        b.reference = sst::color_calc_state::kBackfaceStencilReferenceValue.take(calc);
+      }
+    }
     out->test = ds::kDepthTestEnable.take(d[2]) != 0;
     out->write = ds::kDepthBufferWriteEnable.take(d[2]) != 0;
     out->function = ds::kDepthTestFunction.take(d[2]);
@@ -1349,17 +1830,57 @@ class Pipeline {
     out->max = as_float(cc[1]);
     return true;
   }
-  // The depth test and write of one pixel; true when it passes.
-  bool depth_pass(DepthStore* store, const DepthState& ds, int32_t x, int32_t y, float z, bool write) {
-    if (store == nullptr || x < 0 || y < 0 || uint32_t(x) >= store->width || uint32_t(y) >= store->height) return true;
-    z = z < ds.min ? ds.min : (z > ds.max ? ds.max : z);
-    z = quantize_depth(z);
-    float& dst = store->values[size_t(y) * store->width + uint32_t(x)];
-    if (ds.test && !compare(ds.function, z, dst)) {
-      ++stats.depth_failed;
+  // 3D_Stencil_Operation on an 8-bit value.
+  static uint32_t stencil_op(uint32_t op, uint32_t s, uint32_t reference) {
+    switch (op) {
+      case 0: return s;                          // KEEP
+      case 1: return 0;                          // ZERO
+      case 2: return reference & 0xFFu;          // REPLACE
+      case 3: return s < 255u ? s + 1u : 255u;   // INCRSAT
+      case 4: return s > 0u ? s - 1u : 0u;       // DECRSAT
+      case 5: return (s + 1u) & 0xFFu;           // INCR (wraps)
+      case 6: return (s - 1u) & 0xFFu;           // DECR (wraps)
+      case 7: return ~s & 0xFFu;                 // INVERT
+    }
+    return s;
+  }
+  // The stencil and depth tests of sample `sample` of one pixel (stencil first, 11.7), and with `write` their writes: the stencil
+  // operation of the outcome (stencil fail, depth fail, both pass) under the write mask, and the depth of a sample that passed. True
+  // when it passes both.
+  bool depth_pass(DepthStore* store, const DepthState& ds, int32_t x, int32_t y, uint32_t sample, float z, bool write, bool back = false) {
+    if (x < 0 || y < 0 || uint32_t(x) >= depth_width_ || uint32_t(y) >= depth_height_) return true;
+    uint8_t s = 0;
+    uint64_t s_address = 0;
+    const StencilFace& f = back ? ds.back : ds.front;
+    if (ds.stencil_test || ds.stencil_write) {
+      uint32_t sx = uint32_t(x), sy = uint32_t(y);
+      if (ms_samples_ == 4) ims_position(uint32_t(x), uint32_t(y), sample, &sx, &sy);
+      s_address = w_tiled_address(stencil_address_, stencil_pitch_, sx, sy, swizzle);
+      if (!mem_.read(s_address, &s, 1)) return fail("a stencil access outside GPU memory");
+    }
+    auto stencil_write = [&](uint32_t op) {
+      if (!write || !ds.stencil_write) return;
+      const uint32_t v = stencil_op(op, s, f.reference);
+      const uint8_t out = uint8_t((s & ~f.write_mask) | (v & f.write_mask));
+      if (!mem_.write(s_address, &out, 1)) fail("a stencil access outside GPU memory");
+    };
+    if (ds.stencil_test && !compare(f.function, float(f.reference & f.test_mask), float(s & f.test_mask))) {
+      stats.stencil_failed += write;
+      stencil_write(f.fail);
       return false;
     }
-    if (write && ds.write) dst = z;
+    if (store != nullptr && uint32_t(x) < store->width && uint32_t(y) < store->height) {
+      z = z < ds.min ? ds.min : (z > ds.max ? ds.max : z);
+      z = quantize_depth(z);
+      float& dst = store->values[(size_t(y) * store->width + uint32_t(x)) * store->samples + (sample < store->samples ? sample : 0u)];
+      if (ds.test && !compare(ds.function, z, dst)) {
+        stats.depth_failed += write;
+        stencil_write(f.depth_fail);
+        return false;
+      }
+      if (write && ds.write) dst = z;
+    }
+    stencil_write(f.pass);
     return true;
   }
 
@@ -1369,6 +1890,7 @@ class Pipeline {
     for (uint32_t k = 0; k < r.count; ++k) z += p.l[k] * r.v[k]->z;
     return z;
   }
+  static uint32_t popcount(uint32_t v) { return uint32_t(__builtin_popcount(v)); }
 
   bool shade(const Raster& r, std::vector<Covered>& pixels) {
     namespace w = cmd::x3dstate_wm;
@@ -1376,6 +1898,8 @@ class Pipeline {
     DepthState ds;
     if (!depth_state(&ds)) return false;
     DepthStore* store = depth_store();
+    // 3DSTATE_SAMPLE_MASK: the samples a draw may reach.
+    for (Covered& p : pixels) p.coverage &= sample_mask_ & all_samples();
     // HiZ operations (11.7): the depth clear writes the clear value; the resolves leave the logical depth as it is.
     if (wm_field(w::kDepthBufferClear) || wm_field(w::kDepthBufferResolveEnable) || wm_field(w::kHierarchicalDepthBufferResolveEnable)) {
       if (store == nullptr) return fail("a HiZ operation without a depth buffer");
@@ -1385,9 +1909,49 @@ class Pipeline {
         const float value = depth_format_ == d::kSurfaceFormat_D32Float ? as_float(clear_value_)
                             : depth_format_ == d::kSurfaceFormat_D16Unorm ? float(clear_value_ & 0xFFFFu) / 65535.0f
                                                                           : float(double(clear_value_ & 0xFFFFFFu) / 16777215.0);
-        for (const Covered& p : pixels)
-          if (uint32_t(p.x) < store->width && uint32_t(p.y) < store->height) store->values[size_t(p.y) * store->width + uint32_t(p.x)] = value;
+        for (const Covered& p : pixels) {
+          if (uint32_t(p.x) >= store->width || uint32_t(p.y) >= store->height) continue;
+          for (uint32_t s = 0; s < store->samples; ++s)
+            if ((p.coverage >> s) & 1u) store->values[(size_t(p.y) * store->width + uint32_t(p.x)) * store->samples + s] = value;
+        }
         ++stats.hiz_clears;
+      }
+      if (wm_field(w::kDepthBufferResolveEnable)) {
+        // The depth resolve writes the true depth into the buffer's memory (11.7): only after it does a texture read of the buffer see
+        // what was drawn. The model's buffer memory is otherwise left as it was (HiZ keeps the values the hardware has not written).
+        namespace d = cmd::x3dstate_depth_buffer;
+        if (depth_format_ != d::kSurfaceFormat_D32Float || !depth_tiled_y_) return fail("a depth resolve of a buffer the model does not lay out");
+        // (A 4x buffer: each sample at its interleaved position of the 2W x 2H memory, 9.8 and 11.11.)
+        for (const Covered& p : pixels) {
+          if (uint32_t(p.x) >= store->width || uint32_t(p.y) >= store->height) continue;
+          for (uint32_t s = 0; s < store->samples; ++s) {
+            uint32_t mx = uint32_t(p.x), my = uint32_t(p.y);
+            if (store->samples == 4) ims_position(uint32_t(p.x), uint32_t(p.y), s, &mx, &my);
+            const uint32_t bits = as_bits(store->values[(size_t(p.y) * store->width + uint32_t(p.x)) * store->samples + s]);
+            if (!mem_.write(tiled_address(depth_address_, depth_pitch_, true, true, mx * 4u, my, swizzle), &bits, 4))
+              return fail("a depth resolve outside GPU memory");
+          }
+        }
+        ++stats.depth_resolves;
+      }
+      if (wm_field(w::kHierarchicalDepthBufferResolveEnable)) {
+        // The HiZ resolve rebuilds HiZ from the depth buffer's memory (11.7): what software wrote there without HiZ (a copy through a
+        // render-target view of the memory) becomes the depth the tests see. Before it, the model's logical depth is what HiZ and the
+        // stale memory together held.
+        namespace d = cmd::x3dstate_depth_buffer;
+        if (depth_format_ != d::kSurfaceFormat_D32Float || !depth_tiled_y_) return fail("a HiZ resolve of a buffer the model does not lay out");
+        for (const Covered& p : pixels) {
+          if (uint32_t(p.x) >= store->width || uint32_t(p.y) >= store->height) continue;
+          for (uint32_t s = 0; s < store->samples; ++s) {
+            uint32_t mx = uint32_t(p.x), my = uint32_t(p.y);
+            if (store->samples == 4) ims_position(uint32_t(p.x), uint32_t(p.y), s, &mx, &my);
+            uint32_t bits = 0;
+            if (!mem_.read(tiled_address(depth_address_, depth_pitch_, true, true, mx * 4u, my, swizzle), &bits, 4))
+              return fail("a HiZ resolve outside GPU memory");
+            store->values[(size_t(p.y) * store->width + uint32_t(p.x)) * store->samples + s] = as_float(bits);
+          }
+        }
+        ++stats.hiz_resolves;
       }
       return true;
     }
@@ -1396,18 +1960,30 @@ class Pipeline {
     if (wm_field(w::kLineStippleEnable) || wm_field(w::kPolygonStippleEnable)) return fail("stipples (not modelled)");
     if (wm_field(w::kDualSourceBlendEnable) || wm_field(w::kOmaskPresentToRendertarget)) return fail("dual-source blending or oMask (not modelled)");
     const bool early = !kills && !computed;
-    // Early depth: the pixels that fail never reach the kernel.
+    // Early depth: the samples that fail never reach the kernel, and a pixel none of whose samples passes is not shaded.
     std::map<uint64_t, Covered> lit;   // by (y, x): raster order
-    for (const Covered& p : pixels) {
-      if (early && !depth_pass(store, ds, p.x, p.y, interpolated_z(r, p), true)) continue;
+    uint64_t passed = 0;
+    for (Covered p : pixels) {
+      if (p.coverage == 0) continue;
+      if (early) {
+        for (uint32_t s = 0; s < ms_samples_; ++s)
+          if (((p.coverage >> s) & 1u) && !depth_pass(store, ds, p.x, p.y, s, p.z[s], true, r.back)) p.coverage &= ~(1u << s);
+        if (p.coverage == 0) continue;
+      }
       if (p.x < 0 || p.y < 0) continue;
+      passed += popcount(p.coverage);
       lit[(uint64_t(uint32_t(p.y)) << 32) | uint32_t(p.x)] = p;
     }
+    // (Early depth: what passed is counted now, one per sample (PS_DEPTH_COUNT, 5); the kernel cannot discard it.)
+    if (early) counters[kRegPsDepth] += passed;
     if (!dispatch) {
       if (!early)
-        for (const auto& [key, p] : lit) (void)depth_pass(store, ds, p.x, p.y, interpolated_z(r, p), true);
+        for (const auto& [key, p] : lit)
+          for (uint32_t s = 0; s < ms_samples_; ++s)
+            if ((p.coverage >> s) & 1u) counters[kRegPsDepth] += depth_pass(store, ds, p.x, p.y, s, p.z[s], true, r.back);
       return true;
     }
+    if (wm_field(w::kStatisticsEnable)) counters[kRegPsInvocations] += lit.size();
     // Subspans in raster order, two to a SIMD8 thread.
     std::map<uint64_t, uint32_t> subspans;   // (y/2, x/2) -> pixel mask (TL, TR, BL, BR)
     for (const auto& [key, p] : lit) {
@@ -1533,19 +2109,70 @@ class Pipeline {
     ++stats.ps_threads;
     const Stage stage{ps_bt_, ps_samplers_};
     if (!run_thread(*k, stage, "PS")) return false;
-    // The writes of the covered pixels (helper pixels never write; with a header the kernel's own mask has been applied).
+    // The writes of the covered pixels (helper pixels never write; with a header the kernel's own mask has been applied). Per pixel,
+    // at its first write: the samples its colour reaches (alpha to coverage and the alpha test from target 0's write, then the late
+    // tests); then every write of the pixel into those samples.
+    uint32_t reach[8] = {};
+    bool decided[8] = {};
     for (uint32_t i = 0; i < m.rt_count; ++i) {
       const fake_intel_eu_shader::RtWrite& wr = m.rt[i];
       if (wr.channel >= 8 || !((mask >> wr.channel) & 1u)) continue;
-      const int32_t x = px[wr.channel], y = py[wr.channel];
-      if (!early) {
-        const float z = m.rt_has_depth ? wr.depth : depth[wr.channel];
-        if (!depth_pass(store, ds, x, y, z, false)) continue;
+      const uint32_t ch = wr.channel;
+      const int32_t x = px[ch], y = py[ch];
+      if (!decided[ch]) {
+        decided[ch] = true;
+        if (!final_coverage(r, ds, store, *cov[ch], ch, x, y, early, &reach[ch])) return false;
       }
-      bool killed = false;
-      if (!output_merge(wr, x, y, &killed)) return false;
-      if (!early && !killed) (void)depth_pass(store, ds, x, y, m.rt_has_depth ? wr.depth : depth[wr.channel], true);
+      if (reach[ch] == 0) continue;
+      if (!output_merge(wr, x, y, reach[ch])) return false;
     }
+    return true;
+  }
+
+  // The samples of a shaded pixel that its colour reaches. Target 0's write of the pixel (the first of render target index 0, else the
+  // pixel's first) gives the alpha that alpha to coverage and the alpha test use (BLEND_STATE entry 0; the device never turns the alpha
+  // test on). Alpha to coverage keeps the first round(alpha * samples) samples (status file: the hardware's pattern is not in the
+  // document). A late test then runs per remaining sample: one that fails takes the stencil operation of its outcome, one that passes
+  // writes its depth and is counted.
+  bool final_coverage(const Raster& r, const DepthState& ds, DepthStore* store, const Covered& p, uint32_t ch, int32_t x, int32_t y, bool early,
+                      uint32_t* out) {
+    namespace be = sst::blend_state_entry;
+    namespace cc = sst::color_calc_state;
+    Machine& m = m_;
+    const fake_intel_eu_shader::RtWrite* first = nullptr;
+    for (uint32_t i = 0; i < m.rt_count; ++i)
+      if (m.rt[i].channel == ch && (first == nullptr || (m.rt[i].index == 0 && first->index != 0))) first = &m.rt[i];
+    uint32_t entry[2];
+    if (!read_dwords(uint64_t(dynamic_base_) + blend_, entry, 2)) return false;
+    uint32_t keep = p.coverage;
+    const float alpha = first ? first->rgba[3] : 1.0f;
+    if (be::kAlphatocoverageEnable.take(entry[1])) {
+      if (be::kAlphatocoverageDitherEnable.take(entry[1])) return fail("dithered alpha to coverage (not modelled)");
+      if (early) return fail("alpha to coverage without \"pixel shader kills pixel\" (11.4)");
+      const uint32_t n = !(alpha > 0.0f) ? 0u : alpha >= 1.0f ? ms_samples_ : uint32_t(alpha * float(ms_samples_) + 0.5f);
+      keep &= (1u << (n < ms_samples_ ? n : ms_samples_)) - 1u;
+    }
+    if (be::kAlphaTestEnable.take(entry[1])) {
+      if (early) return fail("the alpha test without \"pixel shader kills pixel\" (11.4)");
+      uint32_t calc[2];
+      if (!read_dwords(uint64_t(dynamic_base_) + color_calc_, calc, 2)) return false;
+      const float ref = cc::kAlphaTestFormat.take(calc[0]) ? as_float(calc[1]) : float(calc[1] & 0xFFu) / 255.0f;
+      if (!compare(be::kAlphaTestFunction.take(entry[1]), alpha, ref)) keep = 0;
+    }
+    if (!early) {
+      for (uint32_t s = 0; s < ms_samples_; ++s) {
+        if (!((keep >> s) & 1u)) continue;
+        const float z = m.rt_has_depth && first ? first->depth : p.z[s];
+        if (!depth_pass(store, ds, x, y, s, z, false, r.back)) {
+          (void)depth_pass(store, ds, x, y, s, z, true, r.back);
+          keep &= ~(1u << s);
+          continue;
+        }
+        (void)depth_pass(store, ds, x, y, s, z, true, r.back);
+        ++counters[kRegPsDepth];
+      }
+    }
+    *out = keep;
     return true;
   }
 
@@ -1605,35 +2232,79 @@ class Pipeline {
     return NAN;
   }
 
-  bool output_merge(const fake_intel_eu_shader::RtWrite& wr, int32_t x, int32_t y, bool* killed) {
+  // One render target write of a pixel into the samples `samples` of the target (bit 0 alone with one sample).
+  bool output_merge(const fake_intel_eu_shader::RtWrite& wr, int32_t x, int32_t y, uint32_t samples) {
     namespace be = sst::blend_state_entry;
-    namespace cc = sst::color_calc_state;
-    *killed = false;
     uint32_t entry[2];
     if (!read_dwords(uint64_t(dynamic_base_) + blend_ + 8u * wr.index, entry, 2)) return false;
-    uint32_t calc[6];
-    if (!read_dwords(uint64_t(dynamic_base_) + color_calc_, calc, 6)) return false;
     if (be::kLogicOpEnable.take(entry[1])) return fail("logic ops (not modelled)");
     if (be::kColorDitherEnable.take(entry[1])) return fail("dithering (not modelled)");
-    if (be::kAlphatocoverageEnable.take(entry[1]) || be::kAlphatooneEnable.take(entry[1])) return fail("alpha to coverage or one (not modelled)");
-    float s[4] = {wr.rgba[0], wr.rgba[1], wr.rgba[2], wr.rgba[3]};
-    if (be::kAlphaTestEnable.take(entry[1])) {
-      const float ref = cc::kAlphaTestFormat.take(calc[0]) ? as_float(calc[1]) : float(calc[1] & 0xFFu) / 255.0f;
-      if (!compare(be::kAlphaTestFunction.take(entry[1]), s[3], ref)) {
-        *killed = true;
-        return true;
-      }
-    }
+    if (be::kAlphatooneEnable.take(entry[1])) return fail("alpha to one (not modelled)");
     Surface t;
     if (!surface(ps_bt_, wr.bti, &t)) return false;
     if (t.type == 7) return true;   // the null surface: the colour goes nowhere
     if (t.type != 1) return fail("a render target other than 2D (not modelled)");
-    if (uint32_t(x) >= t.width || uint32_t(y) >= t.height) return true;
+    if (t.samples != ms_samples_) return fail("a render target whose sample count is not 3DSTATE_MULTISAMPLE's");
+    if (uint32_t(x) >= minify(t.width, t.mip_count) || uint32_t(y) >= minify(t.height, t.mip_count)) return true;   // (the level's size)
     const FormatDesc& f = t.f;
     const bool unorm8 = f.type == FormatDesc::Type::Unorm && f.bits == 32 && f.count == 4 && f.width[0] == 8;
-    if (!unorm8) return fail("a render target format other than 8-bit unorm (not modelled)");
-    // The level the surface names (render targets: MipCountLod is the LOD rendered to).
-    const uint64_t address = texel_address(t, t.mip_count, uint32_t(x), uint32_t(y));
+    if (!unorm8) {
+      if (t.samples != 1) return fail("a multisampled render target other than 8-bit unorm (not modelled)");
+      ++stats.pixels;
+      return plain_write(wr, entry, t, texel_address(t, t.mip_count, uint32_t(x), uint32_t(y)));
+    }
+    ++stats.pixels;
+    if (t.samples == 1) return merge_at(wr, entry, t, texel_address(t, t.mip_count, uint32_t(x), uint32_t(y)));
+    for (uint32_t s = 0; s < 4; ++s) {
+      if (!((samples >> s) & 1u)) continue;
+      uint32_t sx = 0, sy = 0;
+      ims_position(uint32_t(x), uint32_t(y), s, &sx, &sy);
+      // (the surface's level 0 in its single-sampled view: the interleaved position of the sample)
+      if (!merge_at(wr, entry, t, texel_address(t, 0, sx, sy))) return false;
+      ++stats.sample_writes;
+    }
+    return true;
+  }
+
+  // The write of an unblended element of 32-bit float or 8-bit unorm channels (R32_FLOAT, R8_UNORM, ...): each channel the format has
+  // and the write disables leave, converted as the render target write does (unorm: clamped, rounded to the nearest).
+  bool plain_write(const fake_intel_eu_shader::RtWrite& wr, const uint32_t (&entry)[2], const Surface& t, uint64_t address) {
+    namespace be = sst::blend_state_entry;
+    const FormatDesc& f = t.f;
+    if (be::kColorBufferBlendEnable.take(entry[0])) return fail("blending into a render target other than 8-bit unorm (not modelled)");
+    const uint32_t bytes = f.bits / 8u;
+    uint8_t out[16] = {};
+    if (f.bits % 8u != 0 || bytes > sizeof(out)) return fail("a render target format the model does not write");
+    if (!mem_.read(address, out, bytes)) return fail("a render target write outside GPU memory");
+    const uint32_t disable = (entry[1] >> 24) & 0xFu;   // bit 24 blue, 25 green, 26 red, 27 alpha
+    const bool disabled[4] = {((disable >> 2) & 1u) != 0, ((disable >> 1) & 1u) != 0, (disable & 1u) != 0, ((disable >> 3) & 1u) != 0};
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < f.count; ++i) {
+      const uint32_t w = f.width[i];
+      const int slot = f.channel[i] == 'R' ? 0 : f.channel[i] == 'G' ? 1 : f.channel[i] == 'B' ? 2 : f.channel[i] == 'A' ? 3 : -1;
+      const bool float32 = f.type == FormatDesc::Type::Float && w == 32, unorm8 = f.type == FormatDesc::Type::Unorm && w == 8 && !f.srgb;
+      if (!float32 && !unorm8) return fail("a render target format the model does not write");
+      if (slot >= 0 && !disabled[slot]) {
+        if (float32) {
+          const uint32_t bits = as_bits(wr.rgba[slot]);
+          memcpy(out + at / 8u, &bits, 4);
+        } else {
+          out[at / 8u] = static_cast<uint8_t>(floorf(clamp01(wr.rgba[slot]) * 255.0f + 0.5f));
+        }
+      }
+      at += w;
+    }
+    if (!mem_.write(address, out, bytes)) return fail("a render target write outside GPU memory");
+    return true;
+  }
+
+  // Blending into the element at `address` and the write (the level the surface names: render targets' MipCountLod is the LOD).
+  bool merge_at(const fake_intel_eu_shader::RtWrite& wr, const uint32_t (&entry)[2], const Surface& t, uint64_t address) {
+    namespace be = sst::blend_state_entry;
+    uint32_t calc[6];
+    if (!read_dwords(uint64_t(dynamic_base_) + color_calc_, calc, 6)) return false;
+    const FormatDesc& f = t.f;
+    float s[4] = {wr.rgba[0], wr.rgba[1], wr.rgba[2], wr.rgba[3]};
     uint8_t old[4];
     if (!mem_.read(address, old, 4)) return fail("a render target write outside GPU memory");
     const Vec4 dv = decode_element(f, old);
@@ -1674,7 +2345,6 @@ class Pipeline {
       bytes[i] = static_cast<uint8_t>(floorf(v * 255.0f + 0.5f));
     }
     if (!mem_.write(address, bytes, 4)) return fail("a render target write outside GPU memory");
-    ++stats.pixels;
     return true;
   }
 
@@ -1684,13 +2354,21 @@ class Pipeline {
   std::string error_;
   std::map<uint64_t, Kernel> kernels_;
   std::map<uint32_t, DepthStore> depth_;
-  bool media_ = false, gs_enabled_ = false;
+  std::map<uint32_t, StencilBuffer> stencil_pitches_;   // by stencil buffer address: its 3DSTATE_STENCIL_BUFFER pitch and samples
+  uint32_t ms_samples_ = 1, sample_mask_ = 1;            // 3DSTATE_MULTISAMPLE, 3DSTATE_SAMPLE_MASK
+  float ms_x_[4] = {0.5f, 0.5f, 0.5f, 0.5f}, ms_y_[4] = {0.5f, 0.5f, 0.5f, 0.5f};   // sample positions from the pixel's corner
+  bool media_ = false, gs_enabled_ = false, vf_statistics_ = false;
+  std::vector<uint32_t> gs_;
+  uint32_t gs_bt_ = 0, svbi_[4] = {}, svbi_max_[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  fake_gen6_gs::GsThread gs_thread_;
   uint32_t surface_base_ = 0, dynamic_base_ = 0, instruction_base_ = 0;
   uint32_t sf_viewport_ = 0, cc_viewport_ = 0, blend_ = 0, depth_stencil_ = 0, color_calc_ = 0;
   uint32_t vs_bt_ = 0, ps_bt_ = 0, vs_samplers_ = 0, ps_samplers_ = 0, scissor_ = 0;
   Constants vs_constants_, ps_constants_;
   std::vector<uint32_t> vs_, clip_, sf_, wm_;
-  bool depth_null_ = true, clear_valid_ = false;
+  bool depth_null_ = true, clear_valid_ = false, separate_stencil_ = false;
+  uint32_t stencil_address_ = 0, stencil_pitch_ = 0, depth_pitch_ = 0;
+  bool depth_tiled_y_ = false;
   uint32_t depth_format_ = 1, depth_address_ = 0, depth_width_ = 1, depth_height_ = 1, depth_lod_ = 0, clear_value_ = 0;
   uint32_t rect_x0_ = 0, rect_y0_ = 0, rect_x1_ = 0, rect_y1_ = 0;
   int32_t origin_x_ = 0, origin_y_ = 0;

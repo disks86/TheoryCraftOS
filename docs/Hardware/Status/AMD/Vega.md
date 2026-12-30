@@ -97,6 +97,48 @@ Raven rule of 15.6 drops the request untouched. BACO, the discrete SMU start of 
 gap G-SMUVRAM (every SMU table of every GFX9 chip is VRAM-only in FirmwarePspSmu's tables, and the shared layer gives no CPU view of
 VRAM, R3). The reset has run against models of each step, not at device level against a PSP model (the same open test as P1).
 
+Wave 2 review pass 1 (implementation pass 1 of the second review: D8 and K4 of the reviewer's list). The fault path of 9.7 / 18 step 13
+(`AmdGfx9Faults`, on AmdgpuCore's `AmdCoreFaultPath` with the order of AmdgpuCore.md 9.12): the IH offers every entry to it before the
+dispatch table (`IAmdGfx9FaultSink`, with each ring's last processed timestamp for the filter), ring-0 retry faults go to the soft ring
+for a worker (`drain()`), the chips without a retry CAM filter duplicates, the Vega 20 IH variant writes the CAM index to the retry-CAM
+doorbell, retry faults are resolved through the owner of the process VMs (`IAmdGfx9VmOwner`: SVM restore, resolution PTE), the rest
+are reported with the hub's fault status read and cleared; the bring-up turns the VM fault interrupts of every hub on in its late
+init. The TLB flushes of 9.6 go through the KIQ once the bring-up runs (`AmdGfx9Gmc::attach_kiq`: the write-then-wait on engine 17
+with the 8.3 fallback, INVALIDATE_TLBS for the PASID flush with the Vega 20 hive rule). Step 11 of 18 (K4): on a cold boot of a GFX
+RAS chip the bring-up clears the GDS on compute ring 0 and resets the GFX counters (Aldebaran also the MMHUB 1.7 counters and the
+error status); the device asks for it on Vega 20, Arcturus and Aldebaran.
+
+Wave 2 implementation pass 2 (of the third round): F3's TA hooks and PrepareMp1ForUnload (D57). The device decides RAS from the
+VBIOS (memory ECC from umc_info, SRAM ECC from the firmware capability), runs the loader with it, starts the RAS TA itself through
+FirmwarePspSmu's AmdFwRasTa with the GECC step and the init flags, initialises the RAP and secure-display TAs the loader starts and
+keeps HDCP / DTM for the display, and sends PrepareMp1ForUnload to the running PMFW of Vega 20 and Arcturus in a reset with RAS.
+
+Wave 2 implementation pass 3 (of the third round): P1, the remainder of F3 and K3 at device level. AmdGfx9DeviceStartTest runs the
+registered device's whole `start()` against a PSP model on the unit's BAR model (`tests/FakeAmdGfx9Psp.hpp`: the bootloader stages,
+the KM ring, every command frame with its fence, MODE1_RST, read through the device's GART), synthesised firmware files
+(`tests/FakeAmdGfx9Firmware.hpp`), the VRAM, SMN, hub and engine models and a VBIOS with an ASIC_Init: Vega 20 (start, stop, warm
+suspend and resume, resume after a power loss, mode 1 with the POST and the VRAM loss, a PSP that goes deaf in the reset, RAS with the
+RAS TA and PrepareMp1ForUnload), Vega 10, Raven (the dropped reset of 15.6) and Picasso (mode 2), and the failure paths (a missing
+file, a refused ring, refused images, a bootloader that hangs, a PSP that never fences, a dead graphics ring). It found a defect:
+the CP jump-table buffer of 8.4 was handed to the RLC at its GART address, but RLC_JUMP_TABLE_RESTORE holds address >> 8 in 32 bits and
+the GART sits at the top of the 48-bit MC space, so every Raven-family start stopped at the RLC step; the table is now copied into VRAM
+(D58).
+
+Wave 2 implementation pass 6 (of the sixth round): the first part of O2, the MI300 blocks below the graphics core. The register
+companion Vega.Mi300Registers.md is generated (`generate_mi300_registers.py`: GC 214, MMHUB 47, SDMA 78, OSSSYS 18, NBIO 37 registers
+and the GFXHUB 1.2 / MMHUB 1.8 hub layouts). `AmdGfx9Mi300Mmio` resolves a register on one XCC, AID or engine from per-instance bases
+(from the discovery table, with NBIO segment 8 supplied: G-MI300SEG8) and reaches the NBIO of AID 1-3 through SMN (2.1).
+`AmdGfx9Mi300Hubs` programs GFXHUB 1.2 on a partition's XCCs and MMHUB 1.8 on every AID (sections 4, 5: bare metal, VF with the AGP
+writes through the RLC path and the MMHUB L1 TLB through the PSP, PDB0 with and without the CPU link), both fault-default rules, both
+disables, the 9.5 flush (heavyweight first, engine 17, no semaphore), the XGMI information and the framebuffer location.
+`AmdGfx9Mi300Nbio` does the NBIO 7.9 common init of 1.5 / 3 step 1, every doorbell route of 7.2, the IH control, the self-ring
+aperture and the HDP flush. The IH of 6.3 is `AmdGfx9Ih` itself, now built from an `IhProfile` (OSSSYS 4.4.2: rings 0 and 1, the 4.4.x
+indices) with its NBIO steps behind `IAmdGfx9IhNbio` (D63); `AmdGfx9Mi300Interrupts` decodes the node ID, finds the fault hub, the CP
+XCC and the SDMA engine of an entry, builds the partition bitmaps of 6.5 and releases retry-CAM entries. `AmdGfx9Mi300Sdma` is SDMA
+4.4.x (7.3-7.7: golden settings, the start of both kinds, gfx-queue resume and stop, engine reset through the SMU, trap, clock gating,
+idle, the HDP flush masks). The graphics core per XCC (section 8), the memory ranges and MTYPE rules (9.1-9.4) and the device wiring of
+section 3 remain (O2 below).
+
 ## Parts
 
 | Section of the document | File | Host test | State |
@@ -104,18 +146,24 @@ VRAM, R3). The reset has run against models of each step, not at device level ag
 | Vega.KernelRegisters.md: every register and field (686 rows: GC, SDMA 4.x, MMHUB 9.4.1, ATHUB, OSSSYS 4.2, SMUIO, PWR, MP, DF), MMIO column checked against the segment bases | `AmdGfx9Registers.hpp` (generated by `generate_registers.py`) | AmdGfx9GoldenTest | complete |
 | Vega.GoldenRegisters.md: the 28 golden tables (340 entries), SDMA rows resolved by register name | `AmdGfx9Golden.hpp` (generated) | AmdGfx9GoldenTest | complete; the clear-state extents are generated by `generate_clear_state.py` (G6) |
 | 1.1-1.3 chips, IDs, revisions, IP versions; 4.2 bases; 4.3 doorbells; 5.3 GB_ADDR_CONFIG; 6.5 table order; 8.1 file names; 8.3 version gates; 8.4 table sizes; 9.1/9.3 memory parameters; 10.12 SDMA doorbells; 11.8 GDS; 11.9 user-mode limits and flags; 15.1 clock; 15.2 gating sets; 15.5 GFXOFF quirks; 15.6 reset method | `AmdGfx9Chip.hpp/.cpp` | AmdGfx9ChipTest | complete |
+| 18, 8.2, 15.6 at device level: `AmdGfx9Device::start` / `stop` / `suspend` / `resume` / `reset_asic` with the PSP load, the TAs, the APU SMU and the CP table in VRAM | `AmdGfx9Device.cpp`, `AmdGfx9DeviceEngines.cpp` (`place_cp_table`, `set_vram`), `AmdGfx9BringUp.cpp` | AmdGfx9DeviceStartTest (PSP model `tests/FakeAmdGfx9Psp.hpp`, firmware files `tests/FakeAmdGfx9Firmware.hpp`; Vega 20, Vega 10, Raven, Picasso; see the pass note above) | complete against the models; decision D58 |
+| 18 step 11 (15.8): the GDS clear and the RAS counter reset at cold boot | `AmdGfx9BringUp.cpp` (`step_ras_late_init`), `AmdGfx9Ras` | AmdGfx9BringUpTest (Arcturus: the DMA_DATA byte count, GDS_VMID0_SIZE set and back to 0, not again on a resume, off without `gfx_ras`, compute ring 0 dead: skipped with the counters still reset, a chip without GFX RAS) | complete; decision D56; the GPR init and fault cleaner are G-RASSHADERS |
 | 18 steps 3-10, 7.1-7.12: the engine bring-up (NBIO, GMC, IH, microcode, GC constants, RLC with the CSB and the 8.4 jump tables, CP with the KIQ / graphics ring / compute MQDs and their mapping, SDMA gfx and page queues, ring tests on every ring, CP fault interrupts, the selfring aperture, clock gating), the fini of 7.12, suspend and resume | `AmdGfx9BringUp.hpp/.cpp` | AmdGfx9BringUpTest (engine model `tests/FakeAmdGfx9Engines.hpp`) | complete against the BAR, hub, SMN and engine models; GFXOFF / power gating on Raven (J6: CP table contents, RLC_JUMP_TABLE_RESTORE, the gate after the ring tests, GFXOFF allowed last and disallowed before the first fini write, suspend / resume pairs, not permitted, no control, power gating off, a missing MEC2 jump table, a gate whose safe mode fails) |
-| 18 step 6 and the platform hooks: GTT arena, PSP load through FirmwarePspSmu, bus mastering, GC maxima, the GMC hooks of 7.2 step 5 (VGA release, MMHUB power gating, UMC init), the APU SMU for SDMA power | `AmdGfx9DeviceEngines.hpp/.cpp` | AmdGfx9DeviceEnginesTest (VGA release on DCE 12 / 12.1, DCN 1.0 / 1.0.1 / 2.1, read-only when already released, lost device, unidentified display; MMHUB message and refusal; UMC counters of Vega 20 and Arcturus against the UMC model; blocker per chip) | the PSP path up to a parsed plan tested; hooks complete; no device-level run of the load against a PSP model (F3) |
+| 18 step 6 and the platform hooks: GTT arena, PSP load through FirmwarePspSmu, bus mastering, GC maxima, the GMC hooks of 7.2 step 5 (VGA release, MMHUB power gating, UMC init), the APU SMU for SDMA power | `AmdGfx9DeviceEngines.hpp/.cpp` | AmdGfx9DeviceEnginesTest (VGA release on DCE 12 / 12.1, DCN 1.0 / 1.0.1 / 2.1, read-only when already released, lost device, unidentified display; MMHUB message and refusal; UMC counters of Vega 20 and Arcturus against the UMC model; PrepareMp1ForUnload on Vega 20 / Arcturus; blocker per chip) | complete; the whole load at device level in AmdGfx9DeviceStartTest (P1); the CP table placement in VRAM (D58) |
+| FirmwarePspSmu.md 7.2 steps 10 and 14, 8.9 (with Vega.md 8.1, 9.8, AtomBios.md 7.5, 9.3): the RAS decision and the RAS TA's set-up, the RAP / secure-display / HDCP / DTM initialisation of the loader's TAs, the RAS TA through AmdFwRasTa, PrepareMp1ForUnload | `AmdGfx9PspTas.hpp/.cpp`, `AmdGfx9DeviceEngines.cpp`, `AmdGfx9Smu.hpp/.cpp` (`AmdGfx9DgpuSmu`) | AmdGfx9PspTasTest (every chip's RAS decision, the flags and the GECC policy; RAP and secure display against FirmwarePspSmu's PSP model: exact INVOKE_CMD and shared-buffer words, TA failure, a PSP warning status, a PSP that never fences, every bit flip of the 0xAB answer, every short shared buffer; HDCP / DTM / RAS / XGMI), AmdGfx9SmuTest (Vega 20 0x40, Arcturus 0x2C, refused, silent, other chips) | complete; decision D57; G-GECCDEFAULT; the RAS TA inside a whole device load in AmdGfx9DeviceStartTest |
 | 7.2 step 5.3, 13.1.2, 15.5, 15.6 mode 2: APU SMU messages (Raven family powerplay, Renoir family swsmu) and the GFXOFF control | `AmdGfx9Smu.hpp/.cpp` (`AmdGfx9ApuSmu`, `fw_chip`) | AmdGfx9SmuTest (chip names, mailbox per family at MP1 0x16000, PowerGateMmHub on Raven / Raven2 only, SDMA up / down, mode 2 (0x1E with 2 on both families, refused, silent, discrete), refusing and silent SMU, GFXOFF count from one, nesting, exit poll on both families with their limits, quirk board, RLC rule, unbalanced allow, GFXOFF not left, four threads with strictly alternating messages) | complete; GetSmuVersion on both families (AmdGfx9SmuTest); GFXOFF used by the bring-up (J6) |
-| 15.6, AmdgpuCore.md 15.3 / 15.4, FirmwarePspSmu.md 15.9, AtomBios.md 5.1 / 7.6: mode 1 and mode 2, the PCI configuration snapshot, the ATOM host, the POST after a reset; the device's reset with the VRAM-lost check and the bring-up again | `AmdGfx9Reset.hpp/.cpp`, `AmdGfx9Device.cpp` (`reset_asic`), `AmdGfx9DeviceEngines.cpp` (`IResetFirmware`, `set_in_reset`), `AmdGfx9BringUp.cpp` (the PSP kept over a reset fini) | AmdGfx9ResetTest (snapshot against a configuration-space model: restore order, Resizable BAR size first, read-only and write-one-to-clear dwords untouched, nothing written when nothing differs, no capability, a gone device, a BAR that does not stick, a looping capability list; ATOM host byte / word / dword accesses and refusals; mode 1 order, refused PSP with the restore, memory controller that never returns, gone device, failed restore, no VBIOS; mode 2; POST with a synthetic ASIC_Init 2.1, no ASIC_Init, ASIC_Init 1.1, no firmware_info, every allocation failing), AmdGfx9BringUpTest (fini with both reset reasons keeps memory and PSP, resume after it), AmdGfx9DeviceEnginesTest (no PSP, no APU SMU), AmdGfx9RegistrationTest (no engines: refused, nothing written) | mode 1 and mode 2 complete against the models; BACO is G-SMUVRAM; no device-level run against a PSP model (P1) |
+| 15.6, AmdgpuCore.md 15.3 / 15.4, FirmwarePspSmu.md 15.9, AtomBios.md 5.1 / 7.6: mode 1 and mode 2, the PCI configuration snapshot, the ATOM host, the POST after a reset; the device's reset with the VRAM-lost check and the bring-up again | `AmdGfx9Reset.hpp/.cpp`, `AmdGfx9Device.cpp` (`reset_asic`), `AmdGfx9DeviceEngines.cpp` (`IResetFirmware`, `set_in_reset`), `AmdGfx9BringUp.cpp` (the PSP kept over a reset fini) | AmdGfx9ResetTest (snapshot against a configuration-space model: restore order, Resizable BAR size first, read-only and write-one-to-clear dwords untouched, nothing written when nothing differs, no capability, a gone device, a BAR that does not stick, a looping capability list; ATOM host byte / word / dword accesses and refusals; mode 1 order, refused PSP with the restore, memory controller that never returns, gone device, failed restore, no VBIOS; mode 2; POST with a synthetic ASIC_Init 2.1, no ASIC_Init, ASIC_Init 1.1, no firmware_info, every allocation failing), AmdGfx9BringUpTest (fini with both reset reasons keeps memory and PSP, resume after it), AmdGfx9DeviceEnginesTest (no PSP, no APU SMU), AmdGfx9RegistrationTest (no engines: refused, nothing written) | mode 1 and mode 2 complete against the models and at device level (AmdGfx9DeviceStartTest); BACO is G-SMUVRAM |
 | 10.7 kernel packets, 10.8 step 2, 10.9 CE / DE metadata and preemption, 10.10 cleaner-shader packet | `AmdGfx9Packets.hpp/.cpp` (on AmdgpuCore's `AmdCorePm4Writer`, `AmdCoreRing`, `AmdCoreKiq`) | AmdGfx9PacketsTest (every packet's words, the control word per ring, the 8.3 fallback, a VM flush from the Vega 10 MMHUB and GFXHUB ring flush, GDS masks and limits per chip, IB control words with the DE metadata, fresh and resumed CE / DE payloads, the GDS backup rule, compute IB with the wave-ID reset per chip, cleaner-shader opcode and gates per chip, NOP rule at every boundary, ring alignment, the worst-case frame inside the 242 + 4 x 16 budget, refusals writing nothing, short writers, preemption against the KIQ model: success, time-out, hung KIQ, full ring, wrong ring, compute-only chip; eight threads) | complete; decisions D47-D49, gaps G-CLEANERBIN, G-IBSTATUS |
 | 13.2a MMSCH 1.0 descriptor table and mailbox start (Vega 10 VF) | `AmdGfx9Mmsch.hpp/.cpp` | AmdGfx9MmschTest | complete against a command model; not yet called by the device (I1, P1) |
+| 13.2, 18 step 9; VideoCodecs.md 4.2, 4.3, 7.1, 7.6, 9.2, 10.8.4, 15.2, 15.4, 18.6: VCN 1.0 / JPEG 1.0 of Raven, Picasso and Raven2 (PSP-loaded `_vcn` image, VCPU buffer and four rings in GTT, SMU PowerUpVcn / PowerDownVcn, static start with power gating and MGCG, the JPEG 1.0 ring and its 64-dword patch, decode / encode / JPEG ring tests, stop with the tiles gated, buffers kept over suspend and reset, IH routing of client 0x10) | `AmdGfx9Video.hpp/.cpp` (on VideoCodecs' `AmdVideoVcn` / `AmdVideoJpeg`), `AmdGfx9Smu.cpp` (`vcn_power`, `jpeg_power`), `AmdGfx9PspLoad.cpp` (`loads_vcn1`, UcodeId Vcn), `AmdGfx9DeviceEngines.cpp` (`IAmdGfx9VideoPlatform`, `video_inputs`), `AmdGfx9Device.cpp` (`start_video`, `stop_video`) | AmdGfx9VideoTest (VCN 1.0 model `tests/FakeAmdGfx9Vcn.hpp`), AmdGfx9SmuTest (`test_video_power`), AmdGfx9PspLoadTest (`test_vcn_image`), AmdGfx9DeviceStartTest (no file, a file with no VCN behind the BAR, a bad file) | complete for VCN 1.0 against the model; decisions D59, D60; the upper codec device is G-VIDEOSUBMIT; UVD 7 / VCE 4 and VCN 2.x are I1 |
+| 13.2, 18 step 9; VideoCodecs.md 4.2, 4.3, 7.1, 7.4, 8.3, 9.2, 18.6, VideoCodecs.Sequences.md 3: UVD 7.0 of Vega 10 / 12 and UVD 7.2 of Vega 20 (both instances; PSP-loaded `_uvd` image as UVD and UVD1 from one placement, harvest fuse, VCPU buffer and three rings per instance in GTT, prepare of every instance before the first boot, decode (UVD_CONTEXT_ID) and encode ring tests, stop, buffers kept over suspend and reset, IH clients 0x10 / 0x0E) | `AmdGfx9Uvd.hpp/.cpp` (on VideoCodecs' `AmdVideoUvd7`), `AmdGfx9VideoTypes.hpp`, `AmdGfx9Video.cpp` (dispatch), `AmdGfx9PspLoad.cpp` (`loads_uvd7`, `uvd7_instances`, UcodeId Uvd / Uvd1), `AmdGfx9DeviceEngines.cpp` (`_uvd` file, `video_inputs`), `AmdGfx9Device.cpp` (`start_video` on the Vega chips) | AmdGfx9UvdTest (UVD 7 model `tests/FakeAmdGfx9Uvd.hpp`), AmdGfx9PspLoadTest (`test_uvd_image`), AmdGfx9VideoTest, AmdGfx9DeviceStartTest (`test_vega20_uvd_fails_alone`) | complete for UVD 7 decode and encode rings against the model; decisions D61, D62; VCE 4 is G-VCE4START, UVD 7 clock gating G-UVD7CG |
 | 6.1 selections, 6.2 RLC path, 6.3 safe mode, 6.4 GPU clock, 6.5 golden apply, 7.5 step 3/4 constants, 7.6 CP halt, 7.7 steps 2/4/10, 11.8 CU discovery, 15.5 GFXOFF exit poll, 15.6 soft reset | `AmdGfx9Gc.hpp/.cpp` | AmdGfx9GcTest (threads), AmdGfx9GoldenTest | complete against `tests/FakeAmdGfx9Gpu.hpp` |
 | 7.1 common block, 7.1a NBIO 7.4 registers and PCIE_BIF RAS, 10.4 MMIO HDP flush and ring bits, 15.2 NBIO 6.1 MG/LS, 15.6 aborted-S3 resume and the doorbell interrupt | `AmdGfx9Nbio.hpp/.cpp` | AmdGfx9NbioTest (threads) | complete against `tests/FakeAmdGfx9Smn.hpp` and the BAR model; gaps G-BIFCG, G-HDPSDMA, G-NBIO25 |
 | 14.1-14.3 IH 4.x (both variants), 13.2a PSP PROG_REG for IH_RB_CNTL* on a VF | `AmdGfx9Ih.hpp/.cpp` | AmdGfx9IhTest (threads) | complete against the BAR, doorbell and write-back models; gap G-IHPULSE, G-SOFTRING |
 | 14.4 CP interrupt enables, 7.5 step 8 | `AmdGfx9Gc.cpp` (`set_cp_interrupt`, `enable_cp_fault_interrupts`) | AmdGfx9GcTest | complete; gap G-CPFAULT |
 | 6.4 / 17 READ_MMR_REG allow list, cached GB_ADDR_CONFIG / DB_DEBUG2 | `AmdGfx9ReadMmr.hpp/.cpp` (AmdgpuCore `IReadMmrSource`) | AmdGfx9ReadMmrTest (threads) | complete |
-| 7.2 steps 1-5, 9.1 GART, 9.2 XGMI, 9.4 MTYPE / PTE flags, 9.6 PASID flush, 9.7 fault IV, 10.4 HDP invalidate, 15.2 HDP LS, HDP RAS counter | `AmdGfx9Gmc.hpp/.cpp` (`AmdGfx9Gmc`, `AmdGfx9Gart`, `IGmcPlatform`) | AmdGfx9GmcTest (threads) | complete against the BAR model; VGA, SMU and UMC steps through `IGmcPlatform` (D5, D10, the device's hooks D43-D45); gap G-HDPFIELDS |
+| 7.2 steps 1-5, 9.1 GART, 9.2 XGMI, 9.4 MTYPE / PTE flags, 9.6 PASID flush (register walk and KIQ INVALIDATE_TLBS), the per-VMID KIQ flush, 9.7 fault IV, 10.4 HDP invalidate, 15.2 HDP LS, HDP RAS counter | `AmdGfx9Gmc.hpp/.cpp` (`AmdGfx9Gmc`, `AmdGfx9Gart`, `IGmcPlatform`), `AmdGfx9Hub.cpp` (`kiq_flush`) | AmdGfx9GmcTest (threads), AmdGfx9BringUpTest (KIQ flushes: the write-then-wait words, no MMHUB semaphore, INVALIDATE_TLBS words, no register walk, a deaf ACK stalling the KIQ, MMIO again after fini, the 8.3 fallback with KIQ reads and its time-out) | complete against the BAR and engine models; VGA, SMU and UMC steps through `IGmcPlatform` (D5, D10, the device's hooks D43-D45); decision D54; gap G-HDPFIELDS |
+| 9.7, 14.1 soft ring and retry CAM, 18 step 13: the VM fault path (AmdgpuCore.md 9.12) | `AmdGfx9Faults.hpp/.cpp` (on `amd_core::AmdCoreFaultPath`; `IAmdGfx9VmOwner`), `AmdGfx9Ih` (`IAmdGfx9FaultSink`, processed and last written timestamps) | AmdGfx9FaultsTest (Vega 20 CAM: ring 0 delegated and drained, ring 1 resolved in place, SVM restore, resolution PTE for compute and graphics, CAM index written every time; Vega 10 filter: window, stale, other PASID, after the window, ring 0 filtered then delegated; hub per client on Arcturus, the KFD report data, the fast path and debugger traps; no owner, not-a-fault entries, a lost device, no doorbell BAR; two threads delegating and draining), AmdGfx9BringUpTest (fault interrupts on and off, fault entries in IH ring 0 through `process_all`, the last written timestamp) | complete against the models; decision D55 |
 | 9.5 hub programming, 9.6 CPU and ring flush, 9.7 fault status, 9.10 MMHUB clock gating | `AmdGfx9Hub.hpp/.cpp`, `AmdGfx9Hubs.hpp` (generated: GFXHUB 1.0/1.1, MMHUB 1.0, MMHUB 9.4.1 with the second Arcturus hub) | AmdGfx9GmcTest (threads, layouts checked against AmdgpuCore's `kGfxhub1_0` / `kMmhub1_0`) | complete for GFXHUB and MMHUB 1.0 / 9.4.1; gaps G-MMHUB17, G-DAGBRV, G-MMHUB94CG |
 | hub engine model | `tests/FakeAmdGfx9Hub.hpp`: an invalidation engine on the BAR model (semaphore grant/hold/release, REQ sets ACK, deaf and never-grant modes, overlap and unheld-request counters) | - | - |
 | SMN model | `tests/FakeAmdGfx9Smn.hpp`: the SMN space behind PCIE_INDEX2/PCIE_DATA2, write-one-to-clear registers, write and read logs | - | - |
@@ -131,17 +179,24 @@ VRAM, R3). The reset has run against models of each step, not at device level ag
 | 7.7 RLC resume (steps 1-10), 7.10 save/restore list, 7.11 direct loads, gfx v1.0 / RLC v2.x headers | `AmdGfx9Rlc.hpp/.cpp` | AmdGfx9RlcTest (truncation and header bit flips, exact 7.10 sequence, the resume per chip) | complete; decisions D31, D34 |
 | 7.12 graphics-core fini and suspend (steps 1-7) | `AmdGfx9GfxFini.hpp/.cpp` | AmdGfx9GfxFiniTest (per-queue HQD banks, the KIQ model) | complete; decision D32 |
 | 15.4 power brake, SQ watchdog, wave register reads, debug traps (GC 9.0-9.4.1), 7.5 step 3.9 SQ_CONFIG1 | `AmdGfx9Aldebaran.hpp/.cpp`, `AmdGfx9Gc942Registers.hpp`, `AmdGfx9Gc.cpp` | AmdGfx9AldebaranTest | complete; decision D33, gaps G-SQTIMEOUT, G-GDBG942 |
-| registration, `IGpuProbe`, section 18 steps 1-2 | `AmdGfx9Registration.cpp`, `AmdGfx9Device.hpp/.cpp` | AmdGfx9RegistrationTest (apertures, pre-OS display per display IP, GART table through the aperture and MM_INDEX, GTT and firmware buffers, temperature, resume after VRAM loss, every allocation failing, Aldebaran, Renoir discovery good / wrong base / unreadable) | identification, memory placement and probe; no engine bring-up yet (P1) |
+| registration, `IGpuProbe`, section 18 steps 1-2 | `AmdGfx9Registration.cpp`, `AmdGfx9Device.hpp/.cpp` | AmdGfx9RegistrationTest (apertures, pre-OS display per display IP, GART table through the aperture and MM_INDEX, GTT and firmware buffers, temperature, resume after VRAM loss, every allocation failing, Aldebaran, Renoir discovery good / wrong base / unreadable) | identification, memory placement and probe; the engine bring-up with a firmware source is AmdGfx9DeviceStartTest |
 | 18 step 1, 4.2: Renoir / Green Sardine IP discovery check | `AmdGfx9Discovery.hpp/.cpp` | AmdGfx9DiscoveryTest (every block removed, every base off by one, too few segments, wrong GC, version report, every truncation, every bit flip with and without resealed checksums, threads) | complete; decision D35 |
 | 4.1, 9.1, 9.9: VRAM access, BAR size, VBIOS reservation, VRAM heap, GART table in VRAM, GTT | `AmdGfx9VramAccess.hpp/.cpp`, `AmdGfx9Memory.hpp/.cpp`, `AmdGfx9Gmc.cpp` (`AmdGfx9Gart::attach_vram`) | AmdGfx9MemoryTest (aperture / MM_INDEX split, bounds, PTE half order, rebar walk with loops and huge sizes, reservation per chip, heap, GTT failure paths, quarantine, restore, threads) | complete; decision D37, gap G-VRAMVIEW, request R3 |
 | 9.9 pre-OS display state | `AmdGfx9PreOs.hpp/.cpp` (DisplayCore register map) | AmdGfx9RegistrationTest | complete for DCE 12 / 12.1 and DCN 1.0 / 1.0.1 / 2.1; decision D36, gap G-SCL0 |
-| 8.1, 8.2, FirmwarePspSmu.md 7.2 step 10 / 8.6.1: the PSP image plan, firmware buffer and loader options | `AmdGfx9PspLoad.hpp/.cpp`, RLC v2.1 lists in `AmdGfx9Rlc.cpp` | AmdGfx9PspLoadTest (Vega 10 bare metal and VF, Arcturus, Raven, Green Sardine, Aldebaran, Renoir refused, every missing file, bad parts, truncation at every length, header bit flips, buffer copy, options, a Vega 20 load through `AmdFwPspLoader`) | complete for the plan; the device run is P1; decisions D38, D39, gap G-PSP1200 |
+| 8.1, 8.2, FirmwarePspSmu.md 7.2 step 10 / 8.6.1: the PSP image plan, firmware buffer and loader options | `AmdGfx9PspLoad.hpp/.cpp`, RLC v2.1 lists in `AmdGfx9Rlc.cpp` | AmdGfx9PspLoadTest (Vega 10 bare metal and VF, Arcturus, Raven, Green Sardine, Aldebaran, Renoir refused, every missing file, bad parts, truncation at every length, header bit flips, buffer copy, options, a Vega 20 load through `AmdFwPspLoader`) | complete for the plan; the device run in AmdGfx9DeviceStartTest; decisions D38, D39, gap G-PSP1200 |
 | 9.8 / 16 memory width; the video BIOS (AtomBios.md 7.1.1, 7.1.2, 7.5, 9.2) | `AmdGfx9Vbios.hpp/.cpp` (on the AtomBios unit) | AmdGfx9VbiosTest (fetch order per chip, VRAM copy through the aperture and MM_INDEX, the ROM port of SMUIO 9.0.0 / 9.0.1 / 11.0.2 / 11.0.3 / 13.0.2, an un-posted GPU, no image anywhere, APU tables, module choice by BIOS_SCRATCH_4, missing and short firmware_info, scratch base outside the BAR, every truncation, every bit flip of the first 2 KiB, DF 3.6 decode of all 16 encodings, the width rule, out of memory), AmdGfx9RegistrationTest (VRAM copy on Vega 10 with no register written, ROM port and DF width on Vega 20, ROM port on Aldebaran, garbage VRAM and erased flash) | complete for the VBIOS sources this unit reaches (R5) and the DF 3.6 chips; gaps G-DFCHAN, G-DF21; decision D50 |
 | FirmwarePspSmu's `IAmdFwDevice`, 15.7 temperature | `AmdGfx9FwDevice.hpp/.cpp` | AmdGfx9RegistrationTest | segment bases, SMN, HDP, GTT buffers, CTF_TEMP on Vega 10/12/20; VRAM-only buffers refused (G-VRAMVIEW); SMU-metrics temperature open (F4) |
 | VRAM and discovery models | `tests/FakeAmdGfx9Vram.hpp` (sparse VRAM behind a BAR 0 aperture and MM_INDEX / MM_INDEX_HI / MM_DATA, a store log with the path taken, power loss), `tests/FakeAmdGfx9Discovery.hpp` (a checksummed discovery binary from a list of entries, the 4.2 Renoir entries) | - | - |
 | 15.8, Vega.Ras.md: GFX RAS counters, UTC counters, Aldebaran error status and MMHUB 1.7 counters, GDS clear | `AmdGfx9Ras.hpp/.cpp`, `AmdGfx9RasTables.hpp` (generated by `generate_ras.py` from Vega.Ras.md) | AmdGfx9RasTest (table counts and rows, every SE / instance read once per chip, clear on read vs 0 write, UTC preamble / restore and WRITE_COUNTERS, Aldebaran instance decode, hit names, short hit list, GCEA / UTC / MMEA status clears, MMHUB query and reset, chips without RAS, missing GC segment 1 and MMHUB base, GDS clear packet / register order / time-out / refusals, two threads) | counters and GDS clear complete; GPR init and fault cleaner open (G-RASSHADERS); decision D40 |
 | 9.8 UMC RAS (UMC 6.1.1, 6.1.2, 6.7.0), 9.2 XGMI / WAFL PCS RAS | `AmdGfx9UmcRas.hpp/.cpp` (`AmdGfx9UmcRas`, `AmdGfx9PcsRas`, `IUmcPlatform`) | AmdGfx9UmcRasTest (addresses and channel tables of all three chips and both dies, both conversions with every hash, the 16 pages, STATUST0 rules, RSMU index mode order, init per chip select, the query order and clears, Arcturus messages and refusal, short record list, CPU-attached part, ECC table v1 / v2 with every truncation and bit flips, poison mode, PCS layouts and masks, dead device, unusable SMN pair, four threads) against `tests/FakeAmdGfx9Umc.hpp` | complete; decision D41; not yet called by the device (P1) |
 | 1.5, Vega.Mi300.md 1-2 and the doorbell / routing parts: GC 9.4.3 / 9.4.4 / 9.5.0 identification, XCC / AID partitions, doorbell layout 1 | `AmdGfx9Mi300Topology.hpp/.cpp` | AmdGfx9Mi300TopologyTest | complete for O1; the bring-up of sections 3-9 is O2 |
+| Vega.Mi300Registers.md: every register and field of GC 9.4.3, MMHUB 1.8, SDMA 4.4.2, OSSSYS 4.4.2 (with the 4.2.0 index of the moved ones) and NBIO 7.9, and the GFXHUB 1.2 / MMHUB 1.8 hub layouts | `AmdGfx9Mi300Registers.hpp` (generated by `generate_mi300_registers.py`, which checks the heading counts and the hub layout members) | AmdGfx9Mi300HubTest, AmdGfx9Mi300BlocksTest | complete |
+| Vega.Mi300.md 2.1: per-instance bases, the discovery copy, register resolution, the SMN path of AID 1-3 | `AmdGfx9Mi300Mmio.hpp/.cpp` | AmdGfx9Mi300HubTest (bases check, discovery copy with and without segment 8, holed XCC mask, SMN) | complete; G-MI300SEG8 (R7) |
+| Vega.Mi300.md 2.2, 4, 5, 9.5: GFXHUB 1.2 per XCC, MMHUB 1.8 per AID, fault defaults, disables, the flush, XGMI, FB location | `AmdGfx9Mi300Hub.hpp/.cpp` (`AmdGfx9Mi300Hubs`, `IAmdGfx9Mi300HubPlatform`) | AmdGfx9Mi300HubTest (bare metal, VF, PDB0 with and without the CPU link, the DAGB snoop bits, both fault rules, the heavyweight-first flush, timeout, lost device, XGMI limits, 12 threads flushing) | complete against the model; not yet called by a device (O2) |
+| Vega.md 1.5, Vega.Mi300.md 3 step 1, 6.3 steps 2 and 5, 7.2: NBIO 7.9 init, doorbell routes, IH control, self-ring, HDP flush | `AmdGfx9Mi300Nbio.hpp/.cpp` | AmdGfx9Mi300BlocksTest | complete against the model |
+| Vega.Mi300.md 6: OSSSYS 4.4.2 IH (through `AmdGfx9Ih` and `ih_profile_mi300()`), node IDs, fault hubs, partition bitmaps, CP / SDMA entries, the retry CAM | `AmdGfx9Ih.hpp/.cpp` (`IhProfile`, `IAmdGfx9IhNbio`), `AmdGfx9Mi300Interrupts.hpp/.cpp` | AmdGfx9Mi300BlocksTest, AmdGfx9IhTest | complete against the model; decision D63 |
+| Vega.Mi300.md 7.3-7.7: SDMA 4.4.x registers | `AmdGfx9Mi300Sdma.hpp/.cpp` (`IAmdGfx9Mi300SdmaPlatform` for ResetSDMA; `mi300_sdma_reset_supported` is the 7.7 gate: bare metal, MEC >= 0xB0 or 0xF on 9.5.0, SMU support) | AmdGfx9Mi300BlocksTest | complete against the model; the ring test uses the packets of 13.1 (AmdGfx9Sdma) |
+| MI300 model | `tests/FakeAmdGfx9Mi300.hpp`: one BAR region per XCC (two GC segments), AID, SDMA engine, OSSSYS and the NBIO segments, with the PCIE_INDEX2 / DATA2 / INDEX2_HI pair backed by an SMN map | - | - |
 | UMC model | `tests/FakeAmdGfx9Umc.hpp`: the SMN space behind PCIE_INDEX2/PCIE_DATA2 with one EccErrCnt per chip select selected by EccErrCntSel, an access log, a dead mode | - | - |
 | test model | `tests/FakeAmdGfx9Gpu.hpp`: the 512 KiB register BAR (a `RegisterModel`) with GRBM_GFX_INDEX-banked RB/CU/serdes registers, GRBM_GFX_CNTL-banked SH_MEM registers, a safe-mode acknowledge that can be turned off, the GPU clock latch; a test allocator with failure injection | - | - |
 
@@ -369,6 +424,86 @@ the engine bring-up (P1) where no blocker remains.
   builds the bring-up parameters (`tcp_hash_*`, written to TCP_ADDR_CONFIG on GC 9.4.1 / 9.4.2). Only DF 3.6 chips are read; an
   all-ones read or a chip without the register leaves every hash off. Before this review nothing read the register, so the TCP hash
   and the UMC 6.7 hash terms were always off.
+- D54 (9.6) The KIQ flushes. The bring-up attaches its KIQ to the GMC as the last step of a successful init or resume (on a VF that
+  is "at run time") and detaches it first in its fini and in the unwinding, so a flush never reaches a KIQ that is being stopped; a
+  detach waits for a flush in progress (one `kernel::Mutex`, held while the KIQ is used). The per-VMID KIQ flush takes no semaphore (9.6
+  says "a single write-then-wait packet"); its reference is the request word and its mask the VMID bit, so the CP waits for ACK bit
+  vmid. Below the 8.3 MEC gate the flush is a KIQ register write and KIQ reads of ACK (1 us apart, the usual timeout), not MMIO, so that
+  the GFXHUB is still reached while GFXOFF is on. The Vega 20 hive rule (FLUSH_TYPE 2 first) applies to both KIQ forms. Through the KIQ
+  the PASID flush reports no VMID mask (the CP resolves the PASID). A KIQ that does not run the request gives `HubStatus::kKiqFailed`;
+  the "reset pending ends the wait" rule of 9.6 is the reset owner's (the KIQ's own retry loop bounds the wait).
+- D55 (9.7, AmdgpuCore.md 9.12, 14.1) The fault path. The IH offers each entry to the fault path before the dispatch table; rings 1 and
+  2 (2 carries ring 1's overflow) count as "not ring 0" and are resolved where they are read (the IH runs from deferred work, which
+  may sleep). The filter is given the timestamp of the last entry of the ring's previous pass. The filter expiry of step 7 uses the
+  last written timestamp of ring 1, or of ring 0 where there is no ring 1 (the soft ring is fed from ring 0); expiries are queued and
+  applied on the IH thread, which alone touches the filter (64 queued at most; more are counted as lost, and such a fault passes once
+  the 5000-tick window ends). The retry-CAM doorbell (dword (ih + 3) << 1, 14.1) is written with the CAM index (src_data[2] & 0x3FF,
+  9.7). UTCL2 faults read GFXHUB's status (GC 9.0-9.4.2 have one GFXHUB, whatever the IV node), VMC MMHUB0's, VMC1 MMHUB1's; a status
+  that cannot be read (no such hub, a lost device) is counted. Without an `IAmdGfx9VmOwner` no VM is known: nothing is resolved and every
+  fault is reported to nobody (status read and cleared, counted), which is what the hardware needs to go on; the device binds no owner
+  (the VM manager is outside the unit).
+- D63 (14.1-14.3; Vega.Mi300.md 6.2, 6.3) The MI300 IH is `AmdGfx9Ih`, not a second copy of it: 6.3 is 14.2 for the Vega 20 variant
+  with other values. What depended on the `Chip` (the rings a chip has, the IH_CHICKEN and IH_RETRY_INT_CAM_CNTL indices, the GPA rule)
+  is an `IhProfile` (`ih_profile(chip)` gives the old values; `ih_profile_mi300()` rings 0 and 1, 0x18D, 0xEA, GPA on bare metal with bus
+  rings), and the NBIO steps 2 and 5 go through `IAmdGfx9IhNbio` (`AmdGfx9NbioIhSteps` wraps AmdGfx9Nbio; `AmdGfx9Mi300Nbio` implements
+  it). The old constructor is unchanged, and AmdGfx9IhTest and AmdGfx9FaultsTest pass as before. The node ID of an MI300 entry is not
+  the XCC (AmdgpuCore's `fault_hub` takes it as one), so `mi300_fault_hub` maps it (6.1, 6.4).
+- D62 (VideoCodecs.md 4.2, 18.6; AmdgpuCore.IpBlocks.md) UVD 7 details the documents leave open. The decode ring test of 18.6 writes
+  UVD_SCRATCH9, which is not in the UVD 7 register list of VideoCodecs.md 9.2; the unit seeds UVD_CONTEXT_ID (segment 1 + 0x5BD) with
+  0xCAFEDEAD and has the ring write 0xDEADBEEF to it with PACKET0, padded to 16 dwords with PACKET0(UVD_NO_OP). The second Vega 20
+  instance has no segment 0 in AmdgpuCore.IpBlocks.md, and its segment 1 is 0x9000 (the same as Arcturus' UVD[1] row); segment 0 is
+  left without a base, so an access through it faults in the register helper instead of hitting instance 0. The UVD harvest fuse
+  (UVD_PG0_CC_UVD_HARVESTING bit 1, segment 1 + 0xC7) is read per instance before anything is allocated; a fused-off instance gets no
+  buffer and no write, and both fused off reports kHarvested; an all-ones read is kDeviceLost. Every instance is checked and its
+  windows set (prepare, mc_resume) before the first VCPU boot, then all boot, then the rings are tested instance by instance
+  (Sequences 3). Discrete Vega has no driver power gating for UVD (15.2), so no SMU message is sent and the clocks stay ungated
+  (G-UVD7CG).
+- D61 (8.1, 8.3, 13.2) The `_uvd` file is optional and read only on Vega 10/12/20 (`loads_uvd7`). It goes through the PSP as UcodeId Uvd
+  (0x3B) and, on Vega 20, again as Uvd1 (0x3C) from the same placement (one copy of the image in the PSP buffer), after the SMC image.
+  A missing file reports kNoFirmware, a file that does not parse sets `uvd_bad` (kBadFirmware) and leaves the image out of the plan;
+  neither stops the PSP load. The firmware version decides the session count (8.3, `decode_uvd_version` with the Vega 20 split form):
+  fewer than 40 sessions (before 1.80 on Vega 10/12) is refused as kOldFirmware, because the layout of the VCPU buffer for 40 sessions
+  is what VideoCodecs.md 7.4 gives for UVD 7. A second Vega 20 instance whose image the PSP did not answer with an address is
+  kNoFirmware (instance 1), unless it is harvested.
+- D60 (13.2, 18 step 9; VideoCodecs.md 7.6, 15.4) The video engine is started by the device after a successful bring-up, not by
+  `AmdGfx9BringUp`: the engine-part tests build the bring-up without VideoCodecs and FirmwarePspSmu, and the VCN 1.0 start needs both
+  the PSP's answer (the image's TMR address) and the APU SMU. It is stopped before the 7.12 fini on every stop, suspend and reset
+  (buffers kept over a suspend or reset, given back on a stop) and started again after a resume or reset. A video engine that does not
+  come up is stopped again, powered down through the SMU and reported in `facts().video`; the graphics, compute and SDMA engines keep
+  running, as amdgpu's IP blocks other than the common, GMC, IH, PSP, SMU, GFX and SDMA ones are not needed to drive a display or run
+  compute. A start that fails after PowerUpVcn always sends PowerDownVcn.
+- D59 (8.1, 13.2) The `_vcn` file is optional. Missing, the video engine reports kNoFirmware; one that does not parse (truncated, its
+  payload past the end) sets `Gfx9Firmware::vcn_bad`, is left out of the PSP plan, and the video engine reports kBadFirmware; neither
+  stops the PSP load of the other images. Only the chips whose video engine this unit builds (`loads_vcn1`: the Raven family) read it;
+  the Renoir / Arcturus / Aldebaran VCN 2.x file is left for I1. (Since implementation pass 5 of the fifth round the Vega 10/12/20
+  `_uvd` file is read the same way, D61; the `_vce` file is not, G-VCE4START.)
+- D58 (8.4, 7.7 step 6, 9.1; AmdgpuCore.md 9.2) The CP table lives in VRAM. `RLC_JUMP_TABLE_RESTORE` takes the table's MC address
+  >> 8 in one 32-bit register, so the table must lie below 1 TiB; the GART is placed by the "best fit" rule, which on GFX9 puts it at the
+  top of the 48-bit space whenever VRAM starts low (and on the Raven family's carve-out at 0xF4_0000_0000 too, since the room above is
+  larger), so a GTT address never fits. The bring-up still builds the tables in its GTT buffer, then asks the platform
+  (`IAmdGfx9BringUpPlatform::place_cp_table`) for a copy the RLC can reach; the device takes one VRAM range from its heap on the first
+  RLC resume, writes the words through the VRAM access (BAR or MM_INDEX), flushes the HDP (10.4) and gives `vram_start + offset`. It is
+  written again on every RLC resume, so a VRAM loss in a reset needs nothing more, and freed with the engine platform. A platform that
+  cannot place it stops the bring-up at the RLC step before RLC_JUMP_TABLE_RESTORE is written.
+- D57 (8.1, 8.2, 9.8; FirmwarePspSmu.md 7.2 steps 10 and 14, 8.9; AtomBios.md 7.5, 9.3) The trusted applications. RAS is used on a
+  RAS chip (Vega 20, Arcturus, Aldebaran) when the VBIOS reports memory ECC (umc_info, `ecc_from_umc_info`) or SRAM ECC (firmware
+  capability bit 9); without a VBIOS nothing is known and RAS stays off. The loader's TA path zeroes the shared buffer and loads, so the
+  RAS TA's init flags (which must be in the buffer at LOAD_TA) cannot go through it: the device masks the RAS TA out of the loader's
+  `tas` and starts it right after the loader with `AmdFwRasTa` (the GECC step only with the dynamic boot configuration, capability bit
+  17; then `initialize` with the flags: discrete, one XCC, no disabled channels, no NPS mode, no UMC mask, the VRAM type from the
+  VBIOS memory table, poison mode from UMC 6.7 where it exists). So the RAS TA starts after HDCP, DTM, RAP and secure display instead
+  of before them; nothing in FirmwarePspSmu.md makes the TAs depend on each other. A RAS TA that fails is recorded
+  (`ras_ta_result`) and the bring-up goes on (step 14: logged). It is terminated before the loader's suspend (suspend, reset, unload).
+  The other TAs: HDCP and DTM need nothing at load; RAP must answer INITIALIZE (method A) with success; secure display must answer
+  QUERY_TA with success and 0xAB (its status pre-set to a generic failure); otherwise the loader unloads them. A non-zero PSP response
+  status on these INVOKE_CMDs is a warning (6.4), the TA's status decides. PrepareMp1ForUnload (asked in a reset with RAS on MP0 11.0.2
+  / 11.0.4) is sent to the PMFW the PSP loaded at the previous start, which still runs: no SMU table is needed for it.
+- D56 (15.8, 18 step 11) The RAS late init runs after the late-init interrupt enables and before clock gating (amdgpu's order: late
+  init, then gating), only when `BringUpParams::gfx_ras` (the device sets it on Vega 20, Arcturus and Aldebaran) and only on a cold boot:
+  a resume and the re-init after a reset are not cold boots. A compute ring 0 that failed its ring test skips the GDS clear (reported)
+  and the counters are still reset; a GDS clear that fails stops the bring-up (kLateInit). The counters are reset at cold boot on all
+  three chips as step 11 lists them; whether a chip keeps its counts over a reboot for harvesting is not in the document, so earlier
+  boots' counts are not kept.
 - D42 (18, 7.5-7.8, 10.1) The bring-up (`AmdGfx9BringUp`): every buffer is allocated once by the first init and kept over a suspend;
   the IH and the rings share one write-back page; the scratch, dummy and IH ring pages are given by their bus addresses (AmdgpuCore.md
   9.6). Ring sizes: graphics, compute and SDMA 64 KiB, the KIQ 16 KiB; 8 kernel compute rings by default (10.1), ring 0 high priority
@@ -442,10 +577,13 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
   (`AmdGfx9ApuSmu::power_gate_mmhub`, D44) through `AmdGfx9DeviceEngines` (AmdGfx9DeviceEnginesTest, AmdGfx9SmuTest).
 - [x] D6 (decision D10) Hub programming of 9.5 (GFXHUB 1.0/1.1, MMHUB 1.0/9.4/1.7, Arcturus MMHUB1), system aperture with the last-256 KiB bug. MMHUB 1.7 (Aldebaran) is G-MMHUB17.
 - [x] D7 TLB invalidation per VMID and by PASID, Vega 20 XGMI heavyweight flush (9.6). The ring form (`AmdGfx9Hub::ring_flush`) gives
-  the words; the KIQ PASID packet waits for G9.
-- [ ] D8 Fault handling, retry faults (9.7). (Done: IV decode and hub mapping, FAULT_STATUS with the dummy read and the clear, the
-  interrupt enables, retry configuration in the hub init. Open: the retry-fault path (CAM, soft ring, G-SOFTRING), which needs the VM
-  manager of G10.)
+  the words; the KIQ forms run on the bring-up's KIQ (D54).
+- [x] D8 Fault handling, retry faults (9.7, 18 step 13): IV decode and hub mapping, FAULT_STATUS with the dummy read and the clear, the
+  interrupt enables (now turned on by the bring-up's late init), retry configuration in the hub init, and the retry-fault path of
+  AmdgpuCore.md 9.12 (`AmdGfx9Faults`: the IH's fault entries of rings 0-2, the soft ring and its worker, the filter and its expiry, the
+  retry-CAM doorbell, resolution through `IAmdGfx9VmOwner`, the report; AmdGfx9FaultsTest, AmdGfx9BringUpTest; D55). The KIQ
+  INVALIDATE_TLBS PASID flush and the per-VMID KIQ flush now run on the KIQ (D54). The VM manager itself (the VM by PASID, SVM ranges,
+  page-table updates) is the owner's, outside the unit.
 - [x] D9 PTE flags and MTYPE (9.4).
 - [x] D10 UMC RAS (9.8), XGMI/WAFL PCS RAS (9.2): `AmdGfx9UmcRas` (channel addressing of UMC 6.1.1 / 6.1.2 / 6.7.0, the RSMU index
   mode, Arcturus' DF C-state messages through `IUmcPlatform`, counter init, the query with its counter reset, the error-address pass with
@@ -468,16 +606,28 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 - [x] F1 Firmware file names per chip and engine (8.1), MEC2 presence, jump-table count and CP table size (8.4).
 - [x] F2 Firmware version gates of 8.3 (CP warning, write-then-wait, cleaner shader, enlarged MEC doorbells, SDMA page queue and context
   switch, 32-bit predication, Aldebaran XNACK chaining, Raven GFXOFF RLC rule, Raven kicker).
-- [ ] F3 PSP start and load order (8.2) through FirmwarePspSmu. (Done: the image plan `AmdGfx9PspLoad`: every file of 8.1 parsed, the
+- [x] F3 PSP start and load order (8.2) through FirmwarePspSmu. (Wave 2 implementation pass 3: the whole load at device level against
+  the PSP model of `tests/FakeAmdGfx9Psp.hpp` in AmdGfx9DeviceStartTest: on Vega 20 the sysdrv and sOS bootloader stages, one KM ring,
+  SETUP_TMR before the 14 LOAD_IP_FW in the PSP's ID order (SDMA0, SDMA1, CE, PFP, ME, MEC and its jump table, MEC2 and its jump table,
+  RLC_G with the three v2.1 restore lists, SMC), LOAD_ASD, the TAs and, with RAS, the RAS TA; the same again after a resume, a power
+  loss and a mode 1; the 12 images of the Raven family without a bootloader stage; the stop unloads every TA and destroys the ring.
+  Recorded outside the unit or as gaps: the XGMI TA is the hive code's (FirmwarePspSmu.md 7.2 step 13, no hive code exists), Renoir's
+  MP0 12.0.0 is G-PSP1200 (R4). Wave 2 implementation pass 2: the TA hooks and PrepareMp1ForUnload
+  are done (D57): `start_loader_ta` (AmdGfx9PspTas) initialises the TAs the loader starts (RAP INITIALIZE with method A, secure-display
+  QUERY_TA with the 0xAB answer, HDCP and DTM kept for the display), the RAS TA of a RAS chip whose VBIOS reports memory or SRAM ECC is
+  started after the loader through FirmwarePspSmu's `AmdFwRasTa` with the GECC step and its init flags (`gfx9_ras_config`), terminated
+  before the loader's suspend, and the loader now runs with `ras_enabled`; PrepareMp1ForUnload goes to the running PMFW of Vega 20
+  (powerplay, 0x40) and Arcturus (swsmu arcturus map) through `AmdGfx9DgpuSmu` (AmdGfx9PspTasTest, AmdGfx9SmuTest,
+  AmdGfx9DeviceEnginesTest). Earlier passes: the image plan `AmdGfx9PspLoad`: every file of 8.1 parsed, the
   part of each that becomes each microcode ID (CE/PFP/ME without the jump table, MEC1/MEC2 code and jump tables, RLC_G and the v2.1
   restore lists, SDMA per file or shared across the engines, SMC, CAP on a VF), the 4 KiB firmware-buffer layout and copy, the loader
   options per chip, and an end-to-end Vega 20 load through `amd_fw::AmdFwPspLoader` against FirmwarePspSmu's PSP model
   (AmdGfx9PspLoadTest, decisions D38, D39). Wave 2 pass 7: the device side `AmdGfx9DeviceEngines::load_microcode` reads the files of
   8.1 through the firmware source, parses and plans them, fills the firmware buffer (GTT), starts `AmdFwPsp` and loads through
   `AmdFwPspLoader` (resume: the same images again; suspend / unload: the loader's suspend), and hands the parsed images to the bring-up
-  (AmdGfx9DeviceEnginesTest: no source, a missing file named, files that do not parse). Open: the TA hooks (RAS / XGMI initialisation
-  refused, so the loader unloads those TAs), PrepareMp1ForUnload through the SMU (refused; asked only in a reset with RAS), a device
-  run of the load against a PSP model; Renoir's MP0 12.0.0 has no FirmwarePspSmu variant (G-PSP1200, R4).)
+  (AmdGfx9DeviceEnginesTest: no source, a missing file named, files that do not parse). Renoir's MP0 12.0.0 has no FirmwarePspSmu
+  variant (G-PSP1200, R4). The XGMI TA is the hive code's on bare metal (FirmwarePspSmu.md 7.2 step 13); this driver binds no VF and
+  no hive code exists yet (XGMI hives are outside the unit's bring-up, 9.2).)
 - [gap] F4 Temperature for the probe through FirmwarePspSmu's THM layouts (15.7); SMU start. (Done: CTF_TEMP through `AmdFwThermal` on
   Vega 10/12 (THM 9.0) and Vega 20 (THM 11.0.2), all-ones refused; the firmware device adapter. Gap G-SMUVRAM: the discrete SMU start
   (FirmwarePspSmu.md 7.3 / 7.6) and the metrics-table temperature of the Raven family, Renoir, Arcturus and Aldebaran need SMU tables
@@ -527,7 +677,33 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 ### I. Video and others (13.2, 13.2a, 13.3)
 
-- [ ] I1 Video per VideoCodecs.md (UVD 7 / VCE 4, VCN 1.0 / 2.x).
+- [ ] I1 Video per VideoCodecs.md (UVD 7 / VCE 4, VCN 1.0 / 2.x). Wave 2 implementation pass 4 of the fourth round: VCN 1.0 / JPEG 1.0
+  for Raven, Picasso and Raven2 is done (`AmdGfx9Video`, D59, D60): the `_vcn` image through the PSP (UcodeId Vcn after the SMU slot),
+  the VCPU buffer laid out by `vcn_layout` with the PSP holding the firmware (window 0 at the PSP's answer, offset 0), four 2 KiB rings in
+  GTT (decode, two encode, JPEG with 256 bytes more for the patch), PowerUpVcn (0x0C) before the first VCN register and PowerDownVcn
+  (0x0B) after the stop, the static VCN 1.0 start of 7.6 with VCN power gating and MGCG from 15.2, the JPEG 1.0 ring start and its
+  64-dword patch at wptr + 512 (VideoCodecs.Sequences.md 7), the decode (SCRATCH9), encode (read pointer moves) and JPEG (JPEG_PITCH)
+  ring tests of 18.6 at 1 us x 100 ms, the stop with the tiles gated, IH client 0x10 sources 124 / 119 / 120 / 126 to their rings
+  (`route_video_interrupt`), and the device start / stop / suspend / resume / reset around it. AmdGfx9VideoTest runs it against a VCN 1.0
+  model (`tests/FakeAmdGfx9Vcn.hpp`: PGFSM tiles, VCPU boot, LMI idle, the three ring kinds executing their test packets) on all three
+  chips, with every failure (other chip, no image, bad image, each of the five allocations, a refusing SMU, tiles that never answer, a
+  VCPU that never boots after ten resets, each ring that never runs, a dead device, a second start, a refused power-down) and the kept
+  buffers of a suspend. Open in I1: UVD 7.0 / VCE 4.0 on Vega 10/12/20 (with the MMSCH path of I2 on a VF), VCN 2.2 on Renoir / Green
+  Sardine (behind G-PSP1200 for Renoir), VCN 2.5 / 2.6 on Arcturus / Aldebaran, VCN 1.0 DPG (not used on the Raven family, 15.2), and
+  the upper codec device over the rings (G-VIDEOSUBMIT).
+  Wave 2 implementation pass 5 of the fifth round: UVD 7.0 on Vega 10 / 12 and UVD 7.2 on Vega 20 (both instances) is done
+  (`AmdGfx9Uvd` on VideoCodecs' `AmdVideoUvd7`, D61, D62): the `_uvd` image through the PSP as UVD and UVD1, the harvest fuse, a VCPU
+  buffer laid out by `uvd_layout` for 40 sessions with the PSP holding the firmware, the decode ring and both encode rings in GTT,
+  every instance prepared before the first boot, the boot of 7.4 (ten tries of 100 x 10 ms), the decode and encode ring tests at
+  1 us x 100 ms, the stop, buffers kept over a suspend or reset, IH clients 0x10 / 0x0E sources 124 / 119 / 120 to instance and ring
+  (`route_uvd_interrupt`), and the device start after the bring-up. AmdGfx9UvdTest runs it against a UVD 7 model
+  (`tests/FakeAmdGfx9Uvd.hpp`: harvest fuse, VCPU boot, UVD_STATUS, the decode ring running its PACKET0 writes, the encode rings
+  moving their read pointers) on all three chips, with every failure (no image, bad image, old firmware, no UVD1 address, both
+  instances harvested, a dead fuse read, each of the eight allocations, a VCPU that never boots on either instance, each of the six rings
+  that never runs, a second start) and the kept buffers of a suspend; AmdGfx9DeviceStartTest runs the Vega 20 device with a `_uvd` file
+  (16 LOAD_IP_FW, window 0 of each instance at the PSP's answer). Still open in I1: VCE 4.0 (G-VCE4START: VideoCodecs.md has no
+  bare-metal VCE 4 start), the MMSCH path of a Vega 10 VF (I2 is built; calling it needs the VCE 4 part as well), UVD 7 clock gating
+  (G-UVD7CG), VCN 2.x, and G-VIDEOSUBMIT.
 - [x] I2 MMSCH 1.0 descriptor table for a Vega 10 VF (13.2a). `AmdGfx9MmschTable` writes the 8-dword header and the UVD 7.0
   (steps 1-8, PSP and driver-loaded windows, the instance-0 OFFSET0 quirk, harvested instance skipped whole) and VCE 4.0 (steps 1-6)
   lists in either append order; `mmsch_start` programs VCE_MMSCH_VF_CTX_ADDR/VMID/SIZE, clears RESP, has the ring owner zero the
@@ -565,13 +741,16 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
   engine-hung flag, the POST through AtomBios asic_init with the kept VBIOS, the VRAM-lost check by the reset magic, the GART rebuilt
   and the bring-up again `in_reset` (`AmdGfx9Reset`, `AmdGfx9Device::reset_asic`; AmdGfx9ResetTest, AmdGfx9SmuTest,
   AmdGfx9BringUpTest, AmdGfx9DeviceEnginesTest, AmdGfx9RegistrationTest; D51, D52). BACO and its RAS doorbell-interrupt rule are
-  G-SMUVRAM (BACO support and the BACO messages belong to the started discrete SMU). Not yet run at device level against a PSP model
-  (P1).
-- [ ] K4 GFX RAS: EDC init, error counters, fault cleaner, GDS clear, GPR init (15.8, Vega.Ras.md). (Done: `AmdGfx9Ras`: the counter
+  G-SMUVRAM (BACO support and the BACO messages belong to the started discrete SMU). At device level (wave 2 implementation pass 3,
+  AmdGfx9DeviceStartTest): Vega 20 and Vega 10 mode 1 through the PSP model with the configuration space restored, the memory
+  controller's all-ones window, the POST, the VRAM loss counted, the GART rebuilt and the load again; a PSP that does not answer in the
+  reset (kResetFailed, the device reports it and refuses the next reset); Picasso mode 2 (DeviceDriverReset 2, GFXOFF left first, no VRAM
+  loss); the Raven 0x15DD request dropped with nothing written; PrepareMp1ForUnload in a Vega 20 reset with RAS.
+- [gap] K4 GFX RAS: EDC init, error counters, fault cleaner, GDS clear, GPR init (15.8, Vega.Ras.md). (Done: `AmdGfx9Ras`: the counter
   query and reset of every GC counter register of Vega 20, Arcturus and Aldebaran from the generated tables, the UTC groups of both
-  layouts, the Aldebaran error-status registers and MMHUB 1.7 counters, the GDS clear on a compute ring, AmdGfx9RasTest, decision D40.
-  Open: the GPR initialisation and the fault cleaner, whose shader binaries the document describes but does not give (G-RASSHADERS);
-  calling the GDS clear and the counter reset from the cold-boot bring-up is P1.)
+  layouts, the Aldebaran error-status registers and MMHUB 1.7 counters, the GDS clear on a compute ring, AmdGfx9RasTest, decision D40;
+  the cold-boot late init of 18 step 11 calls the GDS clear and the counter reset (`step_ras_late_init`, D56, AmdGfx9BringUpTest).
+  Gap G-RASSHADERS: the GPR initialisation and the fault cleaner need shader binaries the document describes but does not give.)
 
 ### L. User interface and rendering (11, 17)
 
@@ -592,7 +771,8 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
 
 ### N. Quirks (16)
 
-- [ ] N1 Section 16 workarounds not covered by the items above. (The memory width of 9.8 / 16 is done in implementation pass 5:
+- [gap] N1 Section 16 workarounds not covered by the items above. Every row is done except two that are recorded gaps: the DCN 1.0
+  SDPIF save (G-SDPIF, its register is in no companion) and the BACO doorbell-interrupt rule (G-SMUVRAM, with BACO). (The memory width of 9.8 / 16 is done in implementation pass 5:
   `AmdGfx9Vbios` reads the VBIOS (VRAM copy or ROM port), the VRAM-info or integrated-system width, the DF 3.6 channel fallback and
   the Vega 10 VF 2048 bits (AmdGfx9VbiosTest, AmdGfx9RegistrationTest, D50; G-DFCHAN, G-DF21). Checked row by row in implementation
   pass 4: the dummy reads (B8),
@@ -611,11 +791,18 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
   masks of Vega.Mi300.md 2.3 and the memory partition of a compute partition; doorbell layout 1, the NBIO 7.9 DOORBELL0/S2A routing
   words for every SDMA slot, the IH and VCN, the XCC_DOORBELL_FENCE values, the SMN address of another AID; the XCC-local packet
   register offset and the GC 9.4.3 golden values), AmdGfx9Mi300TopologyTest. Using them in a bring-up is O2.
-- [ ] O2 Bring-up of Vega.Mi300.md sections 3-9.
+- [x] O2a Vega.Mi300.md 2.1, 2.2, 3 step 1, 4-7 and 9.5 as blocks: the generated register companion, per-instance access with the SMN
+  path, GFXHUB 1.2 / MMHUB 1.8, NBIO 7.9 init and doorbell routes, the OSSSYS 4.4.2 IH (D63) and the IV routing of 6.1-6.6, SDMA 4.4.x
+  (AmdGfx9Mi300HubTest, AmdGfx9Mi300BlocksTest; wave 2 implementation pass 6 of the sixth round).
+- [ ] O2 The rest of the bring-up: the graphics core per XCC (Vega.Mi300.md 8.1-8.10: constants, RLC, MEC load and partition set-up,
+  KIQ and kernel queues per XCC, interrupt enables, CU masks, watchdog / idle / queue reset, clock gating), the memory ranges and MTYPE
+  rules of 9.1-9.4, and the device that runs section 3 in order with these blocks (GMC, IH, PSP and SMU, GFX, SDMA). Open because the
+  passes ran out, not because of a missing layer; the discovery copy needs R7 for NBIO segment 8 (G-MI300SEG8) or the device supplies
+  it.
 
 ### P. Device bring-up
 
-- [ ] P1 Device wiring: the registered probe instance runs the bring-up order of section 18 with the classes above (NBIO, GMC and the
+- [x] P1 Device wiring: the registered probe instance runs the bring-up order of section 18 with the classes above (NBIO, GMC and the
   hubs, IH, PSP and SMU (F3/F4), GC constants, RLC resume, CP resume with the KIQ and the rings, SDMA, ring tests) and the fini of 7.12
   in the order of G13. (Done: `AmdGfx9BringUp` runs steps 3-10 in order and undoes every step that ran when a later one fails; its fini
   follows G13; suspend keeps the memory and resume restores the MQDs (AmdGfx9BringUpTest). `AmdGfx9Device::start` creates it after the
@@ -624,16 +811,31 @@ the host, `[ ]` open, `[gap]` recorded below as an open gap.
   hook refuses: with a firmware source the device starts the engines on Vega 10, Vega 12, Vega 20, Raven, Picasso, Raven2 and
   Arcturus; `facts().engine_blocker` names the reason on Renoir / Green Sardine (G-PSP1200) and Aldebaran (G-MMHUB17). Open: a
   device-level test of a whole start (and of a reset, K3) against a PSP model (the registration test has no firmware source, so it
-  stops at the blocker). The SMU start of the discrete chips after the PSP load is G-SMUVRAM (F4). GFXOFF in the bring-up is done (J6).)
+  stops at the blocker). What it needs, found in wave 2 implementation pass 2: a PSP model on the unit's BAR model (FirmwarePspSmu's
+  `tests/FakeAmdFwPsp.hpp` runs on its own `FakeAmdFwGpu` only, so a `tests/FakeAmdGfx9Psp.hpp` on `FakeAmdGfx9Gpu` with
+  `resolve_psp_registers` for the offsets), GPU-address translation of the device's GTT through the GART table in the VRAM model
+  (the PTEs carry the host DMA addresses), the engine model's ring resolution during `start()` (the device gives its bring-up only once
+  it runs: an accessor to the bring-up object is needed), and synthesised Vega 10 / Vega 20 firmware files (the builders of
+  AmdGfx9PspLoadTest plus sOS / TA containers). The SMU start of the discrete chips after the PSP load is G-SMUVRAM (F4). GFXOFF in the bring-up is done (J6).
+  Wave 2 implementation pass 3: all four are built (`tests/FakeAmdGfx9Psp.hpp`, `tests/FakeAmdGfx9Firmware.hpp`, the GART
+  translation in AmdGfx9DeviceStartTest, `AmdGfx9Device::bring_up_object()` / `engine_platform()`), and AmdGfx9DeviceStartTest runs the
+  whole start, stop, suspend, resume and reset of the registered device on Vega 20, Vega 10, Raven and Picasso (see F3 and K3). The
+  device's DMA memory comes from an arena mapped below 2 GiB in that test, because on the host a bus address is the virtual address
+  and the IH dummy page must lie below 1 TiB (7.1a) inside the 44-bit DMA mask (9.1).)
 
 ## Never run on hardware
 
-Everything. In particular the strap index per NBIO version (A2), the probe's VRAM size from RCC_CONFIG_MEMSIZE on APUs, and the RLCG
+Everything. No MI300 part was available: the MI300 register access, the hub, NBIO 7.9, IH and SDMA 4.4.x sequences (O2a) have only met
+`tests/FakeAmdGfx9Mi300.hpp`, whose segment bases are invented (no MI300 base table is published, Vega.Mi300.md 10). In particular the strap index per NBIO version (A2), the probe's VRAM size from RCC_CONFIG_MEMSIZE on APUs, and the RLCG
 path (B3) have only been checked against register models. The NBIO SMN accesses, the PCIE_BIF RAS clearing order and the IH
 enable writes of both variants (pass 2) have likewise only met the models of `tests/FakeAmdGfx9Gpu.hpp` and `tests/FakeAmdGfx9Smn.hpp`. The hub init values, the
 invalidation-engine handshake (`tests/FakeAmdGfx9Hub.hpp` models the semaphore and ACK as 9.6 describes them), the XGMI and HDP writes
 (pass 3) have only been compared with the document. The MMSCH 1.0 table and mailbox (I2) have only met the command model of
-AmdGfx9MmschTest; no Vega 10 VF was available.
+AmdGfx9MmschTest; no Vega 10 VF was available. The VCN 1.0 start (I1) has only met the model of `tests/FakeAmdGfx9Vcn.hpp`, which
+follows VideoCodecs.md; in particular whether the PSP's LOAD_IP_FW answer carries the VCN image's TMR address on Raven firmware, the
+PGFSM tile split with power gating, and the JPEG 1.0 patch position were never seen on a Raven-family board. The UVD 7 start (I1) has
+only met the model of `tests/FakeAmdGfx9Uvd.hpp`; the instance-1 base 0x9000 of Vega 20, the UVD_CONTEXT_ID ring test (D62) and the
+PSP's answer for UVD1 were never seen on a Vega board.
 
 ## Open gaps
 
@@ -664,8 +866,8 @@ AmdGfx9MmschTest; no Vega 10 VF was available.
 - G-IHPULSE: 14.3 says to "pulse" WPTR_OVERFLOW_CLEAR after an overflow; 13.2a calls the PSP-routed form a "0-then-1 pulse". The unit
   writes 1 then 0 (the field is a write-one clear, and leaving it 1 would hide the next overflow); the enable step of the Vega 20 variant
   writes 0, 1, 0 as 14.2 step 8 says.
-- G-SOFTRING: the 16 KiB soft ring of 14.1 (faults re-queued by software) belongs to the retry-fault path (D8 of 9.7, not yet written);
-  `AmdGfx9Ih` only marks it enabled (14.2 step 9).
+- G-SOFTRING (closed by D55): the 16 KiB soft ring of 14.1 is AmdgpuCore's `AmdCoreSoftIhRing` inside the fault path
+  (`AmdGfx9Faults`); `AmdGfx9Ih` marks it enabled (14.2 step 9) and hands its fault entries over.
 - G-CPFAULT: 7.5 step 8 / 14.4 do not say whether the bad-opcode and privileged-register enables are also set on the MEC1 pipes; the unit
   sets them on CP_INT_CNTL_RING0 only (and nothing on Arcturus / Aldebaran, which have no graphics ring). `set_cp_interrupt` can set
   them per MEC1 pipe when the compute bring-up (G10) needs it.
@@ -739,6 +941,18 @@ AmdGfx9MmschTest; no Vega 10 VF was available.
 - G-IBSTATUS (G12): 10.9 sets the DE payload's ib_completion_status to PREEMPTED on resume without giving the value. The unit uses 1
   (the reference tree's IB_COMPLETION_STATUS_PREEMPTED, read for the fact only); Vega.Structures.md should list the values.
 
+- G-VIDEOSUBMIT (I1): the VCN 1.0 rings exist and pass their tests, but no decode or encode job is submitted: VideoCodecs' upper
+  `AmdVideoCodecDevice` needs a ring object with fences and an interrupt path over this unit's GTT buffers and IH, and linking it would
+  pull the software codecs into the unit (R6). Until then `AmdGfx9Device` offers no `video_codec()`; the rings are reached only by the
+  ring tests. Not a hardware limit.
+
+- G-VCE4START (I1): VideoCodecs.md gives VCE 4.0 only as the MMSCH table of a VF (13.2a, built as I2) and its register list; the
+  bare-metal VCE 4.0 start (the VCPU cache windows of the encoder, its boot and status poll, its ring registers) is not in the document,
+  and VideoCodecs' own status records the same (S5b). So the `_vce` file is not read, no VCE image is put in the PSP plan and the
+  encoder of Vega 10/12/20 stays off; UVD 7's own encode rings are started instead. The document should give the VCE 4 start.
+- G-UVD7CG (I1): Vega.md 15.2 gives no UVD clock or power gating for discrete Vega, and VideoCodecs.md has no UVD 7 clock-gating
+  sequence (its MGCG sequences are for VCN). The UVD clocks are left as the boot left them (ungated). Power use only, not function.
+
 - G-PSP1200: Vega.md 1.3 gives Renoir MP0 12.0.0, but FirmwarePspSmu's `psp_traits` knows 12.0.1 (Green Sardine) and not 12.0.0, so
   `psp_supported(Chip::kRenoir)` is false and the PSP load cannot start on Renoir (request R4). Nothing is faked: the plan reports kNoPsp
   to its caller there.
@@ -750,6 +964,11 @@ AmdGfx9MmschTest; no Vega 10 VF was available.
   discovery) has no register in any companion, so the channel fallback of 9.8 is not available there: when the VBIOS gives no width
   the width is reported unknown (`VramWidthSource::kNone`). The companion should list the DF 1.7-driver register.
 
+- G-GECCDEFAULT (D57): whether ECC is "enabled by default" (the GECC policy's `default_ecc_enabled`) comes from umc_info 3.3 / 4.0
+  only (taken from the reference driver, which keeps it off for umc_info 3.1 / 3.2 whatever the ECC bit says); AmdAtomMemoryInfo's
+  `AtomEccInfo` does not say which revision it read, and the GFX9 boards are taken to carry 3.1 / 3.2, so the unit keeps it off. With
+  the dynamic boot configuration on a board that carries umc_info 3.3 with ECC on by default (possibly Aldebaran, which is blocked by
+  G-MMHUB17), a GECC that is off would then stay off where the reference enables it for the next boot (a GECC that is on stays on). AtomBios's ECC reader should report the revision or the default.
 - G-SMUVRAM (F4, K3, J6): every SMU table of every GFX9 chip (the powerplay tables of Vega 10/12/20 and Raven, the swsmu driver table
   of Arcturus, Renoir and Aldebaran) is VRAM-only in FirmwarePspSmu's generated tables (`TableBuffer::vram_only`,
   `PowerplayTableInfo::vram_only`), and FirmwarePspSmu's buffers need a CPU byte view (`GpuBuffer::cpu`). The shared layer maps BAR 0
@@ -765,11 +984,25 @@ AmdGfx9MmschTest; no Vega 10 VF was available.
 - G-DIEID (6.5, 9.8): Aldebaran's golden die table and the UMC 6.7 channel-index table are picked by "the die ID read from SMUIO", but
   no companion gives that SMUIO register. The device uses die 0 for both (`BringUpParams::die_id`, `UmcRasParams::die_id`); the second
   die of an MI250 would get die 0's tables. Aldebaran's engines are blocked anyway (G-MMHUB17). The companion should list the register.
+- G-MI300SEG8 (Vega.Mi300.md 2.1, 7.2): NBIO 7.9 uses register segment 8 (DOORBELL0_CTRL_ENTRY_n, BIFC_DOORBELL_ACCESS_EN_PF,
+  BIFC_GFX_INT_MONITOR_MASK), but AmdgpuCore's `IpEntry` keeps `kMaxSegments` = 8 bases (segments 0-7), so the discovery parser
+  drops it. `mi300_bases_from_discovery` takes segment 8 as an argument and fails without it (R7).
 - G-SDPIF (9.9, 16, M1): DCHUBBUB_SDPIF_MMIO_CNTRL_0, which the Raven family must save before S3 and restore after it, is in no
   DisplayCore or Vega register companion (DisplayCore.RegistersDcn10Dcn20.md has the other DCHUBBUB_SDPIF registers only), so the save
   cannot be written; the companion should list it.
 
 ## Integration requests
+
+- R7 (AmdgpuCore owner): raise `amd_core::kMaxSegments` from 8 to at least 9 (the MI300 NBIO 7.9 entry lists nine bases; segment 8
+  holds the doorbell routing registers of Vega.Mi300.md 7.2), so that `mi300_bases_from_discovery` can take every base from the table
+  (G-MI300SEG8). Nothing in this unit depends on the change: the device passes segment 8 in until then.
+
+- R6 (kernel build / AmdVideo owner): `AmdGfx9Video.cpp` uses the AmdVideo library (src/Hardware/VideoCodec/AMD/VideoCodecs:
+  AmdVideoCatalog, AmdVideoMemory, AmdVideoShared, AmdVideoEngine, AmdVideoDpg, AmdVideoVcn, AmdVideoJpeg, AmdVideoJpeg10Ring,
+  AmdVideoPackets, AmdVideoInterrupt, and since the UVD 7 part AmdVideoUvd7 and AmdVideoFirmware). The manifest does not name it in a `needs` line, because @needs would then link the whole library
+  into every device test and its codec device needs the software codecs, which no unit provides (the same as Navi2x R11); the tests list
+  those sources. The kernel image must link the AmdVideo library whenever this unit is linked. Please either make it a needed unit whose
+  codec-device part is optional, or link it for the AMD GPU units in the kernel build.
 
 - R5 (shared driver layer owner): the VBIOS sources of AtomBios.md 7.1.1 that need the platform (the ACPI ATRM method and VFCT table,
   the PCI expansion ROM BAR, the ROM the platform firmware handed over) are not lent by `DriverServices`. An APU's VBIOS is normally
@@ -800,6 +1033,7 @@ AmdGfx9MmschTest; no Vega 10 VF was available.
 
 ```
 python3 -I src/Hardware/GraphicsProcessingUnit/AMD/Vega/generate_registers.py   # regenerate the tables (fails on a companion error)
+python3 -I src/Hardware/GraphicsProcessingUnit/AMD/Vega/generate_mi300_registers.py   # the MI300 tables of Vega.Mi300Registers.md
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Vega
 ```
 
@@ -809,7 +1043,7 @@ layouts with `python3 -I src/Hardware/GraphicsProcessingUnit/AMD/Vega/generate_s
 Tests: AmdGfx9ResetTest, AmdGfx9VbiosTest, AmdGfx9PacketsTest, AmdGfx9ChipTest, AmdGfx9SwizzleTest, AmdGfx9MetadataTest (single thread, KernelStubs), AmdGfx9GoldenTest, AmdGfx9GcTest, AmdGfx9RegistrationTest, AmdGfx9NbioTest,
 AmdGfx9ReadMmrTest, AmdGfx9IhTest, AmdGfx9GmcTest, AmdGfx9CpTest, AmdGfx9SdmaTest, AmdGfx9GfxPowerTest, AmdGfx9ClearStateTest, AmdGfx9RlcTest,
 AmdGfx9GfxFiniTest, AmdGfx9AldebaranTest, AmdGfx9DiscoveryTest, AmdGfx9MemoryTest, AmdGfx9PspLoadTest, AmdGfx9MmschTest, AmdGfx9RasTest,
-AmdGfx9Mi300TopologyTest, AmdGfx9UmcRasTest, AmdGfx9BringUpTest, AmdGfx9DeviceEnginesTest (HostThreads.cpp;
+AmdGfx9Mi300TopologyTest, AmdGfx9Mi300HubTest, AmdGfx9Mi300BlocksTest, AmdGfx9UmcRasTest, AmdGfx9BringUpTest, AmdGfx9DeviceEnginesTest, AmdGfx9FaultsTest, AmdGfx9DeviceStartTest, AmdGfx9VideoTest, AmdGfx9UvdTest (single thread, KernelStubs) (HostThreads.cpp;
 AmdGfx9SdmaTest and AmdGfx9GfxPowerTest use one thread, the others real threads). One test: `scripts/driver-unit-check.sh
 src/Hardware/GraphicsProcessingUnit/AMD/Vega --test AmdGfx9IhTest`. AmdGfx9NbioTest, AmdGfx9ReadMmrTest, AmdGfx9IhTest and AmdGfx9GcTest
 were also built with `-fsanitize=thread` (the sources of `python3 -I scripts/driver_units.py test-command <Test> --unit
@@ -842,7 +1076,34 @@ aperture and PDB0 values, the 9.7 IV decode, the 15.6 method table and the Raven
 DF_CS_UMC_AON0_DfGlobalCtrl, so the 7.5 step 4 TCP hash and the 9.8 UMC 6.7 hash terms were always off (D53, `test_df_hash` in
 AmdGfx9UmcRasTest). Recorded: G-DFHASH, G-DIEID, G-SDPIF. No file outside the unit's ownership is changed.
 
-Last check (this review, 2026-12-29): `driver-unit-check.sh --clean` passed: compile x86_64, aarch64, riscv64 ok (34 sources, 0
+Last check (wave 2 implementation pass 6 of the sixth round, 2026-12-30): `driver-unit-check.sh` passed: compile x86_64, aarch64,
+riscv64 ok (43 sources, 0 warnings), loongarch64 ok (86 toolchain notes, the triple-implied note); all 37 tests passed, the new
+AmdGfx9Mi300HubTest and AmdGfx9Mi300BlocksTest included, and AmdGfx9IhTest / AmdGfx9FaultsTest unchanged after the IhProfile change
+(D63). Mutation: F32 polling on bare metal instead of a VF in the SDMA 4.4.x queue resume made AmdGfx9Mi300BlocksTest fail in 3
+checks. (After the check only this status file changed.)
+
+Check before that (wave 2 implementation pass 5 of the fifth round, 2026-12-30): `driver-unit-check.sh` passed: compile x86_64, aarch64,
+riscv64 ok (38 sources, 0 warnings), loongarch64 ok (76 toolchain notes, the triple-implied note); all 35 tests passed, the new
+AmdGfx9UvdTest included. Mutation: never stopping the second Vega 20 instance after a failed start (`touched` only on instance 0) made
+AmdGfx9UvdTest fail in 11 checks. (After the check only this status file changed.)
+
+Check before that (wave 2 implementation pass 4 of the fourth round, 2026-12-30): `driver-unit-check.sh` passed: compile x86_64, aarch64,
+riscv64 ok (37 sources, 0 warnings), loongarch64 ok (74 toolchain notes, the triple-implied note); all 34 tests passed, the new
+AmdGfx9VideoTest included. Mutation: never running the VCN 1.0 stop (tiles left on) and marking the engine running before its start
+succeeded made AmdGfx9VideoTest fail in 13 checks. (After the check only this status file changed.)
+
+Check before that (wave 2 implementation pass 3 of the third round, 2026-12-30): `driver-unit-check.sh` passed: compile x86_64, aarch64,
+riscv64 ok (36 sources, 0 warnings), loongarch64 ok (72 toolchain notes, the triple-implied note); all 33 tests passed, the new
+AmdGfx9DeviceStartTest included. Mutations: running the reset's reload not `in_reset` (no PrepareMp1ForUnload) made
+AmdGfx9DeviceStartTest fail; binding the GTT one page off made it fail in 116 checks; before D58 every Raven-family start in it stopped
+at the RLC step. (After the check only a comment at the top of `AmdGfx9Device.hpp` changed.)
+
+Check before that (wave 2 review pass 1, 2026-12-30): `driver-unit-check.sh` passed: compile x86_64, aarch64, riscv64 ok (35 sources, 0
+warnings), loongarch64 ok (70 toolchain notes, the triple-implied note); all 31 tests passed. Mutations: reporting every fault as
+ring 1 (no soft-ring hand-over) made AmdGfx9FaultsTest fail; a KIQ write-then-wait with the VMID bit as reference made
+AmdGfx9BringUpTest fail.
+
+Check before that (this review, 2026-12-29): `driver-unit-check.sh --clean` passed: compile x86_64, aarch64, riscv64 ok (34 sources, 0
 warnings), loongarch64 ok (68 toolchain notes); all 30 tests passed.
 
 Check before that (wave 2 implementation pass 6, 2026-12-29): compile x86_64, aarch64, riscv64 ok (34 sources, 0 warnings), loongarch64 ok

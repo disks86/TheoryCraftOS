@@ -305,26 +305,42 @@ class FakeIntelGen6Streamer {
   }
 
   // XY_SRC_COPY_BLT (Blitter companion 3): BR13 (destination pitch 15:0, ROP 23:16, colour depth 25:24), BR22 / BR23 destination
-  // top-left and bottom-right (exclusive), BR09 destination base, BR26 source top-left, BR11 source pitch, BR12 source base. The model
-  // copies linear 32-bit pixels with ROP 0xCC (source copy) and both write-enable bits; anything else is reported, not drawn.
+  // top-left and bottom-right (exclusive), BR09 destination base, BR26 source top-left, BR11 source pitch, BR12 source base; BR00 bit 15
+  // a tiled source, bit 11 a tiled destination, X-tiled (BCS_SWCTRL is never loaded: a batch's MI_LOAD_REGISTER_IMM is reported), the
+  // pitch then in dwords, the base page aligned, and with the bit-6 swizzle of 9.6 (X: bit 6 ^ bit 9 ^ bit 10 of the offset) when
+  // ARB_MODE bit 4 says the GT swizzles. The model copies 32-bit pixels with ROP 0xCC (source copy) and both write-enable bits;
+  // anything else is reported, not drawn.
+  static uint64_t blit_address(uint64_t base, bool tiled, uint32_t pitch, uint32_t x_bytes, uint32_t y, bool swizzle) {
+    if (!tiled) return base + uint64_t(y) * pitch + x_bytes;
+    uint64_t offset = (uint64_t(y / 8u) * (pitch / 512u) + x_bytes / 512u) * 4096u + (y % 8u) * 512u + x_bytes % 512u;
+    if (swizzle) offset ^= (((offset >> 9) ^ (offset >> 10)) & 1u) << 6;
+    return base + offset;
+  }
   void xy_src_copy(uint64_t at_address) {
     uint32_t w[8] = {};
     for (uint32_t i = 0; i < 8; ++i)
       if (!load(at_address + 4 * i, &w[i], "XY_SRC_COPY_BLT")) return;
-    if ((w[0] & ((1u << 15) | (1u << 11))) != 0) { violation("model: tiled XY_SRC_COPY_BLT"); return; }
     if ((w[0] & (3u << 20)) != (3u << 20) || ((w[1] >> 24) & 3u) != 3u || ((w[1] >> 16) & 0xFFu) != 0xCCu) {
       violation("model: XY_SRC_COPY_BLT other than a 32-bit source copy");
       return;
     }
-    const int32_t dst_pitch = static_cast<int16_t>(w[1] & 0xFFFFu), src_pitch = static_cast<int16_t>(w[6] & 0xFFFFu);
+    const bool src_tiled = (w[0] & (1u << 15)) != 0, dst_tiled = (w[0] & (1u << 11)) != 0;
+    const bool swizzle = (reg(0x4030) & (1u << 4)) != 0;   // ARB_MODE: bit-6 swizzling of tiled surfaces (9.6)
+    int32_t dst_pitch = static_cast<int16_t>(w[1] & 0xFFFFu), src_pitch = static_cast<int16_t>(w[6] & 0xFFFFu);
+    if (dst_tiled) dst_pitch *= 4;
+    if (src_tiled) src_pitch *= 4;
     const uint32_t x1 = w[2] & 0xFFFFu, y1 = w[2] >> 16, x2 = w[3] & 0xFFFFu, y2 = w[3] >> 16;
     const uint32_t sx = w[5] & 0xFFFFu, sy = w[5] >> 16;
     if (x2 <= x1 || y2 <= y1 || dst_pitch <= 0 || src_pitch <= 0) { violation("13.3: empty or negative XY_SRC_COPY_BLT"); return; }
+    if ((src_tiled && ((w[7] & 0xFFFu) != 0 || src_pitch % 512 != 0)) || (dst_tiled && ((w[4] & 0xFFFu) != 0 || dst_pitch % 512 != 0))) {
+      violation("13.3: an X-tiled blit operand off a page or with a pitch that is not whole tiles");
+      return;
+    }
     for (uint32_t y = 0; y < y2 - y1; ++y) {
       for (uint32_t x = 0; x < x2 - x1; ++x) {
         uint32_t v = 0;
-        if (!load(uint64_t{w[7]} + uint64_t(sy + y) * uint32_t(src_pitch) + 4u * (sx + x), &v, "blit source")) return;
-        store(uint64_t{w[4]} + uint64_t(y1 + y) * uint32_t(dst_pitch) + 4u * (x1 + x), v, "blit destination");
+        if (!load(blit_address(w[7], src_tiled, uint32_t(src_pitch), 4u * (sx + x), sy + y, swizzle), &v, "blit source")) return;
+        store(blit_address(w[4], dst_tiled, uint32_t(dst_pitch), 4u * (x1 + x), y1 + y, swizzle), v, "blit destination");
       }
     }
     ++blits_;

@@ -106,6 +106,53 @@ inline constexpr uint32_t kPspRegIhRbCntlRing1 = 1;
 inline constexpr uint32_t kPspRegIhRbCntlRing2 = 2;
 }  // namespace ih_reg
 
+// The NBIO steps of IH init (14.2 steps 2 and 5): the interrupt control with the dummy page, and the IH doorbell range (nothing on a
+// VF). False when the NBIO refused.
+class IAmdGfx9IhNbio {
+ public:
+  [[nodiscard]] virtual bool ih_interrupt_control(uint64_t dummy_page_bus_address) = 0;
+  [[nodiscard]] virtual bool ih_doorbell_range(uint32_t ih_doorbell_index, bool enable) = 0;
+
+ protected:
+  constexpr IAmdGfx9IhNbio() = default;
+  ~IAmdGfx9IhNbio() = default;
+};
+
+// AmdGfx9Nbio's steps (NBIO 6.1, 7.0, 7.4) behind IAmdGfx9IhNbio.
+class AmdGfx9NbioIhSteps final : public IAmdGfx9IhNbio {
+ public:
+  explicit AmdGfx9NbioIhSteps(AmdGfx9Nbio* nbio) : nbio_(nbio) {}
+  bool ih_interrupt_control(uint64_t dummy_page_bus_address) override {
+    return nbio_ != nullptr && nbio_->program_interrupt_control(dummy_page_bus_address) == NbioStatus::kOk;
+  }
+  bool ih_doorbell_range(uint32_t ih_doorbell_index, bool enable) override {
+    return nbio_ != nullptr && nbio_->set_ih_doorbell_range(ih_doorbell_index, enable) == NbioStatus::kOk;
+  }
+
+ private:
+  AmdGfx9Nbio* nbio_;
+};
+
+// What 14.1-14.3 depend on in one OSSSYS: the variant, which rings exist, where IH_CHICKEN and IH_RETRY_INT_CAM_CNTL are, and when
+// step 3 sets IH_CHICKEN.MC_SPACE_GPA_ENABLE.
+enum class IhGpaRule : uint8_t {
+  kNever,
+  kBusRings,          // when ring 0 uses bus addresses (OSSSYS 4.3.0, Renoir; OSSSYS 4.4.2 on bare metal, Vega.Mi300.md 6.3 step 3)
+  kDirectLoad,        // when firmware is loaded directly (OSSSYS 4.2.1)
+};
+struct IhProfile {
+  IhVariant variant = IhVariant::kVega10;
+  bool ring_present[kIhRingCount] = {true, false, false};
+  uint32_t chicken = ih_reg::kChicken;
+  uint32_t retry_int_cam_cntl = ih_reg::kRetryIntCamCntl;
+  IhGpaRule gpa = IhGpaRule::kNever;
+  bool gpa_bare_metal_only = false;   // the rule applies only off a VF (the PSP does not program it on OSSSYS 4.4.2 either)
+};
+IhProfile ih_profile(Chip chip);
+// OSSSYS 4.4.2 of the MI300 family (Vega.Mi300.md 6.2, 6.3): the Vega 20 variant with rings 0 and 1, IH_CHICKEN at 0x18D,
+// IH_RETRY_INT_CAM_CNTL at 0xEA, GPA mode on bare metal when the rings use bus addresses.
+IhProfile ih_profile_mi300();
+
 // The parts of IH init that belong to other blocks.
 class IAmdGfx9IhPlatform {
  public:
@@ -117,6 +164,18 @@ class IAmdGfx9IhPlatform {
  protected:
   constexpr IAmdGfx9IhPlatform() = default;
   ~IAmdGfx9IhPlatform() = default;
+};
+
+// The VM fault entries (9.7, AmdgpuCore.md 9.12) of every ring are offered here before the dispatch table (AmdGfx9Faults).
+class IAmdGfx9FaultSink {
+ public:
+  // True: the entry is a VM fault and was consumed. `ring` is the IH ring (0-2) it came from; `ring_processed` the timestamp of the
+  // last entry of that ring's previous pass (0: none yet), for the fault filter.
+  virtual bool fault_entry(const amd_core::IvEntry& iv, uint32_t ring, uint64_t ring_processed) = 0;
+
+ protected:
+  constexpr IAmdGfx9FaultSink() = default;
+  ~IAmdGfx9FaultSink() = default;
 };
 
 // One ring's memory: `memory` the CPU view (exactly the ring's bytes / 4 words), `gpu_address` what the IH writes to (256-byte aligned),
@@ -151,7 +210,13 @@ class AmdGfx9Ih {
   // `doorbells` is the doorbell BAR (may be null when config.use_doorbells is false).
   AmdGfx9Ih(amd_core::AmdCoreMmio& mmio, Chip chip, const Bases& bases, AmdGfx9Nbio& nbio, amd_core::AmdCoreWriteback& writeback,
             driver::IRegisterSpace* doorbells)
-      : mmio_(mmio), chip_(chip), variant_(ih_variant(chip)), osssys_(bases.osssys), nbio_(nbio), wb_(writeback), doorbells_(doorbells) {}
+      : mmio_(mmio), profile_(ih_profile(chip)), variant_(profile_.variant), osssys_(bases.osssys), nbio_adapter_(&nbio),
+        nbio_(nbio_adapter_), wb_(writeback), doorbells_(doorbells) {}
+  // Another OSSSYS (the MI300 family's 4.4.2, Vega.Mi300.md 6.3) at segment base `osssys_base`, with its NBIO steps behind `nbio`.
+  AmdGfx9Ih(amd_core::AmdCoreMmio& mmio, const IhProfile& profile, uint32_t osssys_base, IAmdGfx9IhNbio& nbio,
+            amd_core::AmdCoreWriteback& writeback, driver::IRegisterSpace* doorbells)
+      : mmio_(mmio), profile_(profile), variant_(profile.variant), osssys_(osssys_base), nbio_adapter_(nullptr), nbio_(nbio),
+        wb_(writeback), doorbells_(doorbells) {}
   ~AmdGfx9Ih();
   AmdGfx9Ih(const AmdGfx9Ih&) = delete;
   AmdGfx9Ih& operator=(const AmdGfx9Ih&) = delete;
@@ -171,6 +236,15 @@ class AmdGfx9Ih {
   uint32_t process_all(const amd_core::AmdCoreIrqTable& table);
   // Ring 0 has entries (reads memory only; for the fast interrupt routine).
   bool pending() const;
+  // The fault sink (null: none, the fault entries go to the table). Set before init or while the IH is off.
+  void set_fault_sink(IAmdGfx9FaultSink* sink) { __atomic_store_n(&fault_sink_, sink, __ATOMIC_RELEASE); }
+  // The timestamp of the last entry of a ring's last processing pass (0: none).
+  uint64_t processed_timestamp(uint32_t ring) const {
+    return ring < kIhRingCount ? __atomic_load_n(&rings_[ring].processed_ts, __ATOMIC_ACQUIRE) : 0;
+  }
+  // The timestamp of the newest entry the IH wrote to a ring (the entry before its write pointer), without touching the read side
+  // (AmdgpuCore.md 9.12 step 7, the filter expiry); 0 on a ring never written. False: the ring is absent or the IH is off.
+  [[nodiscard]] bool last_written_timestamp(uint32_t ring, uint64_t* out) const;
 
   uint64_t overflows(uint32_t ring) const { return ring < kIhRingCount ? rings_[ring].overflows : 0; }
   bool overflowed_in_software(uint32_t ring) const { return ring < kIhRingCount && rings_[ring].sw_overflow; }
@@ -195,6 +269,7 @@ class AmdGfx9Ih {
     uint32_t doorbell_dword = 0;
     IhRingRegisterIndices regs{};
     uint64_t overflows = 0;
+    uint64_t processed_ts = 0;
     bool sw_overflow = false;
   };
   static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
@@ -208,13 +283,15 @@ class AmdGfx9Ih {
   static bool interrupt_routine(void* context);
 
   amd_core::AmdCoreMmio& mmio_;
-  Chip chip_;
+  IhProfile profile_;
   IhVariant variant_;
   uint32_t osssys_;
-  AmdGfx9Nbio& nbio_;
+  AmdGfx9NbioIhSteps nbio_adapter_;   // the GFX9 NBIO behind IAmdGfx9IhNbio (unused with the profile constructor)
+  IAmdGfx9IhNbio& nbio_;
   amd_core::AmdCoreWriteback& wb_;
   driver::IRegisterSpace* doorbells_;
   IAmdGfx9IhPlatform* platform_ = nullptr;
+  IAmdGfx9FaultSink* fault_sink_ = nullptr;
   IhConfig config_{};
   Ring rings_[kIhRingCount];
   uint64_t unhandled_ = 0;

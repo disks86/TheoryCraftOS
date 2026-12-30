@@ -151,6 +151,8 @@ class AmdR600Runtime {
 
   bool running() const { return asic_ && asic_->running(); }
   AmdR600Asic* asic() { return asic_.get(); }
+  // The HDMI blocks (12.3) while the runtime runs (the mode setter routes them).
+  AmdR600Audio* audio() { return audio_.get(); }
   AmdR600AsicStatus asic_status() const { return asic_status_; }
   AmdR600PowerManager* power() { return power_.get(); }
   const AmdR600PowerTable* power_table() const { return table_ok_ ? table_.get() : nullptr; }

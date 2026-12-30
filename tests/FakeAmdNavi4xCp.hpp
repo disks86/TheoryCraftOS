@@ -21,10 +21,11 @@
 // - FakeNavi4xGartView: GPU (GART) addresses to host memory through the unit's own GART table, so the engines read and write exactly
 //   what the device would. An address outside a mapped page, or a range that leaves the page run, is an error.
 // - FakeNavi4xCpEngine: a command processor that runs a PM4 ring when its doorbell is written: NOP (both forms), SET_UCONFIG_REG,
-//   WRITE_DATA to registers and memory, RELEASE_MEM (32- and 64-bit data), INDIRECT_BUFFER (one level) and the KIQ packets MAP_QUEUES /
-//   UNMAP_QUEUES (recorded). It writes the read pointer back and checks that every commit ends on the 256-dword granule.
+//   WRITE_DATA to registers and memory, RELEASE_MEM (32- and 64-bit data), INDIRECT_BUFFER (one level), the job frame of 10.2 (COND_EXEC
+//   on its slot, WAIT_REG_MEM on memory or a register and the write-then-wait form, decided at once since the engine runs in order;
+//   PFP_SYNC_ME, CONTEXT_CONTROL, ACQUIRE_MEM, RUN_CLEANER_SHADER counted, FRAME_CONTROL recorded) and the KIQ packets MAP_QUEUES / UNMAP_QUEUES (recorded). It writes the read pointer back and checks that every commit ends on the 256-dword granule.
 // - FakeNavi4xMesEngine: a MES pipe that takes 64-dword frames, writes each frame's completion value (or, for a chosen opcode, the
-//   failure word of 10.4) and records the frames (SET_HW_RSRC(_1), ADD_QUEUE, REMOVE_QUEUE, RESET, QUERY_SCHEDULER_STATUS).
+//   failure word of 10.4) and records the frames (SET_HW_RSRC(_1), ADD_QUEUE, REMOVE_QUEUE, RESET, MISC, INV_TLBS, QUERY_SCHEDULER_STATUS).
 #pragma once
 #include <stdint.h>
 #include <functional>
@@ -92,7 +93,16 @@ class FakeNavi4xCpEngine {
   std::vector<Mapped> mapped;
   std::vector<uint32_t> unmapped;   // UNMAP_QUEUES control words
   std::vector<uint32_t> opcodes;
-  uint64_t doorbells = 0, last_doorbell = 0;
+  struct Wait {
+    bool memory;
+    uint64_t target;   // GPU address or register dword
+    uint32_t reference, mask;
+  };
+  std::vector<Wait> waits;
+  std::vector<uint32_t> frame_controls;   // FRAME_CONTROL body words
+  uint64_t doorbells = 0, last_doorbell = 0, cond_execs = 0, cond_skips = 0, cleaner_runs = 0;
+  // 11.x: the 3D device's packets inside an IB (register state and draws are accepted and counted, not rendered).
+  uint64_t draws = 0, state_packets = 0;
 
   void rang(uint64_t wptr) {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -113,6 +123,13 @@ class FakeNavi4xCpEngine {
   void restart() {
     std::lock_guard<std::mutex> guard(mutex_);
     rptr_ = last_doorbell = 0;
+  }
+  // The queue was reset and mapped again with its descriptor restored (15.4): it starts, running, at the driver's write pointer; what
+  // was on the ring before is gone.
+  void skip_to(uint64_t wptr) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    rptr_ = last_doorbell = wptr;
+    running = true;
   }
 
  private:
@@ -194,6 +211,71 @@ class FakeNavi4xCpEngine {
         }
         return length;
       }
+      case g10::cond_exec::kOpcode: {
+        // 10.2: the following exec_count dwords run only while the 32-bit slot reads non-zero.
+        if (count != 3) errors.push_back("COND_EXEC not 4 body dwords");
+        uint32_t* slot = gart_.map(w(1) | uint64_t{w(2)} << 32, 4, errors);
+        if (!slot) return 0;
+        const uint32_t skip = w(4) & 0x3FFF;
+        if (skip == 0) errors.push_back("COND_EXEC count never patched");
+        ++cond_execs;
+        if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != 0) return length;
+        ++cond_skips;
+        return length + skip;
+      }
+      case g10::wait_reg_mem::kOpcode: {
+        // The engine runs in order, so a wait is decided at once: one that would never end is an error.
+        if (count != 5) errors.push_back("WAIT_REG_MEM not 6 body dwords");
+        const uint32_t control = w(1);
+        const uint32_t function = g10::wait_reg_mem::kFunction.take(control), operation = g10::wait_reg_mem::kOperation.take(control);
+        const bool memory = g10::wait_reg_mem::kMemSpace.take(control) == 1;
+        const uint32_t reference = w(4), mask = w(5);
+        uint32_t value = 0;
+        if (operation == 1) {   // write w(2) with the reference, then wait on register w(3)
+          write_register(w(2), reference);
+          waits.push_back({false, w(3), reference, mask});
+          value = static_cast<uint32_t>(gpu_.regs.peek(uint64_t{w(3)} * 4));
+        } else if (memory) {
+          uint32_t* target = gart_.map(w(2) | uint64_t{w(3)} << 32, 4, errors);
+          if (!target) return 0;
+          waits.push_back({true, w(2) | uint64_t{w(3)} << 32, reference, mask});
+          value = __atomic_load_n(target, __ATOMIC_ACQUIRE);
+        } else {
+          waits.push_back({false, w(2), reference, mask});
+          value = static_cast<uint32_t>(gpu_.regs.peek(uint64_t{w(2)} * 4));
+        }
+        // The CP compares the masked value with the masked reference (the TLB flush's reference is the whole REQ word).
+        const uint32_t v = value & mask, r = reference & mask;
+        const bool met = function == 3 ? v == r : function == 5 ? v >= r : function == 0;
+        if (!met) errors.push_back("WAIT_REG_MEM never satisfied");
+        return length;
+      }
+      case g10::frame_control::kOpcode:
+        frame_controls.push_back(w(1));
+        return length;
+      case g10::pfp_sync_me::kOpcode:
+      case g10::context_control::kOpcode:
+      case 0x58:   // ACQUIRE_MEM
+        return length;
+      case 0x76:   // SET_SH_REG
+      case 0x69:   // SET_CONTEXT_REG
+      case 0x7A:   // SET_UCONFIG_REG_INDEX
+      case 0x2F:   // NUM_INSTANCES
+      case 0x26:   // INDEX_BASE
+      case 0x13:   // INDEX_BUFFER_SIZE
+      case 0x46:   // EVENT_WRITE
+        if (in_ring) errors.push_back("3D state packet on the ring itself");
+        ++state_packets;
+        return length;
+      case 0x2D:   // DRAW_INDEX_AUTO
+      case 0x27:   // DRAW_INDEX_2
+        if (in_ring) errors.push_back("draw on the ring itself");
+        ++draws;
+        return length;
+      case 0xD2:   // RUN_CLEANER_SHADER (10.2): one reserved dword
+        if (count != 0 || w(1) != 0) errors.push_back("RUN_CLEANER_SHADER body");
+        ++cleaner_runs;
+        return length;
       case g10::map_queues::kOpcode:
         mapped.push_back({w(1), w(2), w(3), w(4), w(5), w(6)});
         return length;
@@ -229,6 +311,8 @@ class FakeNavi4xMesEngine {
   uint32_t fail_word = 0x81000000u | (7u << 0);
   std::vector<std::string> errors;
   std::vector<Frame> frames;            // every frame but the fence QUERY_SCHEDULER_STATUS that follows each command
+  // Told of every command frame before it completes (opcode, words); runs under the engine's lock.
+  std::function<void(uint32_t, const std::vector<uint32_t>&)> on_frame;
 
   const hardware::amd_core::mes::MesLayout& layout = hardware::amd_core::mes_layout(hardware::amd_core::MesGeneration::kMes12);
 
@@ -279,6 +363,10 @@ class FakeNavi4xMesEngine {
     else if (opcode == layout.op_remove_queue) addr = &layout.remove_queue.status_addr, value = &layout.remove_queue.status_value;
     else if (opcode == layout.op_query_status) addr = &layout.query_mes_status.status_addr, value = &layout.query_mes_status.status_value;
     else if (opcode == layout.op_reset) addr = &layout.reset.status_addr, value = &layout.reset.status_value;
+    // MISC (the firmware's register write and wait of a TLB flush, 9.4) and INV_TLBS (flush by PASID): recorded and completed; the
+    // register model's ACK registers already read as acknowledged.
+    else if (opcode == layout.op_misc) addr = &layout.misc.status_addr, value = &layout.misc.status_value;
+    else if (opcode == layout.op_inv_tlbs) addr = &layout.inv_tlbs.status_addr, value = &layout.inv_tlbs.status_value;
     if (!addr) {
       errors.push_back("unexpected MES opcode " + std::to_string(opcode));
       return;
@@ -288,6 +376,7 @@ class FakeNavi4xMesEngine {
     const bool fence = (executed_++ & 1) != 0;
     if (fence && opcode != layout.op_query_status) errors.push_back("a command not followed by its fence frame");
     if (!fence) frames.push_back({opcode, frame});
+    if (!fence && on_frame) on_frame(opcode, frame);
     uint32_t* target = gart_.map(address, 8, errors);
     if (!target) return;
     if (opcode == fail_opcode && !fence) {

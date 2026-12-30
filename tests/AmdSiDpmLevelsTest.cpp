@@ -65,7 +65,10 @@ void test_sclk() {
   CHECK_EQ(p.words.spread, (0xFFFF0000u & ~0xFFF1u) | (225u << 4) | 1u);
   CHECK_EQ(p.words.spread_2, 0xFC000000u | 129u);
   // Refusals.
-  CHECK(sclk_params(0, 2700, 1, 4, initial, nullptr, &p) == DpmLevelStatus::BadClock);
+  // Engine clock 0 (the SPLL table's first entry): fbdiv 0, the dividers placed.
+  CHECK(sclk_params(0, 2700, 1, 4, initial, nullptr, &p) == DpmLevelStatus::Ok);
+  CHECK_EQ(p.fbdiv, 0);
+  CHECK_EQ(p.words.func_cntl_3, (0x0FFFFFFFu & ~0x03FFFFFFu) | (1u << 28));
   CHECK(sclk_params(30000, 0, 1, 4, initial, nullptr, &p) == DpmLevelStatus::BadClock);
   CHECK(sclk_params(30000, 2700, 1, 0, initial, nullptr, &p) == DpmLevelStatus::BadClock);
   CHECK(sclk_params(30000, 2700, 1, 4, initial, nullptr, nullptr) == DpmLevelStatus::BadClock);
@@ -281,10 +284,6 @@ void test_spll() {
   EngineSpread ss{30, 50};
   for (uint32_t i = 0; i < kSpllTableEntries; ++i) {
     const uint32_t sclk = i * kSpllTableStep;
-    if (sclk == 0) {
-      CHECK(sclk_params(sclk, 2700, 0, 2, initial, &ss, &p) == DpmLevelStatus::BadClock);
-      continue;
-    }
     CHECK(sclk_params(sclk, 2700, 0, 2, initial, &ss, &p) == DpmLevelStatus::Ok);
     CHECK(spll_table_entry(p, &e));
     CHECK_EQ(e.freq >> 25, 2);

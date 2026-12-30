@@ -176,7 +176,49 @@ void test_psp_bringup() {
   CHECK(rig.peek(reg::kCpMaxContext) == 7 && rig.peek(reg::kCpDeviceId) == 1);
   // MES: the KIQ pipe sets its resources and maps the scheduler queue; the scheduler pipe sets its resources, answers the status query,
   // then the five kernel rings are added with map_legacy_kq.
-  CHECK(rig.machine.mes_kiq->opcodes() == std::vector<uint32_t>({L.op_set_hw_resources, L.op_set_hw_resources_1, L.op_add_queue}));
+  // Once MES runs, the GART's TLB flushes go to the KIQ pipe as MISC write-then-wait frames (6.7, 9.4 with unified MES): REQ of
+  // engine 17 written, ACK awaited for VMID 0.
+  std::vector<uint32_t> kiq_commands;
+  uint32_t misc = 0;
+  for (const auto& f : rig.machine.mes_kiq->frames) {
+    if (f.opcode != L.op_misc) {
+      kiq_commands.push_back(f.opcode);
+      continue;
+    }
+    ++misc;
+    // Both hubs' flushes take this route (GFXHUB and MMHUB, engine 17 of each).
+    const uint64_t req = drivertest::FakeNavi4xMesEngine::field(f.words, L.misc.wrm_reg_offset1);
+    const uint64_t ack = drivertest::FakeNavi4xMesEngine::field(f.words, L.misc.wrm_reg_offset2);
+    bool known = false;
+    for (const Hub hub : {Hub::kGfx, Hub::kMm}) {
+      const HubRegisters& h = hub_registers(hub);
+      known |= req == rig.gpu.word(engine_register(h, h.inv_req0, kCpuFlushEngine)) &&
+               ack == rig.gpu.word(engine_register(h, h.inv_ack0, kCpuFlushEngine));
+    }
+    CHECK(known);
+    CHECK(drivertest::FakeNavi4xMesEngine::field(f.words, L.misc.wrm_mask) == 1);
+  }
+  CHECK(kiq_commands == std::vector<uint32_t>({L.op_set_hw_resources, L.op_set_hw_resources_1, L.op_add_queue}));
+  CHECK(misc > 0 && rig.engines.memory().tlb().firmware_flushes() == misc && rig.engines.memory().tlb().firmware_route());
+  {
+    // 9.4 flush by PASID: INV_TLBS on both hubs once unified MES is 0x84 or later; else each VMID holding the PASID, through MISC.
+    AmdNavi4xTlb& tlb = rig.engines.memory().tlb();
+    CHECK(tlb.map_pasid(Hub::kGfx, 3, 0x55) && tlb.pasid_of(Hub::kGfx, 3) == 0x55);
+    CHECK(rig.peek(reg::Reg{kIhVmid0Lut.block, kIhVmid0Lut.segment, kIhVmid0Lut.index + 3}) == 0x55);
+    CHECK(!tlb.map_pasid(Hub::kGfx, 16, 1) && tlb.flush_pasid(0, true) == HubStatus::kBadVmid);
+    const size_t before = rig.machine.mes_kiq->frames.size();
+    CHECK(tlb.flush_pasid(0x55, true) == HubStatus::kOk);
+    const auto& frames = rig.machine.mes_kiq->frames;
+    if (rig.engines.feature_gates().mes_pasid_tlb_flush) {
+      CHECK(frames.size() == before + 2 && frames[before].opcode == L.op_inv_tlbs && frames[before + 1].opcode == L.op_inv_tlbs);
+      CHECK(drivertest::FakeNavi4xMesEngine::field(frames[before].words, L.inv_tlbs.inv_sel_id) == 0x55);
+      CHECK(drivertest::FakeNavi4xMesEngine::field(frames[before].words, L.inv_tlbs.hub_id) == 0 &&
+            drivertest::FakeNavi4xMesEngine::field(frames[before + 1].words, L.inv_tlbs.hub_id) == 1);
+    } else {
+      CHECK(frames.size() == before + 1 && frames[before].opcode == L.op_misc &&
+            drivertest::FakeNavi4xMesEngine::field(frames[before].words, L.misc.wrm_mask) == (1u << 3));
+    }
+  }
   const std::vector<uint32_t> scheduler = rig.machine.mes_scheduler->opcodes();
   CHECK(scheduler.size() == 8 && scheduler[0] == L.op_set_hw_resources && scheduler[2] == L.op_query_status);
   uint32_t gfx_adds = 0, compute_adds = 0;
@@ -457,10 +499,15 @@ void test_suspend_resume() {
   for (uint64_t page = 0; page < 4096; ++page) entries.push_back(gart.entry(page));
   const uint64_t gfx_ring = rig.engines.gfx_ring()->gpu_address();
 
+  // 18 step 12 (15.2): GFXOFF allowed once everything works; the RLC was started with the SMU handshake.
+  CHECK(rig.engines.gfxoff_used() && rig.engines.gfxoff().allowed() && rig.machine.smu->count(amd_fw::swsmu::Message::AllowGfxOff) == 1);
+  CHECK(rig.engines.cs_device() != nullptr && rig.engines.cs_device()->scheduler_count() == 1 + rig.engines.compute_rings());
   const size_t smu_messages = rig.machine.smu->messages.size();
   CHECK(rig.engines.suspend() == EngineStep::kNone && rig.engines.suspended() && !rig.engines.running());
-  // 15.10 on MP1 14.0.3: the PMFW keeps its features, so the SMU is sent nothing.
-  CHECK(rig.machine.smu->messages.size() == smu_messages && rig.engines.smu() == nullptr);
+  // 15.10 on MP1 14.0.3: the PMFW keeps its features, so the SMU is sent nothing but DisallowGfxOff (15.2: the core kept on for the
+  // teardown's register writes).
+  CHECK(rig.machine.smu->messages.size() == smu_messages + 1 && rig.engines.smu() == nullptr);
+  CHECK(rig.machine.smu->messages.back() == amd_fw::swsmu::Message::DisallowGfxOff && !rig.engines.gfxoff().attached());
   // Down in reverse: SDMA halted, the kernel queues removed, MES halted, PFP/ME halted, IH and hubs off, the apertures closed.
   CHECK((rig.peek(reg::kSdma0McuCntl) & reg::kSdma0McuCntl_Halt.mask()) != 0 && (rig.peek(reg::kCpMesCntl) & (1u << 30)) != 0);
   CHECK(!rig.engines.ih().enabled() && !rig.engines.memory().enabled() && !rig.doorbell_aperture());
@@ -492,6 +539,8 @@ void test_suspend_resume() {
   // The SMU again, from the combined table on (video memory lost its tables).
   CHECK(rig.engines.smu() && rig.machine.smu->count(amd_fw::swsmu::Message::EnableAllSmuFeatures) == 2);
   CHECK(rig.engines.smu()->temperature_millicelsius() == 45000);
+  CHECK(rig.machine.smu->count(amd_fw::swsmu::Message::AllowGfxOff) == 2 && rig.engines.gfxoff().allowed());
+  CHECK(rig.engines.cs_device() && !rig.engines.cs_device()->suspended() && rig.engines.vram_losses() == 1);
 
   // A security OS that kept running across the sleep: the chip needs the reset of 15.4, so nothing comes up and everything goes back.
   CHECK(rig.engines.suspend() == EngineStep::kNone);
@@ -795,6 +844,181 @@ void test_threads() {
   CHECK(rig.clean() && no_errors(rig));
 }
 
+// --- 15.4: a hung kernel ring recovered through the CS schedulers' time-out ----------------------------------------------------------------
+struct CsJobs {
+  Rig& rig;
+  AmdNavi4xGartBuffer ibuf;
+  explicit CsJobs(Rig& r) : rig(r), ibuf(r.arena, r.engines.memory().gart()) {
+    CHECK(ibuf.allocate(4096) == CpStatus::kOk);
+    for (uint32_t& word : ibuf.words(0, 1024)) word = amd_core::pm4::kPaddingNop;
+  }
+  ~CsJobs() { ibuf.release(); }
+  amd_core::AmdFenceRef push(amd_core::AmdCoreScheduler& sched, amd_core::AmdCoreScheduler::Entity* entity) {
+    AmdNavi4xCsDevice* cs = rig.engines.cs_device();
+    amd_core::AmdCsJob* job = cs->jobs().create();
+    CHECK(job != nullptr);
+    CHECK(job->ibs.push_back(amd_core::AmdCsIb{ibuf.gpu_address(), 256, 0}));
+    job->vm.owner = 1;
+    job->vm.pd_address = 0x0000000200000001ull;
+    job->vm.pasid = 0x101;
+    amd_core::AmdFenceRef done = job->finished;
+    uint64_t fence = 0;
+    CHECK(sched.push(entity, amd_core::AmdCoreCsJobs::cookie_of(job), ArrayView<const amd_core::SchedDependency>(), &fence) == 0);
+    return done;
+  }
+};
+
+void test_ring_recovery() {
+  const amd_core::mes::MesLayout& L = amd_core::mes_layout(amd_core::MesGeneration::kMes12);
+  Rig rig;
+  CHECK(rig.start() == EngineStep::kNone);
+  AmdNavi4xCsDevice* cs = rig.engines.cs_device();
+  CHECK(cs != nullptr);
+  if (!cs) return;
+  // The graphics command processor comes back at the driver's write pointer once its queue is mapped again (15.4: the descriptor
+  // restored, the ring cleared).
+  bool hung = false;
+  uint32_t resets = 0;
+  rig.machine.mes_scheduler->on_frame = [&](uint32_t opcode, const std::vector<uint32_t>&) {
+    resets += opcode == L.op_reset;
+    if (opcode == L.op_add_queue && hung) {
+      hung = false;
+      rig.machine.cp[0]->skip_to(rig.engines.gfx_ring()->ring()->write_pointer());
+    }
+  };
+  // The GFXHUB acknowledges every job's invalidation at once (the model has no hub behind the CP's register waits).
+  const HubRegisters& h = hub_registers(Hub::kGfx);
+  for (uint32_t engine = 0; engine <= kCpuFlushEngine; ++engine) rig.gpu.regs.poke(rig.gpu.at(engine_register(h, h.inv_ack0, engine)), 0xFFFF);
+  // CP_VMID_RESET's request bits clear once the CP has carried the reset out.
+  const uint64_t vmid_reset = rig.gpu.at(reg::kCpVmidReset);
+  rig.gpu.regs.define(vmid_reset).on_write([&rig, vmid_reset](uint64_t) { rig.gpu.regs.poke(vmid_reset, 0); });
+  CsJobs jobs(rig);
+  amd_core::AmdCoreScheduler& sched = *cs->scheduler(0);
+  amd_core::AmdCoreScheduler::Entity* entity = sched.create_entity(amd_core::SchedPriority::kNormal, nullptr);
+  CHECK(entity != nullptr);
+  // A job runs normally.
+  amd_core::AmdFenceRef first = jobs.push(sched, entity);
+  cs->run();
+  cs->run();
+  CHECK(first->signaled() && first->error() == 0);
+
+  // 1. The queue level through MES (RESET with reset_legacy_gfx, then ADD_QUEUE again and the ring test).
+  rig.machine.cp[0]->running = false;
+  hung = true;
+  amd_core::AmdFenceRef stuck = jobs.push(sched, entity);
+  amd_core::AmdFenceRef behind = jobs.push(sched, entity);
+  cs->run();
+  rig.gpu.time.advance(60'000'000);
+  cs->run();
+  cs->run();
+  // The model's scheduler firmware (version 0x8C) is below the MES reset gate, the RS64 images above the register-reset gate: the
+  // register form of 15.4 (the graphics index mutex, CP_VMID_RESET for VMID 0 and queue 0 of pipe 0).
+  CHECK(!rig.engines.feature_gates().mes_queue_reset && rig.engines.feature_gates().kernel_queue_reset);
+  CHECK(resets == 0 && !hung);
+  const std::vector<uint64_t> vmid_resets = rig.writes(reg::kCpVmidReset);
+  CHECK(!vmid_resets.empty() && vmid_resets.back() == cp_vmid_reset_value(0, 0, 0));
+  CHECK(stuck->signaled() && stuck->error() == amd_core::sched_err::kEtime);
+  CHECK(behind->signaled() && behind->error() == 0);
+  EngineEvents events = rig.engines.events();
+  CHECK(events.queue_recoveries == 1 && events.pipe_recoveries == 0 && !events.reset_requested && rig.engines.gpu_resets() == 1);
+  CHECK(rig.engines.ring_recovery().last().level == RingRecoveryLevel::kQueue);
+  CHECK(no_errors(rig));
+
+  // 2. The graphics index mutex is never granted (the queue form fails with kMutex): the graphics pipe is reset by registers (PFP and ME
+  // pipe 0 resets set then cleared) and mapped again.
+  rig.gpu.regs.define(rig.gpu.at(reg::kCpGfxIndexMutex)).on_read([](uint64_t) -> uint64_t { return 0x3; });
+  const size_t cntl_writes = rig.writes(reg::kCpMeCntl).size();
+  rig.machine.cp[0]->running = false;
+  hung = true;
+  stuck = jobs.push(sched, entity);
+  cs->run();
+  rig.gpu.time.advance(60'000'000);
+  cs->run();
+  cs->run();
+  CHECK(stuck->signaled() && stuck->error() == amd_core::sched_err::kEtime && !hung);
+  const std::vector<uint64_t> cntl = rig.writes(reg::kCpMeCntl);
+  const uint32_t pipe0 = reg::kCpMeCntl_PfpPipe0Reset.mask() | reg::kCpMeCntl_MePipe0Reset.mask();
+  CHECK(cntl.size() >= cntl_writes + 2 && (cntl[cntl_writes] & pipe0) == pipe0 && (cntl[cntl_writes + 1] & pipe0) == 0);
+  events = rig.engines.events();
+  CHECK(events.queue_recoveries == 1 && events.pipe_recoveries == 1 && rig.engines.gpu_resets() == 2 && !events.reset_requested);
+  CHECK(rig.engines.ring_recovery().last().level == RingRecoveryLevel::kPipe &&
+        rig.engines.ring_recovery().last().queue == QueueResetStatus::kMutex);
+  amd_core::AmdFenceRef after = jobs.push(sched, entity);
+  cs->run();
+  cs->run();
+  CHECK(after->signaled() && after->error() == 0);
+
+  // 3. The pipe does not go idle either: the ring is lost and the full reset is asked for; the compute rings run on.
+  rig.machine.cp[0]->running = false;
+  hung = true;
+  rig.gpu.regs.poke(rig.gpu.at(reg::kCpGfxHqdActive), 1);
+  stuck = jobs.push(sched, entity);
+  cs->run();
+  rig.gpu.time.advance(60'000'000);
+  cs->run();
+  CHECK(stuck->signaled() && stuck->error() == amd_core::sched_err::kEnodev && sched.dead());
+  events = rig.engines.events();
+  CHECK(events.ring_reset_failed && events.reset_requested && rig.engines.gpu_resets() == 2);
+  CHECK(rig.engines.ring_recovery().last().level == RingRecoveryLevel::kFailed &&
+        rig.engines.ring_recovery().last().pipe == QueueResetStatus::kTimeout);
+  amd_core::AmdCoreScheduler& compute = *cs->scheduler(1);
+  amd_core::AmdCoreScheduler::Entity* centity = compute.create_entity(amd_core::SchedPriority::kNormal, nullptr);
+  amd_core::AmdFenceRef cjob = jobs.push(compute, centity);
+  cs->run();
+  cs->run();
+  CHECK(cjob->signaled() && cjob->error() == 0);
+  compute.destroy_entity(centity, 0);
+  sched.destroy_entity(entity, 0);
+  rig.machine.mes_scheduler->on_frame = nullptr;
+  rig.gpu.regs.poke(rig.gpu.at(reg::kCpGfxHqdActive), 0);
+  jobs.ibuf.release();
+  rig.engines.stop();
+  CHECK(rig.clean());
+
+  // Scheduler firmware at the MES reset gate (0x8D): the queue is reset through the RESET message (reset_legacy_gfx) instead.
+  Rig mes;
+  mes.gpu.regs.define(mes.gpu.at(reg::kCpMesGp3Lo)).on_read([&mes](uint64_t) -> uint64_t {
+    const uint32_t pipe = reg::kGrbmGfxCntl_Pipeid.take(static_cast<uint32_t>(mes.gpu.regs.peek(mes.gpu.at(reg::kGrbmGfxCntl))));
+    return pipe == 1 ? 0x0000C07Au : 0x0000C08Du;
+  });
+  CHECK(mes.start() == EngineStep::kNone && mes.engines.feature_gates().mes_queue_reset);
+  AmdNavi4xCsDevice* mcs = mes.engines.cs_device();
+  CHECK(mcs != nullptr);
+  if (!mcs) return;
+  for (uint32_t engine = 0; engine <= kCpuFlushEngine; ++engine) mes.gpu.regs.poke(mes.gpu.at(engine_register(h, h.inv_ack0, engine)), 0xFFFF);
+  bool mes_hung = true;
+  std::vector<uint32_t> reset_frame;
+  mes.machine.mes_scheduler->on_frame = [&](uint32_t opcode, const std::vector<uint32_t>& frame) {
+    if (opcode == L.op_reset) reset_frame = frame;
+    if (opcode == L.op_add_queue && mes_hung) {
+      mes_hung = false;
+      mes.machine.cp[0]->skip_to(mes.engines.gfx_ring()->ring()->write_pointer());
+    }
+  };
+  const size_t mutex_writes = mes.writes(reg::kCpGfxIndexMutex).size();
+  {
+    CsJobs mjobs(mes);
+    amd_core::AmdCoreScheduler& msched = *mcs->scheduler(0);
+    amd_core::AmdCoreScheduler::Entity* mentity = msched.create_entity(amd_core::SchedPriority::kNormal, nullptr);
+    mes.machine.cp[0]->running = false;
+    amd_core::AmdFenceRef mstuck = mjobs.push(msched, mentity);
+    amd_core::AmdFenceRef mbehind = mjobs.push(msched, mentity);
+    mcs->run();
+    mes.gpu.time.advance(60'000'000);
+    mcs->run();
+    mcs->run();
+    CHECK(!reset_frame.empty() && !mes_hung);
+    CHECK(mes.writes(reg::kCpGfxIndexMutex).size() == mutex_writes);   // no register form
+    CHECK(mstuck->signaled() && mstuck->error() == amd_core::sched_err::kEtime && mbehind->signaled() && mbehind->error() == 0);
+    CHECK(mes.engines.events().queue_recoveries == 1 && mes.engines.gpu_resets() == 1);
+    CHECK(no_errors(mes));
+    msched.destroy_entity(mentity, 0);
+  }
+  mes.machine.mes_scheduler->on_frame = nullptr;
+  mes.engines.stop();
+  CHECK(mes.clean());
+}
+
 }  // namespace
 
 int main() {
@@ -812,6 +1036,7 @@ int main() {
   test_ras_and_lsdma();
   test_runtime_pm();
   test_threads();
+  test_ring_recovery();
   if (g_failed != 0) {
     printf("AmdNavi4xEnginesTest: %d failed\n", g_failed);
     return 1;

@@ -305,6 +305,50 @@ void test_renoir_messages() {
   }
 }
 
+// 13.2 / VideoCodecs.md 4.4: the video blocks' SMU power (argument 0). Raven family: rv_ppsmc PowerUpVcn 0x0C / PowerDownVcn 0x0B, and
+// no JPEG message (JPEG 1.0 is powered with VCN 1.0); Renoir family: the renoir_ppt map, PowerUpVcn 0xC, PowerDownVcn 0xB,
+// PowerUpJpeg 0x3C, PowerDownJpeg 0x3B.
+void test_video_power() {
+  for (Chip chip : {Chip::kRaven, Chip::kPicasso, Chip::kRaven2}) {
+    Rig rig(chip);
+    CHECK(rig.smu.vcn_power(true) == ApuSmuStatus::kNoMailbox);   // before init: nothing sent
+    CHECK(rig.model.sent().empty());
+    CHECK(rig.smu.init() == ApuSmuStatus::kOk);
+    rig.gpu.bar.poke(SmuModel::byte(kArgument), 0x55);           // a stale argument is overwritten with 0
+    CHECK(rig.smu.vcn_power(true) == ApuSmuStatus::kOk);
+    CHECK(rig.smu.vcn_power(false) == ApuSmuStatus::kOk);
+    std::vector<Sent> sent = rig.model.sent();
+    CHECK(sent.size() == 2);
+    CHECK(sent.size() == 2 && sent[0].message == 0x0C && sent[0].argument == 0);
+    CHECK(sent.size() == 2 && sent[1].message == 0x0B && sent[1].argument == 0);
+    CHECK(rig.smu.jpeg_power(true) == ApuSmuStatus::kNotSupported);
+    CHECK(rig.model.sent().size() == 2);
+    rig.model.answer(0xFF);
+    CHECK(rig.smu.vcn_power(true) == ApuSmuStatus::kSmuFailed);
+    CHECK(rig.smu.last_error() == ApuSmuStatus::kSmuFailed);
+  }
+  for (Chip chip : {Chip::kRenoir, Chip::kGreenSardine}) {
+    Rig rig(identity_of(chip, chip == Chip::kRenoir ? 0x1636 : 0x1638));
+    CHECK(rig.smu.init() == ApuSmuStatus::kOk);
+    CHECK(rig.smu.vcn_power(true) == ApuSmuStatus::kOk);
+    CHECK(rig.smu.jpeg_power(true) == ApuSmuStatus::kOk);
+    CHECK(rig.smu.jpeg_power(false) == ApuSmuStatus::kOk);
+    CHECK(rig.smu.vcn_power(false) == ApuSmuStatus::kOk);
+    const std::vector<Sent> sent = rig.model.sent();
+    CHECK(sent.size() == 4);
+    if (sent.size() == 4) {
+      CHECK_EQ(sent[0].message, 0xC);
+      CHECK_EQ(sent[1].message, 0x3C);
+      CHECK_EQ(sent[2].message, 0x3B);
+      CHECK_EQ(sent[3].message, 0xB);
+      for (const Sent& s : sent) CHECK_EQ(s.argument, 0);
+    }
+  }
+  Rig vega(Chip::kVega10);
+  CHECK(vega.smu.vcn_power(true) == ApuSmuStatus::kNotApu);
+  CHECK(vega.model.sent().empty());
+}
+
 void test_gfxoff_raven() {
   Rig rig(Chip::kRaven);
   CHECK(rig.smu.init() == ApuSmuStatus::kOk);
@@ -439,8 +483,49 @@ void test_mode2() {
   CHECK(discrete.model.sent().empty());
 }
 
+// FirmwarePspSmu.md 7.2 step 10: PrepareMp1ForUnload to the running PMFW of the discrete RAS chips: Vega 20 on the powerplay mailbox
+// (vega20_ppsmc 0x40), Arcturus on the swsmu mailbox (arcturus map 0x2C), both without an argument; refused, silent, and the chips
+// without the message.
+void test_prepare_mp1_for_unload() {
+  struct Case {
+    Chip chip;
+    uint32_t message;
+  };
+  for (const Case c : {Case{Chip::kVega20, 0x40}, Case{Chip::kArcturus, 0x2C}}) {
+    Rig rig(c.chip);
+    AmdGfx9DgpuSmu dgpu(rig.fw, rig.time, c.chip, 100);
+    CHECK(AmdGfx9DgpuSmu::supported(c.chip));
+    CHECK(dgpu.prepare_mp1_for_unload() == ApuSmuStatus::kNoMailbox);   // before init
+    CHECK(dgpu.init() == ApuSmuStatus::kOk);
+    CHECK(dgpu.ready());
+    CHECK(rig.model.sent().empty());   // init sends nothing
+    rig.gpu.bar.poke(SmuModel::byte(kArgument), 0x5A5A5A5Au);
+    CHECK(dgpu.prepare_mp1_for_unload() == ApuSmuStatus::kOk);
+    std::vector<Sent> sent = rig.model.sent();
+    CHECK(sent.size() == 1 && sent[0].message == c.message && sent[0].argument == 0);
+    CHECK(dgpu.smu_status() == amd_fw::SmuStatus::Ok);
+    rig.model.answer(0xFF);   // refused
+    CHECK(dgpu.prepare_mp1_for_unload() == ApuSmuStatus::kSmuFailed);
+    CHECK(dgpu.smu_status() != amd_fw::SmuStatus::Ok);
+    rig.model.answer(1);
+    rig.gpu.bar.poke(SmuModel::byte(kResponse), 1);
+    rig.model.silent(true);
+    CHECK(dgpu.prepare_mp1_for_unload() == ApuSmuStatus::kSmuFailed);
+    CHECK(dgpu.smu_status() == amd_fw::SmuStatus::Timeout);
+  }
+  for (Chip chip : {Chip::kVega10, Chip::kVega12, Chip::kRaven, Chip::kRenoir, Chip::kAldebaran}) {
+    Rig rig(chip);
+    AmdGfx9DgpuSmu dgpu(rig.fw, rig.time, chip, 100);
+    CHECK(!AmdGfx9DgpuSmu::supported(chip));
+    CHECK(dgpu.init() == ApuSmuStatus::kNotSupported);
+    CHECK(dgpu.prepare_mp1_for_unload() == ApuSmuStatus::kNotSupported);
+    CHECK(rig.model.sent().empty());
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_prepare_mp1_for_unload();
   test_mode2();
   test_names();
   test_discrete();
@@ -448,6 +533,7 @@ int main() {
   test_raven2_picasso();
   test_smu_version();
   test_renoir_messages();
+  test_video_power();
   test_gfxoff_raven();
   test_gfxoff_quirk_board();
   test_gfxoff_threads();

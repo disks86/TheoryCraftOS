@@ -290,6 +290,7 @@ void NvTegraNvdecSession::close() {
 void NvTegraNvdecSession::release_locked() {
   const NvTegraNvdecLink::Config& c = link_->config_;
   for (UniquePointer<NvTegraBuffer>& surface : surfaces_) surface.reset();
+  for (UniquePointer<NvTegraBuffer>& b : buffers_) b.reset();
   setup_.reset();
   status_.reset();
   gather_.reset();
@@ -324,6 +325,18 @@ UniquePointer<NvTegraBuffer> NvTegraNvdecSession::allocate(uint64_t bytes) {
   if (!open_ || bytes == 0 || bytes > ~uint64_t{0} - kNvdecAlignment) [[unlikely]] return buffer;
   if (allocate_locked(buffer, round_up(bytes, kNvdecAlignment), false) != Error::None) [[unlikely]] buffer.reset();
   return buffer;
+}
+
+NvTegraBuffer* NvTegraNvdecSession::buffer(uint32_t index, uint64_t bytes) {
+  if (!open_ || index >= kMaxBuffers || bytes == 0 || bytes > ~uint64_t{0} - kNvdecAlignment) [[unlikely]] return nullptr;
+  UniquePointer<NvTegraBuffer>& b = buffers_[index];
+  if (b && b->size() >= bytes) return b.get();
+  b.reset();
+  if (allocate_locked(b, round_up(bytes, kNvdecAlignment), false) != Error::None) [[unlikely]] {
+    b.reset();
+    return nullptr;
+  }
+  return b.get();
 }
 
 uint64_t NvTegraNvdecSession::address(const NvTegraBuffer& buffer) const { return buffer.device_address(link_->config_.client.shared_domain); }

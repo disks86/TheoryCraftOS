@@ -21,6 +21,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "FakeAmdDisplayDmub.hpp"
 #include "FakeAmdNavi2xPspFiles.hpp"
 
 namespace navi2xengines {
@@ -29,6 +30,14 @@ void navi21_firmware(std::map<std::string, std::vector<uint8_t>>& out) {
   navi2xpsp::Files files;
   navi2xpsp::discrete_files(files, "sienna_cichlid");
   for (size_t i = 0; i < files.names.size(); ++i) out[files.names[i]] = files.data[i];
+  // The DMCUB file as DisplayCore's parser reads it too (the display block lays out its windows from it): DisplayCore's test file with
+  // the common header's major version 1 the PSP's parser asks for.
+  std::vector<uint8_t> dmcub = drivertest::fake_dmub_file(drivertest::FakeDmubFileSpec{});
+  dmcub[8] = 1;
+  out["amdgpu/sienna_cichlid_dmcub.bin"] = dmcub;
 }
+
+// inst_const of 256 bytes: the PSP loads it, DisplayCore needs room for the 256-byte PSP header and a footer (BadLayout).
+std::vector<uint8_t> psp_only_dmcub() { return navi2xpsp::make_dmcub(0x100, 0x40); }
 
 }  // namespace navi2xengines

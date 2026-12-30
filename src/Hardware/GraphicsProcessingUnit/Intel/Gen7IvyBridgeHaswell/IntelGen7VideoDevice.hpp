@@ -20,8 +20,8 @@
 // status file I2): the sessions of the video (BSD) engine over one shared IntelGen7VideoEngine.
 //
 // create_decoder() serves the codecs whose session the unit has (info().decode_codecs; every one of them accelerated); another codec,
-// or a session that could not be prepared, gives an empty pointer (the system's software device serves it). The unit has no
-// encoder session (I3): create_encoder() gives an empty pointer and info().encode_codecs is 0.
+// or a session that could not be prepared, gives an empty pointer (the system's software device serves it). create_encoder() serves
+// H.264 (IntelGen7AvcEncoder, I3: motion estimation on the render engine, packing on the video engine), the same way.
 //
 // Sessions share the engine (SharedPointer): one may outlive the device, and is then refused every picture (the engine is shut down
 // with the device, and its address space with it). suspend() / resume() come from the instance's power path.

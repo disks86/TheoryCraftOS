@@ -262,7 +262,9 @@ struct CiDpmOptions {
   bool stutter = true;
   bool fps_limits = false;
   bool vddci_controlled = false, mvdd_controlled = false;
-  CiVoltageControl voltage_control = CiVoltageControl::Svi2;
+  CiVoltageControl voltage_control = CiVoltageControl::Svi2;   // VDDC
+  // How VDDCI and MVDD are controlled (ci_dpm_init): their voltage levels carry GPIO patterns only under GPIO control.
+  CiVoltageControl vddci_control = CiVoltageControl::None, mvdd_control = CiVoltageControl::None;
   uint8_t vr_hot_gpio = kCiNoGpio, ac_dc_gpio = kCiNoGpio;   // the BIOS GPIO pin shifts
 };
 // 5.1 / 2.1 per chip and board: BAPM off on Hawaii, memory-clock DPM off on 0x6658 with `old_mc_firmware`.
@@ -289,6 +291,9 @@ struct CiDpmInputs {
   CiMemoryFacts memory;
   CiVoltageTable vddc, vddci, mvdd;
   CiDpmOptions options;
+  // ci_populate_and_upload_sclk_mclk_dpm_levels (DPMTABLE_OD_UPDATE_*): a state whose top clock is not a level of the default table puts it
+  // in place of the top level's clock. 0 keeps the table's clock.
+  uint32_t overdrive_sclk_10khz = 0, overdrive_mclk_10khz = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -367,7 +372,19 @@ class AmdSiCiDpm {
   // 5.10: VCE encoding starts / stops (the clock gating through the hooks).
   [[nodiscard]] CiDpmStatus vce_dpm(bool on, bool ac_power);
 
+  // ci_dpm_set_power_state: the GraphicsLevel array and its count (`graphics`), the MemoryLevel array and its count (`memory`) of rebuilt
+  // tables, and with either the arbiter table (ci_program_memory_timing_parameters).
+  [[nodiscard]] CiDpmStatus upload_levels(const CiTables& tables, bool graphics, bool memory);
+  // ci_upload_dpm_level_enable_mask: SCLKDPM_SetEnabledMask and MCLKDPM_SetEnabledMask with the masks a state allows; a mask of 0 is not sent
+  // (as the drivers do). While UVD runs memory level 0 stays off (5.10), and comes back when UVD stops.
+  [[nodiscard]] CiDpmStatus set_enabled_masks(uint32_t sclk_mask, uint32_t mclk_mask);
+  // A 32-bit field of SMU7_SoftRegisters (big-endian in SMC RAM).
+  [[nodiscard]] CiDpmStatus write_soft_register(uint32_t offset, uint32_t value);
+
   bool uploaded() const { return uploaded_; }
+  bool uvd_on() const { return uvd_on_; }
+  bool vce_on() const { return vce_on_; }
+  uint32_t graphics_enable_mask() const { return sclk_mask_; }
   uint32_t dpm_table_start() const { return dpm_table_; }
   uint32_t soft_registers_start() const { return soft_registers_; }
   uint32_t arbiter_table_start() const { return arbiter_table_; }
@@ -407,7 +424,7 @@ class AmdSiCiDpm {
   bool has_ulv_ = false, ulv_enabled_ = false;
   uint32_t containment_ = 0;
   bool cac_enabled_ = false;
-  uint32_t mclk_mask_ = 0;
+  uint32_t mclk_mask_ = 0, sclk_mask_ = 0;
   bool mclk_level0_cleared_ = false;
   uint32_t uvd_mask_ = 0, vce_mask_ = 0;
   uint8_t vce_boot_level_ = 0;

@@ -19,7 +19,9 @@ recovery, kept over suspend), which the instance owns; since wave 2 implementati
 the 3D device `NvMaxwellGraphicsDevice` over that submission (Q6; not on AArch64, R5). **It has never
 run on hardware**; everything is checked against register models written from the document.
 
-State: wave 2 implementation pass 6 of the second round (the board's display engine and the display coming up inside the device,
+State: wave 2d implementation pass 1: the GM107/GM108 clocks, voltage and performance levels of section 15 (O4: NvMaxwellClock,
+NvMaxwellVolt, NvMaxwellPerf, offered by the device as `perf()` / `set_performance_level()`). Before it: wave 2 implementation pass 6 of
+the second round (the board's display engine and the display coming up inside the device,
 the PMU devinit of an unposted GM200+ board at device level: S1 done), after pass 5 of the second round (the ACR success path and GM200+ PGRAPH at device level, Q1; the board's PMU /
 SEC2 models, S1; the Pascal 3D device and the instance's `graphics_device()` through DriverHost, Q6), after the passes below. Done in pass 1: the generated tables (A1, A2), the chip description (A3, A4, A5), MC (B1-B4),
 the privring (C1-C4), the LTC (F1-F6) and the PGRAPH topology and floorsweeping values (L1-L4). Done in pass 2: posting and fuses
@@ -299,11 +301,35 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 - [x] O1 temperature (GM107..GM206 0x020400 with fuse 0x0212a8; Pascal 0x020460), sensor set-up and the 20 ms settle.
 - [x] O2 GM107 fan tachometer set-up and PWM fan control (0x10eb10..0x10eb24); shutdown of the thermal interrupts.
 - [x] O3 Tegra thermal slowdown (0x020798, 0x020700.., 0x0202c8..), engine idle filters.
-- [ ] O4 GM107/GM108 core clocks and voltage (15: "GM107/GM108 use the Kepler clock and voltage code"; table 1.3 Clocks = GK104):
-      reading and programming the 0x137000 clock domains and the PWM/GPIO voltage of NVE0Kepler.md 15.1-15.2, with the VBIOS
-      performance, voltage and clock tables. Not implemented: `NvMaxwellChip::clocks` names the variant (`NvMaxwellClocks::Gk104`) but no
-      code uses it; the boards run at their boot clocks. Found missing by the review after pass 6 (it was neither done nor listed). The
-      memory reclock of 7.4 step 9 is a gap (see Open gaps); the Tegra clocks (GM20B, GP10B) belong to the Tegra unit (Tegra.md).
+- [x] O4 GM107/GM108 core clocks and voltage (15: "GM107/GM108 use the Kepler clock and voltage code"; table 1.3 Clocks = GK104;
+      NVE0Kepler.md 15.1-15.2; VideoBios.PerfTables.md 2-4, 7, 8). Done in wave 2d pass 1:
+      - `NvMaxwellClock`: every read path of 15.1 (VCOs 0x00e800 / 0x00e820 with P forced to 1, the domain PLLs 0x137000 + idx x 0x20 of
+        domains 0, 1, 2, 7 with their references 0x137120 / 0x137140, the dividers 0x137160 / 0x1371d0 with the crystal, 100 MHz and
+        108 MHz sources, the select 0x137100, domains 7..15 on PLL 0x1370e0 or their divider, the post-divider 0x137250 with the PLL- and
+        divider-path fields, the memory PLLs 0x132020 (fN of 0x132030) / 0x132000 (P in bit 28) chosen by 0x1373f4); the divider and PLL
+        searches (P from vco_max, the M range from the input limits, N rounded, the smallest error), the choice between the paths (PLL
+        only for mask 0xff87, the divider on a tie) with the PLL limits of the VBIOS PLL table by register; and the seven programming
+        stages with their masks (0x7f, 0x7f, 0xff80, 0xff, 0xff80, 0x7f, 0xff80), the PLL lock wait (bit 17) and the select waits (2 s).
+      - `NvMaxwellVolt`: the mode choice (PWM only with a PWM table and the VID_PWM GPIO 0x81, the mismatch fallback), PWM
+        (0x020340 = 27648000 / frequency, 0x020344 = 0x80000000 | ceil duty, read back), GPIO VID (the VID functions' lines, the smallest
+        table voltage at or above the request, sensing and mapping back), the speedo fuse (0x122634 = 0, fuse 0x3a8, 0x122634 = 0x41),
+        the regulator from the VBIOS voltage and GPIO tables.
+      - `NvMaxwellPerf`: the P-states of the perf table 0x40 with the boost clamp of the core domains, the cstep clock states the
+        regulator can reach, the voltage map at the speedo and temperature, and a level change in the order of 15.1: voltage up, clocks,
+        voltage down. The memory clock stays at its boot clock (7.4 step 9 / 15.3 gap) and the voltage never goes below the boot voltage
+        (Decisions).
+      - The device (stage Thermal): reads the levels on GM107/GM108 at start, reclocks nothing by itself; `set_performance_level()` with
+        the sensor's temperature. Other chips: `perf_missing()` "no open clock control" (GM200+ gap below; the Tegra clocks belong to
+        the Tegra unit).
+      Tests: NvMaxwellClockTest (read paths, searches, choice, stage order and masks, round trip calc -> program -> read, timeouts, PRI
+      errors, dead GPU), NvMaxwellPerfTest (regulator modes, speedo, VBIOS config, P-states and clock states, voltage order, floor,
+      failure paths, bit flips over the tables), NvMaxwellDevicePostTest (GM200+ refuses), and (independent review after wave 2d pass 1)
+      NvMaxwellDevicePerfTest: the started GM107 device on the board model with a VBIOS carrying BIT 'P' v2 (perf, voltage, vmap,
+      cstep), BIT 'C' v2 with a PLL limits table that lists the gpc PLL, and a DCB whose GPIO table names the VID lines: the levels
+      offered, nothing reclocked at start, the speedo read, level 1 raising the voltage on the VID lines before any clock register,
+      gpc at 621 MHz on its PLL with the VBIOS limits (coefficients 3/69/1, select bit 0), the other domains on their dividers, the
+      memory untouched, level 0 lowering the voltage after the clocks, bad levels refused with nothing written, stop() dropping the
+      levels; a speedo of 0 (no voltage scaling, nothing written) and a PRI-error speedo read (boot clocks kept, reason named).
 
 ### P. Quirks (16; 18.17)
 
@@ -549,7 +575,7 @@ be done here, with the cause under "Open gaps". Items are in bring-up order (sec
 | - | `NvMaxwellFalconStatus.hpp` | NvMaxwellVprTest | the Falcon unit's status in the unit's terms |
 | 13.1 copy engines | `NvMaxwellCe.hpp/.cpp` | NvMaxwellCeTest | complete |
 | 15 thermal and fan | `NvMaxwellTherm.hpp/.cpp` | NvMaxwellThermTest | complete |
-| 15 clocks and voltage (GM107/GM108, Kepler code) | none | none | not implemented (O4); memory reclock an open gap; GM200+ an open gap |
+| 15 clocks and voltage (GM107/GM108, Kepler code of NVE0Kepler.md 15.1-15.2) | `NvMaxwellClock.hpp/.cpp`, `NvMaxwellVolt.hpp/.cpp`, `NvMaxwellPerf.hpp/.cpp` (`tests/FakeNvMaxwellPerf.hpp`) | NvMaxwellClockTest, NvMaxwellPerfTest, NvMaxwellDevicePerfTest, NvMaxwellDevicePostTest | complete (O4); memory reclock an open gap; GM200+ an open gap |
 | - | `NvMaxwellStatus.hpp`, `NvMaxwellPoll.hpp` | every test | the unit's status codes, the dead / PRI-error read check, the register wait, the masked write with the BOOT0 dead check |
 | 7.10 golden context | `NvMaxwellGrGolden.hpp/.cpp` | NvMaxwellGrGoldenTest | complete |
 | Companions Methods3D, MethodsOther, Descriptors | `generate_tables.py` -> `NvMaxwellMethods.hpp`, `NvMaxwellDescriptors.hpp` (generated) | NvMaxwellMethodsTest | complete |
@@ -593,7 +619,8 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 | Texture levels, LOD bias and LOD clamps | Descriptors.md gives TSC's MIN/MAX_LOD_CLAMP and the bias fields without their number formats, and TEXHEAD's level fields without the level layout of a block-linear mip chain. The device offers one-level images only and refuses a sampler whose bias or minimum LOD could change the choice between two different filters. |
 | The 3D device on AArch64 | `Graphics3D/IGraphicsDevice.hpp` needs floating-point registers that the AArch64 kernel is built without (`-mgeneral-regs-only`); the device file is empty there and `graphics_device()` answers null (R5). |
 | GDDR5 memory reclock on GM107 and GM20x (7.4 step 9) | 7.4 points to the Kepler RAM code; NVE0Kepler.md 15.3 runs it as a MEMX script on the PMU, which needs nouveau's own PMU program (not a file; the Kepler unit lists the same gap, K3). The boot memory clock is kept. |
-| GM107/GM108 core clocks and voltage (O4) | Not a gap with an outside cause: implementable from NVE0Kepler.md 15.1-15.2 and not yet done (see O4 and Remaining). |
+| The voltage-map temperature without a sensor reading | `set_performance_level()` passes the sensor's temperature (15) to the voltage map's mode-1 entries; on a GM107/GM108 whose fuse 0x0212a8 says the sensor is unusable it passes 0 degrees C. No document says what a driver should use then; needs a hardware test (19). |
+| The PLL limits of the domain PLLs 0x137000 / 0x137020 / 0x137040 / 0x1370e0 | 15.1 takes them from the VBIOS PLL limits table by register; no real GM107 image was available, so whether its table lists them is untested. A domain whose PLL the table does not list stays on the divider path. |
 | dGPU clocks, voltage and fan on GM200..GP108 | The PMU firmware NVIDIA uses is not available (15, 19); the boot clocks are used and the VBIOS PRE_OS application keeps the fans under control. |
 
 ### Decisions taken by the unit
@@ -609,6 +636,15 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 | The 3D device's descriptors are fresh TIC / TSC entries per bind and per submission, the pools invalidated at each submission's start | No descriptor cache to keep coherent with destroyed images; 256 entries per submission, a larger command buffer runs in parts. |
 | Push constants and texture handles as inline constant-buffer loads | LOAD_CONSTANT_BUFFER is ordered with the draws in the stream, so one buffer serves every draw of a submission, and the CPU never writes memory a running draw reads. |
 | Fences by polling the semaphore (1 ms) rather than waking on the non-stall interrupt | The interrupt carries no channel; the poll bounds the latency the same way and works on a polled device. A job older than 2 s (the document's poll limit) is a hang. |
+| GM107/GM108 levels never take the voltage below the boot voltage | The memory reclock (15.3) is an open gap, so the memory keeps its boot clock whatever the level names; the boot voltage is the one known to carry it. A level whose voltage map value is lower runs at the boot voltage (`NvMaxwellPerfReport::floored`). |
+| The divider path's fixed source is the strap's crystal | 15.1 writes "27000" (the 27 MHz boards); a 25 MHz board's dsrc 0 runs at 25 MHz, so the exact-source test compares with the crystal the strap names. |
+| The VCO source keeps bit 8 of the current source word | 15.1 writes dsrc = 3 after computing from the VCO "from the current source register"; keeping bit 8 keeps that VCO (0xe820) selected, so the result is the one computed. |
+| Domains 7..15: divider path from the source with bit 8 cleared; PLL path only when the source already reads bits 1:0 = 3 | No stage writes their source or source divider (stage 1 is 0x7f), stage 3 clears bit 8 and stage 7 sets only bits 30 and 8; the reading of 15.1 takes the PLL path only for bits 1:0 = 3. The calculation gives what the stages leave in the hardware. |
+| Domains 8..15 on the PLL path take PLL 0x1370e0 as the level leaves it | 15.1 says "the hubk06 frequency of the same level"; the unit uses hubk06's new PLL output (before its post-divider), 0 when hubk06 goes to its divider (stage 4 disables the PLL), or the PLL as it runs when hubk06 is not in the level. |
+| Stage 5 writes the post-divider with its enable bit (masks 0x80003f00 / 0x8000003f) | 15.1's masks (0x3f00 / 0x3f) leave bit 31 as it was, which would make the field written take effect only when the firmware had already enabled the divider; mdiv carries bit 31 exactly when a division is wanted. |
+| Domains 0..6 keep their post-divider | Stage 5 runs for 7..15 only (15.1 says 0-6 "get their post-divider through the divider or PLL setting alone"); the calculation applies the post-divider those domains have now. |
+| 0x132020's fN term is summed in 16 bits | 15.1 gives fN as a 16-bit field and (fN + 4096); the sum is taken in the field's 16 bits (fN = 0xf000 gives no fraction). |
+| The speedo fuse is read directly at 0x0214a8 | The fuse block of these chips is read at 0x021100 + offset without the Kepler enable dance, as the sensor fuse 0x0212a8 of 15 is. |
 | The validator refuses SET_OBJECT, subchannels 5-7 and END_PB_SEGMENT | The kernel binds the objects (a client could otherwise bind any class on GR's runlist), no software object exists, and END_PB_SEGMENT would end the entry before the fence. |
 | A read of 0xffffffff in any poll ends it with DeviceLost; a 0xbadf.... value with PrivError | A register never reads all-ones; PRI errors read as 0xbadf.... (6). |
 | Privring acknowledge: poll the command register's bits 5:0 for 2 s every 20 us | nouveau waits 2 s, nvgpu 100 x 20 us; the longer bound with nvgpu's interval. |
@@ -711,6 +747,15 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 
 ## Integration requests
 
+### R7: an upper interface for GPU performance levels
+- File: `src/Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp` (or a new interface beside it), contract section 4.
+- What: section 4 of the contract has no interface through which the kernel or a user could list a GPU's performance levels and
+  choose one. The unit offers them on the device (`NvMaxwellDevice::perf()`, `set_performance_level()`, GM107 / GM108), but
+  `NvMaxwellInstance` has no upper interface to pass them through, so nothing outside the unit's tests can change a level.
+- Wanted: e.g. `IGpuProbe::performance_levels()` / `set_performance_level(index)` (levels with their clocks and voltage), which the
+  instance would serve under its mutex.
+- Without it: the GPU runs at the clocks and voltage the VBIOS boot left, as before O4; nothing is reclocked.
+
 ### R6: MemoryAndFifo accepts a pre-Volta TSG timeslice scale above 3
 - File: `src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRunlist.cpp` (`nvmf_runlist_entry`, the Kepler..Pascal TSG
   header branch).
@@ -769,6 +814,23 @@ runs the probe stage, which reads the VBIOS and the sensors and leaves the engin
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal --clean
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/MaxwellPascal --no-compile --test NvMaxwellLtcTest
 ```
+
+Wave 2d pass 1 (O4) added NvMaxwellClock, NvMaxwellVolt and NvMaxwellPerf (sources), NvMaxwellClockTest and NvMaxwellPerfTest
+(`tests/KernelStubs.cpp` with the VideoBios unit's PLL, ROM, perf, power, P-state, GPIO, DCB-table and BIT-directory files;
+`tests/FakeNvMaxwellPerf.hpp`), and checks of the device's `perf()` / `perf_missing()` / `set_performance_level()` in
+NvMaxwellDeviceCeTest (GM107, GM204) and NvMaxwellDevicePostTest (GM200+). Result: x86_64, aarch64 and riscv64 compile the 41 sources
+with 0 warnings, loongarch64 with 82 (the build's flags, R1); all 40 tests pass; `driver-unit-check: NvMaxwell passed`.
+
+Independent review after wave 2d pass 1: the `--clean` check passed (x86_64, aarch64 and riscv64 compile the 41 sources with 0
+warnings, loongarch64 with 82, the build's flags, R1; all 40 tests pass); `generate_tables.py` left every generated header unchanged.
+The review compared the O4 registers, fields and constants (15.1: 0x00e800 / 0x00e820, 0x132000 / 0x132020 / 0x132030 with P in bit
+28, 0x137000 + idx x 0x20, 0x137100, 0x137120 / 0x137140, 0x137160 / 0x1371d0, 0x137250 with the 13:8 / 5:0 fields, 0x137320 /
+0x137330, 0x1373f4 selects 1 / 2, the VBIOS positions of the domain table, masks 0xff87 and the seven stage masks, the PLL bits 0, 2, 4
+and the lock bit 17, dsrc 0x00030000 / 2 / 3 and 0x40000100, div 2..65; 15.2: 0x122634 = 0 / 0x41 around fuse 0x3a8) and the
+thermal registers of 15 with the documents, found the device-level path of O4 untested (the board's VBIOS had no performance table)
+and added NvMaxwellDevicePerfTest (`tests/FakeNvMaxwellPerf.hpp` split into `write_perf_tables()` and `model_clocks_and_gpio()` for
+it), which passes; it also added R7 (no upper interface reaches the levels). Then `--no-compile --test NvMaxwellDevicePerfTest --test
+NvMaxwellPerfTest`: both pass; 41 tests in all.
 
 Independent review after pass 6 of the second round: the `--clean` check passed (x86_64, aarch64, riscv64 0 warnings, loongarch64 76
 from R1; all 38 tests pass); `generate_tables.py` left every generated header unchanged. The review limited the TSG timeslice scale to
@@ -950,10 +1012,9 @@ driver-unit-check: NvMaxwell passed
 
 ## Remaining
 
-After pass 6 of the second round every checklist item but O4 is done or an open gap with its cause (see Open gaps). What stays open:
+After wave 2d pass 1 every checklist item is done or an open gap with its cause (see Open gaps). What stays open:
 
-- O4: the GM107/GM108 core clocks and voltage of section 15 (the Kepler clock and voltage code of NVE0Kepler.md 15.1-15.2, the
-  0x137000 domains and the voltage map from the VBIOS). Nothing of it exists in the unit; the review after pass 6 found it missing.
+- O4 is done (wave 2d pass 1). Every checklist item is done or an open gap with its cause.
 
 - The optional parts of the 3D device that `graphics::IGraphicsDevice` lets a device leave out and Q6 does not offer (compute dispatch
   through the compute class and QMD v1.7, stencil, several colour targets, more formats, multisampling, copies and queries). The
@@ -961,6 +1022,7 @@ After pass 6 of the second round every checklist item but O4 is done or an open 
   mip levels (Open gaps).
 - The software objects on subchannels 5-7 (Open gaps: the document names no software class).
 - Nothing has run on hardware (document section 19).
-- Integration requests R1-R6 (R1 is the cause of the loongarch64 warnings).
+- Integration requests R1-R7 (R1 is the cause of the loongarch64 warnings; R7: without an upper interface for performance levels
+  nothing outside the unit can choose a level).
 
 `generate_tables.py` rewrites the generated headers in place; running it must leave them unchanged.

@@ -149,6 +149,16 @@ class AmdNavi3xGcBlock final : public amd_core::IAmdBlock {
   // init and before its hardware init (sw_init clears it); null for none. The log must outlive the hardware init that uses it.
   void set_mes_event_log(const MesEventLog* log) { host_config_.kiq.event_log = log; }
 
+  // --- Recovery (15.4), on the recovery thread with the kernel ring schedulers stopped.
+  // The per-queue reset of kernel ring i (AmdNavi3xGcHost::reset_ring; `*affected` the rings programmed again). kNotReady when the block
+  // does not run, kInit when the reset failed (host_status() says why).
+  [[nodiscard]] bool reset_ring(uint32_t i, uint32_t* affected);
+  // The GFX soft reset of 15.4 steps 1 to 10 without its MES RESUME (the MES block's): steps 1 to 9 (gfx_soft_reset over every gfx pipe),
+  // then the CP restarted: the host forgets the queues the reset took down and the 7.3 list runs again from step 14.1 (doorbell ranges,
+  // un-halt, KIQ, kernel queues mapped, ring tests, interrupts). Every kernel ring is programmed again. kInit (init_result() names the
+  // step) or kNotReady on failure; a reset that timed out (power_status() kTimeout) still restarts the CP, and fails if the restart does.
+  [[nodiscard]] bool soft_reset();
+
  private:
   struct Layout {
     uint64_t kiq_ring = 0, kiq_ring_bytes = 0;

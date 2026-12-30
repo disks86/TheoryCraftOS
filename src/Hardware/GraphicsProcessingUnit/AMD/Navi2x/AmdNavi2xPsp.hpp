@@ -113,8 +113,12 @@ class AmdNavi2xPsp final : public IPspMode1Reset {
   FwFile failed_file() const { return failed_file_; }
   StringView missing_name() const { return missing_name_.view(); }
   FirmwareVersion version(FwFile file) const { return versions_[static_cast<uint32_t>(file)]; }
+  // The bytes of a file init() read (empty when it was not read, or after release()).
+  ConstByteView file_bytes(FwFile f) const { return file(f); }
   const RlcImages& rlc() const { return rlc_; }
   CpFirmwareVersions cp_versions() const;
+  // The FW_VERSION answers of the files init() read (AmdNavi2xFirmwareBlock.hpp); all unread before init() or after release().
+  PspFileVersions file_versions() const;
   // What init() placed: the images in microcode-ID order of staging, and their buffer.
   ArrayView<const amd_fw::PspUcode> ucodes() const { return ArrayView<const amd_fw::PspUcode>(ucodes_, ucode_count_); }
   const amd_fw::GpuBuffer& firmware_buffer() const { return buffer_; }

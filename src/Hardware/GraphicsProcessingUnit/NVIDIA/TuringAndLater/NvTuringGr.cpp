@@ -117,6 +117,8 @@ const char* nv_turing_gr_status_name(NvTuringGrStatus status) {
     case S::BadTopology: return "GPC/TPC registers out of range";
     case S::BadArgument: return "bad argument";
     case S::Timeout: return "graphics engine not idle";
+    case S::Firmware: return "FECS refused or did not answer";
+    case S::BadImage: return "context image without its magic";
   }
   return "?";
 }

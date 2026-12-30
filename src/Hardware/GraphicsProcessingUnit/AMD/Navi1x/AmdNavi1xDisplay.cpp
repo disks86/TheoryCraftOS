@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDisplay.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xSmuTables.hpp"
 
 namespace hardware::amd_navi1x {
 
@@ -146,6 +147,82 @@ Optional<DisplayBoundingBox> display_bounding_box(const ChipInfo& chip, const Di
   }
   box.soc[idx(dml::SocValue::kNumStates)] = int64_t(box.num_states) * kUnity;
   return box;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------- watermarks
+
+namespace {
+
+// dram_speed_mts / 16 in MHz, from thousandths of MT/s, truncated as the reference's conversion to u16 does.
+uint16_t fill_mhz(uint32_t dram_speed_mts_milli) {
+  const uint32_t mhz = dram_speed_mts_milli / 16000;
+  return mhz > 0xFFFF ? uint16_t{0xFFFF} : static_cast<uint16_t>(mhz);
+}
+
+void put16(ByteView row, const smu::TableField& field, uint16_t value) {
+  row[field.offset] = static_cast<uint8_t>(value);
+  row[field.offset + 1] = static_cast<uint8_t>(value >> 8);
+}
+
+}  // namespace
+
+DisplayWatermarkRanges display_watermark_ranges(const DisplayBoundingBox& box) {
+  DisplayWatermarkRanges r;
+  const DisplayWatermarkSet unconstrained{0, kWmUnconstrainedMin, kWmUnconstrainedMax, kWmUnconstrainedMin, kWmUnconstrainedMax};
+  if (box.num_states <= 1) {
+    r.reader[0] = unconstrained;
+    r.readers = 1;
+  } else {
+    const uint32_t sets = box.num_states < kWmMaxSets ? box.num_states : kWmMaxSets;
+    for (uint32_t i = 0; i < sets; ++i) {
+      DisplayWatermarkSet& set = r.reader[i];
+      set.instance = static_cast<uint8_t>(i);
+      set.min_drain_mhz = kWmUnconstrainedMin;
+      set.max_drain_mhz = kWmUnconstrainedMax;
+      const uint16_t previous = i == 0 ? uint16_t{0} : fill_mhz(box.states[i - 1].dram_speed_mts_milli);
+      set.min_fill_mhz = i == 0 ? uint16_t{0} : static_cast<uint16_t>(previous == 0xFFFF ? 0xFFFF : previous + 1);
+      set.max_fill_mhz = fill_mhz(box.states[i].dram_speed_mts_milli);
+    }
+    r.reader[0].min_fill_mhz = kWmUnconstrainedMin;
+    r.reader[sets - 1].max_fill_mhz = kWmUnconstrainedMax;
+    r.readers = sets;
+  }
+  r.writer[0] = unconstrained;
+  r.writers = 1;
+  return r;
+}
+
+bool display_watermark_table(const DisplayWatermarkRanges& ranges, ByteView out) {
+  static_assert(smu::watermarks::kWatermarkRow.elements == smu::wm_clock::kCount * smu::kNumWmRanges, "two clock domains of NUM_WM_RANGES rows");
+  static_assert(smu::watermarks::kWatermarkRow.bytes == smu::watermarks::kWatermarkRow.elements * smu::watermark_row::kBytes, "row size");
+  if (out.size() != smu::watermarks::kBytes || ranges.readers > smu::kNumWmRanges || ranges.writers > smu::kNumWmRanges) [[unlikely]] {
+    return false;
+  }
+  out.fill(0);
+  const auto row = [&out](uint32_t domain, uint32_t index) {
+    const uint32_t at = smu::watermarks::kWatermarkRow.offset + (domain * smu::kNumWmRanges + index) * smu::watermark_row::kBytes;
+    return out.subview(at, smu::watermark_row::kBytes);
+  };
+  namespace wr = smu::watermark_row;
+  for (uint32_t i = 0; i < ranges.readers; ++i) {
+    const DisplayWatermarkSet& set = ranges.reader[i];
+    ByteView r = row(smu::wm_clock::kDcefclk, i);
+    put16(r, wr::kMinClock, set.min_drain_mhz);
+    put16(r, wr::kMaxClock, set.max_drain_mhz);
+    put16(r, wr::kMinUclk, set.min_fill_mhz);
+    put16(r, wr::kMaxUclk, set.max_fill_mhz);
+    r[wr::kWmSetting.offset] = set.instance;
+  }
+  for (uint32_t i = 0; i < ranges.writers; ++i) {
+    const DisplayWatermarkSet& set = ranges.writer[i];
+    ByteView r = row(smu::wm_clock::kSocclk, i);
+    put16(r, wr::kMinClock, set.min_fill_mhz);
+    put16(r, wr::kMaxClock, set.max_fill_mhz);
+    put16(r, wr::kMinUclk, set.min_drain_mhz);
+    put16(r, wr::kMaxUclk, set.max_drain_mhz);
+    r[wr::kWmSetting.offset] = set.instance;
+  }
+  return true;
 }
 
 }  // namespace hardware::amd_navi1x

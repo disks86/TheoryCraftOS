@@ -33,16 +33,13 @@
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCiDpm.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDisplayBandwidth.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmLimits.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiKvDpm.hpp"
 #include "Utility/ArrayView.hpp"
 
 namespace hardware::amd_si {
 
-// One performance level's clocks, 10 kHz units.
-struct DpmLevelClocks {
-  uint32_t sclk_10khz = 0;
-  uint32_t mclk_10khz = 0;
-};
+// One performance level's clocks, 10 kHz units: DpmLevelClocks of AmdSiDpmLimits.hpp.
 
 // The two watermarks' clocks in kHz.
 struct WatermarkClocks {

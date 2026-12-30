@@ -49,6 +49,11 @@ enum class QueueMode : uint8_t { kKernelOnly, kKernelAndUser, kUserOnly };
 [[nodiscard]] Optional<QueueMode> queue_mode_from_setting(int setting);
 inline constexpr bool kernel_queues_enabled(QueueMode mode) { return mode != QueueMode::kUserOnly; }
 inline constexpr bool user_queues_enabled(QueueMode mode) { return mode != QueueMode::kKernelOnly; }
+// HW_IP_INFO `available_rings` of the gfx, compute and DMA engines: the ready kernel rings user space may submit to through
+// DRM_AMDGPU_CS (17.3). In the user-queues-only mode the kernel rings stay the kernel's own (16.5), so none is offered.
+inline constexpr uint32_t submission_rings(QueueMode mode, uint32_t ready_kernel_rings) {
+  return kernel_queues_enabled(mode) ? ready_kernel_rings : 0u;
+}
 
 // AMDGPU_HW_IP_* bits of userq_ip_mask (AmdgpuCore.Uapi.md).
 inline constexpr uint32_t kHwIpGfx = 0, kHwIpCompute = 1, kHwIpDma = 2;

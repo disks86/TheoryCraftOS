@@ -389,6 +389,9 @@ SmuStep AmdNavi4xSmu::start(IpVersion mp1, IpVersion thm, const SmuConfig& confi
   const bool baco_feature = control_->feature_bit(Feature::Baco, &baco_bit);
   baco_usable_ = facts_.baco && (!baco_feature || ((r.start.enabled_features >> baco_bit) & 1) != 0);
   bamaco_ = facts_.baco && facts_.bamaco;
+  // 15.2: GFXOFF is the PMFW's when FEATURE_GFXOFF is enabled (a back end without the bit has no GFXOFF).
+  uint8_t gfxoff_bit = 0;
+  gfxoff_feature_ = control_->feature_bit(Feature::Gfxoff, &gfxoff_bit) && ((r.start.enabled_features >> gfxoff_bit) & 1) != 0;
   baco_ = BacoState::kNone;
   running_ = true;
   return SmuStep::kNone;
@@ -425,6 +428,12 @@ SmuStatus AmdNavi4xSmu::exit_baco(uint32_t bios_scratch0) {
   registers.write32(first + 4, 0);
   baco_ = BacoState::kNone;
   return SmuStatus::Ok;
+}
+
+SmuStatus AmdNavi4xSmu::set_gfxoff(bool allow) {
+  if (!running_ || !mailbox_) [[unlikely]] return SmuStatus::InvalidArgument;
+  if (!gfxoff_feature_) [[unlikely]] return SmuStatus::NotSupported;
+  return mailbox_->send(allow ? Message::AllowGfxOff : Message::DisallowGfxOff, 0);
 }
 
 SmuStatus AmdNavi4xSmu::apu_power_up(amd_fw::AmdFwSmuControl&) {

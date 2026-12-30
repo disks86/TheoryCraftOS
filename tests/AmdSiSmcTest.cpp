@@ -247,8 +247,10 @@ void test_mailbox() {
     const uint64_t before = time.total_delay_us();
     CHECK(smc.send(0x10) == SmcStatus::Timeout);
     CHECK_EQ(time.total_delay_us() - before, kRegisterTimeoutPolls);
-    CHECK(smc.send(0x10, 5) == SmcStatus::UnknownCommand);   // no argument register on GFX6
-    CHECK_EQ(gpu.bar.write_count() > 0, true);
+    gpu.smc_reply = 1;
+    CHECK(smc.send(0x82, 5) == SmcStatus::Ok);   // the GFX6 parameter goes to SMC_SCRATCH0 before the message
+    CHECK_EQ(gpu.bar.peek(0x884), 5);
+    CHECK_EQ(gpu.messages.back(), 0x82);
     CHECK_EQ(smc.reply_argument(), 0);
     gpu.smc_poke(kReset, 1);
     CHECK(smc.send(0x10) == SmcStatus::NotRunning);

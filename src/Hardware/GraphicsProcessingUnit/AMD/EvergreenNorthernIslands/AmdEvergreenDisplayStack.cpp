@@ -34,7 +34,9 @@ bool AmdEvergreenDisplayLinks::build() {
   for (uint32_t i = 0; i < outputs_.count && i < kMaxOutputs; ++i) {
     const AmdEvergreenOutput& o = outputs_.outputs[i];
     if (o.has_ddc) ddc_[i].bind(&device_, o.ddc);
-    if (!o.displayport() || !o.has_ddc) continue;
+    if (o.router_usable()) router_[i].bind(&device_, o.router_lines);
+    // DisplayPort connectors, and connectors behind a DP bridge (the bridge's I2C record is its AUX channel), get an AUX engine.
+    if (!(o.displayport() || o.dp_bridge()) || !o.has_ddc) continue;
     if (access_.chip().dce5()) {
       native_[i] = UniquePointer<amd_radeon::AmdRadeonNativeAux>::make(allocator_, access_, o.ddc_id, o.ddc.mask_clk_reg,
                                                                       o.hpd == amd_radeon::kAtomNoHpd ? uint8_t{0xFF} : o.hpd);
@@ -54,6 +56,10 @@ bool AmdEvergreenDisplayLinks::build() {
 
 II2cBus* AmdEvergreenDisplayLinks::ddc(uint32_t output) {
   return output < outputs_.count && output < kMaxOutputs && outputs_.outputs[output].has_ddc ? &ddc_[output] : nullptr;
+}
+
+II2cBus* AmdEvergreenDisplayLinks::router(uint32_t output) {
+  return output < outputs_.count && output < kMaxOutputs && outputs_.outputs[output].router_usable() ? &router_[output] : nullptr;
 }
 
 IDpcdAux* AmdEvergreenDisplayLinks::aux(uint32_t output) {

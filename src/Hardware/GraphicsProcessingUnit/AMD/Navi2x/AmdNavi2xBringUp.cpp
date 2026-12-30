@@ -65,6 +65,7 @@ const char* bring_up_error_name(BringUpError error) {
     case BringUpError::kSdma: return "SDMA bring-up failed";
     case BringUpError::kGc: return "graphics core bring-up failed";
     case BringUpError::kVcn: return "VCN bring-up failed";
+    case BringUpError::kDisplay: return "display bring-up failed";
   }
   return "?";
 }
@@ -103,11 +104,15 @@ bool AmdNavi2xBringUp::init(const BringUpConfig& config) {
     return fail(BringUpError::kBadArgument);
   }
   // The GC and SDMA images come with the PSP's step: no GC or SDMA block without the firmware blocks.
-  if ((config.sdma != nullptr || config.gc != nullptr || config.vcn != nullptr) && !firmware) [[unlikely]] return fail(BringUpError::kBadArgument);
+  // The display block's DMCUB file is the PSP's too.
+  if ((config.sdma != nullptr || config.gc != nullptr || config.vcn != nullptr || config.display != nullptr) && !firmware) [[unlikely]] {
+    return fail(BringUpError::kBadArgument);
+  }
   // The VCN rings are reached through the bus window, which a VF does not have.
   if ((config.vcn != nullptr && !config.bus_window) || (config.bus_window && config.virtual_function)) [[unlikely]]
     return fail(BringUpError::kBadArgument);
   slots_[kPspIndex] = config.firmware.psp;
+  slots_[kDisplaySlot] = config.display;
   slots_[kGcSlot] = config.gc;
   slots_[kSdmaSlot] = config.sdma;
   slots_[kVcnSlot] = config.vcn;
@@ -115,12 +120,14 @@ bool AmdNavi2xBringUp::init(const BringUpConfig& config) {
   gc_index_ = -1;
   sdma_index_ = -1;
   vcn_index_ = -1;
+  display_index_ = -1;
   for (uint32_t i = 0; i < kSlots; ++i) {
     // Without the firmware blocks only COMMON, GMC and IH run (the SMU block is the bring-up's own, but needs the caller's SMU).
     if (slots_[i] == nullptr || (!firmware && i >= kPspIndex)) continue;
     if (i == kGcSlot) gc_index_ = static_cast<int32_t>(count);
     if (i == kSdmaSlot) sdma_index_ = static_cast<int32_t>(count);
     if (i == kVcnSlot) vcn_index_ = static_cast<int32_t>(count);
+    if (i == kDisplaySlot) display_index_ = static_cast<int32_t>(count);
     list_[count++] = slots_[i];
   }
   if (config.sdma) config.sdma->set_s0ix(false);
@@ -211,6 +218,19 @@ void AmdNavi2xBringUp::classify_failure() {
   if (result_.block >= 0 && result_.block == sdma_index_) error_ = BringUpError::kSdma;
   if (result_.block >= 0 && result_.block == gc_index_) error_ = BringUpError::kGc;
   if (result_.block >= 0 && result_.block == vcn_index_) error_ = BringUpError::kVcn;
+  if (result_.block >= 0 && result_.block == display_index_) error_ = BringUpError::kDisplay;
+}
+
+// --- the display block's platform ----------------------------------------------------------------------------------------------------
+
+ConstByteView AmdNavi2xBringUp::DisplayPlatform::dmcub_file() const {
+  const IAmdNavi2xPspBlock* psp = up_.config_.firmware.psp;
+  return psp != nullptr ? psp->dmcub_file() : ConstByteView();
+}
+
+uint32_t AmdNavi2xBringUp::DisplayPlatform::psp_version() const {
+  const IAmdNavi2xPspBlock* psp = up_.config_.firmware.psp;
+  return psp != nullptr ? psp->psp_version() : 0;
 }
 
 // --- the VCN block's platform --------------------------------------------------------------------------------------------------------

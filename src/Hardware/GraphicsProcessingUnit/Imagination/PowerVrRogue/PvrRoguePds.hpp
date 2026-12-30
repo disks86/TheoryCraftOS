@@ -125,6 +125,20 @@ enum class PdsWordPart : uint8_t { Lower = 0, Upper = 1, All64 = 2 };
                                         uint32_t* src1);
 // DDMAD control word (DDMAD_FIELDS_SRC3): `dwords` per element to register `offset` of `store`.
 [[nodiscard]] PdsStatus pds_ddmad_control(PdsStore store, uint32_t offset, uint32_t dwords, bool last, uint64_t* out);
+// DOUTI source word (DOUT_FIELDS_DOUTI_SRC0: ISSUE bit 63, DEST 61:54, ISSUE0 28:0 = DOUT_FIELDS_DOUTI_SRC): one iteration the TSP sets up
+// for the fragment program, `size` + 1 consecutive F32 values of the TSP vertex from `f32_offset` to coefficient sets `dest` .. `dest + size`
+// (four coefficient registers a set). The units of f32_offset and dest are not in the document: the status file's open gap "Graphics device:
+// varyings" gives the reading the device uses (f32_offset in 16-bit units of the TSP vertex, dest in coefficient sets).
+struct PdsIterator {
+  uint32_t dest = 0;                                       // DOUT_FIELDS_DOUTI_DEST, 7:0
+  uint32_t f32_offset = 0;                                 // DOUT_FIELDS_DOUTI_F32_OFFSET, 7:0
+  pds_isa::DoutiSize size = pds_isa::DoutiSize::k1d;
+  pds_isa::DoutiShademodel shademodel = pds_isa::DoutiShademodel::kGouraud;
+  bool perspective = false;
+  bool point_sprite = false;
+  bool depth_bias = false;
+};
+[[nodiscard]] PdsStatus pds_douti_word(const PdsIterator& iterator, bool last, uint64_t* out);
 
 // ---- Programs ----------------------------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kPdsMaxCodeWords = 96;
@@ -135,7 +149,7 @@ inline constexpr uint32_t kPdsMaxSlots = 40;     // every patchable value of the
 inline constexpr uint32_t kPdsSizeUnitBytes = 16;     // PDS data and temp sizes count 16-byte units
 
 // What a slot of the data segment holds, for patching.
-enum class PdsSlotKind : uint8_t { DoutuSource, DoutwData, DoutwControl, DoutdSource, DoutdControl, DdmadBase, DdmadControl, Value };
+enum class PdsSlotKind : uint8_t { DoutuSource, DoutwData, DoutwControl, DoutdSource, DoutdControl, DdmadBase, DdmadControl, Value, DoutiSource };
 struct PdsSlot {
   PdsSlotKind kind = PdsSlotKind::Value;
   uint8_t item = 0;      // which entry of the program's input (emit word, upload entry, attribute)
@@ -242,12 +256,17 @@ inline constexpr uint32_t kPdsMaxUploadEntries = 16;
 [[nodiscard]] PdsStatus pds_build_set_view_index(const PdsTarget& target, PdsStore store, uint32_t offset, uint32_t view_index,
                                                  PdsProgram* out);
 
+// coefficient loading (STATE_PDS_VARYINGBASE): one DOUTI per iteration (its source word a patchable constant, slot DoutiSource of its
+// index), the last one with the ISSUE flag; then HALT. At least one and at most kPdsMaxIterators iterations.
+inline constexpr uint32_t kPdsMaxIterators = 32;
+[[nodiscard]] PdsStatus pds_build_coefficient_loading(const PdsTarget& target, ArrayView<const PdsIterator> iterators, PdsProgram* out);
+
 // vertex: for each attribute a DDMAD from its buffer address + index * stride (index: the vertex index the VDM preloads, or the instance
 // index divided by the divisor, or 0 for a divisor of 0) to the unified-store registers of the attribute; the vertex and instance index
 // themselves when the shader reads them; then DOUTU of the vertex shader and HALT.
 inline constexpr uint32_t kPdsMaxAttributes = 16;
 struct PdsVertexAttribute {
-  uint64_t address = 0;       // 4-byte aligned, 40-bit
+  uint64_t address = 0;       // 40-bit byte address: DDMAD_FIELDS_ADDRESS (39:0) carries no ALIGNSHIFT, so it need not be 4-byte aligned
   uint32_t stride = 0;        // bytes, below 65536
   uint32_t dwords = 1;        // per vertex
   uint32_t reg = 0;           // unified store

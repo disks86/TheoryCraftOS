@@ -36,6 +36,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDpmSensors.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiGfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.hpp"
@@ -104,6 +105,8 @@ class AmdSiInfo final : public amd_core::IAmdInfoDevice, public amd_core::IReadM
   // The video BIOS image and its identification strings (AtomBios.md 7.7) with the firmware revision. Both must outlive this object, or be
   // replaced first (an empty view and null strings: no VBIOS).
   void set_vbios(ConstByteView image, const amd_atom::AtomStrings* strings, uint32_t firmware_revision);
+  // The running DPM's sensors (AmdSiSiPower on GFX6), or null without DPM. Must outlive this object, or be replaced with null first.
+  void set_dpm_sensors(IAmdSiDpmSensors* sensors) { __atomic_store_n(&sensors_, sensors, __ATOMIC_RELEASE); }
 
   // IAmdInfoDevice.
   bool accel_working() override;
@@ -131,7 +134,8 @@ class AmdSiInfo final : public amd_core::IAmdInfoDevice, public amd_core::IReadM
   Optional<amd_core::AmdInfoVbiosAtom> vbios_atom() override;
   uint32_t uvd_max_handles() override { return 0; }
   uint32_t uvd_used_handles() override { return 0; }
-  bool dpm_enabled() override { return false; }
+  // amdgpu's adev->pm.dpm_enabled: SENSOR answers ENOENT without it.
+  bool dpm_enabled() override;
   [[nodiscard]] int read_sensor(amd_core::InfoSensor sensor, uint32_t* value) override;
   Optional<uint64_t> ras_features() override;
   Optional<ArrayView<const amd_core::AmdInfoVideoCodec>> video_codecs(bool encode) override;
@@ -149,6 +153,7 @@ class AmdSiInfo final : public amd_core::IAmdInfoDevice, public amd_core::IReadM
   ConstByteView vbios_image_;
   const amd_atom::AtomStrings* vbios_strings_ = nullptr;
   uint32_t vbios_revision_ = 0;
+  IAmdSiDpmSensors* sensors_ = nullptr;   // atomic
 };
 
 }  // namespace hardware::amd_si

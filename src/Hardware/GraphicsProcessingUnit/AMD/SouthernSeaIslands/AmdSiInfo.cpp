@@ -342,7 +342,33 @@ Optional<amd_core::AmdInfoVbiosAtom> AmdSiInfo::vbios_atom() {
 }
 
 // Only reached with dynamic power management on (J5); without it there is no sensor to read.
-int AmdSiInfo::read_sensor(amd_core::InfoSensor, uint32_t*) { return amd_core::info_err::kEinval; }
+bool AmdSiInfo::dpm_enabled() {
+  IAmdSiDpmSensors* sensors = __atomic_load_n(&sensors_, __ATOMIC_ACQUIRE);
+  return sensors != nullptr && sensors->dpm_running();
+}
+
+// si_dpm_read_sensor (the reference drivers; status file, open-gap table): the current level's engine and memory clock and the temperature;
+// every other sensor is not supported on these parts (EINVAL, as the INFO query reports an unsupported one).
+int AmdSiInfo::read_sensor(amd_core::InfoSensor sensor, uint32_t* value) {
+  IAmdSiDpmSensors* sensors = __atomic_load_n(&sensors_, __ATOMIC_ACQUIRE);
+  if (sensors == nullptr) [[unlikely]] return amd_core::info_err::kEinval;
+  switch (sensor) {
+    case amd_core::InfoSensor::kGfxSclk:
+    case amd_core::InfoSensor::kGfxMclk: {
+      uint32_t sclk = 0, mclk = 0;
+      if (!sensors->current_clocks(&sclk, &mclk)) [[unlikely]] return amd_core::info_err::kEinval;
+      *value = sensor == amd_core::InfoSensor::kGfxSclk ? sclk : mclk;
+      return 0;
+    }
+    case amd_core::InfoSensor::kGpuTemp: {
+      int32_t milli = 0;
+      if (!sensors->temperature(&milli)) [[unlikely]] return amd_core::info_err::kEinval;
+      *value = static_cast<uint32_t>(milli < 0 ? 0 : milli);
+      return 0;
+    }
+    default: return amd_core::info_err::kEinval;
+  }
+}
 
 // GFX6 / GFX7 have no RAS block.
 Optional<uint64_t> AmdSiInfo::ras_features() { return {}; }

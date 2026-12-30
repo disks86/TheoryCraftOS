@@ -97,6 +97,10 @@ void test_navi21() {
   CHECK_EQ(id.sdma_instances, 4);
   CHECK_EQ(id.vcn_instances, 2);
   CHECK_EQ(id.display_pipes, 6);
+  CHECK_EQ(id.dcn_base_count, 3);   // segments 0-2 kept (the table lists four)
+  CHECK_EQ(id.dcn_bases[0], 0x12);
+  CHECK_EQ(id.dcn_bases[1], 0xC0);
+  CHECK_EQ(id.dcn_bases[2], 0x34C0);
   CHECK_EQ(id.clock_upper_word * 4, 0x5AC08);
   CHECK_EQ(id.clock_lower_word * 4, 0x5AC0C);
   // 5.2: SDMA0_GFX_RB_CNTL (segment 0 index 0x80, MMIO 0x04B80) per instance.
@@ -177,6 +181,9 @@ void test_apu_with_discovered_bases() {
   CHECK_EQ(id.clock_upper_word, 0x16B00u + 0x2D);
   CHECK_EQ(id.sdma_instances, 1);
   CHECK_EQ(id.display_pipes, 4);
+  CHECK_EQ(id.dcn_base_count, 1);   // the table lists one segment only
+  CHECK_EQ(id.dcn_bases[0], 0x12);
+  CHECK_EQ(id.dcn_bases[1], 0);
   CHECK_EQ(id.mmhub_bases[0], 0x13200);
   CHECK_EQ(id.mmhub_bases[1], 0x1A000);
   CHECK_EQ(id.mmhub_bases[2], 0);

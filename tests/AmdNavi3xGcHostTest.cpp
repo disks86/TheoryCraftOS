@@ -315,6 +315,109 @@ void test_map_and_rings() {
   CHECK(!host.test_rings() && host.failed_ring() == 0 && !rig.kiq_engine.ring->ready());
 }
 
+// 15.4 per-queue reset of a kernel ring (MMIO path) and the ring programmed again: the queue reset, the pipe reset when it fails (with the
+// other rings of the pipe preempted and mapped again), the MQD, one MAP_QUEUES without SET_RESOURCES, the clear state, the ring test.
+void install_queue_model(HostRig& rig) {
+  rig.mmio.define(at<gc::RlcSafeMode>()).self_clearing(1);
+  // MAP_QUEUES loads the queue from its fresh MQD: the engine reads from ring word 0 again.
+  rig.kiq_engine.cp->on_packet = [&rig](const std::vector<uint32_t>& p) {
+    if (p.size() < 3 || ((p[0] >> 8) & 0xFF) != 0xA2) return;
+    for (auto& e : rig.engines)
+      if (e->ring->config().doorbell_slot << 2 == p[2]) e->cp->restart();
+  };
+}
+
+void test_reset_ring() {
+  HostRig rig;
+  install_queue_model(rig);
+  AmdNavi3xGcHost host(rig.g, rig.time, rig.config);
+  uint32_t affected = 0xFFFF;
+  CHECK(!host.reset_ring(0, &affected) && host.status() == GcHostStatus::kBadConfig && affected == 0);   // nothing mapped
+  CHECK(host.start_kiq() && host.map_kernel_queues() && host.test_rings());
+  const size_t maps = rig.kiq_packets(0xA2).size(), resources = rig.kiq_packets(0xA0).size();
+  const size_t preambles = rig.engines[0]->cp->packets_of(0x4A).size();
+  // Gfx ring 0 (pipe 0, queue 0): CP_VMID_RESET = VMID 0 | PIPE0_QUEUES bit 0 inside safe mode and the CP mutex.
+  rig.mmio.clear_log();
+  CHECK(host.reset_ring(0, &affected) && affected == 1u && rig.engines[0]->ring->ready());
+  const std::vector<uint64_t> vmid = rig.mmio.writes_to(at<gc::CpVmidReset>());
+  CHECK(vmid.size() == 1 && vmid[0] == (1u | 1u << 16));
+  CHECK(rig.mmio.wrote_in_order({{at<gc::RlcSafeMode>(), 0x3}, {at<gc::CpGfxIndexMutex>(), 0x9}, {at<gc::CpVmidReset>(), 1u | 1u << 16},
+                                 {at<gc::CpGfxIndexMutex>(), 0x8}, {at<gc::RlcSafeMode>(), 0x1}}));
+  // One MAP_QUEUES for that ring (its doorbell, its MQD), no SET_RESOURCES; the clear state again; the ring test passed.
+  const auto mq = rig.kiq_packets(0xA2);
+  CHECK(mq.size() == maps + 1 && mq.back()[2] == doorbell::slot(rig.rings[0].slot.doorbell_index) << 2 &&
+        mq.back()[3] == static_cast<uint32_t>(rig.rings[0].mqd_gpu) && rig.kiq_packets(0xA0).size() == resources);
+  CHECK(rig.engines[0]->cp->packets_of(0x4A).size() == preambles + 2 && rig.engines[0]->cp->packets_of(0x79).size() == 2);
+  CHECK(rig.engines[0]->ring->write_pointer() != 0 && rig.engines[0]->cp->bad == 0);
+  // Gfx ring 1 (pipe 1) gets CLEAR_STATE only, its PIPE1_QUEUES bit (24).
+  CHECK(host.reset_ring(1, &affected) && affected == 2u && rig.mmio.writes_to(at<gc::CpVmidReset>()).back() == (1u | 1u << 24));
+  CHECK(rig.engines[1]->cp->packets_of(0x12).size() == 2 && rig.engines[1]->cp->packets_of(0x4A).empty());
+  // Compute ring 2 (pipe 0 queue 0): the dequeue and SPI_COMPUTE_QUEUE_RESET with the queue selected.
+  rig.mmio.clear_log();
+  CHECK(host.reset_ring(2, &affected) && affected == 4u);
+  CHECK(rig.mmio.wrote_in_order({{at<gc::GrbmGfxCntl>(), grbm(1, rig.rings[2].slot.pipe, rig.rings[2].slot.queue)},
+                                 {at<gc::CpHqdDequeueRequest>(), 2}, {at<gc::SpiComputeQueueReset>(), 1}, {at<gc::GrbmGfxCntl>(), 0}}));
+  CHECK(rig.engines[2]->cp->packets_of(0x12).empty() && rig.engines[2]->ring->ready());
+  CHECK(!host.reset_ring(4, &affected) && host.status() == GcHostStatus::kBadConfig);
+
+  // A gfx queue that stays active: the queue reset times out, the pipe reset (PFP / ME pipe 0 reset set then cleared) brings it back.
+  rig.mmio.poke(at<gc::CpGfxHqdActive>(), 1);
+  rig.mmio.define(at<gc::CpMeCntl>()).on_write([&rig](uint64_t v) {
+    if (v & (1u << 18 | 1u << 20)) rig.mmio.poke(at<gc::CpGfxHqdActive>(), 0);
+  });
+  rig.mmio.define(at<gc::CpVmidReset>()).self_clearing(~uint64_t{0});
+  CHECK(host.reset_ring(0, &affected) && affected == 1u && rig.engines[0]->ring->ready());
+  const std::vector<uint64_t> me = rig.mmio.writes_to(at<gc::CpMeCntl>());
+  CHECK(me.size() >= 2 && (me[me.size() - 2] & (1u << 18 | 1u << 20)) == (1u << 18 | 1u << 20) && (me.back() & (1u << 18 | 1u << 20)) == 0);
+  // Both resets fail: kReset, the ring stays not ready, nothing is mapped.
+  rig.mmio.define(at<gc::CpMeCntl>()).on_write([](uint64_t) {});
+  rig.mmio.poke(at<gc::CpGfxHqdActive>(), 1);
+  const size_t before = rig.kiq_packets(0xA2).size();
+  CHECK(!host.reset_ring(0, &affected) && host.status() == GcHostStatus::kReset && host.power_status() == PowerStatus::kTimeout &&
+        affected == 0 && !rig.engines[0]->ring->ready() && rig.kiq_packets(0xA2).size() == before);
+  rig.mmio.poke(at<gc::CpGfxHqdActive>(), 0);
+  // A ring whose test fails after the reset: reported, marked not ready.
+  rig.engines[1]->cp->stalled = true;
+  CHECK(!host.reset_ring(1, &affected) && host.status() == GcHostStatus::kRingTest && affected == 2u && !rig.engines[1]->ring->ready());
+  rig.engines[1]->cp->stalled = false;
+  // A KIQ that does not answer: the MAP_QUEUES fails.
+  rig.kiq_engine.cp->stalled = true;
+  CHECK(!host.reset_ring(2, &affected) && host.status() == GcHostStatus::kMap && !rig.engines[2]->ring->ready());
+  rig.kiq_engine.cp->stalled = false;
+
+  // Eight compute rings, two per pipe: a compute queue that does not dequeue takes the RS64 pipe reset, and the other ring of its pipe is
+  // preempted (UNMAP_QUEUES) and mapped again too.
+  HostRig wide(true, 8);
+  install_queue_model(wide);
+  wide.mmio.define(at<gc::CpHqdDequeueRequest>()).on_write([](uint64_t) {});
+  AmdNavi3xGcHost h(wide.g, wide.time, wide.config);
+  CHECK(h.start_kiq() && h.map_kernel_queues() && h.test_rings());
+  uint32_t first = 0xFF, partner = 0xFF;
+  for (uint32_t i = 0; i < wide.rings.size(); ++i) {
+    if (wide.rings[i].slot.type != MesQueueType::kCompute) continue;
+    if (first == 0xFF) {
+      first = i;
+    } else if (partner == 0xFF && wide.rings[i].slot.pipe == wide.rings[first].slot.pipe) {
+      partner = i;
+    }
+  }
+  CHECK(first != 0xFF && partner != 0xFF);
+  if (first != 0xFF && partner != 0xFF) {
+    wide.mmio.poke(at<gc::CpHqdActive>(), 1);
+    const size_t unmaps = wide.kiq_packets(0xA3).size(), wide_maps = wide.kiq_packets(0xA2).size();
+    CHECK(h.reset_ring(first, &affected) && affected == (1u << first | 1u << partner));
+    CHECK(wide.mmio.writes_to(at<gc::CpMecRs64Cntl>()).size() >= 2 && wide.kiq_packets(0xA3).size() == unmaps + 1 &&
+          wide.kiq_packets(0xA2).size() == wide_maps + 2 && wide.engines[first]->ring->ready() && wide.engines[partner]->ring->ready());
+  }
+  // forget_after_reset: nothing sent, every ring not ready, the KIQ can be started again.
+  const uint64_t writes = wide.mmio.write_count();
+  const size_t kiq_words = wide.kiq_packets(0xA3).size();
+  h.forget_after_reset();
+  CHECK(wide.mmio.write_count() == writes && wide.kiq_packets(0xA3).size() == kiq_words && !h.kiq_running() && h.mapped() == 0);
+  for (const auto& e : wide.engines) CHECK(!e->ring->ready());
+  CHECK(!wide.kiq_engine.ring->ready());
+}
+
 void test_failures() {
   {
     // A stalled KIQ: the map times out; every ring is unmapped again (best effort) and none is ready.
@@ -520,6 +623,7 @@ int main() {
   test_mes_kiq();
   test_legacy_kiq();
   test_map_and_rings();
+  test_reset_ring();
   test_failures();
   test_end_to_end();
   if (g_failed != 0) {

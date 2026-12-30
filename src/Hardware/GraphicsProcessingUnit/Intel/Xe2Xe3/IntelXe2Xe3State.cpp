@@ -17,6 +17,7 @@
  */
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Xe3State.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2CommandTables.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Packer.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2StructureTables.hpp"
 
 namespace hardware::intel_xe2 {
@@ -33,81 +34,15 @@ namespace s3p = cmd::st::xe3p;
 namespace r2 = cmd::st::xe2_rt;
 namespace r3 = cmd::st::xe3_rt;
 
-constexpr uint64_t field_limit(uint16_t bits) { return bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1; }
+constexpr uint64_t field_limit(uint16_t bits) { return xe2_field_limit(bits); }
 
-// Fills the fields of one packet or structure placed `base` dwords into `out` (a zeroed area). Every setter checks its operand; the
-// first failure is kept in ok() and the caller then gives nothing back.
-class Packer {
- public:
-  Packer(ArrayView<uint32_t> out, uint32_t base) : out_(out), base_(base) {}
-
-  bool ok() const { return ok_; }
-  void fail() { ok_ = false; }
-  void check(bool condition) { ok_ = ok_ && condition; }
-
-  // `value` into `field`; refused when it does not fit.
-  void set(CmdField field, uint64_t value) {
-    if (value > field_limit(field.bits)) [[unlikely]] {
-      ok_ = false;
-      return;
-    }
-    put(field, value);
-  }
-  void flag(CmdField field, bool value) { put(field, value ? 1 : 0); }
-  // A two's-complement value into a signed field of `field.bits` bits.
-  void set_signed(CmdField field, int64_t value) {
-    const int64_t half = int64_t{1} << (field.bits - 1);
-    if (value < -half || value >= half) [[unlikely]] {
-      ok_ = false;
-      return;
-    }
-    put(field, static_cast<uint64_t>(value) & field_limit(field.bits));
-  }
-  // An address field holds address bits [shift + bits - 1 : shift] in place: the address must be aligned to the field's first bit
-  // (and to `align`, when that is stricter) and fit its top.
-  void address(CmdField field, uint64_t address, uint64_t align = 1) {
-    const uint64_t low = (uint64_t{1} << field.shift) - 1;
-    const uint32_t top = static_cast<uint32_t>(field.shift) + field.bits;
-    if ((address & low) != 0 || (address & (align - 1)) != 0 || (top < 64 && (address >> top) != 0)) [[unlikely]] {
-      ok_ = false;
-      return;
-    }
-    put(field, address >> field.shift);
-  }
- private:
-  void put(CmdField field, uint64_t value) {
-    uint32_t dw = base_ + field.dw, shift = field.shift, remaining = field.bits;
-    while (remaining != 0) {
-      const uint32_t take = remaining < 32 - shift ? remaining : 32 - shift;
-      const uint32_t mask = take == 32 ? ~0u : (1u << take) - 1;
-      if (dw >= out_.size()) [[unlikely]] {
-        ok_ = false;
-        return;
-      }
-      out_[dw] |= (static_cast<uint32_t>(value) & mask) << shift;
-      value >>= take;   // take is at most 32
-      remaining -= take;
-      ++dw;
-      shift = 0;
-    }
-  }
-
-  ArrayView<uint32_t> out_;
-  uint32_t base_;
-  bool ok_ = true;
-};
+// The fields of one packet or structure (IntelXe2Packer.hpp).
+using Packer = Xe2Packer;
 
 // Writes a fixed-length packet built by `fill` into the writer: whole or nothing.
 template <typename Fill>
 bool emit(Xe2CommandWriter& w, uint32_t header, uint32_t length, Fill&& fill) {
-  uint32_t scratch[kExecuteIndirectDispatch2Dwords] = {};
-  if (length > kExecuteIndirectDispatch2Dwords) [[unlikely]] return w.refuse();
-  ArrayView<uint32_t> view(scratch, length);
-  view[0] = header;
-  Packer p(view, 0);
-  fill(p, view);
-  if (!p.ok()) [[unlikely]] return w.refuse();
-  return w.raw(ArrayView<const uint32_t>(scratch, length));
+  return xe2_emit_packet(w, header, length, static_cast<Fill&&>(fill));
 }
 
 template <uint32_t N>
@@ -299,6 +234,7 @@ static_assert(x3p::pkt_compute_walker_2::kLength == kComputeWalker2Dwords && bod
 static_assert(x3p::pkt_execute_indirect_dispatch_2::kLength == kExecuteIndirectDispatch2Dwords &&
                   x3p::pkt_execute_indirect_dispatch_2::kBody.dw + body2::kLength == kExecuteIndirectDispatch2Dwords,
               "EXECUTE_INDIRECT_DISPATCH_2 ends with the body");
+static_assert(kXe2PackerMaxDwords >= kExecuteIndirectDispatch2Dwords, "the packer's scratch area holds the longest packet");
 
 // --- sampler
 

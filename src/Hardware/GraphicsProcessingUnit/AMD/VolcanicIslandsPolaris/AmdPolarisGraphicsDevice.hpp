@@ -36,6 +36,11 @@
 //               (and depth) caches and writes L2 back (Descriptors 7). copy_image between two colour images of one format: CP DMA (11.5). The queue runs the IB (on hardware: pm4_graphics_job on the
 //               graphics ring, with the 10.9 CE/DE metadata in a virtual function) and submit() waits for it.
 //   present()   refused (false): the display adapter of IDriverInstance::display() does not exist yet (status file, K1)
+//   multisampling (kFeatureMultisample, 2, 4 and 8 samples where the chip's tables and memory rows lay them out): colour images 2D tiled
+//               with tile index 14 (SouthernSeaIslands.md 9.8), each with its FMASK and CMASK (9.10) and a single-sample 2D surface the
+//               resolve writes; depth images 2D tiled with a depth entry 0 .. 7; per pass the sample locations and centroid priority, per
+//               draw PA_SC_AA_CONFIG / DB_EQAA / PA_SC_MODE_CNTL_0.MSAA_ENABLE / DB_ALPHA_TO_MASK; resolve_image a CB_RESOLVE draw into that
+//               surface followed by a textured draw into the (linear) destination
 //
 // What it offers (DeviceInfo): triangle, line and point lists (kFeatureLines: lines one pixel wide by the diamond-exit rule, points one
 // pixel), indexed and non-indexed draws, vertex attributes of the 32-bit float, 8-bit and 16-bit normalised and integer formats from up to
@@ -43,8 +48,9 @@
 // and front face, the blend state (kFeatureBlendState) per target (kFeatureIndependentBlend), up to eight colour targets a pass
 // (kFeatureMultipleTargets), viewport and scissor, a depth test and depth writes into a D32Float image, image copies on the GPU
 // (copies_from) and depth copies (kFeature2DepthCopies: copy_subresource and the depth plane through the CPU). Draws of several instances
-// draw one, as the interface says for a device without kFeatureInstancing. Not offered (status file): stencil, instancing (R9),
-// multisampling, compute (R8), COLOR[0] broadcast to several targets with the x86-64 GFX8 compiler (R10).
+// draw one, as the interface says for a device without kFeatureInstancing. Multisampled colour and depth attachments of 2, 4 and 8 samples
+// with resolves (kFeatureMultisample). Not offered (status file): stencil, instancing (R9), compute (R8), depth resolves and the other
+// resolve modes, COLOR[0] broadcast to several targets with the x86-64 GFX8 compiler (R10).
 //
 // Conventions are the interface's (Vulkan's: clip-space depth 0..1, +Y down, winding judged on screen). Not thread-safe (ScheduledDevice serialises
 // the calls, contract 4.3). The interface header needs floating-point registers the AArch64 kernel is built without: on AArch64 this file is empty
@@ -80,7 +86,9 @@ inline constexpr uint64_t kGdArenaMaxBytes = 64ull << 20;
 inline constexpr uint32_t kGdTableBytes = 1024;
 inline constexpr uint32_t kGdColorTargetStride = 15;          // dwords from CB_COLORn_BASE to CB_COLORn+1_BASE (0x3C bytes, 11.3)
 inline constexpr uint32_t kGdHalfPixel12p4 = 8;                // half a pixel in the 12.4 fixed point of PA_SU_POINT_SIZE / PA_SU_LINE_CNTL
-inline constexpr uint32_t kGdNoDepthIndex = 0xFF;                // the descriptor table of the shader ABIs (V# 16 * i, T# 256 + 32 * i, S# 768 + 16 * i)
+inline constexpr uint32_t kGdNoDepthIndex = 0xFF;
+inline constexpr uint32_t kGdNoTileIndex = 0xFF;
+inline constexpr uint32_t kGdMsaaTileIndex = 14;                 // the GFX7 / GFX8 2D thin entry of colour surfaces and FMASKs (9.8, 9.10)                // the descriptor table of the shader ABIs (V# 16 * i, T# 256 + 32 * i, S# 768 + 16 * i)
 
 // GPU memory as the queue gives it: the CPU view (zeroed; what the CPU writes is seen by the GPU after clean()) and the GPU address
 // (4096-byte aligned; release() finds the block by it).
@@ -140,6 +148,7 @@ struct GdChip {
   const ChipInfo* info = nullptr;
   GfxConfig gfx;                  // the engine counts (1.4)
   RasterPair raster;              // PA_SC_RASTER_CONFIG / _1 as the kernel programmed them
+  uint32_t row_size_kib = 0;      // the memory row (GB_ADDR_CONFIG ROW_SIZE: 1, 2 or 4 KiB); 2D surfaces need it, so 0 offers no multisampling
 };
 
 // Why the last submit() failed (failure(); last_submit_failure() gives the source line, for the log).
@@ -162,6 +171,7 @@ struct GdJobInfo {
   uint32_t draws = 0;
   uint32_t clears = 0;
   uint32_t copies = 0;
+  uint32_t resolves = 0;
   uint64_t arena_bytes = 0;
   uint64_t ib_address = 0;
 };
@@ -210,6 +220,13 @@ class AmdPolarisGraphicsDevice final : public graphics::IGraphicsDevice {
   uint64_t jobs_run() const { return jobs_; }
   uint32_t linear_tile_index() const { return linear_index_; }
   uint32_t depth_tile_index() const { return depth_index_; }   // kGdNoDepthIndex: the chip's table has none the DB can name
+  uint32_t msaa_tile_index() const { return msaa_index_; }     // kGdNoTileIndex: no multisampling
+  // The 2D thin depth entry (0 .. 7) of `samples` (2, 4, 8), kGdNoTileIndex for none.
+  uint32_t msaa_depth_tile_index(uint32_t samples) const;
+  uint32_t sample_counts() const { return sample_counts_; }     // bit n: n samples
+  uint64_t gpu_address_fmask(const graphics::IImage* image) const;
+  uint64_t gpu_address_cmask(const graphics::IImage* image) const;
+  uint64_t gpu_address_resolve(const graphics::IImage* image) const;
   uint64_t gpu_address(const graphics::IBuffer* buffer) const;
   uint64_t gpu_address(const graphics::IImage* image) const;
   uint32_t image_pitch(const graphics::IImage* image) const;   // texels
@@ -220,6 +237,11 @@ class AmdPolarisGraphicsDevice final : public graphics::IGraphicsDevice {
  private:
   struct Bindings;
   struct Builder;
+  struct DrawArgs {
+    bool indexed = false;
+    uint32_t count = 0, first = 0;
+    int32_t vertex_offset = 0;
+  };
   friend class AmdPolarisGdBuffer;
   friend class AmdPolarisGdImage;
   friend class AmdPolarisGdShaderModule;
@@ -236,7 +258,17 @@ class AmdPolarisGraphicsDevice final : public graphics::IGraphicsDevice {
   [[nodiscard]] bool build(const AmdPolarisGdCommands& commands, Builder& b, bool* overflow);
   [[nodiscard]] bool begin_pass(Builder& b, const graphics::RenderPassBegin& pass);
   [[nodiscard]] bool depth_target(AmdPolarisCommandWriter& w, const AmdPolarisGdImage* depth, const graphics::RenderPassBegin& pass);
-  [[nodiscard]] bool draw(Builder& b, Bindings& s, const graphics::RecordedCommand& c, ConstByteView constants);
+  [[nodiscard]] bool draw(Builder& b, Bindings& s, const DrawArgs& c, ConstByteView constants);
+  // The CB_COLORn registers of a colour surface (11.3, Descriptors 6.2); the pass's sample locations (11.3); a pass's clear of one target.
+  [[nodiscard]] bool colour_target(AmdPolarisCommandWriter& w, uint32_t n, const AmdPolarisGdImage* image, bool resolve_surface);
+  [[nodiscard]] bool sample_locations(AmdPolarisCommandWriter& w, uint32_t samples);
+  // resolve_image (kFeatureMultisample, Average): a CB_RESOLVE draw from the source into its resolve surface, then a textured draw of that
+  // surface into the destination.
+  [[nodiscard]] bool resolve(Builder& b, Bindings& s, const graphics::RecordedCommand& c);
+  // The shaders, pipelines and the vertex buffer of the two draws of a resolve (made by initialize; without them no multisampling).
+  [[nodiscard]] bool prepare_blit();
+  // Whether the chip's tables lay out colour, FMASK, resolve and depth surfaces of `samples`.
+  [[nodiscard]] bool layouts_for(uint32_t samples) const;
   [[nodiscard]] bool copy(Builder& b, const graphics::RecordedCommand& c);
   // IImage::copy_subresource of two depth images (kFeature2DepthCopies): a job of its own on the queue, the bytes by CP DMA (11.5).
   [[nodiscard]] bool copy_surface(uint64_t destination, uint64_t source, uint64_t bytes);
@@ -250,6 +282,14 @@ class AmdPolarisGraphicsDevice final : public graphics::IGraphicsDevice {
   uint32_t linear_index_ = 0;
   uint32_t depth_index_ = kGdNoDepthIndex;   // the 1D thin depth entry of the tile table (0 .. 7), or none: no depth images
   uint32_t depth_tile_word_ = 0;              // its GB_TILE_MODE word
+  uint32_t msaa_index_ = kGdNoTileIndex;      // kGdMsaaTileIndex when it is a 2D thin entry of thin micro tiles
+  uint32_t sample_counts_ = 0;
+  graphics::IShaderModule* blit_vs_ = nullptr;
+  graphics::IShaderModule* blit_fs_ = nullptr;       // the colour of its vertices (the resolve draw: what it exports is not written)
+  graphics::IShaderModule* blit_fs_tex_ = nullptr;   // texture unit 0
+  graphics::IPipeline* blit_resolve_ = nullptr;
+  graphics::IPipeline* blit_copy_ = nullptr;
+  graphics::IBuffer* blit_vertices_ = nullptr;
   GdMemory scratch_{};     // 0: border colours (4 KiB, zero); 4096: barrier counter; 4104: the EOP-bug dword
   BarrierState barrier_{};
   List<uint32_t> ib_;      // the IB being built (copied into the arena)

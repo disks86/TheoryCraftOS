@@ -27,6 +27,7 @@ constexpr uint32_t hi32(uint64_t value) { return static_cast<uint32_t>(value >> 
 constexpr uint32_t kSystemAccessMode = 3;   // 9.5 step 3
 constexpr uint32_t kMtypeUc = 3;            // 9.4: UC = 3
 constexpr uint32_t kAllOnes = 0xFFFFFFFFu;
+constexpr uint32_t kKiqAckPolls = 100'000;   // the usual timeout at 1 us steps (the 8.3 fallback of the KIQ flush)
 // 9.5 step 2, PDB0: the apertures disabled.
 constexpr uint32_t kPdb0FbBase = 0x00FFFFFFu;
 constexpr uint32_t kPdb0AgpBot = 0x00FFFFFFu;
@@ -368,6 +369,46 @@ HubStatus AmdGfx9Hub::flush(uint32_t vmid, FlushType type, bool virtual_function
     if (first != HubStatus::kOk) [[unlikely]] return first;
   }
   return flush_once(vmid, type, semaphore, sem, req, ack);
+}
+
+HubStatus AmdGfx9Hub::kiq_flush_once(amd_core::AmdCoreKiq& kiq, uint32_t vmid, FlushType type, bool write_wait, uint32_t req,
+                                     uint32_t ack, bool can_sleep) {
+  const uint32_t request = invalidate_request(*layout_, vmid, type);
+  const uint32_t bit = 1u << vmid;
+  if (write_wait) {
+    // WAIT_REG_MEM operation 1 writes the reference (the request word) to REQ and waits for (ACK & mask) == (reference & mask); the
+    // request word has PER_VMID_INVALIDATE_REQ bit vmid set, so the wait is for ACK bit vmid.
+    const amd_core::KiqStatus s = kiq.write_then_wait(req, ack, request, bit, can_sleep);
+    return s == amd_core::KiqStatus::kOk ? HubStatus::kOk : HubStatus::kKiqFailed;
+  }
+  // 8.3 fallback: the write and the wait as separate requests, both through the KIQ so that the GFXHUB registers are reached while
+  // GFXOFF is active.
+  if (kiq.write_register(req, request, can_sleep) != amd_core::KiqStatus::kOk) [[unlikely]] return HubStatus::kKiqFailed;
+  for (uint32_t i = 0; i < kKiqAckPolls; ++i) {
+    uint32_t value = 0;
+    if (kiq.read_register(ack, &value, can_sleep) != amd_core::KiqStatus::kOk) [[unlikely]] return HubStatus::kKiqFailed;
+    if (value == kAllOnes) [[unlikely]] return HubStatus::kDeviceLost;
+    if ((value & bit) != 0) return HubStatus::kOk;
+    mmio_.time().delay_us(1);
+  }
+  return HubStatus::kAckTimeout;
+}
+
+HubStatus AmdGfx9Hub::kiq_flush(amd_core::AmdCoreKiq& kiq, uint32_t vmid, FlushType type, bool write_wait, bool heavyweight_first,
+                                bool can_sleep) {
+  if (!layout_) [[unlikely]] return HubStatus::kAbsent;
+  if (vmid >= kVmidCount || static_cast<uint32_t>(type) > 2) [[unlikely]] return HubStatus::kBadConfig;
+  uint32_t req = 0, ack = 0;
+  if (!word(layout_->inv_req, &req) || !word(layout_->inv_ack, &ack)) [[unlikely]] return HubStatus::kBadConfig;
+  req += kDriverEngine;
+  ack += kDriverEngine;
+  // The MMIO flush and this one share engine 17: one at a time.
+  kernel::ScopedMutex guard(mutex_);
+  if (heavyweight_first) {
+    const HubStatus first = kiq_flush_once(kiq, vmid, FlushType::kHeavyweight, write_wait, req, ack, can_sleep);
+    if (first != HubStatus::kOk) [[unlikely]] return first;
+  }
+  return kiq_flush_once(kiq, vmid, type, write_wait, req, ack, can_sleep);
 }
 
 HubStatus AmdGfx9Hub::set_context_base(uint32_t vmid, uint64_t pde) {

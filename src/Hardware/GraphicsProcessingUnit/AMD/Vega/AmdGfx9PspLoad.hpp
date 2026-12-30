@@ -30,8 +30,15 @@
 //   - `_sdma` / `_sdma1` (SDMA v1.x): the payload. Vega 10/12/20 give SDMA0 and SDMA1 one file each; the other chips use the one file
 //     for every engine (8.1), placed once and sent once per engine ID (SDMA0 .. SDMA<count - 1>);
 //   - `_smc` (SMC v1.x / v2.x): SMC, the payload; discrete parts with an SMU file (Vega 10/12/20, Arcturus), not on a VF (decision D39);
-//   - `_cap` (Vega 10, Aldebaran): CAP, the payload; under SR-IOV only (decision D39).
-// Video (UVD/VCE/VCN) and display (DMCU, DMCUB) images belong to I1 and M1 and are not part of this plan. Every view handed in is
+//   - `_cap` (Vega 10, Aldebaran): CAP, the payload; under SR-IOV only (decision D39);
+//   - `_vcn` (the Raven family's VCN 1.0, 13.2; VideoCodecs.md 8.1, 8.2): VCN, the ucode_size_bytes at the array offset. Optional: a
+//     missing file leaves the video engine off and a file that does not parse is reported (vcn_bad) without failing the rest of the
+//     load (decision D59);
+//   - `_uvd` (UVD 7.0 of Vega 10/12, UVD 7.2 of Vega 20, 13.2; VideoCodecs.md 7.4, 8.2): UVD, the ucode_size_bytes at the array offset,
+//     and on Vega 20 the same image again as UVD1 for the second instance (one placement, as the SDMA images share one). Optional in the
+//     same way as `_vcn` (uvd_bad, D61).
+// VCE 4.0 / 4.1 (`_vce`) is not in the plan: the document gives no bare-metal VCE 4 start (gap G-VCE4START), so nothing would run the
+// image. VCN 2.x and display (DMCU, DMCUB) are not in this plan yet (I1, M1). Every view handed in is
 // untrusted file content: the headers are parsed with the unit's own parsers (AmdGfx9Rlc.hpp) and every part lies inside its file.
 #pragma once
 #include <stdint.h>
@@ -50,6 +57,8 @@ struct Gfx9FirmwareFiles {
   ConstByteView pfp, me, ce, mec, mec2, rlc;
   ConstByteView sdma[2];   // `_sdma.bin`, `_sdma1.bin` (the second only on Vega 10/12/20)
   ConstByteView smc, cap;
+  ConstByteView vcn;       // `_vcn.bin` (Raven family)
+  ConstByteView uvd;       // `_uvd.bin` (Vega 10/12/20)
 };
 
 // The parsed files of one device.
@@ -62,6 +71,12 @@ struct Gfx9Firmware {
   uint32_t sdma_version[2] = {};
   uint8_t sdma_files = 0;      // 1 or 2
   ConstByteView smc, cap;      // payloads; empty when the plan does not load them
+  ConstByteView vcn;           // the VCN image (empty: no file, a chip without VCN 1.0, or a bad file)
+  uint32_t vcn_version = 0;    // its ucode_version (VideoCodecs.md 8.3)
+  bool vcn_bad = false;        // the `_vcn` file was there but did not parse
+  ConstByteView uvd;           // the UVD 7 image (empty: no file, a chip without UVD 7, or a bad file)
+  uint32_t uvd_version = 0;    // its ucode_version (VideoCodecs.md 8.3: the split format on Vega 20)
+  bool uvd_bad = false;        // the `_uvd` file was there but did not parse
   CpVersions versions() const;
 };
 
@@ -75,6 +90,12 @@ enum class PspPlanError : uint8_t {
   kNoPsp,          // the chip's MP0 version is one FirmwarePspSmu has no PSP variant for (Renoir's 12.0.0: gap G-PSP1200)
 };
 const char* psp_plan_error_name(PspPlanError error);
+
+// 13.2: the chips whose VCN 1.0 image this plan gives the PSP (Raven, Picasso, Raven2).
+bool loads_vcn1(Chip chip);
+// 13.2: the chips whose UVD 7 image this plan gives the PSP (Vega 10, Vega 12, Vega 20), and their instance count (Vega 20: 2).
+bool loads_uvd7(Chip chip);
+uint32_t uvd7_instances(Chip chip);
 
 // Parses `files` for `chip`. `failed` (optional) receives the file that was missing or bad.
 [[nodiscard]] PspPlanError parse_firmware(Chip chip, const Gfx9FirmwareFiles& files, bool sriov, Gfx9Firmware* out, Firmware* failed = nullptr);

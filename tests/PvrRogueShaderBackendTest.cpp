@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
@@ -570,6 +571,96 @@ END
   CHECK(run(mn, none) && mn.depthf_groups == 0);
 }
 
+// The fragment position input (IN[POSITION]): x and y from x_p / y_p, z iterated from the set after the varyings, w from the W set 0 (1D,
+// without perspective); only the components a swizzle names are iterated; the target words; with a perspective varying, w is the same set.
+void test_fragment_position() {
+  const std::string xy = "FRAG\nDCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\nIMM[0] FLT32 { 0.5, 0.25, 0.0, 1.0 }\n"
+                         "MUL OUT[0].xy, IN[0].xyyy, IMM[0].xyyy\nMOV OUT[0].zw, IMM[0].zzzw\nEND\n";
+  gpu::ShaderBinary bin(g_arena);
+  CHECK(compile(xy, ShaderBackendStage::Fragment, bin) == ShaderError::None);
+  CHECK(bin.metadata.inputs[0].location == gpu::ShaderLink::kNoLocation && bin.metadata.inputs[0].semantic == gcn::TgsiSemantic::Position);
+  CHECK(bin.metadata.target[usc_target::kCoefficients] == 0 && bin.metadata.target[usc_target::kCoefficientW] == 0xFFFFFFFFu &&
+        bin.metadata.target[usc_target::kCoefficientZ] == 0xFFFFFFFFu && bin.metadata.target[usc_target::kVaryingSlots] == 0);
+  for (float x : {0.5f, 3.5f, 1023.5f}) {
+    UscMachine m;
+    m.x = x;
+    m.y = 7.5f;
+    load_shared(m, bin, {});
+    CHECK(run(m, bin) && m.fitr_groups == 0 && m.wdf_groups == 0);
+    CHECK(bitsf(m.pixout[0]) == x * 0.5f && bitsf(m.pixout[1]) == 7.5f * 0.25f && bitsf(m.pixout[2]) == 0.0f && bitsf(m.pixout[3]) == 1.0f);
+  }
+  // z and w, with a perspective varying and a flat one: z after the two varyings' sets (1 + 4 * 2 = 9), w the varyings' W set 0.
+  const std::string all = R"(FRAG
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL IN[1], POSITION, LINEAR
+DCL IN[2], GENERIC[1], CONSTANT
+DCL OUT[0], COLOR
+DCL TEMP[0]
+ADD TEMP[0], IN[1], IN[0]
+ADD OUT[0], TEMP[0], IN[2]
+END
+)";
+  gpu::ShaderBinary b2(g_arena);
+  CHECK(compile(all, ShaderBackendStage::Fragment, b2) == ShaderError::None);
+  CHECK(b2.metadata.target[usc_target::kCoefficientZ] == 9 && b2.metadata.target[usc_target::kCoefficientW] == 0 &&
+        b2.metadata.target[usc_target::kCoefficients] == 4 * 10 && b2.metadata.inputs[0].location == 0 && b2.metadata.inputs[2].location == 1 &&
+        b2.metadata.inputs[1].location == gpu::ShaderLink::kNoLocation);
+  {
+    UscMachine m;
+    m.x = 2.5f;
+    m.y = 4.5f;
+    set_plane(m, 0, 0.125f, -0.0625f, 1.0f);
+    const float w = 0.125f * 2.5f - 0.0625f * 4.5f + 1.0f;
+    for (uint32_t c = 0; c < 4; ++c) {
+      set_plane(m, 1 + c, 0.5f * c, 0.25f, 1.0f);
+      set_plane(m, 5 + c, 0, 0, 100.0f * c);
+    }
+    set_plane(m, 9, 0.001f, 0.002f, 0.25f);
+    load_shared(m, b2, {});
+    CHECK(run(m, b2) && m.fitr_groups == 4 && m.wdf_groups == 1);
+    const float pos[4] = {2.5f, 4.5f, 0.001f * 2.5f + 0.002f * 4.5f + 0.25f, w};
+    for (uint32_t c = 0; c < 4; ++c) {
+      const float varying = (0.5f * c * 2.5f + 0.25f * 4.5f + 1.0f) / w;
+      CHECK(close(bitsf(m.pixout[c]), pos[c] + varying + 100.0f * c, 1e-6f));
+    }
+  }
+  // w alone: set 0 only, no perspective varying needed; z alone: set 0 is not read, z goes to set 1 (no varyings).
+  gpu::ShaderBinary bw(g_arena), bz(g_arena);
+  CHECK(compile("FRAG\nDCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0].wwww\nEND\n", ShaderBackendStage::Fragment, bw) == ShaderError::None);
+  CHECK(bw.metadata.target[usc_target::kCoefficientW] == 0 && bw.metadata.target[usc_target::kCoefficients] == 4 &&
+        bw.metadata.target[usc_target::kCoefficientZ] == 0xFFFFFFFFu);
+  CHECK(compile("FRAG\nDCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0].zzzz\nEND\n", ShaderBackendStage::Fragment, bz) == ShaderError::None);
+  CHECK(bz.metadata.target[usc_target::kCoefficientW] == 0xFFFFFFFFu && bz.metadata.target[usc_target::kCoefficients] == 8 &&
+        bz.metadata.target[usc_target::kCoefficientZ] == 1);
+  {
+    UscMachine m;
+    set_plane(m, 0, 0, 0, 0.5f);
+    m.x = 1.5f;
+    load_shared(m, bw, {});
+    CHECK(run(m, bw) && m.fitr_groups == 1 && bitsf(m.pixout[0]) == 0.5f && bitsf(m.pixout[3]) == 0.5f);
+    UscMachine mz;
+    set_plane(mz, 1, 0.25f, 0, 0.125f);
+    mz.x = 2.0f;
+    load_shared(mz, bz, {});
+    CHECK(run(mz, bz) && mz.fitr_groups == 1 && bitsf(mz.pixout[2]) == 0.625f);
+  }
+  // Flipped bits and a cut program are caught or still run, never read out of bounds.
+  std::vector<uint8_t> code(b2.code.view().data(), b2.code.view().data() + b2.code.size());
+  for (size_t byte = 0; byte < code.size(); ++byte) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      std::vector<uint8_t> flipped = code;
+      flipped[byte] ^= static_cast<uint8_t>(1u << bit);
+      UscMachine m;
+      load_shared(m, b2, {});
+      UscModel model(m);
+      (void)model.run(flipped.data(), static_cast<uint32_t>(flipped.size()), 100);
+    }
+  }
+  UscMachine mc;
+  UscModel cut(mc);
+  CHECK(!cut.run(code.data(), static_cast<uint32_t>(code.size() / 2)));
+}
+
 void test_refusals() {
   gpu::ShaderBinary bin(g_arena);
   struct Refused { const char* text; ShaderBackendStage stage; ShaderError error; };
@@ -585,7 +676,8 @@ void test_refusals() {
       {"VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nIF IN[0].xxxx\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Vertex, ShaderError::Parse},
       {"VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nUIF IN[0].xxxx\nMOV OUT[0], IN[0]\n", ShaderBackendStage::Vertex, ShaderError::Parse},
       {"VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nIF IN[0].xxxx\nELSE\nELSE\nENDIF\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Vertex, ShaderError::Parse},
-      {"FRAG\nDCL IN[0], POSITION\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Fragment, ShaderError::Unsupported},
+      {"FRAG\nDCL IN[0], FACE\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Fragment, ShaderError::Unsupported},
+      {"FRAG\nDCL IN[0], POSITION\nDCL IN[1], POSITION\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n", ShaderBackendStage::Fragment, ShaderError::Parse},
       {"FRAG\nDCL OUT[0], GENERIC[0]\nDCL OUT[1], COLOR\nEND\n", ShaderBackendStage::Fragment, ShaderError::Unsupported},
       {"FRAG\nDCL OUT[0], POSITION\nDCL OUT[1], POSITION\nEND\n", ShaderBackendStage::Fragment, ShaderError::Parse},
       {"VERT\nDCL TEMP[0..63]\nDCL OUT[0], POSITION\nEND\n", ShaderBackendStage::Vertex, ShaderError::TooLarge},
@@ -1115,6 +1207,51 @@ void test_texture_targets() {
   }
 }
 
+// TEXTYPE STRIDE (the graphics device's sampled images): a 2D image of one level whose rows are `stride` + 1 texels apart, sampled with SMP2D
+// like a 2D image; the model refuses a STRIDE image with mip levels and rows shorter than its width.
+void test_texture_stride() {
+  // A 3x2 U8888 image with rows 4 texels apart; the padding texel holds 0xEE bytes that a wrong stride would read.
+  std::vector<uint8_t> bytes;
+  for (uint32_t y = 0; y < 2; ++y) {
+    for (uint32_t x = 0; x < 4; ++x) {
+      const uint8_t v[4] = {static_cast<uint8_t>(x < 3 ? 50 * x + 10 : 0xEE), static_cast<uint8_t>(x < 3 ? 100 * y + 20 : 0xEE),
+                            static_cast<uint8_t>(x < 3 ? 7 : 0xEE), 255};
+      bytes.insert(bytes.end(), v, v + 4);
+    }
+  }
+  TexWorld w;
+  TexDesc t;
+  t.width = 3;
+  t.height = 2;
+  const uint64_t address = w.add(t, bytes, 0);
+  // IMAGE_WORD0 with TEXTYPE STRIDE, STRIDE_IMAGE_WORD1: stride 3 (four texels), num_mip_levels 1, texaddr.
+  auto set_stride_words = [&](uint32_t stride_minus_one, uint32_t levels, bool mipmaps) {
+    std::vector<uint32_t>& st = w.states[0];
+    st[0] = (st[0] & ~7u) | 4u;
+    const uint64_t w1 = uint64_t{stride_minus_one} | uint64_t{mipmaps ? 1u : 0u} << 15 | (address >> 2) << 16 | uint64_t{levels} << 60;
+    st[2] = static_cast<uint32_t>(w1);
+    st[3] = static_cast<uint32_t>(w1 >> 32);
+  };
+  set_stride_words(3, 1, false);
+  const char* decl = "DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n";
+  for (uint32_t y = 0; y < 2; ++y) {
+    for (uint32_t x = 0; x < 3; ++x) {
+      const float in[4] = {(x + 0.5f) / 3.0f, (y + 0.5f) / 2.0f, 0, 0};
+      float out[4];
+      CHECK(run_vertex_tex(decl, "TXL OUT[1], IN[0], SAMP[0], 2D\n", in, w, out));
+      CHECK(close(out[0], (50.0f * x + 10) / 255.0f, 1e-6f) && close(out[1], (100.0f * y + 20) / 255.0f, 1e-6f) && close(out[2], 7 / 255.0f, 1e-6f) &&
+            close(out[3], 1.0f, 1e-6f));
+    }
+  }
+  // Refused by the model: mip levels on a STRIDE image, rows shorter than the width.
+  const float in[4] = {0.5f, 0.5f, 0, 0};
+  float out[4];
+  set_stride_words(3, 2, true);
+  CHECK(!run_vertex_tex(decl, "TXL OUT[1], IN[0], SAMP[0], 2D\n", in, w, out));
+  set_stride_words(1, 1, false);
+  CHECK(!run_vertex_tex(decl, "TXL OUT[1], IN[0], SAMP[0], 2D\n", in, w, out));
+}
+
 // Fragment programs: TEX with the LOD the TPU derives (normal), TXB adding the bias to it; the coordinates from a varying.
 void test_texture_fragment() {
   TexWorld w;
@@ -1178,6 +1315,8 @@ void test_texture_layout() {
   CHECK(compile(text, ShaderBackendStage::Vertex, bin) == ShaderError::None);
   const gpu::ShaderMetadata& md = bin.metadata;
   CHECK(md.samplers_used == 0b101 && md.target[usc_target::kTextureCount] == 2 && md.target[usc_target::kTextureStateBase] == 8);
+  // SAMP[0] is a sampled 2D target, SAMP[2] a 1D one, SAMP[1] is not sampled.
+  CHECK(md.target[usc_target::kTextureTargets2D] == 0b001);
   CHECK(bin.uniforms.count() > 8 + 16);
   for (uint32_t k = 0; k < 16; ++k) {
     const gpu::ShaderUniform& u = bin.uniforms[8 + k];
@@ -1274,6 +1413,287 @@ void test_texture_layout() {
 }
 
 // The unorm8 byte the backend's U8888 packing gives for x: clamped to [0, 1] (NaN to 0), x * 255 + 0.5 truncated.
+// --- Vertex input formats (compile_vertex): the host's reading of each format, compared bit for bit with what the program computes.
+float ref_small_float(uint32_t v, uint32_t mantissa_bits) {
+  const uint32_t e = v >> mantissa_bits & 31, m = v & ((1u << mantissa_bits) - 1);
+  if (e == 31) {
+    uint32_t bits = 0x7F800000u | m << (23 - mantissa_bits);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+  }
+  if (e == 0) return ldexpf(static_cast<float>(m), -14 - static_cast<int>(mantissa_bits));
+  return ldexpf(1.0f + static_cast<float>(m) / static_cast<float>(1u << mantissa_bits), static_cast<int>(e) - 15);
+}
+uint32_t ref_half(uint32_t h) {
+  const uint32_t r = fbits(ref_small_float(h & 0x7FFF, 10));
+  return r | (h & 0x8000u) << 16;
+}
+uint32_t ref_unorm(uint32_t v, uint32_t bits) { return fbits(static_cast<float>(static_cast<double>(v) / static_cast<double>((1u << bits) - 1))); }
+uint32_t ref_snorm(uint32_t v, uint32_t bits) {
+  const int32_t s = static_cast<int32_t>(v << (32 - bits)) >> (32 - bits);
+  const float f = static_cast<float>(static_cast<double>(s) / static_cast<double>((1u << (bits - 1)) - 1));
+  return fbits(f < -1.0f ? -1.0f : f);
+}
+// The expected (x, y, z, w) of IN[0] for `format` over the dwords `raw`.
+void ref_vertex(UscVertexFormat format, const uint32_t raw[4], uint32_t out[4]) {
+  const uint32_t v = static_cast<uint32_t>(format);
+  const uint32_t one = fbits(1.0f);
+  uint8_t bytes[16];
+  memcpy(bytes, raw, 16);
+  auto field = [&](uint32_t position, uint32_t bits) {
+    uint64_t word = 0;
+    memcpy(&word, bytes + position / 32 * 4, position % 32 + bits > 32 ? 8 : 4);
+    return static_cast<uint32_t>(word >> (position % 32)) & (bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1);
+  };
+  if (v >= 48) {
+    switch (format) {
+      case UscVertexFormat::Bgra8Unorm:
+      case UscVertexFormat::Bgrx8Unorm:
+        out[0] = ref_unorm(bytes[2], 8), out[1] = ref_unorm(bytes[1], 8), out[2] = ref_unorm(bytes[0], 8);
+        out[3] = format == UscVertexFormat::Bgra8Unorm ? ref_unorm(bytes[3], 8) : one;
+        return;
+      case UscVertexFormat::Rgb10A2Unorm:
+        for (uint32_t c = 0; c < 4; ++c) out[c] = ref_unorm(field(10 * c, c == 3 ? 2 : 10), c == 3 ? 2 : 10);
+        return;
+      case UscVertexFormat::Rgb10A2Uint:
+        for (uint32_t c = 0; c < 4; ++c) out[c] = field(10 * c, c == 3 ? 2 : 10);
+        return;
+      default:   // Rg11B10Float
+        out[0] = fbits(ref_small_float(field(0, 11), 6)), out[1] = fbits(ref_small_float(field(11, 11), 6));
+        out[2] = fbits(ref_small_float(field(22, 10), 5)), out[3] = one;
+        return;
+    }
+  }
+  const uint32_t type = v / 4, components = v % 4 + 1;
+  const uint32_t bits = type == 0 || type >= 10 ? 32 : type <= 4 ? 8 : 16;
+  const bool integer = (type >= 3 && type <= 4) || (type >= 7 && type <= 8) || type >= 10;
+  for (uint32_t c = 0; c < 4; ++c) {
+    if (c >= components) {
+      out[c] = c < 3 ? 0 : integer ? 1 : one;
+      continue;
+    }
+    const uint32_t f = field(c * bits, bits);
+    const int32_t s = bits == 32 ? static_cast<int32_t>(f) : static_cast<int32_t>(f << (32 - bits)) >> (32 - bits);
+    switch (type) {
+      case 1: case 5: out[c] = ref_unorm(f, bits); break;
+      case 2: case 6: out[c] = ref_snorm(f, bits); break;
+      case 4: case 8: case 11: out[c] = static_cast<uint32_t>(s); break;
+      case 9: out[c] = ref_half(f); break;
+      default: out[c] = f; break;   // Float, Uint8/16/32
+    }
+  }
+}
+
+bool run_vertex_format(UscVertexFormat format, const uint32_t raw[4], uint32_t out[4], gpu::ShaderBinary* keep = nullptr) {
+  const std::string text = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[1]\nMOV OUT[1], IN[0]\nEND\n";
+  PvrRogueShaderBackend backend(g_arena);
+  gpu::ShaderSource source;
+  source.stage = ShaderBackendStage::Vertex;
+  source.text = StringView(text.c_str(), text.size());
+  const UscVertexFormat formats[2] = {format, UscVertexFormat::Float4};
+  gpu::ShaderBinary bin(g_arena);
+  if (backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(formats, 2), bin) != ShaderError::None) {
+    printf("  format %u: %s\n", static_cast<uint32_t>(format), bin.message);
+    return false;
+  }
+  UscMachine m;
+  const uint32_t dwords = usc_vertex_format_dwords(format);
+  for (uint32_t i = 0; i < 4; ++i) m.vtxin[i] = i < dwords ? raw[i] : 0xDEADBEEFu;   // (what the PDS did not fetch must not be read)
+  for (uint32_t i = 0; i < 4; ++i) m.vtxin[4 + i] = fbits(static_cast<float>(i));
+  load_shared(m, bin, {});
+  if (!run(m, bin)) return false;
+  for (uint32_t i = 0; i < 4; ++i) out[i] = m.vo[4 + i];
+  if (keep) {
+    keep->code.clear();
+    (void)keep->code.append(bin.code.view());
+    keep->metadata = bin.metadata;
+    keep->uniforms.clear();
+    for (const gpu::ShaderUniform& u : bin.uniforms) (void)keep->uniforms.push_back(u);
+  }
+  return m.endtask && m.vo[0] == fbits(0.0f) && m.vo[3] == fbits(3.0f);
+}
+
+void test_vertex_formats() {
+  CHECK(usc_vertex_format_bytes(UscVertexFormat::Float3) == 12 && usc_vertex_format_dwords(UscVertexFormat::Float3) == 3);
+  CHECK(usc_vertex_format_bytes(UscVertexFormat::Unorm8x3) == 3 && usc_vertex_format_dwords(UscVertexFormat::Unorm8x3) == 1);
+  CHECK(usc_vertex_format_bytes(UscVertexFormat::Half3) == 6 && usc_vertex_format_dwords(UscVertexFormat::Half3) == 2);
+  CHECK(usc_vertex_format_bytes(UscVertexFormat::Rg11B10Float) == 4 && usc_vertex_format_bytes(static_cast<UscVertexFormat>(53)) == 0);
+  // Every format on edge patterns and pseudo-random ones.
+  std::vector<std::array<uint32_t, 4>> patterns = {
+      {0, 0, 0, 0}, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, {0x80808080u, 0x7F7F7F7Fu, 0x81818181u, 0x01010101u},
+      {0x80007FFFu, 0x80017FFEu, 0x00018000u, 0x7FFF0000u}, {0x7C00FC00u, 0x7E000001u, 0x03FF0400u, 0x7BFF8001u}, {0x3C00BC00u, 0x3555C000u, 0x0, 0x0},
+      {0xFFC007FFu, 0x7FC00000u, 0xF8000000u, 0x0000F800u}, {0x3F800000u, 0xC0000000u, 0x00000001u, 0x7F800000u}};
+  uint32_t seed = 0x1234567u;
+  for (uint32_t n = 0; n < 40; ++n) {
+    std::array<uint32_t, 4> p;
+    for (uint32_t& w : p) {
+      seed = seed * 1103515245u + 12345u;
+      w = seed ^ (seed >> 13) * 2654435761u;
+    }
+    patterns.push_back(p);
+  }
+  for (uint32_t f = 0; f < kUscVertexFormats; ++f) {
+    const UscVertexFormat format = static_cast<UscVertexFormat>(f);
+    uint32_t mismatches = 0;
+    for (const auto& p : patterns) {
+      uint32_t got[4] = {}, want[4] = {};
+      if (!run_vertex_format(format, p.data(), got)) {
+        ++mismatches;
+        break;
+      }
+      ref_vertex(format, p.data(), want);
+      for (uint32_t c = 0; c < 4; ++c) {
+        if (got[c] != want[c]) {
+          if (mismatches < 3) printf("  format %u pattern %08x component %u: got %08x want %08x\n", f, p[0], c, got[c], want[c]);
+          ++mismatches;
+        }
+      }
+    }
+    CHECK(mismatches == 0);
+  }
+  // Every 8- and 16-bit normalised value is converted to the correctly rounded quotient.
+  for (UscVertexFormat format : {UscVertexFormat::Unorm8x4, UscVertexFormat::Snorm8x4}) {
+    uint32_t bad = 0;
+    for (uint32_t b = 0; b < 256; b += 4) {
+      const uint32_t raw[4] = {b | (b + 1) << 8 | (b + 2) << 16 | (b + 3) << 24, 0, 0, 0};
+      uint32_t got[4] = {}, want[4] = {};
+      bad += !run_vertex_format(format, raw, got);
+      ref_vertex(format, raw, want);
+      for (uint32_t c = 0; c < 4; ++c) bad += got[c] != want[c];
+    }
+    CHECK(bad == 0);
+  }
+  {
+    uint32_t bad = 0;
+    for (uint32_t v = 0; v < 65536; v += 257) {
+      const uint32_t raw[4] = {v | (65535 - v) << 16, (v ^ 0x8000) | (v * 3 & 0xFFFF) << 16, 0, 0};
+      for (UscVertexFormat format : {UscVertexFormat::Unorm16x4, UscVertexFormat::Snorm16x4, UscVertexFormat::Half4}) {
+        uint32_t got[4] = {}, want[4] = {};
+        bad += !run_vertex_format(format, raw, got);
+        ref_vertex(format, raw, want);
+        for (uint32_t c = 0; c < 4; ++c) bad += got[c] != want[c];
+      }
+    }
+    CHECK(bad == 0);
+  }
+  // The metadata: the input is fetched (attributes_used) whatever the conversion; a Float4 program is the same code as compile()'s.
+  {
+    const uint32_t raw[4] = {0x01020304u, 0, 0, 0};
+    uint32_t got[4] = {};
+    gpu::ShaderBinary bin(g_arena);
+    CHECK(run_vertex_format(UscVertexFormat::Unorm8x4, raw, got, &bin) && bin.metadata.attributes_used == 3 && bin.metadata.target[usc_target::kVertexInputs] == 8);
+    const std::string text = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n";
+    gpu::ShaderBinary plain(g_arena), four(g_arena);
+    CHECK(compile(text, ShaderBackendStage::Vertex, plain) == ShaderError::None);
+    PvrRogueShaderBackend backend(g_arena);
+    gpu::ShaderSource source;
+    source.stage = ShaderBackendStage::Vertex;
+    source.text = StringView(text.c_str(), text.size());
+    const UscVertexFormat f4[1] = {UscVertexFormat::Float4};
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(f4, 1), four) == ShaderError::None &&
+          four.code.size() == plain.code.size() && memcmp(four.code.view().data(), plain.code.view().data(), plain.code.size()) == 0);
+    // Refusals: a value that is not a format, a fragment program, more formats than inputs.
+    const UscVertexFormat bad[1] = {static_cast<UscVertexFormat>(53)};
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(bad, 1), four) == ShaderError::BadArgument);
+    std::vector<UscVertexFormat> many(17, UscVertexFormat::Float4);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(many.data(), many.size()), four) == ShaderError::BadArgument);
+    source.stage = ShaderBackendStage::Fragment;
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(f4, 1), four) == ShaderError::BadArgument);
+  }
+  // A point size added to a program that writes none (after its varyings), and in place of a program's own PSIZE.
+  {
+    PvrRogueShaderBackend backend(g_arena);
+    gpu::ShaderSource source;
+    source.stage = ShaderBackendStage::Vertex;
+    const std::string text = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[0]\nEND\n";
+    source.text = StringView(text.c_str(), text.size());
+    gpu::ShaderBinary bin(g_arena);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), bin, true, fbits(3.5f)) == ShaderError::None);
+    CHECK(bin.metadata.target[usc_target::kVertexOutputs] == 9 && bin.metadata.target[usc_target::kPointSizeOffset] == 8);
+    UscMachine m;
+    for (uint32_t i = 0; i < 4; ++i) m.vtxin[i] = fbits(static_cast<float>(i + 1));
+    load_shared(m, bin, {});
+    CHECK(run(m, bin) && m.endtask && m.vo_written[8] && m.vo[8] == fbits(3.5f) && m.vo[4] == fbits(1.0f) && !m.vo_written[9]);
+    const std::string own = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], PSIZE\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[0].yyyy\nEND\n";
+    source.text = StringView(own.c_str(), own.size());
+    gpu::ShaderBinary mine(g_arena);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), mine, true, fbits(3.5f)) == ShaderError::None);
+    UscMachine m2;
+    for (uint32_t i = 0; i < 4; ++i) m2.vtxin[i] = fbits(static_cast<float>(i + 1));
+    load_shared(m2, mine, {});
+    CHECK(run(m2, mine) && mine.metadata.target[usc_target::kPointSizeOffset] == 4 && m2.vo[4] == fbits(3.5f));
+    gpu::ShaderBinary kept(g_arena);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), kept) == ShaderError::None);
+    UscMachine m3;
+    for (uint32_t i = 0; i < 4; ++i) m3.vtxin[i] = fbits(static_cast<float>(i + 1));
+    load_shared(m3, kept, {});
+    CHECK(run(m3, kept) && kept.metadata.target[usc_target::kPointSizeOffset] == 4 && m3.vo[4] == fbits(2.0f));
+    gpu::ShaderBinary none(g_arena);
+    source.text = StringView(text.c_str(), text.size());
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), none) == ShaderError::None &&
+          none.metadata.target[usc_target::kVertexOutputs] == 8 && none.metadata.target[usc_target::kPointSizeOffset] == 0xFFFFFFFFu);
+  }
+  // Outputs the fragment program reads flat go after the interpolated ones (the PPP's f32_linear values come before its f32_flat ones), each run
+  // in declaration order; the point size after all of them; the links name the slots.
+  {
+    PvrRogueShaderBackend backend(g_arena);
+    gpu::ShaderSource source;
+    source.stage = ShaderBackendStage::Vertex;
+    const std::string text =
+        "VERT\nDCL IN[0]\nDCL OUT[0], GENERIC[0]\nDCL OUT[1], POSITION\nDCL OUT[2], GENERIC[1]\nDCL OUT[3], COLOR[0]\nDCL OUT[4], GENERIC[2]\n"
+        "IMM[0] FLT32 { 10.0, 20.0, 30.0, 40.0 }\n"
+        "MOV OUT[1], IN[0]\nMOV OUT[0], IMM[0].xxxx\nMOV OUT[2], IMM[0].yyyy\nMOV OUT[3], IMM[0].zzzz\nMOV OUT[4], IMM[0].wwww\nEND\n";
+    source.text = StringView(text.c_str(), text.size());
+    gpu::ShaderLink flat[3];
+    flat[0].semantic = gcn::TgsiSemantic::Generic, flat[0].semantic_index = 1, flat[0].flat = true;
+    flat[1].semantic = gcn::TgsiSemantic::Color, flat[1].semantic_index = 0, flat[1].flat = true;
+    flat[2].semantic = gcn::TgsiSemantic::Generic, flat[2].semantic_index = 7, flat[2].flat = true;   // (no such output: ignored)
+    gpu::ShaderBinary bin(g_arena);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), bin, true, fbits(1.0f),
+                                 ArrayView<const gpu::ShaderLink>(flat, 3)) == ShaderError::None);
+    const uint32_t* t = bin.metadata.target;
+    CHECK(t[usc_target::kVaryingSlots] == 4 && t[usc_target::kFlatSlots] == 2 && t[usc_target::kVertexOutputs] == 21 && t[usc_target::kPointSizeOffset] == 20);
+    // GENERIC[0] slot 0, GENERIC[2] slot 1 (interpolated), then GENERIC[1] slot 2 and COLOR[0] slot 3 (flat).
+    CHECK(bin.metadata.outputs[0].location == 0 && bin.metadata.outputs[4].location == 1 && bin.metadata.outputs[2].location == 2 &&
+          bin.metadata.outputs[3].location == 3 && bin.metadata.outputs[1].location == gpu::ShaderLink::kNoLocation);
+    UscMachine m;
+    for (uint32_t i = 0; i < 4; ++i) m.vtxin[i] = fbits(static_cast<float>(i + 1));
+    load_shared(m, bin, {});
+    CHECK(run(m, bin) && m.endtask);
+    const float want[4] = {10.0f, 40.0f, 20.0f, 30.0f};
+    for (uint32_t slot = 0; slot < 4; ++slot)
+      for (uint32_t c = 0; c < 4; ++c) CHECK(m.vo_written[4 + 4 * slot + c] && m.vo[4 + 4 * slot + c] == fbits(want[slot]));
+    for (uint32_t c = 0; c < 4; ++c) CHECK(m.vo[c] == fbits(static_cast<float>(c + 1)));
+    CHECK(m.vo[20] == fbits(1.0f));
+    // Without links: declaration order, no flat slots (the code is the one compile() makes).
+    gpu::ShaderBinary plain(g_arena);
+    CHECK(backend.compile_vertex(source, gpu::ShaderOptions{}, ArrayView<const UscVertexFormat>(), plain) == ShaderError::None);
+    CHECK(plain.metadata.target[usc_target::kFlatSlots] == 0 && plain.metadata.outputs[2].location == 1 && plain.metadata.outputs[4].location == 3);
+    gpu::ShaderBinary through(g_arena);
+    CHECK(compile(text, ShaderBackendStage::Vertex, through) == ShaderError::None && through.code.size() == plain.code.size() &&
+          memcmp(through.code.view().data(), plain.code.view().data(), plain.code.size()) == 0);
+  }
+  // Bit flips of a converting program: the model reports them or still runs (never reads out of bounds).
+  {
+    const uint32_t raw[4] = {0x3C00BC00u, 0x7E000001u, 0, 0};
+    uint32_t got[4] = {};
+    gpu::ShaderBinary bin(g_arena);
+    CHECK(run_vertex_format(UscVertexFormat::Half4, raw, got, &bin));
+    std::vector<uint8_t> code(bin.code.view().data(), bin.code.view().data() + bin.code.size());
+    for (size_t i = 0; i < code.size() * 8; i += 7) {
+      std::vector<uint8_t> flipped = code;
+      flipped[i / 8] ^= static_cast<uint8_t>(1u << (i % 8));
+      UscMachine m;
+      UscModel model(m);
+      (void)model.run(flipped.data(), static_cast<uint32_t>(flipped.size()));
+    }
+    UscMachine m;
+    UscModel model(m);
+    CHECK(!model.run(code.data(), static_cast<uint32_t>(code.size() / 2)));
+  }
+}
+
 uint32_t unorm8(float x) {
   const float c = isnan(x) ? 0.0f : x < 0 ? 0.0f : x > 1 ? 1.0f : x;
   return static_cast<uint32_t>(c * 255.0f + 0.5f);
@@ -1413,6 +1833,7 @@ void test_packed_targets() {
 }
 
 int main() {
+  test_vertex_formats();
   test_packed_targets();
   test_float_ops();
   test_round_trunc_trig();
@@ -1421,10 +1842,12 @@ int main() {
   test_vertex_layout();
   test_fragment();
   test_depth_output();
+  test_fragment_position();
   test_texture_2d();
   test_texture_targets();
   test_texture_fragment();
   test_texture_layout();
+  test_texture_stride();
   test_flow_control();
   test_refusals();
   test_allocation_failures();

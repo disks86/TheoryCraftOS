@@ -24,6 +24,7 @@
 // thousandths of MT/s (AmdNavi1xDisplayTables.hpp). Pure functions; nothing is kept.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDisplayTables.hpp"
 #include "Utility/ArrayView.hpp"
@@ -78,5 +79,49 @@ Optional<DisplayBoundingBox> display_default_bounding_box(const ChipInfo& chip);
 // Steps 1 to 4: the bounding box adjusted with what the SMU reported. Empty for Cyan Skillfish, or when `smu` reports more memory
 // levels than step 1 allows.
 [[nodiscard]] Optional<DisplayBoundingBox> display_bounding_box(const ChipInfo& chip, const DisplaySmuClocks& smu);
+
+// --- 7.2 step 14 (DisplayCore.md): the watermark-range sets told to the SMU at start-up.
+//
+// The document gives the table (Watermarks_t of Navi1x.Smu.md: WatermarkRow[WM_SOCCLK and WM_DCEFCLK][4]) but not its contents; they are
+// taken from the reference driver as a fact (status file, open gaps): with one clock state, one reader set unconstrained on both clocks;
+// otherwise one reader set per state (at most 4), each over the whole DCEF range and the memory clocks of its state, from just above the
+// previous state's (dram_speed_mts / 16 + 1 MHz) to its own (dram_speed_mts / 16), the first starting at 0 and the last open-ended (0xFFFF).
+// One writer set, unconstrained. Reader set i goes to row DCEFCLK i (MinClock/MaxClock = DCEF, MinUclk/MaxUclk = memory), writer set i
+// to row SOCCLK i (the clocks the other way round); WmSetting = the set's instance. Rows not given stay 0.
+inline constexpr uint16_t kWmUnconstrainedMin = 0, kWmUnconstrainedMax = 0xFFFF;
+inline constexpr uint32_t kWmMaxSets = 4;
+struct DisplayWatermarkSet {
+  uint8_t instance = 0;
+  uint16_t min_drain_mhz = 0, max_drain_mhz = 0;   // the consumer's clock (DCEF for readers)
+  uint16_t min_fill_mhz = 0, max_fill_mhz = 0;     // the producer's clock (memory for readers)
+};
+struct DisplayWatermarkRanges {
+  uint32_t readers = 0, writers = 0;
+  DisplayWatermarkSet reader[kWmMaxSets];
+  DisplayWatermarkSet writer[kWmMaxSets];
+};
+DisplayWatermarkRanges display_watermark_ranges(const DisplayBoundingBox& box);
+// The Watermarks_t bytes of `ranges` (exactly smu::watermarks::kBytes). False for a wrong size or more sets than NUM_WM_RANGES.
+[[nodiscard]] bool display_watermark_table(const DisplayWatermarkRanges& ranges, ByteView out);
+
+// The clocks a lit display asks the SMU for a hard minimum of (DisplayCore.md 15.1: on DCN 2.0 the display's clock requests go through
+// the SMU driver; PPCLK_DCEFCLK, _DISPCLK, _PIXCLK, _PHYCLK of Navi1x.Smu.md).
+enum class DisplaySmuClock : uint8_t { kDcefclk, kDispclk, kPixclk, kPhyclk };
+
+// What the SMU answers for the display (implemented by AmdNavi1xPower).
+class IAmdNavi1xDisplaySmu {
+ public:
+  [[nodiscard]] virtual amd_fw::SmuStatus display_clocks(DisplaySmuClocks* out) = 0;
+  [[nodiscard]] virtual amd_fw::SmuStatus write_watermarks(ConstByteView table) = 0;
+  // SetHardMinByFreq (clock id << 16 | MHz). NotSupported when the clock's DPM feature does not run: the clock then stays at its boot
+  // frequency and no minimum can be asked for.
+  [[nodiscard]] virtual amd_fw::SmuStatus display_hard_min(DisplaySmuClock clock, uint32_t mhz) = 0;
+  // NumOfDisplays: the number of lit displays (the SMU avoids memory-clock switches that a display cannot hide).
+  [[nodiscard]] virtual amd_fw::SmuStatus display_count(uint32_t displays) = 0;
+
+ protected:
+  IAmdNavi1xDisplaySmu() = default;
+  ~IAmdNavi1xDisplaySmu() = default;
+};
 
 }  // namespace hardware::amd_navi1x

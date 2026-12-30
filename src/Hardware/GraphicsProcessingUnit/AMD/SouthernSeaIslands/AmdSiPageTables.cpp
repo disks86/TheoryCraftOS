@@ -66,6 +66,11 @@ void AmdSiGart::destroy() {
   table_ = start_ = bytes_ = 0;
 }
 
+uint64_t AmdSiGart::free_bytes() {
+  kernel::ScopedMutex lock(mutex_);
+  return table_ != 0 ? addresses_.free_bytes() : 0;
+}
+
 bool AmdSiGart::in_range(uint64_t gpu, uint64_t bytes) const {
   return gpu >= start_ && gpu - start_ <= bytes_ && bytes <= bytes_ - (gpu - start_);
 }
@@ -105,12 +110,13 @@ TableResult AmdSiGart::unmap(uint64_t gpu, uint64_t bytes) {
   return unmap_locked(gpu, bytes);
 }
 
-Optional<uint64_t> AmdSiGart::map_buffer(uint64_t bus, uint64_t bytes, bool snooped) {
+Optional<uint64_t> AmdSiGart::map_buffer(uint64_t bus, uint64_t bytes, bool snooped, uint64_t alignment) {
   if (bytes == 0 || bytes > kMcAddressLimit) [[unlikely]] return {};
+  if (alignment < kPageBytes || (alignment & (alignment - 1)) != 0) [[unlikely]] return {};
   const uint64_t pages = (bytes + kPageBytes - 1) & ~(kPageBytes - 1);
   kernel::ScopedMutex lock(mutex_);
   if (table_ == 0) [[unlikely]] return {};
-  const Optional<uint64_t> gpu = addresses_.allocate(pages, kPageBytes);
+  const Optional<uint64_t> gpu = addresses_.allocate(pages, alignment);
   if (!gpu.has_value()) return {};
   if (map_locked(gpu.value(), bus, pages, snooped) != TableResult::Done) [[unlikely]] {
     (void)addresses_.release(gpu.value());

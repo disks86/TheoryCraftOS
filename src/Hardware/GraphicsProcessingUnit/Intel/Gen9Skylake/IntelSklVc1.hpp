@@ -33,15 +33,27 @@
 // into the CPU decoder's picture. A skipped picture (a P picture that repeats the one before it) is not sent to the engine: its surface is
 // a copy of the newer anchor's, and the CPU decoder has made its planes.
 //
-// What goes to the CPU instead, whole sequences at a time: interlaced sequences (field and frame interlace pictures need the field
-// forms of the picture state, which this session does not build yet: status file K2), sequences beyond kMaxWidthMbs x kMaxHeightMbs,
-// and the ones the CPU decoder never offloads (range reduction; range mapping known at the sequence header). Range mapping of a later
+// Interlaced sequences (SMPTE 421M 9 and 10) run on the engine too. The CPU decoder reads their pictures' headers only as far as UVSAMP;
+// this class reads the rest itself (SklVc1HeaderReader, IntelSklVc1Header.hpp): the frame layer, each field's picture layer and the
+// interlaced bit planes, and where every unit's macroblocks begin. An interlaced frame picture is one job; a field interlace frame is
+// two, one per field (MFD_VC1_LONG_PIC_STATE with the field's rows, its FPTYPE, the frame coding mode with the field order, the second
+// field bit, the reference distances, the number of reference fields and the reference field's polarity; the first field from the frame
+// unit and its slices, the second from the field unit and its slices), both into the frame's surface. The references are the four
+// fields of the reference array as the reference driver (i965-va) lays them out: forward top, backward top, forward bottom, backward
+// bottom, repeated; for a second field the field of the first field's parity is the frame's own surface. Intensity compensation is kept
+// per surface and field (up to two compensations of one reference field: MFX_VC1_PRED_PIPE_STATE's single and double forms, with the
+// boundary replication of interlaced references), and each surface has a direct motion vector buffer per field. Progressive pictures of an
+// interlaced sequence (the CPU decoder reads those) go the same way.
+//
+// What goes to the CPU instead, whole sequences at a time: sequences beyond kMaxWidthMbs x kMaxHeightMbs, and the ones the CPU decoder
+// never offloads (range reduction; range mapping known at the sequence header). Range mapping of a later
 // entry point is applied by the CPU decoder to its output pictures, the references staying unmapped, so the engine's pictures need none. A picture that fails on the engine (refused, timed out,
 // lost to a reset, memory) is left grey here and in the engine's surface, and counted; nothing falls back to the CPU in the middle of a
 // stream (the CPU decoder would not have the reference pictures). MFX_ERROR_FLAG set after a picture is counted as an error; the picture
 // (concealed by the engine) is kept.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVc1Header.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVideo.hpp"
 #include "Hardware/VideoCodec/ColorConvert.hpp"
 #include "Hardware/VideoCodec/IVideoDecoder.hpp"
@@ -76,10 +88,21 @@ SklVc1BufferBytes vc1_buffer_bytes(uint32_t width_mbs, uint32_t height_mbs);
 // third (P: -, skip, motion vector type; B: direct, skip; I and BI: -, AC prediction, overlap flags). False when a plane is shorter than
 // the picture or `out` is too small.
 [[nodiscard]] bool vc1_pack_bitplanes(const vc1::OffloadPicture& picture, uint32_t width_mbs, uint32_t height_mbs, uint32_t pitch, ByteView out);
+// The same from the three planes of the nibble (bit 0, 1, 2; an empty view is a plane that is not there), `rows` rows of macroblocks.
+[[nodiscard]] bool vc1_pack_planes(const ArrayView<const uint8_t> (&planes)[3], uint32_t width_mbs, uint32_t rows, uint32_t pitch, ByteView out);
+
+// The reference fields of one job in the order of MFX_PIPE_BUF_ADDR_STATE's reference array (repeated over its eight entries): forward
+// top, backward top, forward bottom, backward bottom, as slots of the pool (-1: none). `second_field`: the second field of a field
+// pair, whose reference of the first field's parity is its own frame (`current`); `tff` which field is first. A missing backward
+// reference is the forward one; a second field with no forward frame refers to its own frame for both parities.
+struct SklVc1RefFields {
+  int slot[4] = {-1, -1, -1, -1};
+};
+SklVc1RefFields vc1_reference_fields(int current, int forward, int backward, bool second_field, bool tff);
 
 class IntelSklVc1Decoder final : public IVideoDecoder, private vc1::IOffload, private ISklVideoSessionOwner {
  public:
-  static constexpr uint32_t kMaxUnits = 257;   // the frame and at most one slice per macroblock row
+  static constexpr uint32_t kMaxUnits = 2 * vc1::kMaxMbHeight + 2;   // the frame, a field unit and at most one slice per macroblock row of each field
   static constexpr uint32_t kSurfaces = vc1::kPoolSize;
 
   IntelSklVc1Decoder(allocators::IAllocator& allocator, const SharedPointer<SklVideoShared>& shared, const DecoderConfig& config);
@@ -110,10 +133,41 @@ class IntelSklVc1Decoder final : public IVideoDecoder, private vc1::IOffload, pr
 
  private:
   static constexpr int kTypeNone = -1, kTypeSkipped = 4;
+  // One field of a surface (a progressive or interlaced frame sets both): the type of the picture or field decoded into it, whether a P
+  // picture wrote its direct motion vectors, and the intensity compensations later pictures applied to it as a reference (in order).
+  struct FieldState {
+    int type = kTypeNone;
+    bool dmv_written = false;
+    uint8_t ic_count = 0;
+    uint8_t ic_scale[2] = {0, 0}, ic_shift[2] = {0, 0};
+  };
   struct Surface {
     IntelSklClientBuffer buffer;
-    IntelSklClientBuffer direct_mv;   // written when the picture in it was a P picture
-    int type = kTypeNone;             // the vc1::PictureType of the picture in it, or kTypeSkipped
+    IntelSklClientBuffer direct_mv;          // written when the picture in it was a P picture (a field pair: its top field)
+    IntelSklClientBuffer direct_mv_bottom;   // a field pair's bottom P field
+    int type = kTypeNone;                    // the vc1::PictureType of the picture in it, or kTypeSkipped
+    FieldState field[2];                     // top, bottom (interlaced sequences)
+    bool interlaced = false;                 // coded as an interlaced frame or as fields: boundary replication by field
+    void forget() {
+      type = kTypeNone;
+      field[0] = field[1] = FieldState{};
+      interlaced = false;
+    }
+  };
+  // A unit of an interlaced picture as this class read it: its stored bytes (after the start code), the job it belongs to (0, or 1 for
+  // the second field), its first macroblock row within the frame or field, and its first macroblock bit without prevention bytes.
+  struct UnitRef {
+    ConstByteView stored;
+    uint32_t part = 0;
+    int start_row = 0;
+    uint32_t mb_bits = 0;
+  };
+  // One job of an interlaced sequence: a frame, or a field of a field pair.
+  struct Part {
+    const vc1::PictureHeader* h = nullptr;
+    bool field = false, second = false;
+    uint32_t rows = 0;
+    ArrayView<const uint8_t> planes[3];
   };
 
   // vc1::IOffload
@@ -129,6 +183,14 @@ class IntelSklVc1Decoder final : public IVideoDecoder, private vc1::IOffload, pr
   [[nodiscard]] bool surface(IntelSklGt& gt, int slot, uint64_t* address);
   void grey(int slot);
   [[nodiscard]] bool build_units(const vc1::OffloadPicture& picture, uint64_t* count);
+  // The units of one job into bits_ and jobs_ (the rows `rows` of the frame or field).
+  [[nodiscard]] bool build_jobs(ArrayView<const UnitRef> units, uint32_t part, uint32_t rows, bool advanced, uint64_t* count);
+  // Interlaced sequences.
+  [[nodiscard]] bool interlaced_picture(IntelSklGt& gt, const vc1::OffloadPicture& picture);
+  [[nodiscard]] bool read_interlaced_units(const vc1::OffloadPicture& picture, uint32_t* parts);
+  enum class PartResult : uint8_t { Ok, Failed, Timeout };
+  [[nodiscard]] PartResult run_part(IntelSklGt& gt, const vc1::OffloadPicture& picture, const Part& part, uint32_t index);
+  void apply_intensity_compensation(const Part& part, const SklVc1RefFields& refs, uint32_t parity);
   void fill_picture_state(const vc1::OffloadPicture& picture, bool direct_mv_valid, bool bitplanes, intel_mfx::Vc1Picture* p) const;
   [[nodiscard]] bool read_back(int slot, const vc1::OffloadPicture& picture);
 
@@ -145,6 +207,12 @@ class IntelSklVc1Decoder final : public IVideoDecoder, private vc1::IOffload, pr
   Surface surfaces_[kSurfaces];
   IntelSklClientBuffer intra_row_, deblocking_row_, bsd_mpc_, bitplane_;
   ByteBuffer bits_;                 // the picture's units, as the engine gets them
+  SklVc1HeaderReader reader_;       // interlaced pictures: the header beyond UVSAMP
+  SklVc1Planes planes_[2];          // ... the bit planes of the frame or the first field, and of the second field
+  SklVc1Planes slice_planes_;       // ... what a slice's repeated header holds (not used)
+  vc1::PictureHeader headers_[2];   // ... the frame's (or first field's) header, the second field's
+  List<UnitRef> units_;
+  int last_refdist_ = 0;            // REFDIST of the last field pair of I and P fields (B field pairs use it)
   List<intel_mfx::Vc1BsdJob> jobs_;
   uint64_t decoded_ = 0, failed_ = 0, flagged_ = 0, skipped_ = 0;
   SklDecodeStatus last_status_;

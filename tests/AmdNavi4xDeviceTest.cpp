@@ -470,6 +470,40 @@ void test_cu_info() {
   CHECK(out.cu_active_number == 0 && out.cu_bitmap[0] == 0 && out.backend_enable_mask == 0);
 }
 
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+// H7c-4: graphics_device() on the running engines: a target cleared in one render pass, the IB run on graphics ring 0 through the CP
+// model (the frame of 10.2 on the ring, the 3D packets inside the IB), its fence back, and every object given back again.
+bool graphics_through_ring(AmdNavi4xDevice& device, drivertest::FakeNavi4xMachine& machine, uint64_t runs_expected) {
+  namespace g = graphics;
+  g::IGraphicsDevice* gd = device.graphics_device();
+  AmdNavi4xGdRingQueue* queue = device.graphics_queue();
+  if (!gd || !queue || machine.cp.empty()) return false;
+  const uint32_t blocks = queue->blocks();
+  bool ok = gd->info().kind == g::DeviceKind::Gpu && strcmp(gd->info().name, device.facts().product) == 0;
+  g::ImageDesc desc;
+  desc.extent = {32, 8};
+  desc.usage = g::kImageColorAttachment;
+  g::IImage* target = gd->create_image(desc);
+  g::ICommandBuffer* cb = gd->create_command_buffer();
+  ok = ok && target && cb;
+  const uint64_t draws = machine.cp[0]->draws;
+  if (ok) {
+    g::RenderPassBegin pass;
+    pass.color = target;
+    pass.clear_color_value = g::Vec4{1.0f, 0.0f, 0.0f, 1.0f};
+    cb->begin();
+    cb->begin_render_pass(pass);
+    cb->end_render_pass();
+    ok = cb->end() && gd->submit(cb);
+    if (!ok) printf("  graphics submit: line %u, queue %s\n", gd->last_submit_failure(), gd_queue_status_name(queue->last_status()));
+  }
+  ok = ok && queue->runs() == runs_expected && machine.cp[0]->draws == draws + 1 && machine.cp[0]->state_packets > 0;
+  if (cb) gd->destroy_command_buffer(cb);
+  if (target) gd->destroy_image(target);
+  return ok && queue->blocks() == blocks && machine.all_errors().empty();
+}
+#endif
+
 // 7.2-7.5 through the device: start() brings every engine up with the files of the firmware source; stop gives everything back.
 void test_bringup() {
   FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);   // 64 MiB of CPU-visible video memory: the 32 MiB the kernel reserves fit
@@ -499,13 +533,23 @@ void test_bringup() {
     CHECK(drivertest::navi4x_set_metric(*machine.smu, "SmuMetrics.AvgTemperature[0]", 61));
     board.gpu.time.advance(2000);   // past the 1 ms the metrics table is kept
     CHECK(device.temperature_millicelsius() == 61000);
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+    // H7c-4: the 3D device on the kernel graphics ring, one clear pass through the CP model.
+    CHECK(device.graphics_status() == GdDeviceStatus::kOk && graphics_through_ring(device, machine, 1));
+#endif
 
     // 15.5 through the device.
     CHECK(device.suspend() && strcmp(device.status(), "suspended") == 0 && device.engines()->suspended());
     CHECK(device.temperature_millicelsius() == -1);   // the engines are down
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+    CHECK(device.graphics_device() == nullptr && device.graphics_queue() == nullptr);   // gone before the engines went down
+#endif
     machine.restart_mes();
     CHECK(device.resume() && strcmp(device.status(), "running (interrupts polled)") == 0 && device.engines()->running());
     CHECK(machine.all_errors().empty());
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+    CHECK(graphics_through_ring(device, machine, 1));   // a new device (and queue) on the resumed engines
+#endif
     CHECK(device.vbios() && device.vbios()->valid() && device.vbios()->fetch().source == hardware::amd_atom::AtomSource::VramBar);
     CHECK(device.vbios()->scratch_base() == drivertest::kNavi4xScratchBase && device.facts().resets == 0);
     // A security OS that kept running across the sleep (7.1): resume resets the chip (15.4) and brings it up from the start. Without
@@ -878,6 +922,67 @@ void test_virtual_function() {
   CHECK(arena.live_heap_allocations() == heap);
 }
 
+// 15.4: the full reset the engines ask for (a hung ring the queue and pipe resets did not recover, or the ATHUB fatal event): the engines
+// torn down, mode 1 with ASIC_Init, the bring-up again; GPU_RESET_COUNTER and VRAM_LOST_COUNTER move and outlive the engines.
+void test_reset_gpu() {
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations();
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.put_vram(0, drivertest::make_navi4x_vbios());
+    drivertest::arm_navi4x_bringup(board.gpu);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(!device.reset_gpu() && !device.reset_requested());   // not started: nothing to reset
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(drivertest::arm_navi4x_mode1(board.gpu));
+    // The mode-1 reset (the PMFW's debug message 2) also starts the models of the MES pipes and kernel queues over, as the chip does.
+    hardware::amd_fw::ResolvedMailbox debug;
+    CHECK(drivertest::navi4x_debug_mailbox(board.gpu.mmio, &debug));
+    const uint64_t c2p81 = board.gpu.at(reg::kMpaspSmnC2pmsg81);
+    board.gpu.regs.define(debug.message).on_write([&board, &machine, c2p81](uint64_t value) {
+      if (value != hardware::amd_fw::kDebugMessageMode1Reset) return;
+      board.gpu.regs.poke(c2p81, 0);
+      machine.restart_mes();
+      for (auto& engine : machine.cp) engine->restart();
+    });
+    CHECK(device.start() && device.engines() && device.engines()->running());
+    CHECK(device.facts().resets == 0 && !device.reset_requested());
+    // A ring recovery of these engines (15.4 queue level) counts once.
+    device.engines()->note_gpu_reset();
+    const uint32_t lost = device.facts().vram_lost;
+    const uint64_t delay = board.gpu.time.total_delay_us();
+    CHECK(device.reset_gpu());
+    if (device.error() != StartError::kNone) printf("  reset_gpu: %s\n", device.status());
+    CHECK(board.gpu.time.total_delay_us() - delay >= kSmuMode1WaitUs);
+    CHECK(device.facts().resets == 1 && device.facts().vram_lost == lost + 1 && device.facts().gpu_resets == 2);
+    CHECK(device.engines() && device.engines()->running() && device.engines()->gpu_resets() == 2);
+    CHECK(device.engines() && device.engines()->cs_device() != nullptr && !device.reset_requested());
+#if defined(AMD_NAVI4X_GRAPHICS_DEVICE)
+    CHECK(graphics_through_ring(device, machine, 1));   // H7c-4: made again on the engines of the new bring-up
+#endif
+    CHECK((board.gpu.regs.peek((drivertest::kNavi4xScratchBase + 7) * 4) & 0x200) != 0);   // ASIC_Init ran again
+    // The counters outlive a stop and a new start.
+    if (device.engines()) device.engines()->note_gpu_reset();
+    device.stop();
+    CHECK(device.facts().gpu_resets == 3);
+    machine.restart_mes();
+    for (auto& engine : machine.cp) engine->restart();
+    CHECK(device.start() && device.engines() && device.engines()->gpu_resets() == 3 && device.facts().vram_lost == lost + 1);
+    // A reset that does not stop the security OS: the device is released and says why.
+    board.gpu.regs.define(board.gpu.at(reg::kMpaspSmnC2pmsg81)).on_read([](uint64_t) -> uint64_t { return 5; });
+    CHECK(!device.reset_gpu() && device.error() == StartError::kReset && !device.started() && device.engines() == nullptr);
+    CHECK(strcmp(device.status(), "reset failed: security OS still alive after reset") == 0);
+    CHECK(!device.reset_gpu());
+  }
+  CHECK(arena.live_heap_allocations() == heap);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_cu_info();
@@ -896,6 +1001,7 @@ int main() {
   test_memory_training();
   test_bringup_missing_firmware();
   test_reset_at_start();
+  test_reset_gpu();
   test_virtual_function();
   if (g_failed) {
     printf("AmdNavi4xDeviceTest: %d failed\n", g_failed);

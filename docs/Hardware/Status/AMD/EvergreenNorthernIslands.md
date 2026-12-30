@@ -253,6 +253,163 @@ the functions that report a failure through their result and lacked it (`mc_prog
 `config_reset`/`max_read_request`/`set_max_read_request`/`find_upstream_bridge`, `setup_message_interrupt`, the KMS `read_edid` and
 `spread_for`, the Cypress ATOM spread queries). Still open: K9, K10, K12 (and their K13 steps).
 
+Wave 2d pass 1 (K9): the BTC DPM of 15.7.1 on the Cypress engine. `generate_registers.py` now also writes `AmdEvergreenPowerTables.hpp`
+from the PowerTables companion (the 36 BTC/Cayman clock-gating sequences and the four Trinity ones, the Cayman CAC weights, the BTC
+engine-clock grid and blacklist). `AmdEvergreenBtcDpm.{hpp,cpp}` holds the rules: the eight adjust rules, the activity values of a UVD
+state, the Lombok stutter rules and MC_PMG_AUTO_CFG, the MC register table from the VRAM_Info 2.1 table (the _LP shadows, the derived
+EMRS/MRS/MRS1 entries, the valid mask; at most 16 changing registers, 20 ranges: `cy_dpm::kMaxMcEntries`), the ULV values and the
+clock-gating sequences as read-modify-write. `AmdEvergreenCypressDpm` runs Barts, Turks and Caicos (`setup_btc`): the default CG
+sequences before the DPM check, the VBIOS MC table instead of the S0/S1 reads, MC_PMG_AUTO_CFG, the stutter flag of a level, the ULV
+state (F0, MC set 1, DC flag) with CG_ULV_CONTROL/PARAMETER, ACPI on MC set 0, the enable and disable sequences, and the BTC switch
+(DisableULV and the boot state's arbiter set 0 first, the UVD soft register and the UVD activity values, EnableULV with the ULV
+timings in set 0 after the switch when the new low level is the ULV level). `AmdEvergreenCypressPm` gathers the ULV state, the VBIOS
+table, the three dependency tables, the DC limits, the AC maxima and the display clock, and applies the adjust rules to every state
+choice with the CRTC count and the shortest vertical blank (`IAmdEvergreenCypressPmEnvironment::vblank_time_us`, from the new
+`AmdEvergreenKms::min_vblank_us`); a state that is not DC-compatible is not run on battery. `AmdEvergreenDevice` creates the
+controller for `DpmImplementation::Btc`, so BTC has the K13 DPM steps of the Cypress DPM. Tested in the new `AmdEvergreenBtcDpmTest`
+(each rule, the grid with its 11500 entry, the dependency tables, the MC table with every refusal and bit flips, the sequences against a
+register model, threads) and in `AmdEvergreenCypressDpmTest` (the BTC engine on a Lombok board: enable, SRAM, ULV, stutter, switch order
+as a message log, UVD state, disable, no VBIOS table, too many registers, no ULV), `AmdEvergreenCypressPmTest` (the BTC BIOS with a
+version 4 PowerPlay table and VRAM_Info 2.1 built by `tests/FakeAmdEvergreenCypressBoard.hpp`: what init gathers, switching off with a
+short vertical blank and two CRTCs, the DC clamp, a 33-entry table refused, no VRAM_Info 2.1, bit flips and truncation) and
+`AmdEvergreenDeviceTest` (Barts through start, suspend, resume and stop). Still open: K10, K12, the display gaps.
+
+Wave 2 pass 2 (K10 engine): `AmdEvergreenCaymanDpm.{hpp,cpp}` is the Cayman SMC DPM of 15.7.2 with the NI structures of the Dpm
+companion (section 3) and the CAC weights and clock-gating sequences of the PowerTables companion (section 2). The rules are free
+functions: the CAC weight set of each device ID (XT, PRO, LE), the EDC/strobe/RTT threshold (55000 on 0x6707, else 40000), the strobe
+byte, the SPLL feedback divider with 16834, the 256-entry SPLL table entry with each field checked against its mask, the R600 activity
+helper and the aT words of up to eight levels (UVD targets with the 2 or 8 spacing, the fall-back pair), the TDP adjustment against the
+overdrive limit, the power boost limit (near TDP x V_med^2 x 90 / (V_high^2 x 100), 0 past 32 bits, without a 128-bit division), the
+scaling factor (TID_CNT x (10^9 / xclk / 10000)), the DPM2 values of each level (MaxPS, NearTDPDec 10, AboveSafeInc 5, BelowSafeInc 20,
+the power-boost flag), SQ power ramping, the standardized VDDC from the CAC leakage table, a 32.32 fixed-point exp and the leakage
+formula, the leakage look-up table (simplified from the PowerPlay table, or driver-calculated), and the MC register table (thirteen _LP
+shadows including PMG_TIMING and MRS2, the derived EMRS/MRS/MRS1 entries, at most 32 registers, the valid mask, the packed sets). Byte
+images: the 148-byte level, the 2372-byte driver state, the 3028-byte state table, the DPM2 parameters, the 1152-byte CAC table, the
+2692-byte MC table and its sets. The engine runs the enable order (CG defaults, the voltage tables, the LP shadows and the VBIOS table,
+spread spectrum, thermal protection, BSP/GIT/TP/TPP/SSTP, display gaps, VC, dynamic PCIe gen 2, the firmware, the six header tables,
+arbiter F0 -> F1, the state table with initial/ACPI/ULV/driver states and the boot timings in arbiter set 0, the SPLL table, the arbiter
+index byte, the MC table with seq_index, the CAC table, the hardware CAC manager (the CG_CAC_REGION weights, SQ_CAC_THRESHOLD,
+MC_CG_CONFIG/DATAPORT to MC_ARB_CAC_CNTL), the TDP limits, the response times, the SMC start, NoDisplay, SCLK/MCLK control,
+GLOBAL_PWRMGT_EN, clock gating, the thermal source), late enable, the switch order (restrict, UVD clocks first when lowering, power
+containment and CAC off, Halt, uvd_enabled, the watermark threshold, the boost limit, the driver state, the MC sets, the arbiter sets
+3.., Resume, SwitchToSwState, UVD clocks after when raising, CAC (CollectCAC, the long-term average, EnableCac) and TDP clamping on for
+a non-UVD state, the TDP limits again under a second Halt), forcing (SetEnabledLevels / SetForcedLevels), the display change and the
+disable (ResetToDefaults, the line-buffer wait, the SMC stopped, the arbiter set the table names copied back to F0). Tested in the new
+`AmdEvergreenCaymanDpmTest` (each rule written again from the document, the exp and the formula against the C library, every image at
+its offsets with a wrong size refused, the MC table with each limit, the enable against a Cayman XT register model with the SRAM checked
+table by table, the switch as a message log with the parameters, a UVD state, forcing, the display change, late enable, disable and
+enable again, the failure paths: not set up, a Cypress, no VDDC control, a bad VDDCI table, an empty or unrepresentable boot state, no
+SPLL table in the header, no divider, NoDisplay refused, the TDP adjustment above the limit, no leakage table (CAC and power containment
+off), no VBIOS MC table, power containment off by the board, LongTermAvg / EnableCac / TDPClampingActive / Halt refused, an SMC that
+does not stop, states the table cannot hold leaving the old state running; and four threads on one engine). Still open for K10: the
+controller and device wiring (the Cayman state choice and adjust rules, the PowerPlay header 5 facts and the CAC leakage table into
+`NiBoard`, `DpmImplementation` for Cayman in `AmdEvergreenDevice`) and with it its K13 steps; K12's remainder; the display gaps.
+
+Wave 2 pass 3 (K10 done): the BTC adjust rules now run on any number of levels (`btc_adjust_levels`, with the ratio limit an input:
+`btc_ratio_limit` 3 on Cayman, `btc_delta_limit` 12500, `ni_dispclk_dependency` {0/0, 36000/720, 54000/810, 72000/900}); the BIOS
+reading of the BTC controller is shared (`btc_read_pm_tables`, `btc_adjust_input`, `cy_pick_state` with a conversion check).
+`AmdEvergreenCaymanPm.{hpp,cpp}` is the NI controller: the Cypress board facts, PowerPlay header 5 (TDP, near TDP, SQ ramping threshold,
+leakage current, overdrive limit) and the CAC leakage table into `NiBoard` (`ni_board_from_powerplay`), the VBIOS MC table, the
+dependency and limit tables, the boot state (one level per mode, FirmwareInfo's boot VDDC), the engine enabled, the late enable, the
+state choice with `ni_state_from_power_state` and `ni_adjust_state` (the N-level rules with the 450 us / 100 us vertical blank, ratio
+3, delta 12500, the 200 mV delta, the 900 mV PCIe gen 2 rule), the change in its order (rings idle, watermarks, display, switch), INFO's
+clocks from `CURRENT_STATE_INDEX`, the TDP percentage, disable and resume. `AmdEvergreenDevice` runs it for `DpmImplementation::Ni`
+(`cayman_pm()`, `cayman_apply()`) at 7.1 step 8, after the ring tests, in `pm_apply`, for INFO and the watermark clocks, and in the K13
+steps (disabled at suspend step 1 and stop, enabled again at resume before the start-up, the profile method when it fails).
+`AmdEvergreenCypressAtom` now passes a clock of 0 to ComputeMemoryEnginePLL (the SPLL table starts at sclk 0). Tests:
+`AmdEvergreenCaymanPmTest` (new: the rules written again from the document on up to five levels, the conversion, init's facts on a
+Cayman BIOS with a version 5 PowerPlay table, the enable with the six firmware tables, the state choice and the message order, the
+clocks, disable and resume, every init failure and allocation failure, a refused switch and display message, BIOS truncation and bit
+flips, four threads) and `AmdEvergreenDeviceTest` (`cayman_dpm_bring_up`: start, state choice, INFO, deferral under a firmware CRTC,
+suspend, resume, the profile fall-back at resume and at start, the option off). Still open: K12's remainder, the display gaps.
+
+Wave 2 pass 4 (K12 done): the unit check passed at the start. `AmdEvergreenIrq` now masks the Aruba thermal interrupt in
+`CG_THERMAL_INT_CTRL` (0x738) over MMIO, not through the SMC window (the open gap row is updated). `AmdEvergreenTrinityDpm` was
+restructured like the Sumo engine: the adjust rules (`tn_adjust_state`: the minimum and valid engine clocks, the VID mapping from
+IntegratedSystemInfo's sAvail_SCLK, the thermal state, the UVD dividers, the NB P-state policy by class and channel count, deep sleep,
+the watermarks) produce whole levels, and the engine only computes the dividers and writes them. New in the engine: `setup()` (SSTP in
+CG_SSP and the minimum sclk DID from the fuses), the late enable (graphics clock gating with GIT and GRSD, the MGCG defaults, system
+light sleep and the MGCG masks with CGTS, graphics power gating with the 25000 divider and the CG_PG_CTRL/CG_GIPOT timings, the
+revision-0 override list, dynamic MGPG with PG_SIMD_Config, the fused-off render backend into SMU_SCRATCH_A, the 90 .. 120 degree
+thermal range), the UVD DPM states (the states register from the DENTIST divider ids, the UVD interval, CG_MISC_REG, UVD_DPM_Config,
+power gating off around the change, before or after the levels by the direction of the change), forcing (N_LevelsDisabled), the DC CAC
+window, the disable order with the gating undone in reverse. `AmdEvergreenTrinityPm.{hpp,cpp}` is the controller: IntegratedSystemInfo
+crev 7 into `TnBoardFacts` (`tn_board_from_info`), FirmwareInfo's display clock for DC CAC, HW_REV, the state choice with
+`cy_pick_state`, the change in its order (rings idle, watermarks, set_state), the display count, the power source with BAPM, disable and
+resume. `AmdEvergreenDevice` runs it for `DpmImplementation::Trinity` (`trinity_pm()`, `trinity_apply()`) at 7.1 step 8, after the ring
+tests (late enable and state choice), in `pm_apply`, for INFO and the watermark clocks, and in the K13 steps, with the profile method
+when it fails. Tests: `AmdEvergreenTrinityDpmTest` (rewritten for the new engine: the rules and tables written again from the
+document, the adjust rules, set-up, the enable order, late enable with the default and the full option set, disable, the state change
+with NB P-states, BAPM and UVD transitions, forcing, the thermal range, every failure, four threads), `AmdEvergreenTrinityPmTest` (new:
+the board facts and refusals, the conversion, the life cycle on a made-up Trinity BIOS with `tests/FakeAmdEvergreenTrinityBios.hpp`,
+every init and allocation failure, BIOS truncation and bit flips, three threads), `AmdEvergreenDeviceTest` (`trinity_dpm_bring_up`:
+start, state choice, INFO, suspend, resume, the profile fall-back at resume and at start, the option off, no engine PLL, no
+IntegratedSystemInfo). Still open: the Trinity VCE states (open gap), the display gaps.
+
+Wave 2 pass 5 (the unit check passed at the start). EDID standard timings and CVT 3-byte codes become modes:
+`AmdEvergreenTimingFormula.{hpp,cpp}` is VESA CVT 1.2 (standard and reduced blanking) and GTF 1.1 (default and secondary curve) in exact
+integer arithmetic (no floating point in kernel code), and `AmdEvergreenModes` now reads the standard timings of bytes 38-53 and of the
+0xFA descriptors (DMT 1.0 rev 13 first, with the explicit DMT timings and the DMT modes DMT defines by CVT; else CVT on EDID 1.4; else
+GTF on an earlier EDID that sets "default GTF", on the range-limits descriptor's secondary curve from its start frequency) and the CVT
+3-byte codes of the 0xF8 descriptor (one mode per supported rate). Tests: `AmdEvergreenTimingFormulaTest` (new: the published CVT, CVT-RB
+and GTF modes of the common sizes, the duty-cycle floor, the refused inputs, the DMT table at its nominal rates, a sweep of sizes and
+rates) and `AmdEvergreenModesTest` (the standard-timing rules per EDID revision, the aspect codes, unused codes, the range-limits
+descriptor, the CVT codes with reserved bits, the whole list's order and duplicates, and every truncation and bit flip of an EDID with
+all of them). Aruba DisplayPort audio gets its DP VCO frequency (`dp_vco_of`: FirmwareInfo's raw default display clock, 600 MHz below
+539 MHz; `AmdEvergreenKmsTest`). The Trinity VCE states are used: `AmdEvergreenTrinityPm::set_vce_active` applies the PowerPlay VCE
+state 0 (its engine clock and the VCE clock/voltage limit's voltage index as floors of every level, `tn_adjust_state`), and after the
+engine change sets the VCE clocks with medium-grain gating off (gating on and the clocks to 0 when VCE goes idle) through
+`IAmdEvergreenVceClockControl`, which `AmdEvergreenDevice` attaches while its VCE rings run (`trinity_set_vce_active`). Tests:
+`AmdEvergreenTrinityDpmTest` (the floors, the thermal state, an unmappable floor), `AmdEvergreenTrinityPmTest` (the limit lookup, the
+level from a BIOS with an extended-header VCE table, the life cycle with the clock control, a clock failure retried, a refused change,
+detaching, resume, no table, a bad state, every bit flip of the BIOS), `AmdEvergreenDeviceTest` (Aruba with VCE firmware and the VCE
+BIOS: ECCLK follows the state; no rings: NoVce). Outputs behind a DDC/data router are driven (RadeonKmsCore 12.11): `AmdEvergreenOutputs`
+keeps the router of the connector's position (`ddc_router_of`: its I2C address, the DDC and clock/data mux pins and states) with its
+I2C line from GPIO_I2C_Info, `AmdEvergreenDisplayLinks::router` gives that line, `AmdEvergreenKms` switches the router's DDC path
+before every DDC read of a probe (a switch that fails skips the read and counts in `router_errors`, so another connector's monitor is
+never read) and the clock/data path in the prepare hook `select_router_port`; a router without an I2C record or with an unknown line
+stays refused. Tests: `AmdEvergreenOutputsTest` (a board with a router object table: the HDMI connector's position, no I2C record, an
+unknown line, the conversion, every bit flip of the router table) and `AmdEvergreenKmsTest` (the expander's direction and output
+registers after the probe and the mode set, no clock/data record, a router that does not answer, no router line). Still open: outputs
+behind a Nutmeg or Travis bridge.
+
+Wave 2 pass 6 (the unit check passed at the start). Outputs behind an external encoder are driven. `AmdEvergreenOutputs` keeps the
+external encoder's instance (`bridge_enum`, the object id's enum: ENCODER1-3 of ExternalEncoderControl 2.3); `dp_bridge()` marks a Nutmeg
+or Travis, `bridge_usable()` an instance of 1 to 3 behind an encoder on the chip, and only an external encoder that is not usable is
+refused now. `AmdEvergreenKms`: the start-up runs RadeonKmsCore's encoder INIT with the external encoder (ENCODER_INIT with the connector
+id on DCE4.1/DCE6.1); detection through a DP bridge (RadeonKmsCore.Platform 5) reads the bridge's DPCD over its AUX (the link, DPCD 0x00D
+for the panel mode), runs the bridge's DDC_SETUP (only with ExternalEncoderControl 2.3, the first revision with the action; a failure
+skips the read and counts in `bridge_errors`), reads the monitor's EDID over the bridge's AUX, and on a VGA connector with no EDID runs
+the bridge's DACLOAD_DETECTION on a forced probe (BIOS_0's bits of the connector's CRT device); a panel behind a Travis is connected by the
+BIOS panel or its EDID. The mode checks take the bridge's link (a Nutmeg fixed at 2.7 Gbit/s, lanes searched; an LVDS panel mode must
+also fit the link). The mode set drives the digital encoder in DP mode (`dp_bridge` of the encoder mode), with the external encoder's
+instance and the bridge's object id in the encoder state (ENCODER_SETUP on DCE4.1/DCE6.1, ENABLE last at DPMS on, DISABLE first at DPMS
+off, the Travis panel's sink D3 after the transmitter is off before DCE5: RadeonKmsCore's sequences), SelectCRTC_Source CRT or LVDS for
+the bridge, the bridge's id to AdjustDisplayPll 1.3, the link from `dp_link_config` with the Nutmeg rule and the panel mode internal DP1
+(internal DP2 with DPCD 0x00D bit 0, which also writes 0x10A in training). Another external encoder (not a DP bridge) gets its
+instance in the encoder state, so its ENABLE/DISABLE run in the DPMS order with the connector's own encoder mode and lanes, and is
+detected by its connector's rules. `AmdEvergreenDisplayStack` builds an AUX engine for a connector behind a DP bridge (its I2C record is
+the bridge's AUX channel). Tests: `AmdEvergreenOutputsTest` (the bridges board of `tests/FakeAmdEvergreenBios.hpp`: a Nutmeg VGA on
+UNIPHY2 link A, a Travis LVDS on UNIPHY2 link B with a fourth DDC line; instances 2, 0 and 4, another external encoder, a bridge
+alone; every truncation and bit flip of that object table) and `AmdEvergreenKmsTest` (`test_bridges` on a Sumo: ENCODER_INIT of both
+bridges, DDC_SETUP before the EDID read with its link bits, the analog sink, the Nutmeg's 2.7 Gbit/s whatever its DPCD says and a mode
+one lane cannot carry, the mode-set order DIG SETUP, SETUP_PANEL_MODE (DP1, then DP2 with 0x10A), ENCODER_SETUP, transmitter enable,
+the bridge's ENABLE last with its clock, lanes and depth, SelectCRTC_Source CRT and LVDS, AdjustDisplayPll's bridge id, the DISABLE
+before the transmitter's, D3 before the transmitter for the VGA and after it for the Travis panel, load detection forced and not, the
+wrong device's load bits, a failing DDC_SETUP, a bridge without AUX, ExternalEncoderControl 2.1 without DDC_SETUP, a Cypress without
+ENCODER_INIT/ENCODER_SETUP, an unaddressable instance refused; `test_other_external_encoder`: ENABLE/DISABLE with ENCODER2, the DVI
+mode and four TMDS lanes on the HDMI path). Checked by mutation: with the Nutmeg rule removed ten checks fail.
+
+Review after wave 2 pass 6: the unit check passed clean at the start (48 tests, 0 warnings on all three architectures) and the
+generated headers were regenerated with no difference. Spot-checked against the document: the 14.3 source ids, the 8.1 file names,
+image sizes and SMC byte counts, the 15.7.5 Sumo service-request and Trinity mailbox and mutex sequences and registers, the 15.6
+temperature read-outs, the 12.3 HPD registers and init values, the 12.4 `mc_stop` registers and DIG offsets, and the RadeonKmsCore
+bridge rules (Nutmeg rate, panel mode DP1/DP2, Travis D3 order). `AmdEvergreenKmsTest` and `AmdEvergreenIrqTest` run clean under
+TSan. Fixed: `AmdEvergreenTrinityDpm::enable` checked the sclk DPM interval only after writing level 0, VC, the activity-monitor
+start and the thermal throttle (TTT, TT_EN), so a missing `PM_TP` left the throttle on without DPM (the following `disable()` saw DPM
+off and undid nothing); it now refuses before any write, `AmdEvergreenTrinityPm` treats it as a refusal, and
+`AmdEvergreenTrinityDpmTest` checks that nothing was written.
+
 ## Parts
 
 | Section of the document | File | Host test | State |
@@ -277,21 +434,25 @@ the functions that report a failure through their result and lacked it (`mc_prog
 | 9.5 tiling and surface layout | `AmdEvergreenSurface.{hpp,cpp}` | `AmdEvergreenSurfaceTest` (hand-worked layouts in every mode, MSAA, stencil plane, codes, constraints, a random sweep) | complete |
 | 15.1-15.3, 6.2 (soft-reset read-backs) | `AmdEvergreenReset.{hpp,cpp}` | `AmdEvergreenResetTest` (every status bit on both paths, display hang test, register sequences, PCI reset failures, the policy) | complete |
 | 15.4, 15.5, 15.6 | `AmdEvergreenPcie.{hpp,cpp}` | `AmdEvergreenPcieTest` | complete |
-| 12 (EDID timings and sink facts for the mode list) | `AmdEvergreenModes.{hpp,cpp}` | `AmdEvergreenModesTest` (DTD decode and the refused kinds, the timing list with CTA DTDs, established modes and duplicates, the sink facts, every truncation and bit flip) | complete (standard timings not read: open gaps) |
+| 12 (EDID timings and sink facts for the mode list) | `AmdEvergreenModes.{hpp,cpp}`, `AmdEvergreenTimingFormula.{hpp,cpp}` | `AmdEvergreenModesTest` (DTD decode and the refused kinds, the timing list with CTA DTDs, established modes, standard timings, the 0xFA and 0xF8 descriptors and duplicates, the sink facts, every truncation and bit flip); `AmdEvergreenTimingFormulaTest` (CVT, CVT-RB, GTF, the DMT table) | complete |
 | 18 step 15, AtomBios.md 12.2-12.4, 12.15 (outputs) | `AmdEvergreenOutputs.{hpp,cpp}` | `AmdEvergreenOutputsTest` (merged DVI-I, link B, HBR2 record, DDC lines, pins, shared DDC, names, no table, every truncation and bit flip) | complete |
-| 12 through RadeonKmsCore 12.6-12.12 (mode setting, detection), DriverArchitecture 3.14 (the screen) | `AmdEvergreenKms.{hpp,cpp}`, `AmdEvergreenScreen.{hpp,cpp}`, `AmdEvergreenDisplayStack.{hpp,cpp}` | `AmdEvergreenKmsTest` (start-up, detection, checks, the table order, refusals, DP training, suspend/resume, the screen, threads); `AmdEvergreenRegistrationTest`, `AmdEvergreenDeviceTest` (built with the display) | complete except routers and external encoders (open gaps) |
+| 12 through RadeonKmsCore 12.6-12.12 (mode setting, detection), DriverArchitecture 3.14 (the screen) | `AmdEvergreenKms.{hpp,cpp}`, `AmdEvergreenScreen.{hpp,cpp}`, `AmdEvergreenDisplayStack.{hpp,cpp}` | `AmdEvergreenKmsTest` (start-up, detection, checks, the table order, refusals, DP training, suspend/resume, the screen, threads, routers, the Nutmeg and Travis bridges, another external encoder); `AmdEvergreenOutputsTest`; `AmdEvergreenRegistrationTest`, `AmdEvergreenDeviceTest` (built with the display) | complete (a router without its I2C record, an external encoder without an addressable instance: open gaps) |
 | 12.2 (FMT; flip through RadeonKmsCore's scan-out), 12.3, 12.5 (line buffer and DMIF) | `AmdEvergreenDisplay.{hpp,cpp}` | `AmdEvergreenDisplayTest` | complete |
 | 12.6 HDMI/DP audio, ACR, AVI, ELD, audio pin | `AmdEvergreenAudio.{hpp,cpp}` | `AmdEvergreenAudioTest` (the exact HDMI-with-audio and DP sequences on Cypress and Barts, every DTO step, deep colour, calculated N/CTS against an independent reduction with the out-of-range count, HDMI without audio, the DCE4.1 DENTIST divider codes, HDMI/DP enables and mute, the shared pin from six threads, refusals: bad encoder, CRTC, an infoframe truncated at every length and with bit flips; Aruba through the DCE6 set's endpoint pair); `AmdEvergreenDeviceTest` (pin off after start and suspend) | complete (called from `AmdEvergreenKms`'s mode sets) |
 | 12.5 bandwidth, latency, watermarks, priority marks | `AmdEvergreenWatermark.{hpp,cpp}` | `AmdEvergreenWatermarkTest` (a hand-worked 1080p case, a sweep against a double-precision reference, caps and refusals, the register sequences on Barts, Aruba and Sumo, the whole update) | complete (called after every mode set and clock change) |
 | 13.1 UPLL, IGP UVD clocks, ATOM engine PLL; 13.2 VCE clock; 13.1 UVD ring packets | `AmdEvergreenUvdClocks.{hpp,cpp}`, `AmdEvergreenSubmit.{hpp,cpp}` | `AmdEvergreenUvdClocksTest` (the exact CG_UPLL_FUNC_CNTL sequence, dividers against a search, every failure; ATOM revisions; Palm, Sumo, Aruba clocks; VCE; the packet forms on five chips) | complete |
 | 13.2 VCE (Aruba): buffer, two rings, bring-up, MGCG, IB tests; VCE ring packets | `AmdEvergreenVce.{hpp,cpp}`, `AmdEvergreenSubmit.{hpp,cpp}`, `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenDeviceTest` (Aruba with `tests/FakeAmdEvergreenVce.hpp`: buffer, ring registers, key selector, ECCLK, ring and IB tests on both rings with fences in the write-back slots, suspend/resume; no signature entry, rejected signature, VCPU not loading, rings not running, fences lost, no engine PLL, no room; every allocation failure) | complete (no submission path but the IB test: open gap) |
 | 9.3 GART table in VRAM, 9.4 VM page-table memory and updates | `AmdEvergreenGartTable.{hpp,cpp}` | `AmdEvergreenGartTableTest` (entry encoding, RadeonKmsCore's GART on three chips, flush failure, the VRAM pool with four threads, a VM update executed by the DMA model) | complete |
-| 7.1, 7.2, 15.8, 15.6, 17 (INFO facts and state) | `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenDeviceTest` (five chips on `tests/FakeAmdEvergreenBoard.hpp`, where the engines reach memory only through the GART; step order; failure at every step and every allocation; suspend/resume; INFO queries; polling; threads; UVD up on five chips with the UVD model `tests/FakeAmdEvergreenUvd.hpp`, and off for each failure) | complete (DPM steps of BTC, Cayman and Aruba open with K9, K10, K12) |
+| 7.1, 7.2, 15.8, 15.6, 17 (INFO facts and state) | `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenDeviceTest` (five chips on `tests/FakeAmdEvergreenBoard.hpp`, where the engines reach memory only through the GART; step order; failure at every step and every allocation; suspend/resume; INFO queries; polling; threads; UVD up on five chips with the UVD model `tests/FakeAmdEvergreenUvd.hpp`, and off for each failure) | complete |
 | 4 (BARs), 15.3 config reset, 15.4 link facts, 15.5 capability, 18 steps 1-2 | `AmdEvergreenPci.{hpp,cpp}`, `AmdEvergreenRegistration.{hpp,cpp}` | `AmdEvergreenRegistrationTest` (patterns, BAR sizing, the ROM and a made-up ATOM image whose ASIC_Init posts the card, full start on three chips, failures before the device; the MSI: capability address and data, the line attached and detached, RPTR_REARM, polling without a capability, a message line or an APIC id, a failed start leaving MSI off; DMA ownership claimed and released) | complete (display() on x86-64 only: R1) |
 | 15.7 Cypress DPM (R600R700.Dpm.md 7, Dpm companion 1-4); VRAM_Info 1.4, GPIO voltage objects | `generate_registers.py` → `AmdEvergreenSmcLayout.hpp`, `AmdEvergreenRv7xxRegisters.hpp`; `AmdEvergreenCypressDpm.{hpp,cpp}`, `AmdEvergreenCypressAtom.{hpp,cpp}` | `AmdEvergreenCypressDpmTest` (the level rules against the documents, the byte images at the companion offsets, the enable order as a write log, SRAM contents, the state change, forcing, display change, late enable, disable; Juniper and Cedar; every failure path; VRAM_Info truncation at every length and bit flips; the board from a made-up BIOS; threads) | complete |
 | 15.7 Cypress DPM in the device: the BIOS and chip facts, the state choice, the change order, the display change, 15.8 DPM steps | `AmdEvergreenCypressPm.{hpp,cpp}`, `AmdEvergreenDevice.cpp` | `AmdEvergreenCypressPmTest`, `AmdEvergreenDeviceTest` (DPM cases, `tests/FakeAmdEvergreenCypressBoard.hpp`) | complete |
+| 15.7.1 BTC DPM (PowerTables 1 and 3): adjust rules, ULV, MC register table, stutter, switch order, clock gating; in the device | `generate_registers.py` → `AmdEvergreenPowerTables.hpp`; `AmdEvergreenBtcDpm.{hpp,cpp}`, `AmdEvergreenCypressDpm.{hpp,cpp}`, `AmdEvergreenCypressPm.{hpp,cpp}`, `AmdEvergreenKms.cpp` (`min_vblank_us`), `AmdEvergreenDevice.cpp` | `AmdEvergreenBtcDpmTest` (threads), `AmdEvergreenCypressDpmTest`, `AmdEvergreenCypressPmTest`, `AmdEvergreenDeviceTest` | complete (reference-resolved facts: open gaps) |
+| 15.7.2 Cayman DPM (Dpm companion 3, PowerTables 2): SMC tables, arbiter sets, SPLL table, power containment, SQ ramping, CAC, MC register table | `AmdEvergreenCaymanDpm.{hpp,cpp}` (on `AmdEvergreenSmcLayout.hpp`, `AmdEvergreenPowerTables.hpp`) | `AmdEvergreenCaymanDpmTest` (rules, images, MC table limits, enable/switch/UVD/force/display/disable on a Cayman XT register model, failure paths, threads) | complete (K10) |
+| 15.7.2 Cayman DPM in the device: NiBoard from PowerPlay header 5 and the CAC leakage table, the N-level adjust rules, the state choice and change, 15.8 DPM steps | `AmdEvergreenCaymanPm.{hpp,cpp}`, `AmdEvergreenBtcDpm.cpp` (`btc_adjust_levels`), `AmdEvergreenCypressPm.cpp` (shared BIOS reading), `AmdEvergreenDevice.cpp` | `AmdEvergreenCaymanPmTest`, `AmdEvergreenDeviceTest` | complete (K10); never run on hardware |
 | 15.7 profile method, method selection, power states | `AmdEvergreenPowerStates.{hpp,cpp}`, `AmdEvergreenPm.{hpp,cpp}`, `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenPmTest` (selection rules and quirk boards, PPLib states on discrete and Sumo layouts, legacy/malformed/truncated tables, the exact ATOM call and CRTC sequences of each profile change); `AmdEvergreenDeviceTest` (the bring-up step, deferral, resume, stays-off cases, allocation failures) | complete |
 | 15.7.3 Sumo DPM (Palm, Sumo, Sumo2) | `AmdEvergreenSumoDpm.{hpp,cpp}`, `AmdEvergreenSumoPm.{hpp,cpp}`, `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenSumoDpmTest` (the register-level engine), `AmdEvergreenSumoPmTest` (IntegratedSystemInfo, the state choice, the life cycle, failures, truncation, bit flips, threads), `AmdEvergreenDeviceTest` (the bring-up, suspend/resume, fall-backs) | complete (reference-resolved facts: open gaps) |
+| 15.7.4, 15.7.5 Trinity DPM (Aruba) | `AmdEvergreenSmu.{hpp,cpp}`, `AmdEvergreenTrinityDpm.{hpp,cpp}`, `AmdEvergreenTrinityPm.{hpp,cpp}`, `AmdEvergreenDevice.{hpp,cpp}` | `AmdEvergreenTrinityDpmTest` (the mailbox, the mutex, the rules, the adjust rules, the engine sequences), `AmdEvergreenTrinityPmTest` (IntegratedSystemInfo crev 7, the state choice, the life cycle, failures, truncation, bit flips, threads), `AmdEvergreenDeviceTest` (the bring-up, suspend/resume, fall-backs) | complete (reference-resolved facts: open gaps) |
 | StateRegisters companion; 11.1, 11.1a (start-of-stream state), GPR allocation modes | `generate_registers.py` → `AmdEvergreenStateRegisters.hpp`, `AmdEvergreenStartState.{hpp,cpp}` | `AmdEvergreenStartStateTest` (the IB decoded into a register model for all 13 families against literal values of both tables; runs of 13, 5 and 7 registers; Caicos; stream-out; packing and refusals; every GPR transition and the config words) | complete (not submitted before G8) |
 | 11.2-11.5 (colour, RAT and depth targets, DB control, MSAA, blend, rasterizer, scissor and cliprect workarounds) | `AmdEvergreenFramebuffer.{hpp,cpp}` | `AmdEvergreenFramebufferTest` (hand-computed register values on Cypress, Barts and Cayman; surface layouts from `layout_surface`; PM4 round trip; every refusal writes nothing) | complete (not submitted before G8) |
 | 11.6-11.8 (program registers, stage enables, constant buffers, resource and sampler partitions, texture/buffer resources, samplers, cache flushes) | `AmdEvergreenShaderState.{hpp,cpp}` | `AmdEvergreenShaderStateTest` (hand-computed words on Cypress, Cedar and Cayman; every refusal writes nothing) | complete (not submitted before G8) |
@@ -333,7 +494,7 @@ Derived from section 18 and from every other section, in bring-up order. `[x]` d
   count, IGP backend-map rule (both senses).
 - [x] C6 PCIe maximum read request fix (7.2), through an interface onto the PCI capability.
 - [x] C7 Start-up sequence (7.2) and one-time set-up (7.1) as one ordered bring-up with rollback (`AmdEvergreenDevice`). Steps that
-  belong to open items are left out and named in the code: DPM init (7.1 step 8: the Cypress DPM since K8; K9-K12 open, the profile method runs in their place, K7). UVD (7.2 step 9) joined in pass 5 (I1).
+  belong to open items are left out and named in the code: DPM init (7.1 step 8: the Cypress, BTC, NI, Sumo and Trinity DPMs of K8-K12, the profile method where none is selected or it fails, K7). UVD (7.2 step 9) joined in pass 5 (I1).
 
 ### D. Firmware
 - [x] D1 Load PFP/ME/RLC/MC/SMC files through `IFirmwareSource`, size checks, big-endian words (8.1).
@@ -407,7 +568,9 @@ Derived from section 18 and from every other section, in bring-up order. `[x]` d
   encoders. Set up at start-up step 13 and torn down at suspend step 1; the mode-set calls wait for H5.
 - [x] H5 CRTCs and encoders through ATOM (RadeonKmsCore's ATOM layer), the display upper interface: `AmdEvergreenKms`,
   `AmdEvergreenOutputs`, `AmdEvergreenModes`, `AmdEvergreenScreen`, `AmdEvergreenDisplayStack` (see the third-round pass 3 note).
-  Outputs behind a DDC/data router or an external encoder (Nutmeg, Travis) are listed but refused (open gaps).
+  Outputs behind a DDC/data router are driven (wave 2 pass 5); outputs behind an external encoder (the Nutmeg and Travis DP bridges,
+  other external encoders) are driven (wave 2 pass 6). Only a router without its I2C record and an external encoder whose instance
+  ExternalEncoderControl cannot address are listed but refused (open gaps).
 
 ### I. Video
 - [x] I1 UVD memory windows, chip id, fence and semaphore forms (13.1) through RadeonKmsCore's UVD block: firmware, buffer, ring in
@@ -434,8 +597,9 @@ Derived from section 18 and from every other section, in bring-up order. `[x]` d
   `read_power_states` (`AmdEvergreenPowerStates`, PPLib frev 4-6 through AtomBios's parser, Evergreen and Sumo clock infos, the
   default-state fallback), `AmdEvergreenPm` (leakage translation, RadeonKmsCore's profile tables and clock-change steps, the
   Barts .. Cayman defaults with MC firmware, resume). The device runs it as 7.1 step 8 and after start and resume; the Cypress
-  DPM (K8) runs instead on Cedar .. Hemlock and the Sumo DPM (K11) on Palm, Sumo and Sumo2 when selected and it starts; while the
-  other DPMs (K9, K10, K12) are missing the profile method runs on those chips, as the reference driver does when DPM fails.
+  DPM (K8) runs instead on Cedar .. Hemlock and, with the BTC additions (K9), on Barts, Turks and Caicos, and the Sumo DPM (K11) on Palm,
+  Sumo and Sumo2 when selected and it starts, the NI DPM (K10) on Cayman and the Trinity DPM (K12) on Aruba; where a DPM fails the profile method runs, as the reference driver
+  does.
 - [x] K8 Cypress DPM enable order and state change over the SMC (15.7). The engine (`AmdEvergreenCypressDpm`, `AmdEvergreenCypressAtom`,
   `AmdEvergreenCypressDpmTest`, pass 4): the RV740 engine-clock and Cypress memory-clock forms (dividers through ComputeMemoryEnginePLL
   V3/V5, IBIAS, DLL speed and state, strobe mode and frequency ratio, EDC flags, engine and memory spread spectrum), the thresholds,
@@ -447,8 +611,23 @@ Derived from section 18 and from every other section, in bring-up order. `[x]` d
   round): the selection through `select_pm_method`, `CyBiosInputs` from FirmwareInfo 2.x, MC_SEQ_MISC0, BIOS_SCRATCH_4 and SetVoltage's
   maximum VDDC, the profile method when the set-up or the enable fails, the state choice and change, INFO's clocks, the watermark
   clocks, and the DPM steps of suspend, resume and stop.
-- [ ] K9 BTC state construction, ULV, MC register table, stutter, clock-gating sequences (15.7.1, PowerTables 1, 3).
-- [ ] K10 Cayman: firmware header, arbiter sets, SPLL table, power containment, SQ ramping, CAC (15.7.2, PowerTables 2).
+- [x] K9 BTC state construction, ULV, MC register table, stutter, clock-gating sequences (15.7.1, PowerTables 1, 3). Wave 2d pass 1:
+  `AmdEvergreenBtcDpm` (the adjust rules 1-8 with the grid, blacklist, ratio 4, delta 15000 Turks / 10000 Barts and Caicos, the
+  dependency tables with the display-clock table, the 200 mV VDDC-VDDCI delta, DC compatibility and the 900 mV PCIe gen 2 rule; the
+  UVD activity values 20/50/50/20 and 10/100/100/10; the Lombok IDs and threshold 30000 with MC_PMG_AUTO_CFG; the VRAM_Info 2.1 MC
+  table with _LP shadows, derived MC_SEQ_MISC1 / MC_SEQ_RESERVE_M entries and the valid mask; ULV values; the generated clock-gating
+  sequences), the BTC paths of `AmdEvergreenCypressDpm` (enable, ULV state, stutter, CG sequences, switch order, disable), the
+  controller's BTC facts and adjust rules in `AmdEvergreenCypressPm`, and the device and K13 wiring. The reference-resolved facts are
+  in the open gaps.
+- [x] K10 Cayman: firmware header, arbiter sets, SPLL table, power containment, SQ ramping, CAC (15.7.2, PowerTables 2). Done and
+  tested (`AmdEvergreenCaymanDpm`, `AmdEvergreenCaymanDpmTest`, wave 2 pass 2): the firmware header's six tables and the NI soft
+  registers, the F0 -> F1 arbiter copy and switch with the index byte and the switch back to F0 at the disable, the 256-entry SPLL
+  table, the per-level values (strobe/EDC/RTT, DLL from MISC5/MISC6, stutter, watermark with the threshold / 512 soft register, AC and
+  arbiter indices, standardized VDDC), power containment (TDP / near TDP / safe / boost, MaxPS), SQ power ramping, the CAC weights and
+  the CAC table with the leakage table, the CAC and TDP-clamping messages, the CG sequences, the enable, switch, force, display, late
+  enable and disable orders. The controller and device wiring (wave 2 pass 3): `AmdEvergreenCaymanPm` (`AmdEvergreenCaymanPmTest`) with the
+  Cayman adjust rules on N levels, `NiBoard` from PowerPlay header 5 and the CAC leakage table, `DpmImplementation::Ni` in
+  `AmdEvergreenDevice` with its K13 steps (`AmdEvergreenDeviceTest`).
 - [x] K11 Sumo/Palm hardware DPM and SMU service requests (15.7.3, 15.7.5). The service-request handshake with each of its four waits
   reported, and the alternative VDDNB notification (service 27, Sumo/Sumo2 with firmware >= 0x00010C00) (`AmdEvergreenSmu`); the
   register-level DPM (`AmdEvergreenSumoDpm`, `AmdEvergreenSumoDpmTest`: levels, dividers, VID, BSP/AT/TP/GIT/GRSD/TTP/TTT, DC HTO,
@@ -456,18 +635,20 @@ Derived from section 18 and from every other section, in bring-up order. `[x]` d
   (`AmdEvergreenSumoPm`, `AmdEvergreenDevice`, `AmdEvergreenSumoPmTest`, `AmdEvergreenDeviceTest`: IntegratedSystemInfo crev 6, the
   state choice and change, INFO's clocks, the watermark clocks, the profile method when it fails, the DPM steps of suspend, resume and
   stop). The reference-resolved facts are in the open gaps.
-- [ ] K12 Trinity DPM and SMU messages (15.7.4, 15.7.5). Done and tested (`AmdEvergreenSmu`, `AmdEvergreenTrinityDpm`,
-  `AmdEvergreenTrinityDpmTest`): the mailbox (results 1/0xFF/0xFE/no answer), the SCRATCH0 argument, the SMU mutex; the level rules
-  (dividers through ATOM for sclk and sclk/2, VID, DISPLAY_WM, VCE_WM, deep-sleep and sleep dividers, GNB slow, forced NB P-state 1,
-  AT 30); NB_PSTATE_CONFIG; DC_CAC_VALUE; TTT and ATT; the sclk DPM interval; the enable order under the SMU mutex, the state change
-  (level 0 forced, levels programmed and validated, NoForcedLevel), disable, BAPM by board and power source, with a multi-thread test.
-  Open: the VID of a level (the PowerPlay 2-bit voltage index becomes a 7-bit VID through a mapping built from IntegratedSystemInfo's
-  sAvail_SCLK entries (usVoltageIndex / usVoltageID, now read for Sumo by `sumo_config_from_info`), which AtomBios's `AmdAtomIntegratedInfo` reads; the document does not give the construction, so the caller
-  passes the VID), the late enable (clock and power gating sequences of the PowerTables companion, the thermal
-  range), the UVD DPM states, and the wiring into `AmdEvergreenDevice` (the profile method still runs on Aruba).
+- [x] K12 Trinity DPM and SMU messages (15.7.4, 15.7.5). The SMU (`AmdEvergreenSmu`): the mailbox (results 1/0xFF/0xFE/no answer),
+  the SCRATCH0 argument, the SMU mutex. The engine (`AmdEvergreenTrinityDpm`, `AmdEvergreenTrinityDpmTest`): the level rules (dividers
+  through ATOM for sclk and sclk/2, VID, DISPLAY_WM, VCE_WM, deep-sleep and sleep dividers, GNB slow, forced NB P-state 1, AT 30), the
+  adjust rules on up to five levels with the VID mapping from sAvail_SCLK, NB_PSTATE_CONFIG, DC_CAC_VALUE, TTT and ATT, the sclk DPM
+  interval, set-up (SSTP, the minimum sclk DID), the enable order under the SMU mutex, the late enable (graphics CG, MGCG and light
+  sleep, graphics PG, the override list, dynamic MGPG, the thermal range), the state change (level 0 forced, levels programmed and
+  validated, NoForcedLevel) with the UVD DPM states, forcing, disable, BAPM by board and power source, with a multi-thread test. The
+  controller and wiring (wave 2 pass 4): `AmdEvergreenTrinityPm` (`AmdEvergreenTrinityPmTest`) and `DpmImplementation::Trinity` in
+  `AmdEvergreenDevice` with its K13 steps (`AmdEvergreenDeviceTest`). The VCE states (wave 2 pass 5): `set_vce_active` with the VCE
+  state's floors and the VCE clocks through the device's VCE block (`AmdEvergreenTrinityPmTest`, `AmdEvergreenTrinityDpmTest`,
+  `AmdEvergreenDeviceTest`). The reference-resolved facts are in the open gaps.
 - [x] K13 Suspend and resume (15.8): idle wait, CP halt with the scratch mask, DMA stop, IH off with the 1 ms wait, display
   acknowledgement, sources off, RLC stop, GART off (Cayman bases saved and restored); resume with the EG-path reset, ASIC_Init, golden
-  registers and the start-up, UVD stopped and restarted (I1), the audio pin turned off (H4). The profile method keeps no chip state to save; its resume runs after the ring tests (K7). The Cypress DPM (K8) and the Sumo DPM (K11) are disabled at step 1 and enabled again after the golden registers, before the start-up, with their late enable and state choice after the ring tests; the DPM steps of BTC, Cayman and Aruba join with K9, K10 and K12.
+  registers and the start-up, UVD stopped and restarted (I1), the audio pin turned off (H4). The profile method keeps no chip state to save; its resume runs after the ring tests (K7). The Cypress DPM (K8, and BTC through it since K9: DisableULV at the disable, ULV again with the first state choice) and the Sumo DPM (K11) are disabled at step 1 and enabled again after the golden registers, before the start-up, with their late enable and state choice after the ring tests; the NI DPM (K10) and the Trinity DPM (K12) take the same steps (disabled at step 1, enabled again before the start-up, late enable and state choice after the ring tests).
 
 ### L. Upper interfaces and registration
 - [x] L1 `AmdEvergreenRegistration.cpp`: the PCI match table, the instance, `start()`/`stop()` with rollback.
@@ -486,12 +667,40 @@ is checked against `tests/RegisterModel.hpp` models set up from the document; fi
 | Gap | Cause |
 |---|---|
 | The DPM state to run is chosen by this unit's rule (`cy_pick_state`: the UVD classes while UVD is active; else the user's UI class, then the other two, skipping single-display-only states with two or more CRTCs, DISALLOW_ON_DC states on battery, special-purpose classes and states whose levels do not convert; the boot state last) | The document says only that DPM switches between the PowerPlay states; the PowerPlay classification constants are the facts it gives. The rule was not compared with the reference driver's choice. |
+| BTC AC maxima: the PowerPlay extended header's maximum engine and memory clocks, else the highest clocks of the states; VDDC's maximum is the board's (SetVoltage), VDDCI's the highest of the states | 15.7.1 names "the AC maximum" without saying where it comes from; the extended header is the PowerPlay field for it (AtomBios.PowerPlay), the fall-back is the unit's own. |
+| BTC UVD high-speed (`CyBtcBoard::uvd_high_speed`, smu_uvd_hs) is on, so a UVD state gets 20/50/50/20 | 15.7.1 gives both sets but not what selects them; the reference driver sets it on for BTC (reference fact). |
+| BTC: a UVD state is one classed UVD, HD, HD2 or SD, or with the class 2 MVC bit | The document names "a UVD state"; the class bits are the PowerPlay constants, their set is the unit's reading. |
+| BTC derived MRS1 entry: (MC_PMG_CMD_MRS1 & 0xFFFF0000) \| (RESERVE_M & 0xFFFF), placed after MC_SEQ_RESERVE_M; the derived MRS carries 0x100 on memory that is not GDDR5 | 15.7.1 lists the EMRS/MRS pair after MC_SEQ_MISC1 and the MRS1 entry after MC_SEQ_RESERVE_M; the MRS1 low-half rule is by analogy with MRS (reference fact). |
+| BTC MC register set 1 (the ULV state's ACIndex 1) holds the entry of the ULV memory clock; the ACPI state uses set 0 | 15.7.1 gives ACIndex 1 to the ULV state and 0 to ACPI on BTC but not the content of set 1; the unit fills it from the ULV clock as the other sets are filled from their levels. |
+| Cayman SPLL feedback divider uses 16834 (sclk x refdiv x postdiv x 16834 / reference), not 16384 | 15.7.2 gives the form; the constant is the one the reference driver programs (reference fact), kept so the SMC sees the same dividers. |
+| Cayman watermark_threshold soft register is written as the top engine clock / 512 in the SRAM's own byte order | 15.7.2 gives the value; the reference writes it byte-swapped (cpu_to_be32 through a dword write), which the SMC would read as another number. The document's value is used; no hardware to tell which the firmware expects. |
+| Cayman uvd_enabled soft register at NI offset 0x98 | The Dpm companion gives 0x98 for NI; the reference writes the RV770 offset (0x9C) here (reference fact). The document's offset is used. |
+| Cayman leakage: the simplified table (PowerPlay CAC leakage per VDDC index, the same in every temperature column, the largest past the table) is the default; the driver-calculated formula is implemented but off | 15.7.2 gives both; the reference turns the formula off (driver_calculate_cac_leakage false, reference fact). With no PowerPlay leakage table CAC and power containment stay off, as in the reference. |
+| Cayman leakage formula in 32.32 fixed point (exp by Taylor series and powers of e) | The reference uses its own fixed-point library; values agree with the C library to 1e-6 relative in the host test, not bit for bit with the reference. |
+| Cayman activity thresholds: the R600 helper (t, h = 500, the clocks of a level pair) with targets 1000 x (i + 1), UVD 1000 x (i x 2 or 8 + 2), the fall-back pair (i + 1) x 1000 -/+ 250, nine or more levels refused | 15.7.2 names the aT words; the helper, the targets and the eight-level limit are reference facts. The helper is computed in 64 bits (the reference's 32-bit form wraps for clock ratios above about 15). |
+| Cayman MaxPS: 0 % for all levels but the top (90 %), the minimum engine clock as in the reference (previous clock, or previous x 90 / 100 from level 2, not below level 0); NearTDPDec 10, AboveSafeInc 5, BelowSafeInc 20 | 15.7.2 lists the DPM2 fields; the percentages and steps are reference facts. |
+| Cayman power boost limit only with three or more levels; safe power limit 80 % of near TDP | Reference facts the document leaves open. |
+| Cayman SQ ramping values (MAX_POWER 0x3FFF, MIN_POWER 0x12, MAX_POWER_DELTA 0x15, STI_SIZE 0x1E, LTI_RATIO 0xF) at or above the PowerPlay threshold, the masks elsewhere | Reference facts; the document names SQ power ramping only. |
+| Cayman has no MVDD split: every level carries MVDD index 0 and the high value (the ACPI state the low value with MVDD under GPIO) | The reference has no MVDD configuration step for Cayman (reference fact). |
+| Cayman CAC: the CAC table's dc_cacValue is the weight set's dc_cac[0], bif_cacValue 0, pwr_const 0, numWin_TDP 0; MC_CG_CONFIG INDEX 0x9D4 with the four channel write enables and MC_CG_DATAPORT carrying the MC_ARB_CAC_CNTL weights with ALLOW_OVERFLOW | The register names are in the Registers companion; the values and the data-port target are reference facts. |
+| Cayman SPLL table entries can never fail their mask checks with these register fields (7-bit PDIV, 26-bit FB_DIV halved, 12-bit CLK_S, 26-bit CLK_V / 64); the check stays as the document asks | The test covers the largest field values instead of a refusal. |
+| BTC stutter: MC_PMG_AUTO_CFG is set once at enable after the MC table (GDDR5, Lombok, bit 9 clear) and a level gets the stutter flag when its memory clock is at or below 300 MHz; the initial state keeps only the EDC flags | 15.7.1 gives the IDs, the threshold and the register rule; the ordering and the initial state are the unit's reading. Never seen on hardware. |
+| BTC dependency tables longer than 32 entries make the controller refuse the board (BadBoard: the profile method runs) | The PowerPlay format allows 255; no BIOS with more than 32 was available. A DC table missing means every state is DC-compatible. |
+| BTC: the S0/S1 MC sequencer reads of the Cypress path are not done (the MC table is the VBIOS's); without VRAM_Info 2.1 or with more than 16 changing registers dynamic AC timing is off (`btc_mc_status`) | 15.7.1 describes the table built from VRAM_Info; the Cypress reads are Cypress-only in 15.7. |
 | The Cypress DPM is used only with a FirmwareInfo 2.x table; a 1.x table leaves the profile method running | The memory PLL reference (usMemoryReferenceClock) exists only in 2.x; every Evergreen BIOS in the document's scope is 2.x, but none was available to check. |
 | UVD power states are only chosen when `AmdEvergreenCypressPm::set_uvd_active(true)` is called; nothing in the kernel calls it | The kernel holds no UVD decode sessions (13.1); the UVD ring and IB tests set their clocks directly through the UPLL as in the radeon driver. |
-| Outputs behind a DDC/data router (Apple boards) or an external encoder (the Nutmeg and Travis DP bridges, other external encoders) are listed but `set_mode` refuses them (Unsupported) | The router's GPIO switching (RadeonKmsCore 12.4) and the bridges' ExternalEncoderControl/DDC set-up exist in RadeonKmsCore, but no board with them was modelled in this pass; refusing is the honest state until they are tested. |
-| EDID standard timings (bytes 38-53) and CVT 3-byte codes are not turned into modes | They need the GTF/CVT formulas; monitors that list them also give DTDs, and the DMT fallback covers a monitor without any. |
+| An output behind a router without an I2C record or whose line GPIO_I2C_Info lacks, and an external encoder whose instance is not 1 to 3 or that has no encoder on the chip in front of it, are listed but `set_mode` refuses them (Unsupported) | A router without its I2C record cannot be switched; ExternalEncoderControl 2.3 selects only ENCODER1 to ENCODER3 (AtomBios.md 12.10), and an external encoder needs an encoder on the chip to feed it. No real BIOS with either was seen. |
+| External encoders: ENCODER_INIT and ENCODER_SETUP run only on DCE4.1 and DCE6.1 (RadeonKmsCore's `init` and DPMS order); DDC_SETUP runs on every chip but only with ExternalEncoderControl 2.3; DDC_SETUP and DACLOAD_DETECTION are given the bridge's widest link (its DPCD's lanes at its highest rate, 2.7 Gbit/s on a Nutmeg, one lane at 1.62 Gbit/s without a DPCD) | RadeonKmsCore.md 12.10 and AtomBios.md 12.10 say "every external encoder" gets its INIT; RadeonKmsCore restricts INIT and SETUP to DCE4.1/DCE6.1 as the reference driver does (reference fact; the bridges sit on those IGPs). AtomBios.md 12.10 gives DDC_SETUP only to 2.3, where the reference sends it whatever the revision. The tables check a DP link for every action but INIT, which the document does not fill for DDC_SETUP and load detection; the reference sends the connector's last link. |
+| A monitor behind a DP bridge is detected by its EDID over the bridge's AUX or (VGA, forced probe) the bridge's load detection; a Travis panel by the BIOS panel or its EDID; the bridge's hot-plug pin is not used to skip the AUX traffic; another external encoder by its connector's rules (DDC line, no DDC_SETUP) | Platform 5 says "DDC over AUX, or load detection" for the bridges and nothing about other external encoders or a bridge's pin. No board with a bridge was available: the whole path is checked against the register and table models only. |
+| Cayman state choice and adjust rules: the BTC rules of 15.7.1 on every level of the state (level 0 the low, the last the high level), with the Cayman constants of its "Driver constants" paragraph; with memory-clock switching off every level takes the top level's memory clock and VDDCI | 15.7.1 states the rules for three levels and the Cayman constants; the N-level reading is the unit's. Never seen on hardware. |
+| Cayman: a CAC leakage table in the three-voltage format (platform cap NEW_CAC_VOLTAGE) is left out (CAC and power containment off); only its first 32 entries are kept | The format has no leakage values; the SMC table is indexed by VDDC step, of which there are at most 32. |
+| Cayman: the TDP percentage (`set_tdp_adjustment`) is applied with polarity "down" and only from the next enable | 15.7.2 says the adjustment can go either way; the reference always passes "down" (reference fact). Nothing in the kernel sets a percentage yet. |
+| Cayman boot state: the PowerPlay boot state's own clocks (a Cayman posts without MC firmware, 15.7 profile rules) with FirmwareInfo's boot VDDC and VDDCI in every level | The same rule as the Cypress controller; FirmwareInfo has no per-level values. |
+| ComputeMemoryEnginePLL is run for a clock of 0 (the first Cayman SPLL entry) | 15.7.2 builds the SPLL table from sclk 0; what the VBIOS table answers for 0 is not documented. |
+| EDID standard timings on EDID 1.4 that are not DMT modes use CVT standard blanking whatever byte 24 bit 0 (continuous frequency) says; on EDID 1.3 and earlier without "default GTF" only DMT modes are made; no HDTV quirks (a 16:9 1360-wide code is 1360x765, not 1366x768) | E-EDID 1.4 section 3.9 names CVT for 1.4 and GTF before; the bit's role and the quirks are reference choices left out. The DMT table holds the progressive DMT 1.0 rev 13 modes a standard timing can name (typed from the VESA standard, checked by their nominal rates in the host test; the document does not cover DMT). |
+| CVT and GTF are computed exactly (rational integers); tools that use floating point differ where a quotient falls on an integer (640x480 at 60 Hz CVT: a 64-pixel sync, where `cvt` prints 56) | Kernel code has no floating point; the exact value is the formula's. |
 | Deep colour is off (8 bits per colour on HDMI), as the reference driver's default | `AmdEvergreenKmsConfig::deep_colour` turns the Platform 5 rule on; no option reaches the unit yet. |
-| Aruba DisplayPort audio gets no DP VCO frequency (`AmdEvergreenAudioMode::dp_vco_frequency` 0) | The DCE6 set needs the clock info's DP VCO; this unit's clock info does not read it yet. HDMI audio on Aruba and DP audio on the DCE4 set are unaffected. |
+| Aruba DisplayPort audio's DP VCO is FirmwareInfo's raw default display clock, 600 MHz below 539 MHz (none given included), not the AtomBios 12.11 adjusted clock | The DCE6 set takes "the DP VCO frequency" (RadeonKmsCore.Platform 3.4); which clock that is, is a reference fact (radeon_atombios.c: DCE5 and later use the current display clock with the DCE6 DP default). |
 | The DCE4 and DCE4.1 DisplayPort AUX channel is the ATOM table (hardware::AmdAux), so on AArch64 and RISC-V a DCE4 DP sink is not found | R1: the interpreter (and the whole mode set) is x86-64 only. A passive DP-to-DVI/HDMI adapter still works through DDC. |
 | The scan-out area is the start of VRAM up to the driver's window, at most 64 MiB, mapped through `map_registers` | 18 step 15 leaves the placement to the driver; the firmware frame buffer was there, so the area is known to be free. |
 | Golden entries are applied as (old & ~mask) \| value, not RadeonKmsCore's `program_golden` ((old & ~mask) \| (value & mask)) | The GoldenRegisters companion states the rule "clear the mask bits, OR in the value"; the unit follows its document and applies the tables itself. |
@@ -510,7 +719,15 @@ is checked against `tests/RegisterModel.hpp` models set up from the document; fi
 | The GFX WPTR is read back after the write on the Evergreen path too | From the R600 rule (R600R700.md); 6.2 names it only for Cayman. |
 | A refused `IAmdRadeonCpPackets` call (bad argument, constant IB, a VM flush before Cayman, a ring that does not exist) writes nothing and counts in `refused()` | The RadeonKmsCore interface returns `void`; the submission layer sees the missing words through the ring test. |
 | The Evergreen semaphore wait uses WAIT_ON_SIGNAL | As on R700 (R600R700.md 10.6); 10.6 does not restate it. |
-| `TN_CG_THERMAL_INT_CTRL` (0x738) is accessed through the Trinity SMC window | 14.1 says "SMC space"; the Registers companion lists it among MMIO rows. |
+| `TN_CG_THERMAL_INT_CTRL` (0x738) is accessed over MMIO (the interrupt mask in `AmdEvergreenIrq` and the thermal range of the Trinity late enable) | 14.1 says "SMC space"; the Registers companion lists it among MMIO rows, and the reference driver reads and writes it directly (reference fact; until pass 4 the unit used the SMC window). To check on hardware. |
+| Trinity VID mapping: each sAvail_SCLK entry with a non-zero clock and a voltage index below 4 puts its usVoltageID at that index; the table is the entries filled before the first empty one; an index not in it takes the last entry | 15.7.4 says a 2-bit index becomes a 7-bit VID but not how the mapping is built (reference fact). |
+| Trinity late enable order: graphics CG (GIT, GRSD), the MGCG default sequence, the PG set-up (PDS_DIV the post divider of 25000, SSSD 1, CG_PG_CTRL SP/SU and CG_GIPOT from u/p(500, xclk, 16), the override list on revision 0 when the option is set), light sleep with the MGCG masks and CGTS_SM_CTRL, DYN_GFX_CLK_OFF_EN, dynamic MGPG (DS_PG_CNTL, DS_PG_EN, PG_SIMD_Config), PG enable (a fused-off render backend sets SMU_SCRATCH_A bit 0, DYN_PWR_DOWN_EN); the thermal range 90 .. 120 degrees written as + 49 into INTH/INTL | The document lists the sequences and fields but not their order or the timing inputs (reference fact). |
+| Trinity defaults: graphics CG on, MGCG off, graphics PG on, dynamic MGPG off, the override list off, UVD DPM on, the NB P-state policy from ucNBDPMEnable, deep sleep on; HTC 203 and hysteresis 5 when IntegratedSystemInfo gives 0; DC CAC with a display clock of 60000 when FirmwareInfo gives 0; BAPM only on subsystem vendor 0x1462 | Board options the document does not fix (reference facts). |
+| Trinity disable order: BAPM off, power gating, light sleep and clock gating off in reverse, CG_FTV 0, level 0 waited for, DPM stopped, DPM_Config 0, the AM reset | 15.7.4 gives the enable order only (reference fact). |
+| Trinity UVD DPM: the states register is VCLK low, VCLK high, DCLK low, DCLK high (bytes 0 .. 3); the low ids from the table entry matching both clocks (entry 3 when none does), the high ids from entry 1 for entries 2 and 3, else entry 0; the interval 3000 (0 when UVD stops) into SMU_UVD_DPM_CNTL as ceil(p / PM_TP); CG_MISC_REG bit 1 cleared; the UVD step runs before the levels when the top engine clock falls and after them otherwise, with power gating off around it | 15.7.4 names the UVD DPM states without the layout or order (reference facts). The reference compares the new state with itself for the before/after choice; the unit implements the evident intent (old against new top clock). Without UVD DPM the reference leaves power gating off on one early return; the unit turns it on again. |
+| Trinity: `Auto` sends N_LevelsDisabled(0) once; `High` is refused (`NotSupported`); VCE_WM of every level comes from level 0's clock; at most five levels a state of the eight hardware blocks | The reference sends the message once per level and has no forced-high path (reference facts); the unit does not fake a forced high level. |
+| Trinity VCE states: the radeon driver's VCE level is always 0 ("AC, all"), the state's engine clock is the clock info ucClockInfoIndex bits 5:0 name, the voltage floor is the first VCE clock/voltage limit at or above both VCE clocks (else the last), and gating goes off before the clocks are set, after the engine change | 15.7.4 does not describe the VCE states; these are reference facts (trinity_dpm.c, radeon_pm.c). Nothing in the kernel encodes with VCE yet (13.2: no submission path but the IB test), so nothing calls `trinity_set_vce_active` outside the tests, as with `set_uvd_active`. |
+| Trinity: a thermal state carries the VCE clocks of the moment but not the VCE floors | The reference returns from its adjust rules before the VCE step for a thermal state; what its VCE clocks then are is incidental there. The unit's reading: a thermal state limits the engine, VCE keeps running. |
 | An IH overflow re-seen at the same write pointer is not handled twice | R600R700.md 14.1 says to set OVERFLOW_CLEAR; the flag may still read as set on the next read of the same pointer. |
 | The 107-register VM whitelist is typed in `AmdEvergreenVmCheck.cpp` (92 config offsets; the 15 item-size registers pass as context registers) | 10.7 gives it as prose, not as a companion table the generator reads; `AmdEvergreenVmCheckTest` lists it again from the document and checks that nothing else below 0x28000 passes. |
 | A VM-mode packet too short for the dwords its rule reads (COND_WRITE, COPY_DW, CP_DMA, SET_BASE) is refused as truncated | The document says which dwords are checked, not what happens when the packet lacks them; refusing is the safe reading. |
@@ -710,7 +927,7 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/EvergreenNo
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands --test AmdEvergreenChipTest
 ```
 
-Tests (43): `AmdEvergreenChipTest`, `AmdEvergreenWindowsTest` (threads), `AmdEvergreenInitTest`, `AmdEvergreenGpuInitTest`,
+Tests (48): `AmdEvergreenBtcDpmTest` (threads), `AmdEvergreenCaymanDpmTest` (threads), `AmdEvergreenCaymanPmTest` (threads), `AmdEvergreenChipTest`, `AmdEvergreenWindowsTest` (threads), `AmdEvergreenInitTest`, `AmdEvergreenGpuInitTest`,
 `AmdEvergreenFirmwareTest`, `AmdEvergreenMicrocodeTest`, `AmdEvergreenRlcTest`, `AmdEvergreenMcTest`, `AmdEvergreenGartTest`,
 `AmdEvergreenCpTest`, `AmdEvergreenSubmitTest`, `AmdEvergreenDmaTest`, `AmdEvergreenIrqTest` (threads), `AmdEvergreenVmCheckTest`,
 `AmdEvergreenCsCheckTest`, `AmdEvergreenSurfaceTest`, `AmdEvergreenStartStateTest`, `AmdEvergreenFramebufferTest`,
@@ -720,9 +937,10 @@ Tests (43): `AmdEvergreenChipTest`, `AmdEvergreenWindowsTest` (threads), `AmdEve
 VCE on Aruba with `tests/FakeAmdEvergreenVce.hpp`), `AmdEvergreenRegistrationTest`, `AmdEvergreenTrinityDpmTest` (threads),
 `AmdEvergreenCypressDpmTest` (threads), `AmdEvergreenCypressPmTest` (threads), `AmdEvergreenSumoDpmTest` (threads),
 `AmdEvergreenSumoPmTest` (threads), `AmdEvergreenIsaTest`, `AmdEvergreenShaderBackendTest`, `AmdEvergreenGraphicsDeviceTest`,
-`AmdEvergreenModesTest`, `AmdEvergreenOutputsTest`, `AmdEvergreenKmsTest` (threads). Regenerate the headers with
+`AmdEvergreenTimingFormulaTest`, `AmdEvergreenModesTest`, `AmdEvergreenOutputsTest`, `AmdEvergreenKmsTest` (threads),
+`AmdEvergreenTrinityPmTest` (threads). Regenerate the headers with
 `python3 -I src/Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/generate_registers.py` (the output is reproducible: the
 review after third-round pass 6 regenerated every header and found no difference).
 
-Last check (review after third-round pass 6): `compile x86_64: ok (52 sources, 0 warnings)`, `compile aarch64: ok (52 sources,
-0 warnings)`, `compile riscv64: ok (52 sources, 0 warnings)`, all 43 tests passed, `driver-unit-check: AmdEvergreen passed`.
+Last check (review after wave 2 pass 6): `compile x86_64: ok (57 sources, 0 warnings)`, `compile aarch64: ok (57 sources, 0 warnings)`,
+`compile riscv64: ok (57 sources, 0 warnings)`, all 48 tests passed, `driver-unit-check: AmdEvergreen passed`.

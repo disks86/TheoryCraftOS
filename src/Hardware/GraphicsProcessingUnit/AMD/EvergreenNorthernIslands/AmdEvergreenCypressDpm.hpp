@@ -32,6 +32,7 @@
 // Thread safety: every public call of AmdEvergreenCypressDpm takes one mutex.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomVoltage.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenHardware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMicrocode.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenSmcLayout.hpp"
@@ -63,6 +64,7 @@ inline constexpr uint16_t kMvddHigh = 0xFFFF, kMvddLow = 0;
 inline constexpr uint32_t kMvddSplit = 30000;                   // 10 kHz: MVDD low at or below (GDDR3 and DDR3 modules)
 inline constexpr uint32_t kMcRegisters = 14;                    // the fixed MC register address list
 inline constexpr uint32_t kMaxMcRanges = 16;                    // memory-clock ranges of the VBIOS memory-timing table
+inline constexpr uint32_t kMaxMcEntries = 20;                   // entries of the MC register table (BTC: the VRAM_Info 2.1 ranges)
 inline constexpr uint32_t kMcSetRegisters = 16;                 // SMC_EVERGREEN_MC_REGISTER_ARRAY_SIZE
 inline constexpr uint32_t kMcSets = 5;                          // data[0..4]: boot, entry 0, low, medium, high
 inline constexpr uint32_t kThermalMinMilliC = 90000, kThermalMaxMilliC = 120000;   // R600_TEMP_RANGE_MIN / MAX
@@ -149,6 +151,28 @@ struct CyState {
   CyLevel levels[cy_dpm::kLevels];   // low, medium, high
   bool disallow_on_dc = false;       // ATOM_PPLIB_DISALLOW_ON_DC
   uint32_t vclk_10khz = 0, dclk_10khz = 0;   // the state's UVD clocks (0: UVD not used)
+  bool uvd = false;                  // a UVD state (UVDSTATE, HDSTATE, HD2STATE, SDSTATE or the MVC class 2 bit): BTC's activity values
+};
+
+// The BTC additions (15.7.1; AmdEvergreenBtcDpm.hpp): the ULV level, the VBIOS MC register table, the stutter threshold, the clock-gating
+// options. Unused on the Cypress chips.
+struct CyBtcBoard {
+  bool ulv = false;                     // a PowerPlay state carries the ULV class 2 bit; its first mode is the ULV level
+  CyLevel ulv_level;
+  // The VBIOS memory-clock table (VRAM_Info 2.1); null: no dynamic AC timing. It must outlive the engine's use (the controller owns it).
+  const amd_atom::AtomMcRegisterTable* vbios_mc = nullptr;
+  uint32_t stutter_threshold_10khz = 0; // btc_stutter_threshold: 30000 on the Lombok boards, 0 (stutter off) otherwise
+  bool gfx_clock_gating = true, mg_clock_gating = true;
+  bool light_sleep = false;             // system light sleep (the sysls sequences; off by default on BTC)
+  bool uvd_high_speed = true;           // smu_uvd_hs: the activity values of a UVD state
+};
+
+// BTC: why the VBIOS MC register table did not give a table (AmdEvergreenBtcDpm.hpp, btc_mc_table).
+enum class BtcMcStatus : uint8_t {
+  Ok,
+  NoRanges,          // no VBIOS table, or no range for the module
+  TooManyRanges,     // more ranges than the SMC table can index
+  TooManyRegisters,  // more than 16 registers change between ranges
 };
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -196,7 +220,7 @@ struct CyMcRegisterTable {
   struct Entry {
     uint32_t mclk_max = 0;
     uint32_t data[cy_dpm::kMcSetRegisters] = {};
-  } entries[cy_dpm::kMaxMcRanges];
+  } entries[cy_dpm::kMaxMcEntries];
   uint32_t valid = 0;
 };
 // The fourteen pairs of the Cypress list (RAS/CAS/MISC timings, read/write controls, EMRS/MRS/MRS1 to their _LP shadows, MISC1,
@@ -209,8 +233,9 @@ uint32_t cy_mc_entry_for(const CyMcRegisterTable& table, uint32_t mclk_10khz);
 // One SMC register set (64 bytes): the valid registers of the entry packed in order, big-endian.
 [[nodiscard]] bool cy_serialize_mc_set(const CyMcRegisterTable& table, uint32_t entry, ByteView out);
 // The 388-byte table: `last` (the number of valid registers), the packed address pairs, and the five sets: data[0] the entry of the
-// boot state's low memory clock, data[1] entry 0, data[2..4] the entries of the boot state's low, medium and high memory clocks.
-[[nodiscard]] bool cy_serialize_mc_table(const CyMcRegisterTable& table, const CyState& boot, ByteView out);
+// boot state's low memory clock, data[1] entry 0 (BTC with a ULV level: the entry of the ULV memory clock, the set its ACIndex 1 names),
+// data[2..4] the entries of the boot state's low, medium and high memory clocks.
+[[nodiscard]] bool cy_serialize_mc_table(const CyMcRegisterTable& table, const CyState& boot, ByteView out, const CyLevel* ulv = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The level rules (R600R700.Dpm.md 7.3-7.8 with the Cypress values).
@@ -232,8 +257,13 @@ uint32_t cy_decoded_reference_divider(uint32_t encoded);
 uint32_t cy_burst_time(bool gddr5, uint32_t sclk_10khz, uint32_t mclk_10khz);
 // MC_ARB_RFSH_RATE value for an engine clock (7.7 / 5.4): rows = 2^(NOOFROWS + 10), rate = 2^((MC_SEQ_MISC0 & 3) + 3).
 uint32_t cy_refresh_rate(uint32_t mc_arb_ramcfg, uint32_t mc_seq_misc0, uint32_t sclk_10khz);
-// 7.5 thresholds: the aT word of each level from the three engine clocks and the two BSP period values. False when a denominator is 0.
-[[nodiscard]] bool cy_thresholds(const CyState& state, uint32_t bsp, uint32_t high_bsp, uint32_t at[cy_dpm::kLevels]);
+// 7.5 thresholds: the aT word of each level from the three engine clocks and the two BSP period values. False when a denominator is 0
+// or a parameter is above 100. The activity parameters (RLP, RMP, LHP, LMP) are the R7xx defaults unless given (BTC: btc_activity).
+struct CyActivity {
+  uint32_t rlp = cy_dpm::kRlp, rmp = cy_dpm::kRmp, lhp = cy_dpm::kLhp, lmp = cy_dpm::kLmp;
+};
+[[nodiscard]] bool cy_thresholds(const CyState& state, uint32_t bsp, uint32_t high_bsp, uint32_t at[cy_dpm::kLevels],
+                                 const CyActivity& activity = CyActivity());
 // The voltage index of the first table entry at or above `mv` (and that entry's voltage); false when there is none.
 [[nodiscard]] bool cy_voltage_lookup(const CyVoltageTable& table, uint16_t mv, CySmcVoltage* out);
 // Keeps the last 32 entries of a longer table (cypress_trim_voltage_table_to_fit_state_table).
@@ -248,7 +278,7 @@ struct CyClockRegisters {
 enum class CyDpmStatus : uint8_t {
   Ok,
   NotSetUp,        // enable before setup
-  NotEvergreen,    // the chip is not one of the Cypress-DPM chips (Cedar .. Hemlock, and the BTC chips that share it)
+  NotEvergreen,    // the chip is not one of the Cypress-DPM chips (Cedar .. Hemlock, and the BTC chips Barts, Turks, Caicos)
   AlreadyEnabled,  // GLOBAL_PWRMGT_EN was set
   NotEnabled,      // a state change, force or display change while DPM is off
   BadVoltageTable, // voltage control with an empty or too long table
@@ -275,6 +305,8 @@ class AmdEvergreenCypressDpm {
   // cypress_dpm_setup_asic: the board facts kept, the clock registers and S0_VID_LOWER_SMIO_CNTL saved, the memory type (GDDR5) and the
   // PCIe gen 2 status read, ACPI power management on (STATIC_PM_EN). `uvd` may be null (UVD clocks are then left to the caller).
   void setup(const CyBoard& board, amd_radeon::IAmdRadeonUvdClocks* uvd);
+  // BTC (Barts, Turks, Caicos): the additions of 15.7.1, before enable(). Ignored on the Cypress chips.
+  void setup_btc(const CyBtcBoard& btc);
 
   // The 15.7 enable order with `boot` as the initial and driver state: restore CG; refuse if DPM is on; VDDC control and the voltage
   // tables; MVDD configuration; dynamic AC timing (address list, force S0, the AC timings of every range, force S1); back-bias; spread
@@ -293,7 +325,9 @@ class AmdEvergreenCypressDpm {
 
   // The state change of 15.7: NoForcedLevel + TwoLevelsDisabled; UVD clocks first when the high engine clock drops; Halt and wait;
   // the software state and the MC register sets uploaded; the memory timing parameters; Resume; SwitchToSwState (its failure is not an
-  // error, R600R700.Dpm.md 7.10 step 7); UVD clocks after otherwise.
+  // error, R600R700.Dpm.md 7.10 step 7); UVD clocks after otherwise. BTC (15.7.1): DisableULV and the boot state's arbiter set 0 first;
+  // the activity values of a UVD state and the uvd_enabled soft register after Halt; ULV enabled after the switch when the new state's
+  // low memory clock and VDDCI are the ULV level's (its DRAM timings, refresh rate and burst time into arbiter set 0, EnableULV).
   [[nodiscard]] CyDpmStatus set_state(const CyState& state);
   // 7.10 "Forcing a level".
   [[nodiscard]] CyDpmStatus force_level(CyForcedLevel level);
@@ -305,6 +339,10 @@ class AmdEvergreenCypressDpm {
   CySmcStateTable table() const;
   CyMcRegisterTable mc_table() const;
   bool dynamic_ac_timing() const;
+  bool ulv_enabled() const;          // BTC: EnableULV was sent after the last switch
+  // BTC: why dynamic AC timing is off (Ok while it is on; NoRanges also when the board has no VBIOS table).
+  BtcMcStatus btc_mc_status() const;
+  bool btc() const { return btc_; }
   bool gddr5() const;
   uint32_t xclk() const;
   CyState current() const;
@@ -314,6 +352,10 @@ class AmdEvergreenCypressDpm {
   [[nodiscard]] CyDpmStatus mclk_value(uint32_t mclk, bool strobe, bool dll_on, CySmcLevel* level);
   [[nodiscard]] CyDpmStatus level_value(const CyLevel& in, uint8_t watermark, CySmcLevel* out);
   [[nodiscard]] CyDpmStatus state_value(const CyState& state, CySmcSwState* out);
+  [[nodiscard]] CyDpmStatus ulv_state();
+  [[nodiscard]] bool btc_mc_registers();
+  void btc_arb_set0(const CyLevel& level);
+  void btc_clock_gating(bool enable);
   [[nodiscard]] CyDpmStatus initial_state(const CyState& boot);
   [[nodiscard]] CyDpmStatus acpi_state();
   void mvdd_value(uint32_t mclk, CySmcVoltage* out) const;
@@ -365,6 +407,11 @@ class AmdEvergreenCypressDpm {
   uint16_t state_table_ = 0, soft_registers_ = 0, mc_register_table_ = 0;
   CySmcStateTable table_;
   CyMcRegisterTable mc_;
+  // BTC.
+  bool btc_ = false;
+  CyBtcBoard btc_board_;
+  bool ulv_on_ = false;
+  BtcMcStatus btc_mc_status_ = BtcMcStatus::Ok;
   CyState boot_, current_;
 };
 

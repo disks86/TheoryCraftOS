@@ -295,4 +295,149 @@ Optional<uint64_t> tiled_1d_thin_offset(const Tiled1dLayout& layout, MicroTileMo
   return tile * micro_tile_bytes + uint64_t{index.value()} * layout.bits_per_element / 8;
 }
 
+// ------------------------------------------------------------------------------------------------------------------- 2D thin (9.8)
+
+namespace {
+
+// The smallest power of two at least `value` (value 1 .. 2^31).
+constexpr uint32_t pow2_ceil(uint32_t value) { return value <= 1 ? 1u : 1u << (32 - __builtin_clz(value - 1)); }
+// ceil(a / b) for b > 0.
+constexpr uint32_t div_ceil(uint32_t a, uint32_t b) { return a / b + (a % b != 0); }
+
+}  // namespace
+
+uint32_t macro_field_code(uint32_t value) { return value == 0 ? 0 : log2_floor(value); }
+uint32_t bank_count_code(uint32_t banks) { return banks < 2 ? 0 : log2_floor(banks) - 1; }
+
+Optional<Tiled2dLayout> tiled_2d_thin_layout(const TileMode& mode, const uint32_t (&macro_modes)[16], uint16_t macro_written,
+                                             const Tiled2dInput& in) {
+  if (mode.array_mode != ArrayMode::Tiled2dThin1 || in.width == 0 || in.height == 0 || in.width > 16384 || in.height > 16384 ||
+      !power_of_two(in.bits_per_element) || in.bits_per_element < 8 || in.bits_per_element > 128 || !power_of_two(in.samples) ||
+      in.samples > 16 || (in.fmask && in.samples != 1) || (in.row_size_bytes != 1024 && in.row_size_bytes != 2048 && in.row_size_bytes != 4096) ||
+      mode.pipes == 0) [[unlikely]] {
+    return {};
+  }
+  // The macro index the hardware derives (from the selection value for an FMASK), and the tile bytes the surface's own element gives.
+  MacroIndexInput index_input{in.macro_bits != 0 ? in.macro_bits : in.bits_per_element, in.samples, in.fmask, in.row_size_bytes};
+  const Optional<uint32_t> index = macro_tile_mode_index(mode, index_input);
+  const Optional<uint32_t> tile_bytes = macro_tile_bytes(mode, MacroIndexInput{in.bits_per_element, in.samples, in.fmask, in.row_size_bytes});
+  if (!index.has_value() || !tile_bytes.has_value() || ((macro_written >> index.value()) & 1u) == 0) [[unlikely]] return {};
+  Tiled2dLayout layout;
+  layout.macro_index = index.value();
+  layout.tile_bytes = tile_bytes.value();
+  layout.pipes = mode.pipes;
+  layout.macro = decode_macro_tile_mode(macro_modes[layout.macro_index]);
+  const uint32_t tile_1x = in.bits_per_element * 64 / 8;
+  const uint32_t split = mode.micro_tile_mode == MicroTileMode::Depth ? mode.tile_split_bytes
+                                                                       : (mode.sample_split * tile_1x > 256 ? mode.sample_split * tile_1x : 256);
+  layout.tile_split_bytes = split < in.row_size_bytes ? split : in.row_size_bytes;
+  const MacroTileMode& m = layout.macro;
+  // The adjustments 9.8 allows; any that would change the table's entry refuses the surface (see the header).
+  const uint32_t tile_width_bytes = layout.tile_bytes * m.bank_width;   // at most 4096 * 8
+  const uint32_t min_bank_height = tile_width_bytes >= 256 ? 1u : pow2_ceil(div_ceil(256, tile_width_bytes));
+  if (m.bank_height < min_bank_height) [[unlikely]] return {};
+  if (in.samples == 1) {
+    const uint32_t pipe_row_bytes = tile_width_bytes * layout.pipes;
+    const uint32_t min_aspect = pipe_row_bytes >= 256 ? 1u : pow2_ceil(div_ceil(256, pipe_row_bytes));
+    if (m.macro_aspect < min_aspect) [[unlikely]] return {};
+  }
+  if (uint64_t{tile_width_bytes} * m.bank_height > in.row_size_bytes) {
+    const bool height_fixed = in.depth && in.bits_per_element >= 64;
+    if (m.bank_width > 1 || (!height_fixed && m.bank_height > min_bank_height)) [[unlikely]] return {};
+  }
+  const Optional<MacroTileSize> size = macro_tile_size(m, layout.pipes);
+  if (!size.has_value() || size->height == 0) [[unlikely]] return {};
+  layout.macro_size = size.value();
+  layout.pitch = div_ceil(in.width, size->width) * size->width;
+  layout.height = div_ceil(in.height, size->height) * size->height;
+  layout.base_alignment = uint64_t{layout.pipes} * m.bank_width * m.banks * m.bank_height * layout.tile_bytes;
+  layout.bytes = uint64_t{layout.pitch} * layout.height * in.bits_per_element / 8 * in.samples;
+  return layout;
+}
+
+Optional<FmaskElement> fmask_element(uint32_t samples, uint32_t fragments, bool resolved) {
+  const bool samples_ok = samples == 2 || samples == 4 || samples == 8 || samples == 16;
+  const bool fragments_ok = fragments == 1 || fragments == 2 || fragments == 4 || fragments == 8;
+  if (!samples_ok || !fragments_ok || fragments > samples || (fragments == samples && samples == 16))
+      [[unlikely]] {
+    return {};
+  }
+  if (fragments == samples) {   // normal MSAA: 2, 4, 8
+    if (resolved) return FmaskElement{samples == 8 ? 32u : 8u, 1};
+    return samples == 2 ? FmaskElement{1, 8} : samples == 4 ? FmaskElement{2, 4} : FmaskElement{4, 8};
+  }
+  // EQAA (fewer fragments than samples).
+  if (resolved) {
+    switch (fragments) {
+      case 1: return FmaskElement{samples == 16 ? 16u : 8u, 1};
+      case 2: return FmaskElement{samples * 2, 1};
+      case 4: return FmaskElement{samples * 4, 1};
+      default: return FmaskElement{64, 1};
+    }
+  }
+  switch (fragments) {
+    case 1: return FmaskElement{1, samples == 16 ? 16u : 8u};
+    case 2: return FmaskElement{2, samples};
+    default: return FmaskElement{4, samples};   // 4 fragments, and 8 (16 samples only)
+  }
+}
+
+Optional<uint32_t> fmask_macro_bits(uint32_t samples, uint32_t fragments) {
+  if (!fmask_element(samples, fragments, false).has_value()) [[unlikely]] return {};
+  uint32_t bits = log2_floor(fragments) + (samples > fragments ? 1u : 0u);
+  bits = bits == 3 ? 4 : bits;
+  const uint32_t value = bits * samples;
+  return value > 8 ? value : 8u;
+}
+
+Optional<FmaskLayout> fmask_layout(const TileMode& mode, const uint32_t (&macro_modes)[16], uint16_t macro_written, uint32_t width,
+                                   uint32_t height, uint32_t samples, uint32_t fragments, uint32_t row_size_bytes) {
+  const Optional<FmaskElement> element = fmask_element(samples, fragments, false);
+  const Optional<uint32_t> macro_bits = fmask_macro_bits(samples, fragments);
+  if (!element.has_value() || !macro_bits.has_value()) [[unlikely]] return {};
+  // Laid out at its bits per pixel (bits per element times its samples, the same bytes) with one sample: the FMASK's own tile split
+  // never splits a pixel's bits (at most 64 bits a pixel, a 512-byte micro tile).
+  Tiled2dInput in;
+  in.width = width;
+  in.height = height;
+  in.bits_per_element = element->bits_per_pixel();
+  in.samples = 1;
+  in.fmask = true;
+  in.macro_bits = macro_bits.value();
+  in.row_size_bytes = row_size_bytes;
+  const Optional<Tiled2dLayout> surface = tiled_2d_thin_layout(mode, macro_modes, macro_written, in);
+  if (!surface.has_value()) [[unlikely]] return {};
+  FmaskLayout layout;
+  layout.surface = surface.value();
+  layout.element = element.value();
+  const uint64_t tiles = uint64_t{layout.surface.pitch} * layout.surface.height / 64;
+  if (tiles == 0 || tiles > (uint64_t{1} << 22) || layout.surface.pitch / 8 > 2048) [[unlikely]] return {};   // the 22-bit and 11-bit fields
+  layout.slice_tile_max = static_cast<uint32_t>(tiles - 1);
+  layout.pitch_tile_max = layout.surface.pitch / 8 - 1;
+  return layout;
+}
+
+Optional<CmaskLayout> cmask_layout(uint32_t pitch, uint32_t height, uint32_t chip_pipes) {
+  uint32_t cl_width = 0, cl_height = 0;
+  switch (chip_pipes) {
+    case 2: cl_width = 32, cl_height = 16; break;
+    case 4: cl_width = 32, cl_height = 32; break;
+    case 8: cl_width = 64, cl_height = 32; break;
+    case 16: cl_width = 64, cl_height = 64; break;
+    default: return {};
+  }
+  if (pitch == 0 || height == 0 || pitch > 16384 || height > 16384) [[unlikely]] return {};
+  CmaskLayout layout;
+  layout.pitch = div_ceil(pitch, 8 * cl_width) * 8 * cl_width;
+  layout.height = div_ceil(height, 8 * cl_height) * 8 * cl_height;
+  const uint64_t alignment = uint64_t{chip_pipes} * 256;
+  const uint64_t raw = uint64_t{layout.pitch} * layout.height / 128;
+  layout.slice_bytes = (raw + alignment - 1) / alignment * alignment;
+  layout.base_alignment = alignment > 256 ? alignment : 256;
+  const uint64_t tile_max = layout.slice_bytes / 128;
+  if (tile_max == 0 || tile_max > (uint64_t{1} << 14)) [[unlikely]] return {};
+  layout.slice_tile_max = static_cast<uint32_t>(tile_max - 1);
+  return layout;
+}
+
 }  // namespace hardware::amd_polaris

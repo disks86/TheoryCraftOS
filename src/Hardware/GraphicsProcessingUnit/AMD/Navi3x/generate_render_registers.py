@@ -49,11 +49,36 @@ WANTED = [
     'SPI_SHADER_PGM_HI_ES', 'SPI_SHADER_PGM_HI_LS', 'SPI_SHADER_PGM_RSRC3_HS', 'TA_BC_BASE_ADDR', 'TA_BC_BASE_ADDR_HI',
     'PA_SU_SMALL_PRIM_FILTER_CNTL', 'VGT_INSTANCE_BASE_ID', 'GE_STEREO_CNTL', 'GE_USER_VGPR_EN', 'PA_SU_LINE_STIPPLE_VALUE',
     'PA_SC_LINE_STIPPLE_STATE', 'SPI_GFX_SCRATCH_BASE_LO', 'SPI_GFX_SCRATCH_BASE_HI',
+    # The 3D device (G8): the NGG primitive shader and pixel shader program registers (Navi1x.md 11.1 to 11.3, the GFX10.3 model of
+    # Navi3x.md 11), their user data (register n of a stage is the _0 register + 4 n), the pixel-shader interface.
+    'SPI_SHADER_PGM_LO_ES', 'SPI_SHADER_PGM_RSRC1_GS', 'SPI_SHADER_PGM_RSRC2_GS', 'SPI_SHADER_PGM_RSRC3_GS', 'SPI_SHADER_PGM_RSRC4_GS',
+    'SPI_SHADER_USER_DATA_GS_0', 'SPI_SHADER_PGM_LO_PS', 'SPI_SHADER_PGM_HI_PS', 'SPI_SHADER_PGM_RSRC1_PS', 'SPI_SHADER_PGM_RSRC2_PS',
+    'SPI_SHADER_PGM_RSRC4_PS', 'SPI_SHADER_USER_DATA_PS_0', 'VGT_SHADER_STAGES_EN', 'GE_CNTL', 'GE_MAX_OUTPUT_PER_SUBGROUP',
+    'GE_NGG_SUBGRP_CNTL', 'GE_PC_ALLOC', 'VGT_PRIMITIVEID_EN', 'VGT_GS_MAX_VERT_OUT', 'VGT_GS_INSTANCE_CNT', 'VGT_GS_OUT_PRIM_TYPE',
+    'VGT_PRIMITIVE_TYPE', 'VGT_INDEX_TYPE', 'VGT_DRAW_INITIATOR', 'VGT_REUSE_OFF', 'SPI_VS_OUT_CONFIG', 'SPI_SHADER_IDX_FORMAT',
+    'SPI_SHADER_POS_FORMAT', 'PA_CL_VS_OUT_CNTL', 'PA_CL_NGG_CNTL', 'SPI_PS_INPUT_ENA', 'SPI_PS_INPUT_ADDR', 'SPI_PS_IN_CONTROL',
+    'SPI_PS_INPUT_CNTL_0', 'SPI_BARYC_CNTL', 'SPI_INTERP_CONTROL_0', 'SPI_SHADER_COL_FORMAT', 'SPI_SHADER_Z_FORMAT',
+    # Navi1x.md 11.14: viewport, guard band, scissors, rasteriser, depth / stencil, colour and blend (blend n: _0 + 4 n; SX_MRTn: + 4 n).
+    'PA_CL_VPORT_XSCALE', 'PA_CL_VPORT_XOFFSET', 'PA_CL_VPORT_YSCALE', 'PA_CL_VPORT_YOFFSET', 'PA_CL_VPORT_ZSCALE',
+    'PA_CL_VPORT_ZOFFSET', 'PA_SC_VPORT_ZMIN_0', 'PA_SC_VPORT_ZMAX_0', 'PA_CL_VTE_CNTL', 'PA_SU_VTX_CNTL',
+    'PA_SU_HARDWARE_SCREEN_OFFSET', 'PA_CL_GB_VERT_CLIP_ADJ', 'PA_CL_GB_VERT_DISC_ADJ', 'PA_CL_GB_HORZ_CLIP_ADJ',
+    'PA_CL_GB_HORZ_DISC_ADJ', 'PA_SC_VPORT_SCISSOR_0_TL', 'PA_SC_VPORT_SCISSOR_0_BR', 'PA_SC_WINDOW_SCISSOR_TL',
+    'PA_SC_WINDOW_SCISSOR_BR', 'PA_SC_WINDOW_OFFSET', 'PA_SC_CLIPRECT_RULE', 'PA_SC_MODE_CNTL_0', 'PA_SC_MODE_CNTL_1',
+    'PA_SC_AA_CONFIG', 'PA_SC_AA_MASK_X0Y0_X1Y0', 'PA_SC_AA_MASK_X0Y1_X1Y1', 'PA_SC_EDGERULE', 'PA_SU_SC_MODE_CNTL', 'PA_CL_CLIP_CNTL',
+    'PA_SU_POINT_SIZE', 'PA_SU_POINT_MINMAX', 'PA_SU_LINE_CNTL', 'PA_SC_LINE_CNTL', 'DB_DEPTH_CONTROL', 'DB_STENCIL_CONTROL',
+    'DB_STENCILREFMASK', 'DB_STENCILREFMASK_BF', 'DB_RENDER_CONTROL', 'DB_RENDER_OVERRIDE', 'DB_COUNT_CONTROL', 'DB_EQAA',
+    'DB_ALPHA_TO_MASK', 'CB_TARGET_MASK', 'CB_SHADER_MASK', 'CB_COLOR_CONTROL', 'CB_BLEND0_CONTROL', 'CB_BLEND_RED', 'CB_BLEND_GREEN',
+    'CB_BLEND_BLUE', 'CB_BLEND_ALPHA', 'SX_PS_DOWNCONVERT', 'SX_BLEND_OPT_EPSILON', 'SX_BLEND_OPT_CONTROL', 'SX_MRT0_BLEND_OPT',
 ]
 DESCRIPTORS = ['SQ_BUF_RSRC_WORD%d' % i for i in range(4)] + ['SQ_IMG_SAMP_WORD%d' % i for i in range(4)] + \
               ['SQ_IMG_RSRC_WORD%d' % i for i in range(8)]
 ENUMS = ['VGT_EVENT_TYPE', 'GFX11_FORMAT', 'ColorFormat', 'SurfaceNumber', 'SurfaceSwap', 'ZFormat', 'StencilFormat', 'WritePolicy',
-         'ReadPolicy', 'SQ_BUF_RSRC_WORD3__OOB_SELECT', 'SQ_IMG_RSRC_WORD3__BC_SWIZZLE']
+         'ReadPolicy', 'SQ_BUF_RSRC_WORD3__OOB_SELECT', 'SQ_IMG_RSRC_WORD3__BC_SWIZZLE',
+         # The 3D device (G8).
+         'VGT_STAGES_ES_EN', 'SPI_SHADER_FORMAT', 'SPI_SHADER_EX_FORMAT', 'ZOrder', 'CBMode', 'BlendOp', 'CombFunc', 'CompareFrag',
+         'StencilOp', 'VGT_DI_PRIM_TYPE', 'VGT_GS_OUTPRIM_TYPE', 'VGT_INDEX_TYPE_MODE', 'VGT_DI_SOURCE_SELECT', 'SX_BLEND_OPT',
+         'SX_OPT_COMB_FCN', 'SX_DOWNCONVERT_FORMAT', 'SX_BLEND_OPT_EPSILON__MRT0_EPSILON', 'QUANT_MODE', 'PA_SU_VTX_CNTL__ROUND_MODE',
+         'OreoMode']
 
 sections = {}
 for chunk in re.split(r'^## ', md, flags=re.M)[1:]:
@@ -100,8 +125,13 @@ def camel(name):
     return ''.join(p[:1].upper() + p[1:].lower() for p in name.split('_'))
 
 
+# A field named like one of the register constants (SPI_PS_INPUT_CNTL_n.OFFSET) takes a `Field` suffix.
+RESERVED = {'kOffset', 'kSpace', 'kIndex', 'kWord'}
+
+
 def kname(field):
-    return 'k' + camel(field)
+    name = 'k' + camel(field)
+    return name + 'Field' if name in RESERVED else name
 
 
 def space(offset):

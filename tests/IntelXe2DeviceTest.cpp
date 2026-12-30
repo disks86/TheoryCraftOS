@@ -23,7 +23,7 @@
 //
 // Checks: the PCI match, step 7 identification, both GTs brought up in order (primary first), flat CCS from the steered register,
 // pre-production detection from FUSE2, stolen memory absent without a valid GGC; a media GT that fails undoes the primary GT and every
-// device object (memory, GGTT, wells) and a second probe works; suspend, resume, resume after a power loss refused; fini with the FLR;
+// device object (memory, GGTT, wells) and a second probe works; suspend, resume, resume after a power loss (GGTT restored); fini with the FLR;
 // on a discrete part: memory not trained (GU_CNTL bit 7) fails step 6, the forced survivability mode ends the probe before any GT.
 #include <stdint.h>
 #include <stdio.h>
@@ -296,12 +296,14 @@ void test_lunar_lake() {
   CHECK(!device.probe(lunar_lake_pci()) && device.failed_step() == DeviceStep::WrongState);
   CHECK(rig.clean());
 
-  // Suspend and resume without a power loss; after a power loss the device stays suspended for a re-probe.
+  // Suspend and resume without a power loss; after a power loss (15.3) the GGTT is written again from its copies and the GTs restart.
   CHECK(device.suspend() && device.state() == DeviceState::Suspended);
   CHECK(device.gt(Gt::Primary)->state() == GtState::Suspended && device.gt(Gt::Media)->state() == GtState::Suspended);
   CHECK(device.resume(false) && device.state() == DeviceState::Running && device.gt(Gt::Media)->state() == GtState::Running);
   CHECK(device.suspend());
-  CHECK(!device.resume(true) && device.failed_step() == DeviceStep::Ggtt && device.state() == DeviceState::Suspended);
+  CHECK(device.resume(true) && device.state() == DeviceState::Running && device.ggtt_restores() == 1);
+  CHECK(device.gt(Gt::Primary)->state() == GtState::Running && device.gt(Gt::Media)->state() == GtState::Running);
+  CHECK(device.suspend() && device.state() == DeviceState::Suspended);
 
   // Removal: everything given back, then the FLR (GU_CNTL bit 31).
   device.fini();

@@ -52,6 +52,7 @@ MemStatus IntelGen6RenderEngine::attach(IntelGen6Gt& gt, IntelGen6Requests& requ
   context_ = context;
   blitter_ = gt.identity().blitter_usable() && gt.engine_in_use(Engine::Blitter);
   limits_ = &gt.identity().limits();
+  swizzling_ = gt.setup_report().swizzling();   // 7.3 step 4 does not change it while the GT runs (resume repeats the same choice)
   ++generation_;
   attached_ = true;
   return MemStatus::Ok;
@@ -70,6 +71,11 @@ uint32_t IntelGen6RenderEngine::generation() const {
 bool IntelGen6RenderEngine::blitter_usable() const {
   kernel::ScopedMutex lock(mutex_);
   return attached_ && blitter_;
+}
+
+bool IntelGen6RenderEngine::swizzling() const {
+  kernel::ScopedMutex lock(mutex_);
+  return swizzling_;
 }
 
 const TierLimits& IntelGen6RenderEngine::limits() const {

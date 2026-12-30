@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiMcRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmcLayouts.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -382,6 +383,31 @@ McRegisterStatus ci_mc_update_sets(AmdSiSmc& smc, const McRegisterTable& t, cons
   }
   if (smc.write_ram(table + cil::kData, ConstByteView(bytes, view.size())) != SmcStatus::Ok) [[unlikely]] return McRegisterStatus::SmcFailed;
   return McRegisterStatus::Ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// The arbiter sets
+
+bool mc_copy_and_switch_arbiter_set(AmdSiRegisterAccess& access, uint8_t from, uint8_t to) {
+  // The same offsets on GFX6 and GFX7 (MC_ARB_DRAM_TIMING / _2 are in both register tables; the other sets from the reference drivers).
+  constexpr uint32_t kMcCgConfig = 0x25BC, kMcCgConfigSwitch = 0xF, kMcArbCg = 0x27E8;
+  constexpr driver::RegisterField kMcArbCgReq{0, 8};
+  constexpr uint32_t kTiming[4] = {reg::gfx6::kMcArbDramTiming, 0x27F0, 0x27F4, 0x27F8};
+  constexpr uint32_t kTiming2[4] = {reg::gfx6::kMcArbDramTiming2, 0x27FC, 0x2800, 0x2804};
+  constexpr driver::RegisterField kBurst[4] = {reg::gfx6::kMcArbBurstTime_State0, reg::gfx6::kMcArbBurstTime_State1,
+                                               reg::gfx6::kMcArbBurstTime_State2, reg::gfx6::kMcArbBurstTime_State3};
+  static_assert(reg::gfx6::kMcArbDramTiming == reg::gfx7::kMcArbDramTiming && reg::gfx6::kMcArbBurstTime == reg::gfx7::kMcArbBurstTime);
+  const uint32_t f = static_cast<uint32_t>(from) - kMcArbFreqF0, t = static_cast<uint32_t>(to) - kMcArbFreqF0;
+  if (f > 3 || t > 3) [[unlikely]] return false;
+  const uint32_t timing = access.read(kTiming[f]);
+  const uint32_t timing2 = access.read(kTiming2[f]);
+  const uint32_t burst = kBurst[f].take(access.read(reg::gfx6::kMcArbBurstTime));
+  access.write(kTiming[t], timing);
+  access.write(kTiming2[t], timing2);
+  (void)access.update(reg::gfx6::kMcArbBurstTime, kBurst[t].mask(), kBurst[t].place(burst));
+  access.write(kMcCgConfig, access.read(kMcCgConfig) | kMcCgConfigSwitch);
+  (void)access.update(kMcArbCg, kMcArbCgReq.mask(), kMcArbCgReq.place(to));
+  return true;
 }
 
 }  // namespace hardware::amd_si

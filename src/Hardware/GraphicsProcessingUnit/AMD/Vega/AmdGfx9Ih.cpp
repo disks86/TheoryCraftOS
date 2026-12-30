@@ -51,6 +51,30 @@ bool ih_ring_present(Chip chip, uint32_t ring) {
 
 bool ih_has_retry_cam(Chip chip) { return ih_variant(chip) == IhVariant::kVega20; }
 
+IhProfile ih_profile(Chip chip) {
+  IhProfile p;
+  p.variant = ih_variant(chip);
+  for (uint32_t i = 0; i < kIhRingCount; ++i) p.ring_present[i] = ih_ring_present(chip, i);
+  p.chicken = chip == Chip::kAldebaran ? kChickenAldebaran : kChicken;
+  p.retry_int_cam_cntl = chip == Chip::kAldebaran ? kRetryIntCamCntlAldebaran : kRetryIntCamCntl;
+  const uint32_t osssys = chip_info(chip).ip.osssys;
+  p.gpa = osssys == ip_version(4, 3, 0) ? IhGpaRule::kBusRings : osssys == ip_version(4, 2, 1) ? IhGpaRule::kDirectLoad : IhGpaRule::kNever;
+  return p;
+}
+
+IhProfile ih_profile_mi300() {
+  IhProfile p;
+  p.variant = IhVariant::kVega20;
+  p.ring_present[0] = true;
+  p.ring_present[1] = true;
+  p.ring_present[2] = false;                          // OSSSYS 4.4.2 has no ring-2 registers (Vega.Mi300.md 6.2)
+  p.chicken = kChickenAldebaran;                      // 0x18D on OSSSYS 4.4.x
+  p.retry_int_cam_cntl = kRetryIntCamCntlAldebaran;   // 0xEA on OSSSYS 4.4.x
+  p.gpa = IhGpaRule::kBusRings;
+  p.gpa_bare_metal_only = true;
+  return p;
+}
+
 uint32_t ih_ring_bytes(uint32_t ring) {
   switch (ring) {
     case 0: return kIhRing0Bytes;
@@ -119,7 +143,7 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
   }
   Ring planned[kIhRingCount];
   for (uint32_t i = 0; i < kIhRingCount; ++i) {
-    if (!ih_ring_present(chip_, i)) continue;
+    if (!profile_.ring_present[i]) continue;
     if (i >= rings.size()) [[unlikely]] return IhStatus::kBadConfig;
     const IhRingMemory& m = rings[i];
     const uint32_t bytes = ih_ring_bytes(i);
@@ -171,7 +195,7 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
 
   auto undo = [this](IhStatus status) {
     (void)disable();
-    (void)nbio_.set_ih_doorbell_range(config_.ih_doorbell_index, false);
+    (void)nbio_.ih_doorbell_range(config_.ih_doorbell_index, false);
     release_slots();
     for (Ring& r : rings_) r = Ring();
     return status;
@@ -181,11 +205,12 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
   const IhStatus off = disable();
   if (off != IhStatus::kOk) [[unlikely]] return undo(off);
   // Step 2.
-  if (nbio_.program_interrupt_control(config.dummy_page_bus_address) != NbioStatus::kOk) [[unlikely]] return undo(IhStatus::kNbioFailed);
+  if (!nbio_.ih_interrupt_control(config.dummy_page_bus_address)) [[unlikely]] return undo(IhStatus::kNbioFailed);
   // Step 3: GPA mode.
-  const bool gpa = (chip_info(chip_).ip.osssys == ip_version(4, 3, 0) && rings_[0].bus) ||
-                   (chip_info(chip_).ip.osssys == ip_version(4, 2, 1) && config.direct_firmware_load);
-  if (gpa) (void)mmio_.update(word(chip_ == Chip::kAldebaran ? kChickenAldebaran : kChicken), kChickenMcSpaceGpaEnable, kChickenMcSpaceGpaEnable);
+  const bool gpa = ((profile_.gpa == IhGpaRule::kBusRings && rings_[0].bus) ||
+                    (profile_.gpa == IhGpaRule::kDirectLoad && config.direct_firmware_load)) &&
+                   !(profile_.gpa_bare_metal_only && config.virtual_function);
+  if (gpa) (void)mmio_.update(word(profile_.chicken), kChickenMcSpaceGpaEnable, kChickenMcSpaceGpaEnable);
   // Step 4.
   for (uint32_t i = 0; i < kIhRingCount; ++i) {
     Ring& r = rings_[i];
@@ -203,7 +228,7 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
     mmio_.write(word(r.regs.doorbell_rptr), config.use_doorbells ? ((r.doorbell_dword & kDoorbellOffsetMask) | kDoorbellEnable) : 0);
   }
   // Step 5 (AmdGfx9Nbio writes nothing on a VF).
-  if (nbio_.set_ih_doorbell_range(config.ih_doorbell_index, config.use_doorbells) != NbioStatus::kOk) [[unlikely]] {
+  if (!nbio_.ih_doorbell_range(config.ih_doorbell_index, config.use_doorbells)) [[unlikely]] {
     return undo(IhStatus::kNbioFailed);
   }
   // Step 6.
@@ -211,7 +236,7 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
   // Step 7: the retry CAM of the Vega 20 variant.
   if (variant_ == IhVariant::kVega20) {
     mmio_.write(word(kDoorbellRetryCam), (ih_retry_cam_doorbell_dword(config.ih_doorbell_index) & kDoorbellOffsetMask) | kDoorbellEnable);
-    (void)mmio_.update(word(chip_ == Chip::kAldebaran ? kRetryIntCamCntlAldebaran : kRetryIntCamCntl), kRetryIntCamEnable, kRetryIntCamEnable);
+    (void)mmio_.update(word(profile_.retry_int_cam_cntl), kRetryIntCamEnable, kRetryIntCamEnable);
   }
   // Step 8: enable.
   for (uint32_t i = 0; i < kIhRingCount; ++i) {
@@ -240,7 +265,7 @@ IhStatus AmdGfx9Ih::init(const IhConfig& config, ArrayView<const IhRingMemory> r
 IhStatus AmdGfx9Ih::disable() {
   IhStatus status = IhStatus::kOk;
   for (uint32_t i = 0; i < kIhRingCount; ++i) {
-    if (!ih_ring_present(chip_, i)) continue;
+    if (!profile_.ring_present[i]) continue;
     const IhRingRegisterIndices regs = ih_ring_registers(variant_, i);
     uint32_t value = mmio_.read(word(regs.cntl));
     value &= ~(kRbEnable | (i == 0 ? kEnableIntr : 0));
@@ -310,15 +335,22 @@ uint32_t AmdGfx9Ih::process_ring(uint32_t ring, const amd_core::AmdCoreIrqTable&
   if (!r.present) return 0;
   const uint32_t budget = r.bytes / kIvBytes;
   uint32_t handled = 0;
+  IAmdGfx9FaultSink* sink = __atomic_load_n(&fault_sink_, __ATOMIC_ACQUIRE);
   uint32_t wptr = read_wptr(ring);
   uint32_t rptr = __atomic_load_n(&r.rptr, __ATOMIC_RELAXED);
   while (rptr != wptr && handled < budget) {
+    // The filter compares with the last entry of the previous pass (AmdgpuCore.md 9.12 step 3).
+    const uint64_t processed = __atomic_load_n(&r.processed_ts, __ATOMIC_RELAXED);
+    uint64_t last_ts = processed;
     for (uint32_t n = 0; n < kIhEntriesPerPass && rptr != wptr && handled < budget; ++n) {
       const Optional<amd_core::IvEntry> iv = amd_core::decode_iv(ArrayView<const uint32_t>(r.memory.subview(rptr / 4, amd_core::kIvWords)));
       if (iv) {
         const amd_core::IvEntry& e = iv.value();
+        last_ts = e.timestamp;
         if (ring == 0 && e.client == kClientIh && e.source == 0 && (e.ring_id == 1 || e.ring_id == 2)) {
           *(e.ring_id == 1 ? self_ring1 : self_ring2) = true;   // 14.3: "ring 1 / ring 2 has entries"
+        } else if (sink != nullptr && sink->fault_entry(e, ring, processed)) {
+          // a VM fault, handled by the fault path (9.7)
         } else if (!table.dispatch(e)) {
           ++unhandled_;
         }
@@ -327,6 +359,7 @@ uint32_t AmdGfx9Ih::process_ring(uint32_t ring, const amd_core::AmdCoreIrqTable&
       __atomic_store_n(&r.rptr, rptr, __ATOMIC_RELAXED);
       ++handled;
     }
+    __atomic_store_n(&r.processed_ts, last_ts, __ATOMIC_RELEASE);
     write_rptr(ring);
     wptr = read_wptr(ring);
     rptr = __atomic_load_n(&r.rptr, __ATOMIC_RELAXED);
@@ -351,6 +384,21 @@ bool AmdGfx9Ih::pending() const {
   if (!enabled_ || !r.present) return false;
   const uint32_t wptr = wb_.read(r.wptr_slot);
   return (wptr & kRbOverflow) != 0 || (wptr & r.mask & ~(kIvBytes - 1)) != __atomic_load_n(&r.rptr, __ATOMIC_RELAXED);
+}
+
+bool AmdGfx9Ih::last_written_timestamp(uint32_t ring, uint64_t* out) const {
+  if (ring >= kIhRingCount || !enabled_) [[unlikely]] return false;
+  const Ring& r = rings_[ring];
+  if (!r.present) [[unlikely]] return false;
+  const uint32_t raw = ring == 0 ? wb_.read(r.wptr_slot) : mmio_.read(word(r.regs.wptr));
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  const uint32_t wptr = raw & r.mask & ~(kIvBytes - 1);
+  // The entry before the write pointer (a ring that was never written holds zeroed memory there: timestamp 0).
+  const uint32_t last = (wptr - kIvBytes) & r.mask;
+  const Optional<amd_core::IvEntry> iv = amd_core::decode_iv(ArrayView<const uint32_t>(r.memory.subview(last / 4, amd_core::kIvWords)));
+  if (!iv) [[unlikely]] return false;
+  *out = iv.value().timestamp;
+  return true;
 }
 
 bool AmdGfx9Ih::interrupt_routine(void* context) {

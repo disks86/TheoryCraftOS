@@ -21,10 +21,9 @@
 //
 //  - IntelSklVideoDevice: what the instance offers through video_codec(). It announces only the codecs whose sessions are written
 //    (H.264 decode, IntelSklAvcDecoder; MPEG-2 decode, IntelSklMpeg2Decoder; VC-1 decode, IntelSklVc1Decoder; HEVC decode on the HCP pipeline of VCS0,
-//    IntelSklHevcDecoder; VP9 decode on the same pipeline where the part has it, IntelSklVp9Decoder; JPEG decode, IntelSklJpegDecoder);
-//    create_decoder() for any other
-//    codec and create_encoder() return an empty pointer, as info() says. The rest
-//    of the table of 13 is open in the status file (K2).
+//    IntelSklHevcDecoder; VP9 decode on the same pipeline where the part has it, IntelSklVp9Decoder; JPEG decode, IntelSklJpegDecoder;
+//    H.264 encode in VDEnc mode with a constant quantiser, IntelSklAvcEncoder); create_decoder() and create_encoder() for any other
+//    codec return an empty pointer, as info() says. The rest of the table of 13 is open in the status file (K2).
 //  - SklVideoShared: what the device and its sessions share, kept alive by every session (SharedPointer), so a session the caller still
 //    holds after the device shut down only finds the engine gone: the GT pointer, the open/suspended/closed state, one lock per VDBox (a
 //    picture is one batch, so a picture holds its engine's lock from the batch build to the read-back) and the registry of live sessions
@@ -58,12 +57,18 @@ inline constexpr uint32_t kMfxMbCount = 0x12868;
 inline constexpr uint32_t kHcpDecStatus = 0x1E900;
 inline constexpr uint32_t kHcpCabacStatus = 0x1E904;
 inline constexpr uint32_t kSecondVdboxDelta = 0xA000;
+// The encode status registers of the same table.
+inline constexpr uint32_t kMfcBitstreamByteCountFrame = 0x128A0;
+inline constexpr uint32_t kMfcBitstreamSeBitCountFrame = 0x128A4;
+inline constexpr uint32_t kMfcImageStatusCtrl = 0x128B8;
+inline constexpr uint32_t kMfcAvcNumSlices = 0x12954;
 constexpr uint32_t vdbox_register(Engine engine, uint32_t vcs0_offset) {
   return vcs0_offset + (engine == Engine::Vcs1 ? kSecondVdboxDelta : 0u);
 }
 
-// Which status registers run() stores behind a job (Media 5): the MFX ones (MPEG-2, VC-1) or the HCP ones (HEVC, VCS0 only).
-enum class SklStatusSet : uint8_t { Mfx, Hcp };
+// Which status registers run() stores behind a job (Media 5): the MFX decode ones (MPEG-2, VC-1, JPEG, H.264), the HCP ones (HEVC, VP9,
+// VCS0 only) or the MFC encode ones (H.264 VDEnc: the frame's byte and syntax-element bit counts, the image status, the slice count).
+enum class SklStatusSet : uint8_t { Mfx, Hcp, MfcEncode };
 
 // Which VDBox a session may use: either (MFX work, 13) or VCS0 alone (work with HCP or SFC commands, 13).
 enum class SklEngineChoice : uint8_t { Any, Vcs0Only };
@@ -74,6 +79,10 @@ struct SklDecodeStatus {
   uint32_t frame_crc = 0;     // MFX_FRAME_CRC (MFX jobs)
   uint32_t mb_count = 0;      // MFX_MB_COUNT (MFX jobs)
   uint32_t dec_status = 0;    // HCP_DEC_STATUS (HCP jobs)
+  uint32_t encoded_bytes = 0; // MFC_BITSTREAM_BYTECOUNT_FRAME (encode jobs)
+  uint32_t se_bits = 0;       // MFC_BITSTREAM_SE_BITCOUNT_FRAME
+  uint32_t image_status = 0;  // MFC_IMAGE_STATUS_CTRL
+  uint32_t slices = 0;        // MFC_AVC_NUM_SLICES
 };
 
 // The owner of a SklVideoSession (a decoder): release_engine() frees its own GPU memory (surfaces, scratch), called with the session's
@@ -154,7 +163,7 @@ class SklVideoSession {
   [[nodiscard]] intel_mem::MemStatus begin_batch(IntelSklGt& gt, uint64_t dwords, ArrayView<uint32_t>* space);
   // The `dwords` written at the start of begin_batch()'s space, closed with MI_FLUSH_DW (video bit), the Media 5 decode status stores
   // and MI_BATCH_BUFFER_END; submitted on the session's context (made on the first picture) and waited for (kPictureTimeoutUs).
-  // `*status` the registers of `set` read back. Timeout leaves the request to the GT's hang recovery (the memory stays until it
+  // `*status` the registers of `set` read back (MfcEncode: the VDBox's own copies, Media 5). Timeout leaves the request to the GT's hang recovery (the memory stays until it
   // ended); Invalid when a reset lost it; NotReady when the GT takes no requests; BadArgument for HCP status on VCS1.
   [[nodiscard]] intel_mem::MemStatus run(IntelSklGt& gt, uint64_t dwords, SklDecodeStatus* status, SklStatusSet set = SklStatusSet::Mfx);
   bool released() const { return released_; }

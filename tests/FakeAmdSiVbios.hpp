@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <vector>
 #include "FakeAmdAtomImage.hpp"
+#include "FakeAmdSiCiTables.hpp"
 #include "FakeAmdSiKvTables.hpp"
 
 namespace amdsitest {
@@ -50,7 +51,116 @@ struct VbiosSpec {
   // answering post divider kv_post_divider. Replaces `powerplay`.
   bool kv_dpm = false;
   uint8_t kv_post_divider = 12;
+  // A Bonaire-class discrete board's DPM tables: the PowerPlay table of FakeAmdSiCiTables.hpp (frev 5), ComputeMemoryEnginePLL crev 6
+  // answering feedback divider 100.0, reference divider 1 and PLL post divider 2 for every clock, ComputeMemoryClockParam (2.1) answering
+  // feedback divider 0x20 + 0x100 / 65536, DLL speed 5, post divider 1 and bandwidth control 3, and DynamicMemorySettings (1.1) that only
+  // returns (the arbiter registers keep their values). Replaces
+  // `powerplay`; no voltage object table (no rail is controlled).
+  bool ci_dpm = false;
+  // A Tahiti-class discrete board's DPM tables: the GFX6 PowerPlay table of si_powerplay() (frev 5), the VDDC rail as a GPIO LUT
+  // (VOLTAGE_OBJECT_INFO 3.1, si_vddc_objects()), ComputeMemoryEnginePLL crev 5 (si_pll_table()) and the memory-clock and
+  // memory-settings tables of ci_dpm. Replaces `powerplay`.
+  bool si_dpm = false;
 };
+
+// VOLTAGE_OBJECT_INFO 3.1 with one object: VDDC (type 1) by a GPIO LUT (mode 0) of five voltages on pins 0x70: object header (type, mode,
+// size 16-bit), then the LUT payload (control id, entry count, phase delay, reserved, the 32-bit mask, then 32-bit pattern and 16-bit mV).
+inline std::vector<uint8_t> si_vddc_objects() {
+  std::vector<uint8_t> payload = {7, 5, 15, 0, 0x70, 0, 0, 0};
+  const std::pair<uint32_t, uint16_t> entries[5] = {{0x00, 850}, {0x10, 900}, {0x20, 950}, {0x30, 1000}, {0x40, 1150}};
+  for (const auto& e : entries) {
+    for (int i = 0; i < 4; ++i) payload.push_back(static_cast<uint8_t>(e.first >> (8 * i)));
+    payload.push_back(static_cast<uint8_t>(e.second));
+    payload.push_back(static_cast<uint8_t>(e.second >> 8));
+  }
+  std::vector<uint8_t> object = {1, 0, 0, 0};
+  object.insert(object.end(), payload.begin(), payload.end());
+  object[2] = static_cast<uint8_t>(object.size());
+  object[3] = static_cast<uint8_t>(object.size() >> 8);
+  return object;
+}
+
+// A GFX6 PPLib table (header revision 5, SI clock infos of 16 bytes, non-clock infos of 24 bytes, AtomBios.PowerPlay.md) with four states
+// of five clock indices each: boot (clock infos 0, 1), battery (2), performance (3, 4, 5) and a UVD state that is also ACPI and ULV
+// (clock info 6). Clock infos: engine clock (24 bits), memory clock (24 bits), VDDC, VDDCI, PCIe generation.
+inline std::vector<uint8_t> si_powerplay() {
+  const uint32_t states = 0x60, clocks = 0x80, non_clocks = 0x80 + 16 * 7, non_clock = 24;
+  Body b(non_clocks + 4u * non_clock);
+  b.u8(0x04, 1); b.u8(0x05, 4); b.u8(0x06, 6); b.u8(0x07, 16); b.u8(0x08, non_clock);
+  b.u16(0x09, states); b.u16(0x0B, clocks); b.u16(0x0D, non_clocks);
+  b.u16(0x11, 500);   // usVoltageTime
+  b.u16(0x13, 88);
+  b.u16(0x21, clocks); b.u16(0x23, non_clocks);
+  const uint8_t entries[4][6] = {{0, 0, 1, 1, 1, 1}, {1, 2, 2, 2, 2, 2}, {2, 3, 4, 5, 5, 5}, {3, 6, 6, 6, 6, 6}};
+  for (uint32_t st = 0; st < 4; ++st) {
+    for (uint32_t k = 0; k < 6; ++k) b.u8(states + 6 * st + k, entries[st][k]);
+  }
+  struct Clock { uint32_t sclk, mclk; uint16_t vddc, vddci; uint8_t gen; };
+  const Clock c[7] = {{30000, 15000, 850, 850, 0}, {30000, 15000, 850, 850, 0},   {30000, 15000, 850, 850, 0}, {30000, 15000, 900, 900, 0},
+                      {60000, 125000, 1000, 950, 1}, {100000, 137500, 1150, 1000, 2}, {40000, 20000, 950, 900, 1}};
+  for (uint32_t i = 0; i < 7; ++i) {
+    const uint32_t at = clocks + 16 * i;
+    b.u16(at, c[i].sclk & 0xFFFF); b.u8(at + 2, c[i].sclk >> 16);
+    b.u16(at + 3, c[i].mclk & 0xFFFF); b.u8(at + 5, c[i].mclk >> 16);
+    b.u16(at + 6, c[i].vddc); b.u16(at + 8, c[i].vddci); b.u8(at + 10, c[i].gen);
+  }
+  const uint16_t classes[4] = {0x0008, 0x0001, 0x0005, 0x0400 | 0x1000};   // boot, battery, performance, UVD + ACPI
+  for (uint32_t st = 0; st < 4; ++st) {
+    const uint32_t at = non_clocks + non_clock * st;
+    b.u16(at, classes[st]);
+    b.u8(at + 4, static_cast<uint8_t>((st == 1 ? 7 : 15) << 3));   // battery x8, the others x16
+    if (st == 3) {
+      b.u16(at + 9, 0x2);   // ATOM_PPLIB_CLASSIFICATION2_ULV
+      b.u16(at + 11, 7000); b.u16(at + 15, 6000);
+    }
+  }
+  return b.bytes;
+}
+
+// ComputeMemoryEnginePLL crev 6 (COMPUTE_GPU_CLOCK_OUTPUT_PARAMETERS_V1_6): PS dword 1 ulFbDiv (integer 16 bits high, fraction low),
+// dword 2 ucPllRefDiv (byte 8) and ucPllPostDiv (byte 9).
+inline std::vector<uint8_t> ci_pll_table() {
+  using namespace amdatomtest;
+  std::vector<uint8_t> code;
+  const auto move = [&code](uint8_t dword, uint32_t value) {
+    code.insert(code.end(), {static_cast<uint8_t>(kMove + kDPs), attr(kSImm), dword, lo(value), hi(value), static_cast<uint8_t>(value >> 16),
+                             static_cast<uint8_t>(value >> 24)});
+  };
+  move(1, 100u << 16);
+  move(2, 0x0201);
+  code.push_back(kEot);
+  return code;
+}
+
+// ComputeMemoryEnginePLL crev 5 (COMPUTE_MEMORY_ENGINE_PLL_PARAMETERS_V3 / V5, the GFX6 layout): PS dword 0 ulFbDiv over the input clock,
+// dword 1 ucRefDiv (byte 4) and ucPostDiv (byte 5): feedback divider 100.0, reference divider 1, post divider 2.
+inline std::vector<uint8_t> si_pll_table() {
+  using namespace amdatomtest;
+  std::vector<uint8_t> code;
+  const auto move = [&code](uint8_t dword, uint32_t value) {
+    code.insert(code.end(), {static_cast<uint8_t>(kMove + kDPs), attr(kSImm), dword, lo(value), hi(value), static_cast<uint8_t>(value >> 16),
+                             static_cast<uint8_t>(value >> 24)});
+  };
+  move(0, 100u << 16);
+  move(1, 0x0201);
+  code.push_back(kEot);
+  return code;
+}
+
+// ComputeMemoryClockParam 2.1 (COMPUTE_MEMORY_CLOCK_PARAM_PARAMETERS_V2_1): PS dword 0 ulFbDiv over the input clock, dword 1 ucDllSpeed,
+// ucPostDiv, ucPllCntlFlag, ucBWCntl.
+inline std::vector<uint8_t> ci_memory_clock_table() {
+  using namespace amdatomtest;
+  std::vector<uint8_t> code;
+  const auto move = [&code](uint8_t dword, uint32_t value) {
+    code.insert(code.end(), {static_cast<uint8_t>(kMove + kDPs), attr(kSImm), dword, lo(value), hi(value), static_cast<uint8_t>(value >> 16),
+                             static_cast<uint8_t>(value >> 24)});
+  };
+  move(0, 0x20u << 16 | 0x100);
+  move(1, 5u | 1u << 8 | 3u << 24);
+  code.push_back(kEot);
+  return code;
+}
 
 inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
   using namespace amdatomtest;
@@ -84,6 +194,16 @@ inline std::vector<uint8_t> build_vbios(const VbiosSpec& spec) {
     b.data(15, kv_powerplay(), 5, 1);
     b.data(30, kv_integrated_info(), 1, 8);
     b.command(60, kv_pll_table(spec.kv_post_divider), 0, 48, 1, 6);
+  } else if (spec.ci_dpm || spec.si_dpm) {
+    b.data(15, spec.si_dpm ? si_powerplay() : ci_powerplay(), 5, 1);
+    if (spec.si_dpm) b.data(32, si_vddc_objects(), 3, 1);
+    if (spec.si_dpm) {
+      b.command(60, si_pll_table(), 0, 16, 1, 5);
+    } else {
+      b.command(60, ci_pll_table(), 0, 48, 1, 6);
+    }
+    b.command(63, {kEot}, 0, 16, 1, 1);
+    b.command(70, ci_memory_clock_table(), 0, 16, 2, 1);
   } else if (spec.powerplay) {
     // ATOM_PPLIB_POWERPLAYTABLE (frev 4): header of 0x25 bytes, empty arrays at 0x30 with non-zero strides.
     std::vector<uint8_t> pp(0x30 - 4, 0);

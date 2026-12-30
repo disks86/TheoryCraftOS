@@ -18,7 +18,7 @@
 
 // Interrupts (docs/Hardware/AMD/EvergreenNorthernIslands.md 14, R600R700.md 14.1): the IH ring set-up register by register and its
 // refusals; the source enables of 14.1 on the Evergreen and Cayman paths (the banked CP_INT_CNTL, both DMA traps, VBLANK, page flip,
-// HPD, audio, thermal through the register or, on Aruba, the SMC window), the "only when it differs" rule, the posting read, and the
+// HPD, audio, thermal through CG_THERMAL_INT or, on Aruba, TN_CG_THERMAL_INT_CTRL), the "only when it differs" rule, the posting read, and the
 // disable list; the display acknowledgement of 14.2; every source id of 14.3 through the fast routine with and without write-back, the
 // overflow rule, ring wrap, the VM fault decode and clear (9.4), the deferred work; and two cores draining the ring while a producer
 // fills it.
@@ -181,17 +181,17 @@ void test_enables_cayman_and_aruba() {
   CHECK(gpu.mmio.peek(0xD82C) == 0 && gpu.mmio.writes_to(0x66C8).empty());   // DCE5: one DAC
 
   FakeAmdEvergreenGpu aruba(chip(kAruba));
-  drivertest::FakeIndexPair smc(aruba.mmio, 0x200, 0x204);
   AmdEvergreenIrqHardware aruba_irq(aruba.hw);
   enable_ih(aruba);
-  smc.set(0x738, 0x0000A5A5);
+  aruba.mmio.poke(0x738, 0x0000A5A5);
   aruba_irq.set_enables(bits({IrqSource::Thermal}));
-  CHECK(smc.get(0x738) == (0x0000A5A5u | (1u << 24) | (1u << 25)) && aruba.mmio.writes_to(0x734).empty());
-  const uint32_t writes = smc.writes(0x738);
+  CHECK(aruba.mmio.peek(0x738) == (0x0000A5A5u | (1u << 24) | (1u << 25)) && aruba.mmio.writes_to(0x734).empty());
+  CHECK(aruba.mmio.writes_to(0x200).empty());   // not through the SMC window
+  const size_t writes = aruba.mmio.writes_to(0x738).size();
   aruba_irq.set_enables(bits({IrqSource::Thermal}));
-  CHECK(smc.writes(0x738) == writes);   // unchanged: not written
+  CHECK(aruba.mmio.writes_to(0x738).size() == writes);   // unchanged: not written
   aruba_irq.set_enables(0);
-  CHECK(smc.get(0x738) == 0x0000A5A5u);
+  CHECK(aruba.mmio.peek(0x738) == 0x0000A5A5u);
 
   FakeAmdEvergreenGpu barts(chip(kBarts));
   AmdEvergreenIrqHardware barts_irq(barts.hw);

@@ -61,6 +61,8 @@ class AmdNavi2xPspBlock final : public IAmdNavi2xPspBlock {
   uint64_t vcn_tmr_address(uint32_t instance) const override;
   [[nodiscard]] bool vcn_image(uint32_t* ucode_bytes, uint32_t* ucode_version) const override;
   [[nodiscard]] bool load_vcn_sram(uint32_t instance, uint64_t address, uint32_t bytes) override;
+  ConstByteView dmcub_file() const override { return psp_.file_bytes(FwFile::kDmcub); }
+  uint32_t psp_version() const override;
 
   // The last outcome: kOk before anything ran; the loader's report of the last load (or the suspend's status).
   PspFwStatus status() const { return status_; }

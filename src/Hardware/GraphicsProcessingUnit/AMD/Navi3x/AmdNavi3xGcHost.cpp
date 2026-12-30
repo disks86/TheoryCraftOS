@@ -54,6 +54,7 @@ const char* gc_host_status_name(GcHostStatus status) {
     case GcHostStatus::kClearState: return "clear state not submitted";
     case GcHostStatus::kNoSmu: return "no SMU firmware loader";
     case GcHostStatus::kSmu: return "SMU firmware load failed";
+    case GcHostStatus::kReset: return "queue reset failed";
   }
   return "unknown";
 }
@@ -262,6 +263,85 @@ bool AmdNavi3xGcHost::test_rings() {
   if (!ok) [[unlikely]] return fail(GcHostStatus::kRingTest);
   status_ = GcHostStatus::kOk;
   return true;
+}
+
+bool AmdNavi3xGcHost::reprogram_ring(uint32_t i) {
+  const GcHostRing& r = config_.rings[i];
+  // The kernel ring scheduler's fence timeline watches the ring's fence slot: taking the slots again must give it back.
+  const uint32_t fence_slot = r.ring->fence_slot();
+  if (!build_ring_mqd(r)) [[unlikely]] {
+    r.ring->set_ready(false);
+    return false;
+  }
+  if (r.ring->fence_slot() != fence_slot) [[unlikely]] {
+    r.ring->set_ready(false);
+    return fail(GcHostStatus::kRing);
+  }
+  KernelQueueBinding b;
+  b.slot = r.slot;
+  b.mqd_gpu = r.mqd_gpu;
+  b.wptr_gpu = r.ring->slot_address(r.ring->wptr_slot());
+  queue_status_ = map_kernel_queue_kiq(*config_.kiq.kiq, b);
+  if (queue_status_ != QueueStatus::kOk) [[unlikely]] {
+    r.ring->set_ready(false);
+    return fail(GcHostStatus::kMap);
+  }
+  if (r.slot.type == amd_core::MesQueueType::kGfx) {
+    // 11.2: the clear state of the gfx ring's place among the gfx rings (ring 0 the whole buffer, ring 1 CLEAR_STATE only).
+    uint32_t gfx = 0;
+    for (uint32_t j = 0; j < i; ++j) gfx += config_.rings[j].slot.type == amd_core::MesQueueType::kGfx;
+    submit_status_ = submit_clear_state(gc_, *r.ring, gfx);
+    if (submit_status_ != SubmitStatus::kOk) [[unlikely]] {
+      r.ring->set_ready(false);
+      return fail(GcHostStatus::kClearState);
+    }
+  }
+  submit_status_ = ring_test(gc_, *r.ring, time_, config_.ring_test_timeout_us);
+  if (submit_status_ != SubmitStatus::kOk) [[unlikely]] {
+    failed_ring_ = i + 1;
+    return fail(GcHostStatus::kRingTest);
+  }
+  return true;
+}
+
+bool AmdNavi3xGcHost::reset_ring(uint32_t i, uint32_t* affected) {
+  *affected = 0;
+  if (!kiq_running_ || i >= mapped_ || !check_config()) [[unlikely]] return fail(GcHostStatus::kBadConfig);
+  const GcHostRing& r = config_.rings[i];
+  const bool gfx = r.slot.type == amd_core::MesQueueType::kGfx;
+  r.ring->set_ready(false);
+  bool pipe_reset = false;
+  power_status_ = gfx ? reset_gfx_queue(gc_, time_, r.slot.pipe, r.slot.queue, false)
+                      : reset_compute_queue(gc_, time_, *config_.chip, r.slot.pipe, r.slot.queue);
+  if (power_status_ != PowerStatus::kOk) [[unlikely]] {
+    pipe_reset = true;
+    power_status_ = gfx ? reset_gfx_pipe(gc_, time_, r.slot.pipe, r.slot.queue)
+                        : reset_compute_pipe(gc_, *config_.chip, r.slot.pipe, config_.rs64);
+    if (power_status_ != PowerStatus::kOk) [[unlikely]] return fail(GcHostStatus::kReset);
+  }
+  bool ok = true;
+  for (uint32_t j = 0; j < mapped_; ++j) {
+    const GcHostRing& other = config_.rings[j];
+    const bool same_pipe = other.slot.type == r.slot.type && other.slot.me == r.slot.me && other.slot.pipe == r.slot.pipe;
+    if (j != i && !(pipe_reset && same_pipe)) continue;
+    if (j != i) {
+      // 15.4: the other queues of a reset pipe are preempted (the KIQ waits until they are inactive) before they are mapped again.
+      other.ring->set_ready(false);
+      (void)unmap_kernel_queue(MapPath::kKiq, nullptr, config_.kiq.kiq, other.slot, false);
+    }
+    *affected |= 1u << j;
+    ok &= reprogram_ring(j);
+  }
+  if (!ok) [[unlikely]] return false;
+  status_ = GcHostStatus::kOk;
+  return true;
+}
+
+void AmdNavi3xGcHost::forget_after_reset() {
+  for (const GcHostRing& r : config_.rings) r.ring->set_ready(false);
+  config_.kiq.ring->set_ready(false);
+  mapped_ = 0;
+  kiq_running_ = false;
 }
 
 }  // namespace hardware::amd_navi3x

@@ -156,7 +156,16 @@ class AmdNavi2xVcnInstance final : private amd_video::AmdVideoPowerControl, priv
   // Rings detached, JPEG stopped and powered down, VCN stopped and powered down. False: the VCN would not stop (it is still powered,
   // the rings attached again).
   [[nodiscard]] bool stop_engines();
+  // The stop of the teardown paths (a failed hardware init or resume, hw_fini): stop_engines(), and when that refuses (a ring that never
+  // drains, an LMI that never reports clean, a JPEG tile that never gates) the engines are halted whatever the drain says, so that the
+  // VCPU buffer, the SRAM page and the rings can be given back: VideoCodecs.md 15.4 steps 3 to 6 without their waits (UMC arbiter
+  // stalled, VCPU disabled, held in reset with its clock off, the LMI_UMC / LMI / VCPU soft resets, UVD_STATUS 0; with DPG the dynamic
+  // mode and the pause request taken back first), the JPEG decoder in its JMI soft reset, the tiles gated as far as they go (step 7,
+  // not waited on), and the SMU power-downs sent. True when stop_engines() succeeded; false when the forced halt ran.
+  bool stop_or_halt();
+  void halt_engines();
   [[nodiscard]] bool ring_tests();
+  [[nodiscard]] amd_video::RingStatus ring_test_in_use(amd_video::AmdVideoRing& ring);
   [[nodiscard]] bool ib_tests();
   [[nodiscard]] bool decode_ib_test(amd_video::TestMessage kind, uint64_t message_offset, uint32_t slot);
   [[nodiscard]] bool encode_ib_test(uint32_t ring, amd_video::TestMessage kind, uint32_t interface_version, uint32_t slot);
@@ -201,6 +210,7 @@ class AmdNavi2xVcnInstance final : private amd_video::AmdVideoPowerControl, priv
   bool allocated_ = false;
   bool vcn_powered_ = false, vcn_started_ = false, jpeg_powered_ = false, jpeg_started_ = false;
   bool encode_tested_ = false;
+  bool halted_ = false;   // halt_engines() left the VCPU soft reset set: the next start takes it back first
 };
 
 class AmdNavi2xVcnBlock final : public amd_core::IAmdBlock {
@@ -245,6 +255,8 @@ class AmdNavi2xVcnBlock final : public amd_core::IAmdBlock {
   amd_video::RingStatus ring_status() const { return ring_status_; }
   uint32_t failed_instance() const { return failed_instance_; }
   uint32_t failed_ring() const { return failed_ring_; }   // 0 decode, 1-2 encode, 3 JPEG
+  // Instances halted by force on a teardown path since construction (AmdNavi2xVcnInstance::stop_or_halt).
+  uint32_t forced_halts() const { return forced_halts_; }
 
  private:
   friend class AmdNavi2xVcnInstance;
@@ -273,6 +285,7 @@ class AmdNavi2xVcnBlock final : public amd_core::IAmdBlock {
   amd_video::EngineStatus engine_status_ = amd_video::EngineStatus::Ok;
   amd_video::RingStatus ring_status_ = amd_video::RingStatus::Ok;
   uint32_t failed_instance_ = 0, failed_ring_ = 0;
+  uint32_t forced_halts_ = 0;
   bool allocated_ = false;
   bool running_ = false;
   bool clock_gating_ = false;

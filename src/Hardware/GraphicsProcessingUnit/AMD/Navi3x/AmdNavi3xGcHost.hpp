@@ -43,6 +43,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGcSteps.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xMqd.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xQueues.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSubmit.hpp"
 #include "Utility/ArrayView.hpp"
@@ -60,6 +61,7 @@ enum class GcHostStatus : uint8_t {
   kClearState,   // the 11.2 clear state did not fit a gfx ring (see submit_status); the queues are unmapped again
   kNoSmu,        // step 8 was planned but no SMU firmware loader was given
   kSmu,          // the SMU firmware load failed
+  kReset,        // a per-queue reset of 15.4 failed, the pipe reset as well (see power_status)
 };
 const char* gc_host_status_name(GcHostStatus status);
 
@@ -111,6 +113,7 @@ struct GcHostConfig {
   uint64_t cleaner_shader_gpu = 0;           // SET_RESOURCES (256-byte aligned, 0 for none)
   uint64_t ring_test_timeout_us = kUsecTimeoutUs;
   ISmuFirmwareStart* smu = nullptr;          // null when the plan has no step 8
+  bool rs64 = true;                          // the CP firmware is RS64 (the compute pipe reset of 15.4 differs for F32)
 };
 
 class AmdNavi3xGcHost final : public IGcInitHost {
@@ -126,6 +129,19 @@ class AmdNavi3xGcHost final : public IGcInitHost {
   [[nodiscard]] bool map_kernel_queues() override;
   void unmap_kernel_queues() override;
   [[nodiscard]] bool test_rings() override;
+
+  // 15.4 per-queue reset (MMIO path) of mapped kernel ring `i`, then the ring programmed again (AmdgpuCore.md 15.2 level 2): gfx: the
+  // queue's CP_VMID_RESET under safe mode and the CP index mutex, and when that fails the gfx pipe reset; compute: the dequeue with
+  // SPI_COMPUTE_QUEUE_RESET, and when that fails the compute pipe reset (RS64 or F32). After a pipe reset every other mapped kernel ring of
+  // that pipe is preempted (UNMAP_QUEUES on the KIQ) and programmed again too. Programming a ring again: the ring emptied (its write-back
+  // slots taken again, which must give the same fence slot), its MQD built afresh, one MAP_QUEUES on the KIQ, the 11.2 clear state on a
+  // gfx ring, the ring test. `*affected` gets a bit per kernel ring programmed again (bit i for ring i). A ring that could not be
+  // programmed again stays not ready; kReset when no reset worked.
+  [[nodiscard]] bool reset_ring(uint32_t i, uint32_t* affected);
+  // After a GFX soft reset (15.4 steps 1 to 9) the hardware queues and the KIQ are gone: the host forgets them without sending a packet
+  // (the 7.3 step 14 list then starts them again) and marks every ring not ready.
+  void forget_after_reset();
+  PowerStatus power_status() const { return power_status_; }
 
   // The reason of the last failure (kOk after a success) and its detail.
   GcHostStatus status() const { return status_; }
@@ -144,6 +160,7 @@ class AmdNavi3xGcHost final : public IGcInitHost {
   [[nodiscard]] bool build_kiq_mqd();
   [[nodiscard]] bool build_ring_mqd(const GcHostRing& r);
   [[nodiscard]] bool start_gfx_rings();
+  [[nodiscard]] bool reprogram_ring(uint32_t i);
 
   AmdNavi3xGc& gc_;
   driver::ITimeSource& time_;
@@ -153,6 +170,7 @@ class AmdNavi3xGcHost final : public IGcInitHost {
   LoadError load_error_ = LoadError::None;
   QueueStatus queue_status_ = QueueStatus::kOk;
   SubmitStatus submit_status_ = SubmitStatus::kOk;
+  PowerStatus power_status_ = PowerStatus::kOk;
   uint32_t failed_ring_ = 0xFFFFFFFFu;
   uint32_t mapped_ = 0;
   bool kiq_running_ = false;

@@ -540,11 +540,23 @@ CpStatus AmdNavi4xCpRing::build_descriptor(uint32_t doorbell_control_default, ui
   return CpStatus::kOk;
 }
 
+void AmdNavi4xCpRing::force_completion() {
+  kernel::ScopedMutex guard(lock_);
+  if (!ring_ || !fences_) [[unlikely]] return;
+  force_completion_locked();
+}
+
+void AmdNavi4xCpRing::force_completion_locked() {
+  fences_->force_completion();
+  // The slot holds the low 32 bits of the sequence (the RELEASE_MEM of every fence writes 32 bits).
+  context_.writeback->write(ring_->fence_slot(), static_cast<uint32_t>(fences_->last_emitted()));
+}
+
 CpStatus AmdNavi4xCpRing::restore_after_reset() {
   kernel::ScopedMutex guard(lock_);
   if (!ring_ || !fences_ || !saved_) [[unlikely]] return CpStatus::kNotReady;
-  // The jobs on the ring died with the queue: their waiters are released (amd_core marks them failed).
-  fences_->force_completion();
+  // The jobs on the ring died with the queue: their waiters are released (amd_core marks them failed), and the fence memory says so.
+  force_completion_locked();
   const uint64_t wptr = ring_->write_pointer();
   const uint32_t position = ring_->position();
   ring_->words().fill(0u);

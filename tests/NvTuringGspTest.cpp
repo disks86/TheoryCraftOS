@@ -341,8 +341,10 @@ void test_boot(Target target, NvGspVersion version, bool through_bar0) {
   CHECK(irq.start(nullptr, nullptr, "nvturing-gsp-test") == NvTuringDelivery::Polled);
   {
     NvTuringGspVideoEngine video(*rig.setup.allocator);   // outlives the GSP object that holds a pointer to it
+    NvTuringGspDisplay display;                            // so does the display
     NvTuringGsp gsp(rig.setup);
     gsp.set_video(&video);
+    gsp.set_display(&display);
     const NvTuringGspResult r = gsp.start(irq);
     if (!r.ok()) printf("  start: %s (device %s)\n", nv_turing_gsp_status_name(r.status), hardware::nv_gsp::nv_gsp_device_status_name(r.device.status));
     CHECK(r.ok() && gsp.running() && gsp.attached());
@@ -366,6 +368,8 @@ void test_boot(Target target, NvGspVersion version, bool through_bar0) {
     CHECK(gsp.host_result().step == (target.family >= 5 ? NvTuringGspHostStep::None : NvTuringGspHostStep::Engines));
     // The video engine is started only on a running host (NVDEC0 on the host: NvTuringGspHostTest video_engine).
     CHECK(!video.running() && video.video_class() == 0 && gsp.video_result() == NvTuringFifoStatus::Unsupported);
+    // So is the display through GSP-RM (H3: its instance memory is the host's VRAM; the display itself: NvTuringGspDisplayTest).
+    CHECK(!display.running() && gsp.display_result() == hardware::nv_evo::NvEvoStatus::Unsupported && display.block().size() == 0);
     // 15.1: unloaded, the vector taken off, every DMA buffer back.
     const NvTuringGspResult s = gsp.stop();
     CHECK(s.ok() && !gsp.running() && gsp.device() == nullptr && !gsp.attached() && !irq.registered(0x81));

@@ -38,6 +38,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIh.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMetrics.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuStart.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPowerTable.hpp"
 #include "Kernel/Sync.hpp"
@@ -126,7 +127,7 @@ struct PowerReport {
   uint32_t umc_reply = 0;                // GetUMCFWWA's answer (when sent)
 };
 
-class AmdNavi1xPower final : public IAmdNavi1xVideoPower, private amd_fw::ISwsmuStartHooks {
+class AmdNavi1xPower final : public IAmdNavi1xVideoPower, public IAmdNavi1xDisplaySmu, private amd_fw::ISwsmuStartHooks {
  public:
   // `smu` is the mailbox, control and power layer of AmdNavi1xFwDevice.hpp over `device`; `registers` the register BAR (MP1 interrupt
   // registers, RCC_BIF_STRAP0).
@@ -168,6 +169,20 @@ class AmdNavi1xPower final : public IAmdNavi1xVideoPower, private amd_fw::ISwsmu
   bool baco_usable() const { return baco_; }
   const PowerTableInfo& table_info() const { return info_; }
   uint32_t smu_version() const { return smu_version_; }
+
+  // --- 12 step 1, the display's questions (discrete chips with the SMU running; NotSupported otherwise):
+  // the memory-clock levels of the UCLK DPM table (MHz x 1000) and the maximum sustainable clocks: the boot UCLK, SOCCLK and DCEFCLK; for
+  // each clock whose DPM feature runs (UCLK, SOCCLK; DCEFCLK together with DISPCLK, PHYCLK and PIXCLK) GetDcModeMaxDpmFreq, and
+  // GetMaxDpmFreq when that answers 0 (FirmwarePspSmu.md 7.3, step 11 of the SMU 11 sequence); UCLK capped at SOCCLK. A clock without an
+  // answer of its own (DISPCLK, PHYCLK, PIXCLK with DCEF DPM off) is unlimited (0xFFFFFFFF kHz); DPP, DSC and fabric are not reported (0).
+  [[nodiscard]] amd_fw::SmuStatus display_clocks(DisplaySmuClocks* out) override;
+  // 7.2 step 14: the watermark-range table (Watermarks_t, smu::watermarks::kBytes) to the SMU through the driver table.
+  [[nodiscard]] amd_fw::SmuStatus write_watermarks(ConstByteView table) override;
+  // A lit display's clock minimum: SetHardMinByFreq on DCEFCLK, DISPCLK, PIXCLK or PHYCLK, whose DPM runs with the DCEFCLK DPM feature
+  // (NotSupported without it, the clocks then stay at their boot values).
+  [[nodiscard]] amd_fw::SmuStatus display_hard_min(DisplaySmuClock clock, uint32_t mhz) override;
+  // NumOfDisplays.
+  [[nodiscard]] amd_fw::SmuStatus display_count(uint32_t displays) override;
 
   // --- Cyan Skillfish (SMU 11.8): graphics clock 1000..2000 MHz, voltage 700..1129 mV or amd_fw::kNoVoltageOverride (UnforceGfxVid).
   [[nodiscard]] amd_fw::SmuStatus request_gfxclk(uint32_t mhz);

@@ -104,6 +104,15 @@ constexpr uint64_t units_of(uint64_t bytes, uint32_t unit) { return bytes / unit
   if (f.unit == 0 || f.kind != FieldKind::Uint) [[unlikely]] return false;
   return set_raw(words, f, units_of(bytes, f.unit));
 }
+// The size fields of the TA state words and the CR registers (STATE_PDS_SIZEINFO1 / 2, PDS_BGRND3_SIZEINFO, EVENT_PIXEL_PDS_INFO): their
+// UNIT_SIZE counts 32-bit registers (dwords), not bytes as the document's notation says for every field; the VDM and CDM control-stream
+// sizes count bytes (set_bytes). Mesa's reading (consulted, status file open gap "Size units of the TA state and CR registers"): it
+// divides dword counts by these units and byte counts by the control-stream ones, which makes STATE_PDS_SIZEINFO2 usc_sharedsize (16
+// registers) the same unit as VDMCTRL usc_common_size (64 bytes). Takes the byte count and rounds up to whole units.
+[[nodiscard]] inline bool set_register_bytes(ArrayView<uint32_t> words, const Field& f, uint64_t bytes) {
+  if (f.unit == 0 || f.kind != FieldKind::Uint) [[unlikely]] return false;
+  return set_raw(words, f, units_of(bytes, f.unit * 4u));
+}
 
 // The field's fixed value (block headers).
 [[nodiscard]] inline bool set_default(ArrayView<uint32_t> words, const Field& f) {

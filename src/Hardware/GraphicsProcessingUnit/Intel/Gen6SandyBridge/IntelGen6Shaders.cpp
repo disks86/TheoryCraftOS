@@ -49,12 +49,14 @@ uint32_t gen6_scratch_size(uint32_t bytes) {
   return size;
 }
 
-gpu::ShaderError compile_gen6_shader(allocators::IAllocator& allocator, const gpu::ShaderSource& source, gpu::ShaderBinary& out) {
+gpu::ShaderError compile_gen6_shader(allocators::IAllocator& allocator, const gpu::ShaderSource& source, gpu::ShaderBinary& out,
+                                     uint32_t color_targets) {
+  if (color_targets == 0 || color_targets > 8) [[unlikely]] return gpu::ShaderError::Unsupported;
   intel_eu::ShaderBackendConfig config;
   config.fragment_simd = kGen6FragmentSimd;
   const intel_eu::IntelEuShaderBackend backend(allocator, intel_eu::default_device_traits(intel_eu::Generation::Gen6), config);
   gpu::ShaderOptions options;
-  options.color_targets = 1;
+  options.color_targets = color_targets;
   return backend.compile(source, options, out);
 }
 

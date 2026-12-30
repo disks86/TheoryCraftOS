@@ -42,9 +42,11 @@ struct Packer {
   }
 };
 
-bool fill(ArrayView<uint32_t> out, const uint32_t* words, uint32_t count) {
-  if (out.size() < count) [[unlikely]] return false;
-  for (uint32_t i = 0; i < count; ++i) out[i] = words[i];
+template <uint32_t N>
+bool fill(ArrayView<uint32_t> out, const uint32_t (&words)[N]) {
+  if (out.size() < N) [[unlikely]] return false;
+  uint32_t i = 0;
+  for (const uint32_t word : words) out[i++] = word;
   return true;
 }
 
@@ -61,7 +63,7 @@ bool pack_buffer_descriptor(const BufferDescriptor& d, ArrayView<uint32_t> out) 
   w[3] = p.dst_sel(d.dst_sel) | p.put(d.format, 12, 7) | p.put(d.index_stride, 21, 2) | p.flag(d.add_tid, 23) |
          p.flag(true, 24) /* RESOURCE_LEVEL */ | p.put(d.llc_noalloc, 26, 2) | p.put(d.oob_select, 28, 2) | p.put(0, 30, 2) /* TYPE buffer */;
   if (!p.fits) [[unlikely]] return false;
-  return fill(out, w, kBufferDescriptorDwords);
+  return fill(out, w);
 }
 
 bool pack_image_descriptor(Chip chip, const ImageDescriptor& d, bool for_reads, ArrayView<uint32_t> out) {
@@ -91,7 +93,7 @@ bool pack_image_descriptor(Chip chip, const ImageDescriptor& d, bool for_reads, 
          static_cast<uint32_t>((d.meta_address >> 8) & 0xFF) << 24;
   w[7] = static_cast<uint32_t>(d.meta_address >> 16);
   if (!p.fits || (d.tile_swizzle & static_cast<uint32_t>(base) & 0xFF) != 0) [[unlikely]] return false;
-  return fill(out, w, kImageDescriptorDwords);
+  return fill(out, w);
 }
 
 bool pack_sampler_descriptor(const SamplerDescriptor& d, ArrayView<uint32_t> out) {
@@ -107,7 +109,7 @@ bool pack_sampler_descriptor(const SamplerDescriptor& d, ArrayView<uint32_t> out
          p.flag(d.blend_zero_prt, 30);
   w[3] = p.put(d.border_color_ptr, 0, 12) | p.put(d.border_color_type, 30, 2);
   if (!p.fits) [[unlikely]] return false;
-  return fill(out, w, kSamplerDescriptorDwords);
+  return fill(out, w);
 }
 
 }  // namespace hardware::amd_navi2x

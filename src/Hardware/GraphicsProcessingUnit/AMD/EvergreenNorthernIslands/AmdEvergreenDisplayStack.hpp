@@ -51,6 +51,7 @@ class AmdEvergreenDisplayLinks final : public IAmdEvergreenDisplayLinks {
   II2cBus* ddc(uint32_t output) override;
   IDpcdAux* aux(uint32_t output) override;
   II2cBus* aux_i2c(uint32_t output) override;
+  II2cBus* router(uint32_t output) override;
 
  private:
   // One DDC line: each transfer runs RadeonKmsCore's bit-bang code over the line's registers.
@@ -72,6 +73,7 @@ class AmdEvergreenDisplayLinks final : public IAmdEvergreenDisplayLinks {
   [[maybe_unused]] IAtomHost* host_;
   amd_radeon::AmdRadeonI2cDevice device_;
   Ddc ddc_[kMaxOutputs];
+  Ddc router_[kMaxOutputs];   // the router's I2C line of an output behind a usable DDC router
   UniquePointer<amd_radeon::AmdRadeonNativeAux> native_[kMaxOutputs];
 #if defined(__x86_64__)
   UniquePointer<AmdAux> atom_aux_[kMaxOutputs];

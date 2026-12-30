@@ -54,6 +54,7 @@ AmdGfx9Device::AmdGfx9Device(const driver::DriverBindContext& context) : context
 void AmdGfx9Device::release_all() {
   // Reverse order of creation: the engines first (7.12), then the GTT unbinds through the GART, which writes through the VRAM access.
   stop_engines(GfxFiniReason::kUnload);
+  video_ = UniquePointer<AmdGfx9Video>();
   bring_up_ = UniquePointer<AmdGfx9BringUp>();
   engine_platform_ = UniquePointer<AmdGfx9DeviceEngines>();
   fw_ = UniquePointer<AmdGfx9FwDevice>();
@@ -140,6 +141,12 @@ void AmdGfx9Device::start_engines() {
     status_ = "identified, out of memory: engines not started";
     return;
   }
+  engine_platform_->set_vram(heap_.get(), vram_.get(), facts_.layout.vram_start, nbio_.get());
+  // 9.8 / D57: RAS on a RAS chip whose VBIOS reports memory or SRAM ECC (AtomBios.md 9.3).
+  amd_atom::AtomEccInfo ecc;
+  const bool have_ecc = vbios_ && facts_.vbios_read && amd_atom::ecc_from_umc_info(vbios_->image, &ecc) == amd_atom::AtomError::None;
+  facts_.ras = gfx9_ras_config(chip, facts_.vbios_read ? &facts_.vbios : nullptr, have_ecc ? &ecc : nullptr);
+  engine_platform_->set_ras_config(facts_.ras);
   facts_.engine_blocker = engine_platform_->blocker();
   if (facts_.engine_blocker != nullptr) {
     // Nothing written: the probe stays "identified" and facts().engine_blocker says what is missing.
@@ -161,6 +168,7 @@ void AmdGfx9Device::start_engines() {
   p.gart_pde = gart_.pde();
   p.doorbell_bus_address = services.pci->memory_bar(context_.pci_device.address, kDoorbellBar);
   p.doorbell_aperture_bytes = kMinDoorbellApertureBytes;
+  p.gfx_ras = AmdGfx9Ras::supported(chip);   // 15.8 / 18 step 11 on Vega 20, Arcturus, Aldebaran
   // 7.5 step 4: the TCP hash copies the DF 3.6 hash settings (the bring-up writes it on GC 9.4.1 / 9.4.2 only).
   const Optional<UmcDfHash> df_hash = read_df_hash(*mmio_, chip, bases(chip));
   if (df_hash.has_value()) {
@@ -177,9 +185,33 @@ void AmdGfx9Device::start_engines() {
   }
   facts_.engines_running = true;
   status_ = "running";
+  start_video();
+}
+
+void AmdGfx9Device::start_video() {
+  // 18 step 9 (13.2): only the chips whose video engine this unit builds (VCN 1.0, UVD 7); the others are I1.
+  if (!engine_platform_ || !mmio_ || (!vcn1_chip(facts_.identity.chip) && !uvd7_chip(facts_.identity.chip))) return;
+  facts_.video_tried = true;
+  if (!video_) {
+    video_ = UniquePointer<AmdGfx9Video>::make(*context_.services.allocator, mmio_->space(), *context_.services.time, *engine_platform_);
+    if (!video_) [[unlikely]] {
+      facts_.video = VideoReport();
+      facts_.video.step = VideoStep::kOutOfMemory;
+      facts_.video_running = false;
+      return;
+    }
+  }
+  // D60: a video engine that does not come up is reported and left off; the graphics, compute and SDMA engines keep running.
+  facts_.video_running = video_->start(engine_platform_->video_inputs(facts_.gb_addr_config), &facts_.video) == VideoStep::kNone;
+}
+
+void AmdGfx9Device::stop_video(bool keep_buffers) {
+  if (video_) video_->stop(keep_buffers);
+  facts_.video_running = false;
 }
 
 void AmdGfx9Device::stop_engines(GfxFiniReason reason) {
+  stop_video(false);   // the video engine before the blocks it uses (amdgpu: IP blocks fini in reverse order)
   if (bring_up_ && bring_up_->running()) (void)bring_up_->fini(reason);
   facts_.engines_running = bring_up_ && bring_up_->running();
 }
@@ -187,6 +219,7 @@ void AmdGfx9Device::stop_engines(GfxFiniReason reason) {
 bool AmdGfx9Device::suspend() {
   if (!started_) [[unlikely]] return false;
   if (bring_up_ && bring_up_->running()) {
+    stop_video(true);
     const bool ok = bring_up_->suspend();
     return ok;
   }
@@ -368,6 +401,7 @@ bool AmdGfx9Device::resume() {
       return false;
     }
     status_ = "running";
+    start_video();
   }
   return true;
 }
@@ -422,7 +456,8 @@ ResetStatus AmdGfx9Device::reset_asic(const ResetRequest& request, ResetReport* 
   amd_core::ResetMagic magic;
   uint8_t before[amd_core::kResetMagicBytes] = {};
   if (read_gart_magic(before)) (void)magic.record(ConstByteView(before, amd_core::kResetMagicBytes));
-  // 15.4 step 2: every block stopped in the 7.12 order; the PSP stays for the reset.
+  // 15.4 step 2: every block stopped in the 7.12 order (the video engine first); the PSP stays for the reset.
+  stop_video(true);
   report->fini_clean = bring_up_->fini(method == ResetMethod::kMode2 ? GfxFiniReason::kApuMode2Reset : GfxFiniReason::kReset);
   facts_.engines_running = false;
   // Step 3.
@@ -460,6 +495,7 @@ ResetStatus AmdGfx9Device::reset_asic(const ResetRequest& request, ResetReport* 
   if (!resumed) [[unlikely]] return reset_failed(ResetStatus::kResumeFailed, report);
   facts_.engines_running = true;
   status_ = "running";
+  start_video();
   report->status = ResetStatus::kOk;
   return ResetStatus::kOk;
 }

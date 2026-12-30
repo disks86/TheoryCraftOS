@@ -82,15 +82,47 @@ Optional<uint64_t> csa_gds_backup_address(uint64_t csa_gpu, uint64_t csa_bytes, 
   return aligned;
 }
 
+uint32_t job_words(const GfxJob& job) {
+  // Packet sizes (header included): COND_EXEC 5, WRITE_DATA of a register 5, WAIT_REG_MEM 7, CONTEXT_CONTROL 3, FRAME_CONTROL 2,
+  // ACQUIRE_MEM 8, INDIRECT_BUFFER 4, RELEASE_MEM 8.
+  constexpr uint32_t kCondExec = 5, kWriteReg = 5, kWait = 7, kContextControl = 3, kFrameControl = 2, kAcquire = 8, kIb = 4, kRelease = 8;
+  const bool gfx = !job.compute;
+  const bool needs_de_meta = gfx && job.f32_firmware && job.vmid != 0;
+  uint64_t n = 0;
+  n += job.cond_exec ? kCondExec : 0;
+  // The VM switch of 9.5: (MMHUB) semaphore wait, the two base words, REQ / ACK, (MMHUB) semaphore release; counted with the semaphore.
+  n += job.hub != nullptr ? kWait + 2 * kWriteReg + kWait + kWriteReg : 0;
+  n += job.vm_extra.size();
+  n += job.pipeline_sync ? kWait : 0;
+  n += gfx ? kContextControl + 2 * kFrameControl : 0;
+  n += job.memory_sync ? kAcquire : 0;
+  const uint32_t per_ib = kIb + (needs_de_meta ? kDeMetaPacketWords : 0) + (job.set_gds_max_wave_id ? kWriteReg : 0);
+  n += uint64_t{per_ib} * job.ibs.size();
+  // An end and a new begin wherever the TMZ state changes between two IBs.
+  if (gfx && job.per_ib_secure) {
+    for (size_t i = 1; i < job.ibs.size(); ++i) n += job.ibs[i].secure != job.ibs[i - 1].secure ? 2 * kFrameControl : 0;
+  }
+  n += job.user_fence ? kRelease : 0;
+  n += kRelease;
+  return n > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+}
+
 SubmitStatus emit_job(AmdNavi3xGc& gc, AmdCorePm4Writer& w, const GfxJob& job) {
   bool ibs_ok = job.ibs.size() != 0;
-  for (const JobIb& ib : job.ibs) ibs_ok &= ib_ok(ib);
+  bool any_secure = false, any_preemptible = false;
+  for (const JobIb& ib : job.ibs) {
+    ibs_ok &= ib_ok(ib);
+    any_secure |= ib.secure;
+    any_preemptible |= ib.preemptible;
+  }
   const bool needs_de_meta = !job.compute && job.f32_firmware && job.vmid != 0;
+  const bool compute_bad = job.compute && (job.preemptible || job.pre_resume || job.tmz || any_secure || any_preemptible);
   if (!ibs_ok || job.vmid > 15 || w.generation() != amd_core::CpGeneration::kGfx11 || (job.cond_exec && (job.cond_exec_gpu & 3) != 0) ||
-      (job.pipeline_sync && (job.previous_fence_gpu & 3) != 0) || (job.compute && (job.preemptible || job.pre_resume || job.tmz)) ||
+      (job.pipeline_sync && (job.previous_fence_gpu & 3) != 0) || compute_bad ||
       (needs_de_meta && (job.csa_gpu == 0 || (job.csa_gpu & 3) != 0)) ||
-      (job.pre_resume && needs_de_meta && job.de_resume_payload.size() != kDeMetaDwords) || (!job.compute && job.set_gds_max_wave_id))
-      [[unlikely]] {
+      (job.pre_resume && needs_de_meta && job.de_resume_payload.size() != kDeMetaDwords) || (!job.compute && job.set_gds_max_wave_id) ||
+      (job.user_fence && ((job.user_fence_gpu & 7) != 0 || job.user_fence_gpu == 0 || (job.user_fence_gpu >> 48) != 0)) ||
+      (job.per_ib_secure && job.tmz)) [[unlikely]] {
     w.refuse();
     return SubmitStatus::kBadJob;
   }
@@ -106,17 +138,25 @@ SubmitStatus emit_job(AmdNavi3xGc& gc, AmdCorePm4Writer& w, const GfxJob& job) {
       return w.ok() ? SubmitStatus::kBadJob : SubmitStatus::kNoRoom;
     }
   }
+  for (const uint32_t word : job.vm_extra) w.word(word);
   if (job.pipeline_sync) {
     w.wait_memory(job.previous_fence_gpu, job.previous_sequence, 0xFFFFFFFFu, amd_core::WaitFunction::kEqual, kPipelineSyncInterval,
                   job.compute ? amd_core::CpEngine::kMe : amd_core::CpEngine::kPfp);
   }
-  // 3, 4.
+  // 3, 4. The TMZ state of the frame: the job's, or the first IB's when it follows each IB.
+  bool frame_tmz = job.per_ib_secure ? job.ibs[0].secure : job.tmz;
   if (!job.compute) {
     w.context_control(job.context_switch);
-    w.frame_control(false, job.tmz);
+    w.frame_control(false, frame_tmz);
   }
+  if (job.memory_sync) emit_acquire_mem_all(w);
   // 5.
   for (const JobIb& ib : job.ibs) {
+    if (!job.compute && job.per_ib_secure && ib.secure != frame_tmz) {
+      w.frame_control(true, frame_tmz);
+      frame_tmz = ib.secure;
+      w.frame_control(false, frame_tmz);
+    }
     if (needs_de_meta) emit_de_meta(w, job);
     if (job.set_gds_max_wave_id) {
       // The document names SET_CONFIG_REG; GDS_COMPUTE_MAX_WAVE_ID (dword 0x3348) lies outside the 10.3 config range, so it is written
@@ -127,14 +167,17 @@ SubmitStatus emit_job(AmdNavi3xGc& gc, AmdCorePm4Writer& w, const GfxJob& job) {
     amd_core::IbOptions options;
     options.compute = job.compute;
     options.vmid = job.vmid;
-    options.preemptible = !job.compute && job.preemptible;
+    options.preemptible = !job.compute && (job.preemptible || ib.preemptible);
     options.pre_resume = !job.compute && job.pre_resume;
     w.indirect_buffer(ib.gpu, ib.words, options);
   }
   if (cond_count) w.patch_cond_exec(*cond_count);
-  // 6, then the frame end.
+  // The CS user fence (64 bits, no interrupt: the ring fence after it raises the interrupt), then 6 and the frame end.
+  if (job.user_fence) {
+    w.release_mem(job.user_fence_gpu, job.user_fence_value, amd_core::kFenceFlag64Bit | (job.fence_flags & amd_core::kFenceFlagWritebackOnly));
+  }
   w.release_mem(job.fence_gpu, job.sequence, job.fence_flags);
-  if (!job.compute) w.frame_control(true, job.tmz);
+  if (!job.compute) w.frame_control(true, frame_tmz);
   return w.ok() ? SubmitStatus::kOk : SubmitStatus::kNoRoom;
 }
 

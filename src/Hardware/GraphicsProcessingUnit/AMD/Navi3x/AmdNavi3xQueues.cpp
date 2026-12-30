@@ -239,20 +239,26 @@ QueueStatus map_kernel_queues_kiq(amd_core::AmdCoreKiq& kiq, const ChipInfo& chi
   QueueStatus s = from_kiq(kiq.set_resources(mask, cleaner_shader_gpu));
   if (s != QueueStatus::kOk) [[unlikely]] return s;
   for (const KernelQueueBinding& q : queues) {
-    amd_core::MapQueue m;
-    m.queue = q.slot.queue;
-    m.pipe = q.slot.pipe;
-    m.me = q.slot.me;
-    m.engine = engine_of(q.slot);
-    m.vmid = 0;
-    m.queue_type = 0;
-    m.doorbell_slot = doorbell::slot(q.slot.doorbell_index);
-    m.mqd_address = q.mqd_gpu;
-    m.wptr_address = q.wptr_gpu;
-    s = from_kiq(kiq.map_queue(m));
+    s = map_kernel_queue_kiq(kiq, q);
     if (s != QueueStatus::kOk) [[unlikely]] return s;
   }
   return QueueStatus::kOk;
+}
+
+QueueStatus map_kernel_queue_kiq(amd_core::AmdCoreKiq& kiq, const KernelQueueBinding& q) {
+  const uint32_t wptr_align = q.slot.type == MesQueueType::kCompute ? 7u : 3u;
+  if (!valid_slot(q.slot) || (q.mqd_gpu & 3) != 0 || (q.wptr_gpu & wptr_align) != 0) [[unlikely]] return QueueStatus::kBadConfig;
+  amd_core::MapQueue m;
+  m.queue = q.slot.queue;
+  m.pipe = q.slot.pipe;
+  m.me = q.slot.me;
+  m.engine = engine_of(q.slot);
+  m.vmid = 0;
+  m.queue_type = 0;
+  m.doorbell_slot = doorbell::slot(q.slot.doorbell_index);
+  m.mqd_address = q.mqd_gpu;
+  m.wptr_address = q.wptr_gpu;
+  return from_kiq(kiq.map_queue(m));
 }
 
 QueueStatus map_mes_scheduler_queue_kiq(amd_core::AmdCoreKiq& kiq, uint64_t mqd_gpu, uint64_t wptr_gpu) {

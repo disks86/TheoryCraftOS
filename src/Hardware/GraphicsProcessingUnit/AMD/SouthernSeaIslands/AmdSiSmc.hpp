@@ -131,7 +131,8 @@ class AmdSiSmc {
   // header. On the APUs the header is the system firmware's, read from their SMU RAM (Dpm.md 6.2 step 1).
   [[nodiscard]] SmcStatus smu7_header_word(Smu7HeaderField field, uint32_t* value);
 
-  // 6.4: sends `message` and waits for the result. GFX7 (and the APUs): `argument` goes to SMC_MSG_ARG_0 first when given.
+  // 6.4: sends `message` and waits for the result. `argument`, when given, goes first to SMC_MSG_ARG_0 (GFX7 and the APUs) or SMC_SCRATCH0
+  // (GFX6, PPSMC_MSG_SetEnabledLevels / SetForcedLevels).
   [[nodiscard]] SmcStatus send(uint32_t message);
   [[nodiscard]] SmcStatus send(uint32_t message, uint32_t argument);
   // The reply parameter: SMC_MSG_ARG_0 on GFX7 discrete parts, SMC_SYSCON_MSG_ARG_0 (SMC space) on the APUs. 0 on GFX6 (no such register).
@@ -152,7 +153,7 @@ class AmdSiSmc {
   Generation generation_;
   bool apu_;
   uint32_t ram_limit_ = 0;
-  kernel::Mutex mailbox_mutex_;   // one message at a time: message, poll, result (and the argument on GFX7)
+  kernel::Mutex mailbox_mutex_;   // one message at a time: message, poll, result (and the argument)
 };
 
 // 15.5 decoders, without the registers.

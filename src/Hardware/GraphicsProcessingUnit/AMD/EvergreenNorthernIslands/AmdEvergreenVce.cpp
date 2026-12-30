@@ -149,4 +149,8 @@ void AmdEvergreenVce::wait_fences(uint64_t timeout_us) {
   }
 }
 
+void AmdEvergreenVce::set_mgcg(bool enable) {
+  if (engine_) engine_->set_mgcg(enable);
+}
+
 }  // namespace hardware::amd_evergreen

@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenModes.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenTimingFormula.hpp"
 
 namespace hardware::amd_evergreen {
 namespace {
@@ -24,37 +25,78 @@ namespace {
 constexpr uint8_t kEdidHeader[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
 
 constexpr DisplayTiming dmt(uint32_t clock, uint16_t h, uint16_t hss, uint16_t hse, uint16_t ht, uint16_t v, uint16_t vss, uint16_t vse,
-                            uint16_t vt, bool negative) {
+                            uint16_t vt, bool nhsync, bool nvsync) {
   DisplayTiming t;
   t.clock_khz = clock;
   t.hdisplay = h, t.hsync_start = hss, t.hsync_end = hse, t.htotal = ht;
   t.vdisplay = v, t.vsync_start = vss, t.vsync_end = vse, t.vtotal = vt;
-  t.nhsync = t.nvsync = negative;
+  t.nhsync = nhsync, t.nvsync = nvsync;
   return t;
 }
 
-// VESA DMT 1.0: the progressive modes the established timings name, indexed by bit (byte 35 bit 7 = 0 .. byte 36 bit 0 = 15). A zero
-// clock marks a bit without a progressive DMT mode.
-constexpr DisplayTiming kEstablished[16] = {
-    DisplayTiming(),                                              // 720x400 at 70 Hz (IBM VGA text: no DMT mode)
-    DisplayTiming(),                                              // 720x400 at 88 Hz
-    dmt(25175, 640, 656, 752, 800, 480, 490, 492, 525, true),     // 640x480 at 60 Hz
-    DisplayTiming(),                                              // 640x480 at 67 Hz (Apple Mac II)
-    dmt(31500, 640, 664, 704, 832, 480, 489, 492, 520, true),     // 640x480 at 72 Hz
-    dmt(31500, 640, 656, 720, 840, 480, 481, 484, 500, true),     // 640x480 at 75 Hz
-    dmt(36000, 800, 824, 896, 1024, 600, 601, 603, 625, false),   // 800x600 at 56 Hz
-    dmt(40000, 800, 840, 968, 1056, 600, 601, 605, 628, false),   // 800x600 at 60 Hz
-    dmt(50000, 800, 856, 976, 1040, 600, 637, 643, 666, false),   // 800x600 at 72 Hz
-    dmt(49500, 800, 816, 896, 1056, 600, 601, 604, 625, false),   // 800x600 at 75 Hz
-    DisplayTiming(),                                              // 832x624 at 75 Hz (Apple Mac II)
-    DisplayTiming(),                                              // 1024x768 at 87 Hz interlaced
-    dmt(65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, true),   // 1024x768 at 60 Hz
-    dmt(75000, 1024, 1048, 1184, 1328, 768, 771, 777, 806, true),   // 1024x768 at 70 Hz
-    dmt(78750, 1024, 1040, 1136, 1312, 768, 769, 772, 800, false),  // 1024x768 at 75 Hz
-    dmt(135000, 1280, 1296, 1440, 1688, 1024, 1025, 1028, 1066, false),   // 1280x1024 at 75 Hz
+struct DmtMode {
+  uint8_t refresh_hz;
+  DisplayTiming timing;
 };
 
-constexpr DisplayTiming kFallback[3] = {kEstablished[2], kEstablished[7], kEstablished[12]};
+// VESA DMT 1.0 revision 13: the progressive modes it defines by their own timings (not by CVT), with their nominal rates. The DMT
+// modes defined by CVT are kDmtCvt below; the reduced-blanking variants (other than 1600x900, whose only DMT form is reduced) are not
+// listed, since a standard timing names the standard form.
+constexpr DmtMode kDmt[] = {
+    {60, dmt(25175, 640, 656, 752, 800, 480, 490, 492, 525, true, true)},             //  0
+    {72, dmt(31500, 640, 664, 704, 832, 480, 489, 492, 520, true, true)},             //  1
+    {75, dmt(31500, 640, 656, 720, 840, 480, 481, 484, 500, true, true)},             //  2
+    {85, dmt(36000, 640, 696, 752, 832, 480, 481, 484, 509, true, true)},             //  3
+    {56, dmt(36000, 800, 824, 896, 1024, 600, 601, 603, 625, false, false)},          //  4
+    {60, dmt(40000, 800, 840, 968, 1056, 600, 601, 605, 628, false, false)},          //  5
+    {72, dmt(50000, 800, 856, 976, 1040, 600, 637, 643, 666, false, false)},          //  6
+    {75, dmt(49500, 800, 816, 896, 1056, 600, 601, 604, 625, false, false)},          //  7
+    {85, dmt(56250, 800, 832, 896, 1048, 600, 601, 604, 631, false, false)},          //  8
+    {60, dmt(65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, true, true)},         //  9
+    {70, dmt(75000, 1024, 1048, 1184, 1328, 768, 771, 777, 806, true, true)},         // 10
+    {75, dmt(78750, 1024, 1040, 1136, 1312, 768, 769, 772, 800, false, false)},       // 11
+    {85, dmt(94500, 1024, 1072, 1168, 1376, 768, 769, 772, 808, false, false)},       // 12
+    {75, dmt(108000, 1152, 1216, 1344, 1600, 864, 865, 868, 900, false, false)},      // 13
+    {60, dmt(74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, false, false)},       // 14
+    {60, dmt(108000, 1280, 1376, 1488, 1800, 960, 961, 964, 1000, false, false)},     // 15
+    {85, dmt(148500, 1280, 1344, 1504, 1728, 960, 961, 964, 1011, false, false)},     // 16
+    {60, dmt(108000, 1280, 1328, 1440, 1688, 1024, 1025, 1028, 1066, false, false)},  // 17
+    {75, dmt(135000, 1280, 1296, 1440, 1688, 1024, 1025, 1028, 1066, false, false)},  // 18
+    {85, dmt(157500, 1280, 1344, 1504, 1728, 1024, 1025, 1028, 1072, false, false)},  // 19
+    {60, dmt(85500, 1360, 1424, 1536, 1792, 768, 771, 777, 795, false, false)},       // 20
+    {60, dmt(108000, 1600, 1624, 1704, 1800, 900, 901, 904, 1000, false, false)},     // 21 (reduced blanking)
+    {60, dmt(162000, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, false, false)},  // 22
+    {65, dmt(175500, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, false, false)},  // 23
+    {70, dmt(189000, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, false, false)},  // 24
+    {75, dmt(202500, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, false, false)},  // 25
+    {85, dmt(229500, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, false, false)},  // 26
+    {60, dmt(204750, 1792, 1920, 2120, 2448, 1344, 1345, 1348, 1394, true, false)},   // 27
+    {75, dmt(261000, 1792, 1888, 2104, 2456, 1344, 1345, 1348, 1417, true, false)},   // 28
+    {60, dmt(218250, 1856, 1952, 2176, 2528, 1392, 1393, 1396, 1439, true, false)},   // 29
+    {75, dmt(288000, 1856, 1984, 2208, 2560, 1392, 1393, 1396, 1500, true, false)},   // 30
+    {60, dmt(148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, false, false)},  // 31
+    {60, dmt(234000, 1920, 2048, 2256, 2600, 1440, 1441, 1444, 1500, true, false)},   // 32
+    {75, dmt(297000, 1920, 2064, 2288, 2640, 1440, 1441, 1444, 1500, true, false)},   // 33
+};
+
+// The DMT modes DMT defines as the CVT standard-blanking timing, at 60, 75 and 85 Hz.
+struct DmtCvtSize {
+  uint16_t width, height;
+  CvtAspect aspect;
+};
+constexpr DmtCvtSize kDmtCvt[] = {
+    {1280, 768, CvtAspect::R15x9},  {1280, 800, CvtAspect::R16x10},  {1400, 1050, CvtAspect::R4x3},  {1440, 900, CvtAspect::R16x10},
+    {1680, 1050, CvtAspect::R16x10}, {1920, 1200, CvtAspect::R16x10}, {2560, 1600, CvtAspect::R16x10},
+};
+constexpr uint8_t kDmtCvtRates[] = {60, 75, 85};
+
+// The established timing bits (byte 35 bit 7 = 0 .. byte 36 bit 0 = 15) as indices into kDmt; -1 marks a bit without a progressive
+// DMT mode (720x400 at 70 and 88 Hz, IBM VGA text; 640x480 at 67 Hz and 832x624 at 75 Hz, Apple Mac II; 1024x768 at 87 Hz
+// interlaced).
+constexpr int8_t kEstablished[16] = {-1, -1, 0, -1, 1, 2, 4, 5, 6, 7, -1, -1, 9, 10, 11, 18};
+
+constexpr uint32_t kFallback[3] = {0, 5, 9};   // 640x480, 800x600 and 1024x768 at 60 Hz
+constexpr DisplayTiming kFallbackTimings[3] = {kDmt[kFallback[0]].timing, kDmt[kFallback[1]].timing, kDmt[kFallback[2]].timing};
 
 // Appends `t` unless the list holds it already; false when the list is full.
 bool add_unique(ArrayView<DisplayTiming> out, uint32_t* count, const DisplayTiming& t) {
@@ -170,6 +212,35 @@ uint32_t edid_timings(ConstByteView edid, ArrayView<DisplayTiming> out) {
     if ((established & (0x8000u >> bit)) == 0 || !established_timing(bit, &t)) continue;
     if (!add_unique(out, &count, t)) return count;
   }
+  const EdidFormulaRules rules = edid_formula_rules(edid);
+  for (uint32_t i = 0; i < edid::kStandardCount; ++i) {
+    DisplayTiming t;
+    const uint32_t at = edid::kStandardOffset + 2 * i;
+    if (!edid_standard_timing(edid[at], edid[at + 1], rules, &t)) continue;
+    if (!add_unique(out, &count, t)) return count;
+  }
+  // The display descriptors of the base block (bytes 0-2 zero, byte 3 the tag): standard timing identifiers, then CVT 3-byte codes
+  // (byte 5 the CVT version, 1).
+  for (uint32_t pass = 0; pass < 2; ++pass) {
+    for (uint32_t slot = 0; slot < edid::kBaseDtdCount; ++slot) {
+      const ConstByteView d = edid.subview(edid::kBaseDtdOffset + slot * edid::kDtdBytes, edid::kDtdBytes);
+      if (d[0] != 0 || d[1] != 0 || d[2] != 0) continue;
+      if (pass == 0 && d[3] == edid::kTagStandardTimings) {
+        for (uint32_t i = 0; i < edid::kDescriptorStandardCount; ++i) {
+          DisplayTiming t;
+          if (!edid_standard_timing(d[5 + 2 * i], d[6 + 2 * i], rules, &t)) continue;
+          if (!add_unique(out, &count, t)) return count;
+        }
+      } else if (pass == 1 && d[3] == edid::kTagCvtCodes && d[5] == 1) {
+        for (uint32_t i = 0; i < edid::kDescriptorCvtCount; ++i) {
+          DisplayTiming modes[5];
+          const uint32_t n = edid_cvt_code_timings(d.subview(6 + 3 * i, 3), ArrayView<DisplayTiming>(modes, 5));
+          for (uint32_t m = 0; m < n; ++m)
+            if (!add_unique(out, &count, modes[m])) return count;
+        }
+      }
+    }
+  }
   return count;
 }
 
@@ -208,12 +279,102 @@ bool edid_sink_facts(ConstByteView edid, EdidSinkFacts* out) {
 }
 
 bool established_timing(uint32_t bit, DisplayTiming* out) {
-  if (bit >= 16 || kEstablished[bit].clock_khz == 0) return false;
-  *out = kEstablished[bit];
+  if (bit >= 16 || kEstablished[bit] < 0) return false;
+  *out = kDmt[kEstablished[bit]].timing;
   return true;
 }
 
-ArrayView<const DisplayTiming> fallback_timings() { return ArrayView<const DisplayTiming>(kFallback, 3); }
+ArrayView<const DisplayTiming> fallback_timings() { return ArrayView<const DisplayTiming>(kFallbackTimings, 3); }
+
+bool dmt_timing(uint32_t width, uint32_t height, uint32_t refresh_hz, DisplayTiming* out) {
+  for (const DmtMode& m : kDmt) {
+    if (m.timing.hdisplay == width && m.timing.vdisplay == height && m.refresh_hz == refresh_hz) {
+      *out = m.timing;
+      return true;
+    }
+  }
+  for (const DmtCvtSize& c : kDmtCvt) {
+    if (c.width != width || c.height != height) continue;
+    for (uint8_t rate : kDmtCvtRates)
+      if (rate == refresh_hz) return cvt_timing(width, height, refresh_hz, c.aspect, CvtBlanking::Standard, out);
+  }
+  return false;
+}
+
+EdidFormulaRules edid_formula_rules(ConstByteView base) {
+  EdidFormulaRules r;
+  if (base.size() < edid::kBlockBytes || base[18] != 1) [[unlikely]] return r;
+  r.revision = base[19];
+  r.gtf = r.revision < 4 && (base[edid::kFeatureOffset] & 1) != 0;
+  for (uint32_t i = 0; i < edid::kBaseDtdCount; ++i) {
+    const ConstByteView d = base.subview(edid::kBaseDtdOffset + i * edid::kDtdBytes, edid::kDtdBytes);
+    // A display descriptor: bytes 0-2 zero, byte 3 the tag. A range-limits descriptor with byte 10 = 0x02 carries the secondary curve:
+    // byte 12 the start frequency / 2 kHz, 13 C x 2, 14-15 M, 16 K, 17 J x 2.
+    if (d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != edid::kTagRangeLimits || d[10] != 0x02) continue;
+    r.secondary_gtf = true;
+    r.secondary_start_hz = uint32_t{d[12]} * 2000;
+    r.secondary.c_x2 = d[13];
+    r.secondary.m = static_cast<uint16_t>(d[14] | (uint32_t{d[15]} << 8));
+    r.secondary.k = d[16];
+    r.secondary.j_x2 = d[17];
+    break;
+  }
+  return r;
+}
+
+bool edid_standard_timing(uint8_t byte0, uint8_t byte1, const EdidFormulaRules& rules, DisplayTiming* out) {
+  const uint32_t code = (uint32_t{byte0} << 8) | byte1;
+  if (code == 0x0101 || code == 0x0000 || code == 0x2020 || byte0 == 0) return false;   // unused
+  const uint32_t width = (uint32_t{byte0} + 31) * 8;
+  const uint32_t rate = (byte1 & 0x3Fu) + 60;
+  uint32_t height = 0;
+  CvtAspect aspect = CvtAspect::Other;
+  switch (byte1 >> 6) {
+    case 0:
+      if (rules.revision >= 3) {
+        height = width * 10 / 16, aspect = CvtAspect::R16x10;
+      } else {
+        height = width;   // 1:1 before EDID 1.3
+      }
+      break;
+    case 1: height = width * 3 / 4, aspect = CvtAspect::R4x3; break;
+    case 2: height = width * 4 / 5, aspect = CvtAspect::R5x4; break;
+    default: height = width * 9 / 16, aspect = CvtAspect::R16x9; break;
+  }
+  if (dmt_timing(width, height, rate, out)) return true;
+  if (rules.revision >= 4) return cvt_timing(width, height, rate, aspect, CvtBlanking::Standard, out);
+  if (!rules.gtf) return false;
+  const bool secondary = rules.secondary_gtf && gtf_line_rate_hz(height, rate) >= rules.secondary_start_hz;
+  return gtf_timing(width, height, rate, secondary ? rules.secondary : GtfParameters(), out);
+}
+
+uint32_t edid_cvt_code_timings(ConstByteView code, ArrayView<DisplayTiming> out) {
+  if (code.size() < 3) [[unlikely]] return 0;
+  if (code[0] == 0 && code[1] == 0 && code[2] == 0) return 0;          // unused
+  if ((code[1] & 0x03) != 0 || (code[2] & 0x80) != 0) [[unlikely]] return 0;   // reserved bits
+  const uint32_t height = ((uint32_t{code[0]} | ((uint32_t{code[1]} & 0xF0) << 4)) + 1) * 2;
+  uint32_t width = 0;
+  CvtAspect aspect = CvtAspect::R4x3;
+  switch ((code[1] >> 2) & 3) {
+    case 0: width = height * 4 / 3; break;
+    case 1: width = height * 16 / 9, aspect = CvtAspect::R16x9; break;
+    case 2: width = height * 16 / 10, aspect = CvtAspect::R16x10; break;
+    default: width = height * 15 / 9, aspect = CvtAspect::R15x9; break;
+  }
+  struct Rate {
+    uint8_t bit, hz;
+    CvtBlanking blanking;
+  };
+  constexpr Rate kRates[] = {{0x10, 50, CvtBlanking::Standard}, {0x08, 60, CvtBlanking::Standard}, {0x04, 75, CvtBlanking::Standard},
+                             {0x02, 85, CvtBlanking::Standard}, {0x01, 60, CvtBlanking::Reduced}};
+  uint32_t count = 0;
+  for (const Rate& r : kRates) {
+    if ((code[2] & r.bit) == 0 || count >= out.size()) continue;
+    DisplayTiming t;
+    if (cvt_timing(width, height, r.hz, aspect, r.blanking, &t)) out[count++] = t;
+  }
+  return count;
+}
 
 DisplayTiming timing_of(const amd_atom::AtomMode& m) {
   DisplayTiming t;

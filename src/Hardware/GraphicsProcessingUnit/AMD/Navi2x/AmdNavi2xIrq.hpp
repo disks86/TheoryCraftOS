@@ -38,7 +38,9 @@ namespace hardware::amd_navi2x {
 
 inline constexpr uint32_t kIhDoorbellNumber = 0x178;               // 4.1 (64-bit doorbell number)
 inline constexpr uint32_t kIhClkSoftOverrides = 0xFC000000u;       // 14.2 step 5: IH_CLK_CTRL [31:26]
-inline constexpr uint32_t kIhChickenGfx103Index = 0x018D;          // 14.2 step 1: IH_CHICKEN at 0x048B4 (OSSSYS segment 0)
+// 14.2 step 1: IH_CHICKEN at its GFX10.3 location 0x048B4 (OSSSYS segment 0, index 0x018D; the companion's IH_CHICKEN_Sienna_Cichlid).
+inline constexpr uint32_t kIhChickenGfx103Index = reg::oss::kIhChickenSiennaCichlid.index;
+static_assert(reg::oss::kIhChickenSiennaCichlid.segment == 0 && reg::oss::kIhChickenSiennaCichlid.index == 0x018D);
 
 // 14.2: the IH register layout of an OSSSYS 5.x version: AmdgpuCore's OSSSYS 5 layout with IH_CHICKEN moved to its GFX10.3 location
 // on 5.0.3, 5.2.0 and 5.2.1, and without IH_CHICKEN on the others (their bring-up never sets the GPA bit). nullptr for another version.

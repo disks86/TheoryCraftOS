@@ -27,7 +27,9 @@
 // which is what the engine predicts from. A reference whose surface does not hold its picture (it was decoded on the CPU) is replaced as above and
 // counted. A sequence the engine is not given (beyond 4096 x 4096 or not 4:2:0) is decoded on the CPU.
 //
-// The other codecs of the method tables (H.264, HEVC, VP8, VP9, VC-1, MPEG-4, AV1) are not offered: create_decoder() refuses them (status file E10).
+// VP9: NvTegraVp9Decoder (NvTegraVp9.hpp). VC-1: NvTegraVc1Decoder (NvTegraVc1.hpp). HEVC: NvTegraHevcDecoder (NvTegraHevc.hpp). The other codecs
+// of the method tables (H.264, VP8, MPEG-4) and AV1 are not offered: create_decoder() refuses them (status file E10). Encoding goes to the NVENC
+// device set with set_encoder() (NvTegraNvenc.hpp).
 //
 // Concurrency: a decoder is used by one thread at a time; several decoders may run on several threads (the link serializes the engine). The device
 // may be shut down while decoders live: they then refuse every packet (Invalid) and give nothing back.
@@ -126,12 +128,21 @@ class NvTegraVideoDevice final : public IVideoCodecDevice {
   UniquePointer<IVideoEncoder> create_encoder(const EncoderConfig& config) override;
   const char* engine_summary() const override { return summary_.c_str(); }
 
-  // Why the last create_decoder() returned nothing ("" when it did not fail).
+  // Why the last create_decoder() or create_encoder() returned nothing ("" when it did not fail).
   const char* last_error() const { return last_error_; }
 
+  // The device create_encoder() hands encoding sessions to (the instance's NVENC device, NvTegraNvenc.hpp), or null for none; info() lists its
+  // encode codecs. It must stay alive until it is replaced here or this device is shut down.
+  void set_encoder(IVideoCodecDevice* encoder);
+
  private:
+  // A decoder made for create_decoder(): its session opened, or nothing (last_error_ says why).
+  template <typename Decoder>
+  UniquePointer<IVideoDecoder> made(UniquePointer<Decoder> decoder);
+
   SharedPointer<NvTegraNvdecLink> link_;
   allocators::IAllocator* allocator_ = nullptr;
+  IVideoCodecDevice* encoder_ = nullptr;
   VideoCodecInfo info_;
   FixedString<96> summary_;
   const char* last_error_ = "";

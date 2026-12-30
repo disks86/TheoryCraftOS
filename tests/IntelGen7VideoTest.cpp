@@ -523,14 +523,14 @@ void test_device(const VideoChip& chip) {
   const uint32_t codecs = codec_mask(VideoCodec::Mpeg2) | codec_mask(VideoCodec::H264) | codec_mask(VideoCodec::Vc1) | codec_mask(VideoCodec::Mjpeg);
   CHECK_EQ(info.decode_codecs, codecs);
   CHECK_EQ(info.accelerated_decode_codecs, codecs);
-  CHECK_EQ(info.encode_codecs, 0);
+  CHECK_EQ(info.encode_codecs, codec_mask(VideoCodec::H264));   // the encoder session (IntelGen7AvcEncodeTest)
+  CHECK_EQ(info.accelerated_encode_codecs, codec_mask(VideoCodec::H264));
   CHECK_EQ(info.max_width, 4096);
   CHECK(video->can_decode(VideoCodec::Mpeg2) && video->can_decode(VideoCodec::H264) && video->can_decode(VideoCodec::Vc1) &&
-        !video->can_decode(VideoCodec::Vp9) &&
-        !video->can_encode(VideoCodec::H264));
+        !video->can_decode(VideoCodec::Vp9) && video->can_encode(VideoCodec::H264) && !video->can_encode(VideoCodec::Mpeg2));
   CHECK(strstr(video->name(), chip.haswell ? "Haswell" : chip.bay_trail ? "Bay Trail" : "Ivy Bridge") != nullptr);
   CHECK(strstr(video->engine_summary(), "MPEG-2") != nullptr);
-  // Refusals: another codec, a size past the engine's, a codec configuration, an encoder.
+  // Refusals: another codec, a size past the engine's, a codec configuration, an encoder of no size or of another codec.
   CHECK(!video->create_decoder(i420(VideoCodec::Vp9)));
   CHECK(!video->create_decoder(i420(VideoCodec::Hevc)));
   DecoderConfig big = i420();
@@ -542,6 +542,10 @@ void test_device(const VideoChip& chip) {
   CHECK(!video->create_decoder(with_config));
   EncoderConfig e;
   e.codec = VideoCodec::H264;
+  CHECK(!video->create_encoder(e));
+  e.codec = VideoCodec::Mpeg2;
+  e.width = 64;
+  e.height = 48;
   CHECK(!video->create_encoder(e));
   UniquePointer<IVideoDecoder> d = video->create_decoder(i420());
   CHECK(d);

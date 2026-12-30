@@ -78,9 +78,18 @@ bool pitch_valid(TileMode mode, uint32_t pitch);
 // The byte offset of the pixel at `x` (bytes for Linear, X and Y; pixels for W) and row `y` of a buffer with `pitch` bytes per row
 // (W: the doubled pitch of 9.7). Empty for an invalid pitch, x beyond the pitch, HiZ (opaque), or an offset above 2^48.
 Optional<uint64_t> tiled_offset(TileMode mode, uint32_t pitch, uint32_t x, uint32_t y);
-// The same with the CPU-side bit-6 swizzle of 9.6 applied (X uses the 9/10 mode, Y the 9 mode, W and Linear none; `swizzling` says
-// whether set-up turned it on).
+// The same with the CPU-side bit-6 swizzle of 9.6 applied (X uses the 9/10 mode, Y and W the 9 mode, Linear none; `swizzling` says
+// whether set-up turned it on). 9.6 names the X and Y modes only; that W-tiled stencil is swizzled like Y is the reference driver's
+// CPU stencil mapping (status file, open gap "W tiling and the swizzle"), and is what lets 11.11's Y-tiled view of a stencil buffer
+// reach the same bytes as the stencil unit.
 Optional<uint64_t> cpu_offset(TileMode mode, uint32_t pitch, uint32_t x, uint32_t y, bool swizzling);
+
+// 11.11: a W-tiled stencil buffer read or rendered as a Y-tiled R8 surface of the same memory and pitch (twice as wide, half as tall).
+// Pixel (x, y) of that view is pixel (wx, wy) of the stencil buffer, wx = ((x & ~0xB) >> 1) | ((y & 1) << 2) | (x & 1),
+// wy = ((y & ~1) << 1) | ((x & 8) >> 2) | ((x & 2) >> 1); the reverse is w_to_stencil_view. Both are bijections tile for tile: an 8 x 4
+// block of the stencil buffer (wx >> 3, wy >> 2) is a 16 x 2 block of the view (x >> 4, y >> 1).
+void stencil_view_to_w(uint32_t x, uint32_t y, uint32_t* wx, uint32_t* wy);
+void w_to_stencil_view(uint32_t wx, uint32_t wy, uint32_t* x, uint32_t* y);
 
 // 9.7: the pitch of a W-tiled stencil buffer `width` pixels wide: twice the width rounded up to whole 64-pixel tiles. 3DSTATE_STENCIL_BUFFER
 // takes this value minus one. Empty for a width of 0 or above the 8192 of section 1.
@@ -152,7 +161,10 @@ struct SurfaceLayout {
 // Where layer (or 3D slice) `layer` of `level` starts, in samples. False if either is out of range.
 [[nodiscard]] bool image_position(const SurfaceLayout& layout, uint32_t level, uint32_t layer, uint32_t* x, uint32_t* y);
 
-// The sample of a 4x interleaved surface for pixel (x, y) and sample s (9.8: x * 2 + (s & 1), y * 2 + (s >> 1)). False for s > 3.
+// Where sample s of pixel (x, y) of a 4x interleaved surface is in its single-sampled view (11.11: X' = ((x & ~1) << 1) | ((s & 1) << 1) |
+// (x & 1), Y' = ((y & ~1) << 1) | (s & 2) | (y & 1): the samples of a 2 x 2 block of pixels are interleaved in a 4 x 4 block of the view.
+// 9.8 describes each pixel's samples as one 2 x 2 block, which 11.11's formula of the hardware's layout contradicts: status file). False
+// for s > 3 or a pixel past the largest surface.
 [[nodiscard]] bool interleaved_sample(uint32_t x, uint32_t y, uint32_t s, uint32_t* sx, uint32_t* sy);
 
 // How the hardware is pointed at one image: the byte offset of the tile (linear: the element) that contains its start, and the remainder

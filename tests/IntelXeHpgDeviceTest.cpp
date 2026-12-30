@@ -366,6 +366,11 @@ void test_failures() {
                  XeHpgStatus::Invalid, __LINE__);
   expect_failure(kMtl, [](FakeXeHpgBoard& b) { b.execlists.set_silent(0x1c8000, true); }, DeviceStep::DefaultContext,
                  XeHpgStatus::Timeout, __LINE__);
+  // 13.4: an ATS-M virtual function (VF_CAP_REG bit 0) is not driven as a physical function; a dead VF_CAP_REG is Dead.
+  expect_failure(0x56C0, [](FakeXeHpgBoard& b) { b.bar0.regs.poke(0x1901f8, 1); }, DeviceStep::Identify, XeHpgStatus::Unsupported,
+                 __LINE__);
+  expect_failure(0x56C0, [](FakeXeHpgBoard& b) { b.bar0.regs.poke(0x1901f8, 0xffffffffu); }, DeviceStep::Identify, XeHpgStatus::Dead,
+                 __LINE__);
   // Unknown device: refused before anything is touched.
   {
     FakeXeHpgBoard b(0x1234, kSmallBar);

@@ -35,6 +35,7 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7DefaultContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Mfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Ppgtt.hpp"
 #include "Kernel/Sync.hpp"
@@ -104,6 +105,17 @@ enum class Gen7VideoFailure : uint8_t {
 };
 const char* gen7_video_failure_name(Gen7VideoFailure failure);
 
+// A session's context on the render engine (the encoder's motion estimation, Video companion section 7 step 1): a context image of its
+// own, started as the golden image, and the privileged start-up batch of section 11 "Context start-up state" (the L3 configuration
+// with the URB and the data cluster, GPGPU selected) run before each of the session's batches, as IntelGen7GraphicsDevice does.
+struct Gen7VideoRenderContext {
+  Gen7GgttObject image, setup;
+  bool image_valid = false;      // the engine has saved into the image (no restore inhibit from then on)
+  uint64_t l3_generation = 0;
+  uint32_t tlb_scratch_ggtt = 0; // the PIPE_CONTROL target of the session's flushes
+  bool valid() const { return image.ggtt != 0; }
+};
+
 class IntelGen7VideoEngine {
  public:
   // `device` is the started GT; it outlives the engine. `swizzle`: the memory controller swizzles bit 6 (section 7 step 7).
@@ -137,6 +149,14 @@ class IntelGen7VideoEngine {
   // ring and waits for it. The caller cleans the buffers the batch reads and invalidates those it reads back. `hang` is the session's
   // hang accounting.
   [[nodiscard]] Gen7VideoFailure run(const Gen7VideoBuffer& batch, Gen7ContextHangState& hang);
+  // A render context for a session (false: OutOfMemory or Refused, nothing left behind), and back. The engine keeps a reference to
+  // each live context (at most kMaxRenderContexts) and releases its GGTT objects at shutdown(), while the GT still exists, so that a
+  // session outliving the device holds nothing of the GT's.
+  static constexpr uint32_t kMaxRenderContexts = 16;
+  [[nodiscard]] bool create_render_context(Gen7VideoRenderContext& context, Gen7VideoFailure* failure = nullptr);
+  void release_render_context(Gen7VideoRenderContext& context);
+  // As run(), on the render ring in `context`: the context's start-up batch, then `batch` (non-privileged, in this space).
+  [[nodiscard]] Gen7VideoFailure run_render(const Gen7VideoBuffer& batch, Gen7VideoRenderContext& context, Gen7ContextHangState& hang);
 
   // For tests and the log.
   const IntelGen7Ppgtt* space() const { return ppgtt_.get(); }
@@ -165,6 +185,7 @@ class IntelGen7VideoEngine {
   Gen7VideoFailure failure_ = Gen7VideoFailure::None;
   intel_mem::MemStatus failure_status_ = intel_mem::MemStatus::Ok;
   uint64_t jobs_ = 0, failed_jobs_ = 0;   // atomic
+  Gen7VideoRenderContext* render_contexts_[kMaxRenderContexts] = {};   // the live ones (space_lock_)
 };
 
 }  // namespace hardware::intel_gen7

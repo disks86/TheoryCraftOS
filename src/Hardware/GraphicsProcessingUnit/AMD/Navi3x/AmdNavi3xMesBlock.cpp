@@ -262,6 +262,10 @@ bool AmdNavi3xMesBlock::start() {
   in.event_log_gpu = event_log_.gpu;
   in.firmware_contexts = config_.firmware_contexts;
   in.limit_single_process = config_.limit_single_process;
+  if (config_.kernel_queues_disabled) {
+    in.kernel_vmids_gfxhub = kOnlyGartVmidMask;
+    in.kernel_vmids_mmhub = kOnlyGartVmidMask;
+  }
   queue_status_ = mes_hw_resources(*config_.chip, gc_block_.topology(), in, &resources_);
   if (queue_status_ != QueueStatus::kOk) [[unlikely]] {
     stop();

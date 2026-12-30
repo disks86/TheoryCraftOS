@@ -21,7 +21,9 @@
 // stores, then a USC task started by DOUTU). The bit positions are typed here from the packing table of PowerVrRogue.PdsIsa.md, not taken from
 // the generated header, so the model checks the encoder independently.
 //
-// Modelled: DOUT (DOUTD DMA, DOUTW 64-bit writes with the lower / upper / both halves, DOUTU), DDMAD (address = src2 + src0 * src1), ADD32,
+// Modelled: DOUT (DOUTD DMA, DOUTW 64-bit writes with the lower / upper / both halves, DOUTU, DOUTI: its source word recorded for a TSP
+// model, ISSUE bit 63 counted as the last-issue flag), DDMAD (address = src2 + src0 * src1, any byte
+// address: the dwords it fetches are the bytes from that address on), ADD32,
 // ADD64, LIMM, IDIV, HALT, NOP, WDF, and the END flag. Anything else stops the run as an unknown instruction.
 #pragma once
 #include <stdint.h>
@@ -44,6 +46,7 @@ class FakePds {
 
   // What the program did.
   std::vector<uint64_t> doutu;           // DOUTU source words in order
+  std::vector<uint64_t> douti;           // DOUTI source words in order
   bool doutu_end = false;                // the last DOUTU carried END
   uint32_t last_issue_count = 0;         // DOUTD / DOUTW / DDMAD words with their last-issue flag
   bool last_issue_on_final = false;      // the final data write carried the flag
@@ -92,6 +95,9 @@ class FakePds {
         } else if (dst == 2) {   // DOUTU
           doutu.push_back(s0);
           doutu_end = end;
+        } else if (dst == 4) {   // DOUTI
+          douti.push_back(s0);
+          note_write(static_cast<uint32_t>(s0 >> 63));
         } else {
           return Result::Unknown;
         }
@@ -109,10 +115,11 @@ class FakePds {
         const uint64_t base = s2 + uint64_t{s0} * s1;
         const uint32_t ao = bits32(s3, 25, 13), count = bits32(s3, 11, 0);
         std::vector<uint32_t>& store = bits32(s3, 28, 28) ? common : unified;
+        // A byte-addressed DMA of `count` dwords: the bytes base .. base + 4 * count - 1, little-endian, from the dword-keyed memory.
         for (uint32_t k = 0; k < count; ++k) {
-          auto it = memory.find(base + 4ull * k);
-          if (it == memory.end() || ao + k >= store.size()) return Result::BadMemory;
-          store[ao + k] = it->second;
+          uint32_t value = 0;
+          if (!read_bytes(base + 4ull * k, &value) || ao + k >= store.size()) return Result::BadMemory;
+          store[ao + k] = value;
         }
         note_write(bits32(s3, 31, 31));
         if (bits(w, 26, 26)) return Result::Ended;
@@ -168,6 +175,21 @@ class FakePds {
     if (code >= 0x80 && code <= 0x9F) { *out = temps[code - 0x80]; return true; }
     if (code >= 0xC0 && code <= 0xDF) { *out = ptemps[code - 0xC0]; return true; }
     return false;
+  }
+  // The four bytes at any byte address, little-endian: one dword of `memory` when aligned, else the two dwords it straddles (both must exist).
+  bool read_bytes(uint64_t address, uint32_t* out) const {
+    const uint64_t aligned = address & ~uint64_t{3};
+    const uint32_t shift = static_cast<uint32_t>(address & 3) * 8;
+    auto low = memory.find(aligned);
+    if (low == memory.end()) return false;
+    if (shift == 0) {
+      *out = low->second;
+      return true;
+    }
+    auto high = memory.find(aligned + 4);
+    if (high == memory.end()) return false;
+    *out = (low->second >> shift) | (high->second << (32 - shift));
+    return true;
   }
   bool temp32(uint32_t code, uint32_t* out) const {
     if (code > 0x1F) return false;
