@@ -27,13 +27,17 @@ bool decode_audio(ConstByteView data, AudioData* out, AudioFileFormat* detected)
     case AudioFileFormat::Wav: return decode_wav(data, out);
     case AudioFileFormat::Aiff: return decode_aiff(data, out);
     case AudioFileFormat::Au: return decode_au(data, out);
-    case AudioFileFormat::Flac: return decode_flac(data, out);
+    case AudioFileFormat::Flac: return (data.size() >= 4 && data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S') ? decode_ogg_flac(data, out) : decode_flac(data, out);
     case AudioFileFormat::Vorbis: return decode_vorbis(data, out);
     case AudioFileFormat::Opus: return decode_opus(data, out);
     case AudioFileFormat::Mp3: return decode_mp3(data, out);
     case AudioFileFormat::Aac: return decode_aac(data, out);
     case AudioFileFormat::Mp4: return decode_mp4_audio(data, out);
     case AudioFileFormat::Webm: return decode_webm_audio(data, out);
+    case AudioFileFormat::WavPack: return decode_wavpack(data, out);
+    case AudioFileFormat::Tta: return decode_tta(data, out);
+    case AudioFileFormat::Qoa: return decode_qoa(data, out);
+    case AudioFileFormat::Caf: return decode_caf(data, out);
     case AudioFileFormat::Midi:   // not a recording: it is played by synthesizing (see Midi/MidiStream.hpp)
     case AudioFileFormat::Unknown: break;
   }
@@ -51,6 +55,10 @@ bool encode_audio(const AudioData& audio, AudioFileFormat format, ByteBuffer* ou
     case AudioFileFormat::Vorbis: return encode_vorbis(audio, out);
     case AudioFileFormat::Opus: return encode_opus(audio, 0, out);
     case AudioFileFormat::Mp3: return encode_mp3(audio, 0, out);
+    case AudioFileFormat::WavPack: return encode_wavpack(audio, out);
+    case AudioFileFormat::Tta: return encode_tta(audio, out);
+    case AudioFileFormat::Qoa: return encode_qoa(audio, out);
+    case AudioFileFormat::Caf: return encode_caf(audio, out);
     case AudioFileFormat::Midi:
     case AudioFileFormat::Mp4:
     case AudioFileFormat::Webm: break;  // not a sound codec of their own (containers, or played by a synthesizer)

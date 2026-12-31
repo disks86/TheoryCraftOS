@@ -3,9 +3,9 @@
 Audio Editor is the kernel-mode application for editing sounds in the manner of Audacity: a sound is opened (or silence
 is inserted to start a new one), its waveform is shown, a range is selected and cut, copied, pasted, trimmed, duplicated,
 amplified, normalized, faded, reversed, inverted, silenced or resampled, played through the sound mixer, and saved as an
-Audio Editor project (`.tcaudio`) or exported as WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis or Ogg Opus. It is in the Start menu, opens `.tcaudio`
-files from the file explorer (other sounds open in Media Player), and also opens sounds with File > Open or by dropping
-them on its window.
+Audio Editor project (`.tcaudio`) or exported as WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis, Ogg Opus, WavPack, TTA, QOA,
+CAF, ALAC (in M4A) or Ogg FLAC. It is in the Start menu, opens `.tcaudio` files from the file explorer (other sounds
+open in Media Player), and also opens sounds with File > Open or by dropping them on its window.
 
 ## Folders
 
@@ -13,9 +13,10 @@ them on its window.
 | --- | --- |
 | `src/AudioEditor/Document.hpp` | `Format`, `Clipboard`, `Document` and its `Status`: samples, selection, undo and redo, edits, effects, files |
 | `src/Gui/Controls/WaveformView.hpp` | The waveform view: zoom levels, peak cache, selection drag, playhead and scroll bar |
-| `src/Desktop/AudioEditorDialogs.hpp` | `ExportAudioDialog` (file, format, AAC bitrate, selection only) and `AudioValueDialog` (one number) |
+| `src/Desktop/AudioEditorDialogs.hpp` | `ExportAudioDialog` (file, format, bitrate for AAC/MP3/Opus, selection only) and `AudioValueDialog` (one number) |
 | `src/Desktop/AudioEditor.hpp` | The application window: menus, waveform, status bar, playback and files |
 | `tests/AudioEditorTest.cpp` | Host test of the document, all sound formats, edits, effects, projects, exports and allocation failures |
+| `tests/UiGuide/Editors.inc` | The UI guideline test of the window, menus, dialogs, keyboard use and closing |
 
 The document does not depend on the GUI; the waveform view depends only on the document.
 
@@ -24,15 +25,21 @@ The document does not depend on the GUI; the waveform view depends only on the d
 A document holds 16-bit signed samples in one or two channels (mono or stereo), interleaved, at a sample rate from 4000
 to 192000 Hz. `Document::load` accepts:
 
-- Wave, AIFF and AU, FLAC, with their usual sample sizes converted to 16 bits;
-- Ogg Vorbis, Ogg Opus, MP3, AAC (raw and ADTS), M4A/MP4, WebM and other containers the media decoders read;
+- Wave, AIFF and AU, with their usual sample sizes converted to 16 bits;
+- FLAC (native and in Ogg), Ogg Vorbis, Ogg Opus, MP3, AAC (raw and ADTS), M4A/MP4, WebM and other containers the
+  media decoders read;
+- ALAC (in M4A/MP4 or CAF), CAF PCM and A-law/mu-law, WavPack (lossless), TTA and QOA;
 - `.tcaudio` projects.
 
 Decoding uses `media::decode_audio`, so every format the machine's media decoders know opens. Encoding uses
-`media::encode_audio`, which has encoders for WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis and Ogg Opus: M4A and WebM can be
-opened and edited but not exported. The MP3 encoder takes 8000-48000 Hz; the Opus encoder writes 48 kHz (other rates are
-resampled). The Export dialog offers the eight formats it can write. A document is at
-most 512 MB of file and 100000000 frames.
+`media::encode_audio` and the dedicated container encoders, with encoders for WAV, AIFF, AU, FLAC, AAC, MP3, Ogg
+Vorbis, Ogg Opus, WavPack, TTA, QOA, CAF, ALAC (in M4A) and Ogg FLAC. The MP3 encoder takes 8000-48000 Hz; the Opus
+encoder writes 48 kHz (other rates are resampled). The Export dialog offers the fourteen formats it can write. A document
+is at most 512 MB of file and 100000000 frames.
+
+The additional formats are openly specified: ALAC, WavPack, FLAC, Ogg Vorbis, Ogg Opus, QOA, TTA and CAF; MP3's patents have
+expired. Formats with proprietary or active patent licensing (for example WMA, AC-3, DTS and AMR) are not included.
+AAC support is kept from the earlier editor work; AAC patent licensing is separate from the open formats above.
 
 A `.tcaudio` project is lossless: the 8-byte magic `TCAUDIO1`, the sample rate and channel count (little-endian 32-bit),
 the frame count (little-endian 64-bit), then the interleaved 16-bit samples. A file with the wrong magic or size, a
@@ -74,7 +81,7 @@ right now is disabled, Play shows a check mark while playing, and the title is "
 
 Shortcuts: Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+E, Ctrl+Z, Ctrl+Y, Ctrl+X, Ctrl+C, Ctrl+V, Del, Ctrl+A, Ctrl+D,
 Ctrl+=, Ctrl+-, Ctrl+0, Home, End, Space and Esc. Save writes the `.tcaudio` project (an unknown extension gets
-`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac`, `.aac`, `.mp3`, `.ogg` and `.opus` write that format). A modified sound asks Save, Don't Save or
-Cancel before New, Open or Exit, using the document frame's prompt. Export opens a dialog with the file name, the
-format, the bitrate when AAC, MP3 or Opus is chosen, and whether to export the selection only; the default file name follows the
-chosen format's extension.
+`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac`, `.aac`, `.mp3`, `.ogg`, `.opus`, `.wv`, `.tta`, `.qoa`, `.caf`, `.m4a` and
+`.oga` write that format). A modified sound asks Save, Don't Save or Cancel before New, Open or Exit, using the document
+frame's prompt. Export opens a dialog with the file name, the format, the bitrate when AAC, MP3 or Opus is chosen, and
+whether to export the selection only; the default file name follows the chosen format's extension.

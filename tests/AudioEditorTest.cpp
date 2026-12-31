@@ -79,7 +79,9 @@ static void test_formats() {
   {
     const char* files[] = {"tests/data/pcm16.wav", "tests/data/pcm16_mono.wav", "tests/data/s16.aiff", "tests/data/fast.flac",
                            "tests/data/mono.mp3",      "tests/data/mono.ogg",       "tests/data/mono.m4a",   "tests/data/opus.ogg",
-                           "tests/data/stereo.aac",    "tests/data/webm_ref_vorbis.ogg"};
+                           "tests/data/stereo.aac",    "tests/data/webm_ref_vorbis.ogg", "tests/data/pcm16.wv",
+                           "tests/data/pcm16.tta",     "tests/data/pcm16.m4a",      "tests/data/pcm16_alac.caf",
+                           "tests/data/pcm16.oga",     "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa"};
     for (const char* path : files) {
       std::vector<uint8_t> bytes;
       if (!read_file(path, &bytes)) {
@@ -95,12 +97,63 @@ static void test_formats() {
       CHECK(doc.sample_rate() >= 4000 && doc.sample_rate() <= 192000);
       CHECK(doc.samples().size() == doc.frames() * doc.channels());
     }
+    // Lossless fixtures made from pcm16.wav decode to exactly the same samples.
+    std::vector<uint8_t> reference_bytes;
+    if (read_file("tests/data/pcm16.wav", &reference_bytes)) {
+      Document reference(a);
+      CHECK(reference.load(ConstByteView(reference_bytes.data(), reference_bytes.size())) == Status::Ok);
+      const char* lossless[] = {"tests/data/pcm16.m4a", "tests/data/pcm16_alac.caf", "tests/data/pcm16.wv", "tests/data/pcm16.tta",
+                                "tests/data/pcm16.oga", "tests/data/pcm16_pcm.caf"};
+      for (const char* path : lossless) {
+        std::vector<uint8_t> bytes;
+        if (!read_file(path, &bytes)) continue;
+        Document decoded(a);
+        const Status s = decoded.load(ConstByteView(bytes.data(), bytes.size()));
+        CHECK(s == Status::Ok && decoded.frames() == reference.frames() && decoded.channels() == reference.channels() &&
+              decoded.sample_rate() == reference.sample_rate() && decoded.samples().size() == reference.samples().size());
+        for (uint64_t i = 0; s == Status::Ok && i < decoded.samples().size(); ++i) CHECK(decoded.samples()[i] == reference.samples()[i]);
+      }
+    }
     Document doc(a);
     CHECK(doc.load(ConstByteView()) == Status::DecodeFailed);
     const uint8_t junk[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     CHECK(doc.load(ConstByteView(junk, sizeof(junk))) == Status::DecodeFailed);
   }
   CHECK(a.live == 0);
+}
+
+static void test_damaged_formats() {
+  TestAllocator a;
+  const char* paths[] = {"tests/data/pcm16.m4a", "tests/data/pcm16_alac.caf", "tests/data/pcm16.wv", "tests/data/pcm16.tta",
+                         "tests/data/pcm16.oga", "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa"};
+  for (const char* path : paths) {
+    std::vector<uint8_t> bytes;
+    if (!read_file(path, &bytes) || bytes.empty()) continue;
+    // Truncated files must fail or decode safely, never read out of bounds.
+    const size_t cuts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 23, 24, 27, 31, 32, 63, 64, 127, 128,
+                           255, 256, 511, 512, bytes.size() / 2, bytes.size() - 1};
+    for (size_t cut : cuts) {
+      if (cut >= bytes.size()) continue;
+      Document doc(a);
+      doc.load(ConstByteView(bytes.data(), cut));
+    }
+    // Bit flips in the header and through the data must also fail or decode safely.
+    const size_t step = bytes.size() / 24 > 0 ? bytes.size() / 24 : 1;
+    for (size_t at = 0; at < bytes.size(); at += step) {
+      for (uint8_t mask : {uint8_t{1}, uint8_t{0x80}}) {
+        bytes[at] ^= mask;
+        Document doc(a);
+        doc.load(ConstByteView(bytes.data(), bytes.size()));
+        bytes[at] ^= mask;
+      }
+    }
+    for (size_t at = 0; at < bytes.size() && at < 40; ++at) {
+      bytes[at] ^= 0x10;
+      Document doc(a);
+      doc.load(ConstByteView(bytes.data(), bytes.size()));
+      bytes[at] ^= 0x10;
+    }
+  }
 }
 
 static void test_project_and_exports() {
@@ -138,8 +191,11 @@ static void test_project_and_exports() {
       const Status d = decoded.load(encoded.view());
       if (d != Status::Ok) printf("decode %s: %s\n", format_info(f).name, status_text(d));
       CHECK(d == Status::Ok);
-      if (f == Format::Wav || f == Format::Aiff || f == Format::Au || f == Format::Flac || f == Format::Vorbis) {
+      if (f == Format::Wav || f == Format::Aiff || f == Format::Au || f == Format::Flac || f == Format::Vorbis || f == Format::WavPack ||
+          f == Format::Tta || f == Format::Caf || f == Format::Alac || f == Format::OggFlac) {
         CHECK(decoded.frames() == doc.frames() && decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate());
+      } else if (f == Format::Qoa) {
+        CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate() && decoded.frames() == doc.frames());
       } else if (f == Format::Aac) {
         CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate());
         CHECK(decoded.frames() > 0);
@@ -248,7 +304,8 @@ static void test_names() {
   CHECK(is_project_name("/Desktop/Audio/song.tcaudio"));
   CHECK(!is_project_name("/tmp/x.wav"));
   CHECK(is_audio_name("/a/b.wav") && is_audio_name("/a/b.MP3") && is_audio_name("/a/b.flac") && is_audio_name("/a/b.ogg") &&
-        is_audio_name("/a/b.opus") && is_audio_name("/a/b.m4a") && is_audio_name("/a/b.aiff") && is_audio_name("/a/b.tcaudio"));
+        is_audio_name("/a/b.opus") && is_audio_name("/a/b.m4a") && is_audio_name("/a/b.aiff") && is_audio_name("/a/b.tcaudio") &&
+        is_audio_name("/a/b.wv") && is_audio_name("/a/b.tta") && is_audio_name("/a/b.qoa") && is_audio_name("/a/b.caf") && is_audio_name("/a/b.oga"));
   CHECK(!is_audio_name("/a/b.txt"));
   Format f = Format::Wav;
   CHECK(format_for_name("/x/y.flac", &f) && f == Format::Flac);
@@ -256,12 +313,18 @@ static void test_names() {
   CHECK(format_for_name("/x/y.mp3", &f) && f == Format::Mp3);
   CHECK(format_for_name("/x/y.ogg", &f) && f == Format::Vorbis);
   CHECK(format_for_name("/x/y.opus", &f) && f == Format::Opus);
-  CHECK(!format_for_name("/x/y.m4a", &f));
+  CHECK(format_for_name("/x/y.wv", &f) && f == Format::WavPack);
+  CHECK(format_for_name("/x/y.tta", &f) && f == Format::Tta);
+  CHECK(format_for_name("/x/y.qoa", &f) && f == Format::Qoa);
+  CHECK(format_for_name("/x/y.caf", &f) && f == Format::Caf);
+  CHECK(format_for_name("/x/y.m4a", &f) && f == Format::Alac);
+  CHECK(format_for_name("/x/y.oga", &f) && f == Format::OggFlac);
 }
 
 int main() {
   test_names();
   test_formats();
+  test_damaged_formats();
   test_project_and_exports();
   test_editing();
   test_alloc_failures();

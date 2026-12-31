@@ -124,10 +124,14 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
         for (uint64_t c = children; read_box(d, c, entry.end, &child); c = child.end) {
           if (child.type == fourcc("esds")) {
             parse_esds(d, child.body, child.end, t);
+          } else if (child.type == fourcc("alac") && child.end - child.body >= 28) {
+            t->config = d.subview(child.body + 4, 24);  // (version/flags, then ALACSpecificConfig)
           } else if (child.type == fourcc("wave")) {  // QuickTime wraps the codec's boxes in a 'wave' box
             Box inner;
-            for (uint64_t w = child.body; read_box(d, w, child.end, &inner); w = inner.end)
+            for (uint64_t w = child.body; read_box(d, w, child.end, &inner); w = inner.end) {
               if (inner.type == fourcc("esds")) parse_esds(d, inner.body, inner.end, t);
+              else if (inner.type == fourcc("alac") && inner.end - inner.body >= 28) t->config = d.subview(inner.body + 4, 24);
+            }
           }
         }
       } else if (t->kind == Mp4TrackKind::Video && entry.body + 78 <= entry.end) {

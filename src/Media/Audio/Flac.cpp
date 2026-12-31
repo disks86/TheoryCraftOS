@@ -18,6 +18,7 @@
 
 #include "Media/Audio/Pcm.hpp"
 #include "Media/AudioStreaming.hpp"
+#include "Media/OggWriter.hpp"
 #include "Utility/Move.hpp"
 #include "Utility/ByteStream.hpp"
 
@@ -621,6 +622,145 @@ bool encode_flac(const AudioData& audio, ByteBuffer* out) {
   return out->put_tag("fLaC") && out->put8(0x80) && out->put8(0) && out->put8(0) && out->put8(34) && out->append(header.view()) && out->append(body.view());
 }
 
+
+// ---- Ogg FLAC (the FLAC mapping in Ogg, RFC 5334) -------------------------------------------------------
+
+namespace {
+uint32_t ogg_le32(ConstByteView d, uint64_t at) {
+  return uint32_t{d[at]} | (uint32_t{d[at + 1]} << 8) | (uint32_t{d[at + 2]} << 16) | (uint32_t{d[at + 3]} << 24);
+}
+bool ogg_tag(ConstByteView d, uint64_t at, const char* tag, uint32_t n) {
+  if (at > d.size() || n > d.size() - at) return false;
+  for (uint32_t i = 0; i < n; ++i)
+    if (d[at + i] != static_cast<uint8_t>(tag[i])) return false;
+  return true;
+}
+}  // namespace
+
+bool decode_ogg_flac(ConstByteView data, AudioData* out) {
+  out->clear();
+  if (data.size() < 27 || !ogg_tag(data, 0, "OggS", 4)) return false;
+  allocators::IAllocator& allocator = out->allocator();
+  ByteBuffer native(allocator), packet(allocator);
+  uint64_t p = 0, packet_index = 0;
+  uint32_t serial = 0, header_packets = 0;
+  bool have_serial = false;
+  while (p + 27 <= data.size()) {
+    if (!ogg_tag(data, p, "OggS", 4) || data[p + 4] != 0) return false;
+    const uint8_t flags = data[p + 5];
+    const uint32_t segments = data[p + 26];
+    if (p + 27 + segments > data.size()) return false;
+    uint32_t body_size = 0;
+    for (uint32_t i = 0; i < segments; ++i) {
+      const uint32_t next = body_size + data[p + 27 + i];
+      if (next < body_size) return false;
+      body_size = next;
+    }
+    const uint64_t body = p + 27 + segments;
+    if (body > data.size() || body_size > data.size() - body) return false;
+    const uint32_t page_serial = ogg_le32(data, p + 14);
+    if (!have_serial) {
+      serial = page_serial;
+      have_serial = true;
+    }
+    if (page_serial == serial) {
+      uint64_t at = body;
+      for (uint32_t i = 0; i < segments; ++i) {
+        const uint32_t len = data[p + 27 + i];
+        if (!packet.append(data.subview(at, len))) return false;
+        at += len;
+        if (len < 255) {
+          if (packet_index == 0) {
+            if (packet.size() < 9 || packet.view()[0] != 0x7F || !ogg_tag(packet.view(), 1, "FLAC", 4) || packet.view()[5] != 1 ||
+                packet.view()[6] != 0)
+              return false;
+            header_packets = (uint32_t{packet.view()[7]} << 8) | packet.view()[8];
+            if (!native.append(packet.view().subview(9))) return false;
+          } else {
+            (void)header_packets;
+            if (!native.append(packet.view())) return false;
+          }
+          ++packet_index;
+          packet.clear();
+        }
+      }
+    }
+    p = body + body_size;
+    if (flags & 0x04) break;
+  }
+  if (packet_index == 0 || packet.size() != 0) return false;
+  return decode_flac(native.view(), out);
+}
+
+bool encode_ogg_flac(const AudioData& audio, ByteBuffer* out) {
+  if (audio.empty() || !out) return false;
+  allocators::IAllocator& allocator = audio.allocator();
+  ByteBuffer native(allocator);
+  if (!encode_flac(audio, &native)) return false;
+  if (native.size() < 42 || !ogg_tag(native.view(), 0, "fLaC", 4)) return false;
+  // encode_flac writes STREAMINFO as the only metadata block at offset 4.
+  const ConstByteView native_bytes = native.view();
+  if (native_bytes[4] != 0x80 || native_bytes[5] != 0 || native_bytes[6] != 0 || native_bytes[7] != 0x22) return false;
+  const uint64_t frames_start = 42;
+
+  StreamInfo info;
+  {
+    BitReader r{native.view().subview(8, 34), 0};
+    info.min_block = r.read(16);
+    info.max_block = r.read(16);
+    r.read(24);
+    r.read(24);
+    info.rate = r.read(20);
+    info.channels = r.read(3) + 1;
+    info.bits = r.read(5) + 1;
+    info.total = (uint64_t{r.read(4)} << 32) | r.read(32);
+    if (r.failed || info.max_block < 16 || info.rate == 0) return false;
+  }
+
+  // Packet 0: the Ogg FLAC mapping header, then fLaC and STREAMINFO (last-metadata-block cleared).
+  ByteBuffer first(allocator), comment(allocator), comment_body(allocator);
+  const uint8_t map_header[9] = {0x7F, 'F', 'L', 'A', 'C', 1, 0, 0, 1};
+  if (!first.append(ConstByteView(map_header, 9)) || !first.append(native.view().subview(0, 4)) ||
+      !first.put8(static_cast<uint8_t>(native_bytes[4] & 0x7F)) || !first.append(native_bytes.subview(5, 37)))
+    return false;
+  const char* vendor = "TheoryCraftOS";
+  const uint32_t vendor_len = 13;
+  (void)comment_body.put32(vendor_len);
+  if (!comment_body.append(ConstByteView(reinterpret_cast<const uint8_t*>(vendor), vendor_len)) || !comment_body.put32(0)) return false;
+  const uint32_t comment_size = static_cast<uint32_t>(comment_body.size());
+  if (comment_size > 0xFFFFFF) return false;
+  if (!comment.put8(0x84) || !comment.put8(static_cast<uint8_t>(comment_size >> 16)) || !comment.put8(static_cast<uint8_t>(comment_size >> 8)) ||
+      !comment.put8(static_cast<uint8_t>(comment_size)) || !comment.append(comment_body.view()))
+    return false;
+
+  const uint32_t serial = 0x54434F53;  // "TCOS"
+  uint32_t sequence = 0;
+  const ConstByteView first_packet = first.view(), comment_packet = comment.view();
+  if (!ogg::page(out, ogg::kFirst, 0, serial, sequence++, &first_packet, 1)) return false;
+  if (!ogg::page(out, 0, 0, serial, sequence++, &comment_packet, 1)) return false;
+
+  const uint32_t max_block = 65536;
+  ArrayView<int64_t> store = allocate_view<int64_t>(allocator, uint64_t{max_block} * info.channels);
+  if (store.empty()) return false;
+  ByteBuffer pcm(allocator);
+  uint64_t at = frames_start, granule = 0;
+  bool ok = true, wrote_frame = false;
+  while (ok && at < native.size()) {
+    if (native.size() - at < 6) { ok = false; break; }
+    FrameHeader h;
+    uint64_t bytes = 0;
+    pcm.clear();
+    if (!decode_frame(native.view().subview(at), info, store.data(), max_block, &pcm, &h, &bytes)) { ok = false; break; }
+    granule += h.block;
+    const bool last = at + bytes >= native.size();
+    const ConstByteView frame = native.view().subview(at, bytes);
+    if (!ogg::page(out, last ? ogg::kLast : 0, static_cast<int64_t>(granule), serial, sequence++, &frame, 1)) { ok = false; break; }
+    at += bytes;
+    wrote_frame = true;
+  }
+  release_view(allocator, store);
+  return ok && wrote_frame;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Streaming: the file is read through a window and decoded a frame at a time.

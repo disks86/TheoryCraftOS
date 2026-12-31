@@ -53,7 +53,7 @@ const char* status_text(Status status) {
     case Status::Unsupported: return "That file is not a sound format the editor can read.";
     case Status::DecodeFailed: return "The sound could not be decoded. The file may be damaged.";
     case Status::FileTooLarge: return "The sound is too large to load.";
-    case Status::NoEncoder: return "There is no encoder for that format. Choose WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis or Ogg Opus.";
+    case Status::NoEncoder: return "There is no encoder for that format. Choose one of the formats in the Export dialog.";
     case Status::BadSettings: return "The settings or file are not valid.";
   }
   return "The change could not be made.";
@@ -69,15 +69,23 @@ const FormatInfo& format_info(Format format) {
       {Format::Mp3, media::AudioFileFormat::Mp3, "MP3 Sound", ".mp3", true},
       {Format::Vorbis, media::AudioFileFormat::Vorbis, "Ogg Vorbis Sound", ".ogg", true},
       {Format::Opus, media::AudioFileFormat::Opus, "Ogg Opus Sound", ".opus", true},
+      {Format::WavPack, media::AudioFileFormat::WavPack, "WavPack Sound", ".wv", false},
+      {Format::Tta, media::AudioFileFormat::Tta, "TTA Sound", ".tta", false},
+      {Format::Qoa, media::AudioFileFormat::Qoa, "QOA Sound", ".qoa", true},
+      {Format::Caf, media::AudioFileFormat::Caf, "CAF Sound", ".caf", false},
+      {Format::Alac, media::AudioFileFormat::Mp4, "ALAC Sound", ".m4a", false},
+      {Format::OggFlac, media::AudioFileFormat::Flac, "Ogg FLAC Sound", ".oga", false},
   };
   const uint32_t index = static_cast<uint32_t>(format);
   return kFormats[index < static_cast<uint32_t>(Format::kCount) ? index : 0];
 }
 
 bool format_for_name(StringView path, Format* out) {
-  static const char* kExt[] = {".wav", ".aiff", ".aif", ".au", ".flac", ".aac", ".mp3", ".ogg", ".opus"};
+  static const char* kExt[] = {".wav", ".aiff", ".aif", ".au", ".flac", ".aac", ".mp3", ".ogg", ".opus",
+                               ".wv", ".tta", ".qoa", ".caf", ".m4a", ".oga"};
   static const Format kFmt[] = {Format::Wav, Format::Aiff, Format::Aiff, Format::Au, Format::Flac, Format::Aac,
-                               Format::Mp3, Format::Vorbis, Format::Opus};
+                               Format::Mp3, Format::Vorbis, Format::Opus, Format::WavPack, Format::Tta, Format::Qoa,
+                               Format::Caf, Format::Alac, Format::OggFlac};
   const uint64_t slash = path.rfind('/');
   for (uint64_t i = 0; i < sizeof(kExt) / sizeof(kExt[0]); ++i) {
     const StringView e(kExt[i]);
@@ -94,7 +102,8 @@ bool format_for_name(StringView path, Format* out) {
 
 bool is_audio_name(StringView path) {
   static const char* kExt[] = {".wav", ".wave", ".aif", ".aiff", ".au", ".snd", ".flac", ".ogg", ".oga", ".opus",
-                               ".mp3", ".aac", ".m4a", ".mp4", ".mov", ".weba", ".webm", ".mka", ".tcaudio"};
+                               ".mp3", ".aac", ".m4a", ".mp4", ".mov", ".weba", ".webm", ".mka", ".tcaudio",
+                               ".wv", ".tta", ".qoa", ".caf"};
   const uint64_t slash = path.rfind('/');
   for (const char* ext : kExt) {
     const StringView e(ext);
@@ -370,6 +379,14 @@ Status Document::encode(Format format, ByteBuffer* out, bool selection_only, uin
   }
   if (format == Format::Opus) {
     if (!media::encode_opus(audio, aac_bitrate, out)) return Status::OutOfMemory;
+    return Status::Ok;
+  }
+  if (format == Format::Alac) {
+    if (!media::encode_alac_m4a(audio, out)) return Status::OutOfMemory;
+    return Status::Ok;
+  }
+  if (format == Format::OggFlac) {
+    if (!media::encode_ogg_flac(audio, out)) return Status::OutOfMemory;
     return Status::Ok;
   }
   if (!media::encode_audio(audio, info.file_format, out)) return Status::OutOfMemory;

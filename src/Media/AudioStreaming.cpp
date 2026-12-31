@@ -370,6 +370,46 @@ UniquePointer<audio::IPcmSource> open_au_stream(IByteSource& source, allocators:
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 
+namespace {
+
+// A stream over a sound whose format has no incremental decoder yet: read the file, decode it once, and serve windows of the samples.
+class DecodedStream final : public StreamingPcmSource {
+ public:
+  DecodedStream(IByteSource& source, allocators::IAllocator& allocator) : source_(source), allocator_(allocator), data_(allocator), sound_(allocator) {}
+  bool init() {
+    if (source_.size() == 0 || source_.size() > (uint64_t{1} << 31)) return false;
+    if (!data_.put_zeros(source_.size()) || !read_exact(source_, 0, data_.writable_view())) return false;
+    if (!decode_audio(data_.view(), &sound_) || sound_.empty()) return false;
+    format_ = sound_.format();
+    frames_ = sound_.frame_count();
+    return format_.valid() && frames_ > 0;
+  }
+
+ protected:
+  bool refill(uint64_t frame) override {
+    const uint64_t frame_size = format_.frame_size();
+    if (frame >= frames_ || frame_size == 0) return false;
+    uint64_t n = frames_ - frame;
+    if (n > kWindowFrames) n = kWindowFrames;
+    set_window(frame, ConstByteView(sound_.bytes().data() + frame * frame_size, n * frame_size));
+    return true;
+  }
+
+ private:
+  IByteSource& source_;
+  allocators::IAllocator& allocator_;
+  ByteBuffer data_;
+  AudioData sound_;
+};
+
+UniquePointer<audio::IPcmSource> open_decoded_stream(IByteSource& source, allocators::IAllocator& allocator) {
+  UniquePointer<DecodedStream> stream = UniquePointer<DecodedStream>::make(allocator, source, allocator);
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
+  return UniquePointer<audio::IPcmSource>(util::move(stream));
+}
+
+}  // namespace
+
 UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocators::IAllocator& allocator, AudioFileFormat* detected) {
   UniquePointer<audio::IPcmSource> none;
   const uint64_t head_size = source.size() < 16384 ? source.size() : 16384;
@@ -382,13 +422,25 @@ UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocato
     case AudioFileFormat::Wav: return open_wav_stream(source, allocator);
     case AudioFileFormat::Aiff: return open_aiff_stream(source, allocator);
     case AudioFileFormat::Au: return open_au_stream(source, allocator);
-    case AudioFileFormat::Flac: return open_flac_stream(source, allocator);
+    case AudioFileFormat::Flac: {
+      UniquePointer<audio::IPcmSource> stream = open_flac_stream(source, allocator);
+      if (!stream) stream = open_decoded_stream(source, allocator);  // (Ogg FLAC and other mappings)
+      return stream;
+    }
     case AudioFileFormat::Vorbis: return open_vorbis_stream(source, allocator);
     case AudioFileFormat::Opus: return open_opus_stream(source, allocator);
     case AudioFileFormat::Mp3: return open_mp3_stream(source, allocator);
     case AudioFileFormat::Aac: return open_aac_stream(source, allocator);
-    case AudioFileFormat::Mp4: return open_mp4_audio_stream(source, allocator);
+    case AudioFileFormat::Mp4: {
+      UniquePointer<audio::IPcmSource> stream = open_mp4_audio_stream(source, allocator);
+      if (!stream) stream = open_decoded_stream(source, allocator);  // (ALAC, which has no incremental MP4 reader yet)
+      return stream;
+    }
     case AudioFileFormat::Webm: return open_webm_audio_stream(source, allocator);
+    case AudioFileFormat::WavPack:
+    case AudioFileFormat::Tta:
+    case AudioFileFormat::Qoa:
+    case AudioFileFormat::Caf: return open_decoded_stream(source, allocator);
     case AudioFileFormat::Midi: return midi::open_midi_stream(source, allocator);   // (in software; the media player offers MIDI hardware first)
     default: return none;
   }

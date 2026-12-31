@@ -18,6 +18,7 @@
 
 // Audio out of an MP4/M4A file: AAC-LC (decoded block by block), or MP3 (the samples are frames of one MPEG audio stream).
 #include "Media/Audio/AacInternal.hpp"
+#include "Media/Audio/Alac.hpp"
 #include "Media/AudioCodecs.hpp"
 #include "Media/AudioStreaming.hpp"
 #include "Media/Mp4.hpp"
@@ -52,6 +53,33 @@ bool decode_mp4_audio(ConstByteView data, AudioData* out) {
   const Mp4Track* t = file.find(Mp4TrackKind::Audio);
   if (!t || t->sample_count == 0) return false;
   const uint32_t mp4a = 0x6d703461;
+  if (t->codec == 0x616c6163) {  // 'alac'
+    AlacConfig config;
+    if (!parse_alac_config(t->config, &config)) return false;
+    if (config.channels != 1 && config.channels != 2) return false;
+    if (config.sample_rate == 0) config.sample_rate = t->sample_rate;
+    if (config.sample_rate == 0) return false;
+    ByteBuffer pcm(allocator);
+    ArrayView<int16_t> decoded = allocate_view<int16_t>(allocator, uint64_t{config.frame_length} * config.channels);
+    if (decoded.empty()) return false;
+    bool ok = true;
+    for (uint32_t i = 0; i < t->sample_count && ok; ++i) {
+      const uint32_t got = decode_alac_frame(config, file.sample(*t, i), decoded.data(), config.frame_length);
+      if (got == 0) { ok = false; break; }
+      ok = pcm.append(ArrayView<const int16_t>(decoded.data(), uint64_t{got} * config.channels).cast<const uint8_t>());
+    }
+    release_view(allocator, decoded);
+    if (!ok || pcm.size() == 0) return false;
+    audio::StreamFormat format;
+    format.sample_rate = config.sample_rate;
+    format.channels = config.channels;
+    format.type = audio::SampleType::S16;
+    const uint64_t frames = pcm.size() / (config.channels * 2);
+    AudioData whole(allocator);
+    if (!whole.create(format, frames)) return false;
+    if (!whole.samples().copy_from(pcm.view().cast<const int16_t>())) return false;
+    return trim_to_edit(whole, *t, out);
+  }
   if (t->codec == mp4a && (t->object_type == 0x6B || t->object_type == 0x69)) {  // MPEG-1/2 audio: Layer III frames in the samples
     ByteBuffer stream(allocator);
     for (uint32_t i = 0; i < t->sample_count; ++i)

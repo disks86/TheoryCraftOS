@@ -155,7 +155,7 @@ How much of the model is in the device's memory is on the Settings page.
 | `gemma3` | Gemma 3 from 4B | the picture as one square, whose parts see each other in the language model too |
 | `ultravox` | Ultravox | the loudness of 80 or 128 bands of pitch, 100 times a second, in pieces of 30 s; at most 30 minutes |
 
-Pictures: PNG, JPEG, WebP, GIF (its first frame), BMP, TIFF, QOI, TGA, PNM. Sound: WAV, MP3, Ogg Vorbis, Opus, FLAC, AAC, M4A, AIFF, AU. The encoder's layers
+Pictures: PNG, JPEG, WebP, GIF (its first frame), BMP, TIFF, QOI, TGA, PNM. Sound: WAV, MP3, Ogg Vorbis, Opus, FLAC, Ogg FLAC, AAC, ALAC/M4A, AIFF, AU, WavPack, TTA, QOA, CAF. The encoder's layers
 take turns on the device like the model's if they do not all fit. Its results are kept while the model is loaded, so that going on with a conversation
 does not need them computed again. A model that does not see or hear is told the attachment's name and that it cannot perceive it.
 

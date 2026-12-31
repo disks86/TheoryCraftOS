@@ -35,6 +35,10 @@ const char* audio_format_name(AudioFileFormat format) {
     case AudioFileFormat::Mp4: return "MP4";
     case AudioFileFormat::Midi: return "MIDI";
     case AudioFileFormat::Webm: return "WebM";
+    case AudioFileFormat::WavPack: return "WavPack";
+    case AudioFileFormat::Tta: return "TTA";
+    case AudioFileFormat::Qoa: return "QOA";
+    case AudioFileFormat::Caf: return "CAF";
     case AudioFileFormat::Unknown: break;
   }
   return "unknown";
@@ -52,6 +56,15 @@ AudioFileFormat detect_audio_format(ConstByteView d) {
   if (starts("FORM", 0) && (starts("AIFF", 8) || starts("AIFC", 8))) return AudioFileFormat::Aiff;
   if (starts(".snd", 0)) return AudioFileFormat::Au;
   if (starts("fLaC", 0)) return AudioFileFormat::Flac;
+  if (starts("wvpk", 0)) return AudioFileFormat::WavPack;
+  if (starts("TTA1", 0)) return AudioFileFormat::Tta;
+  if (starts("ID3", 0) && d.size() >= 10) {  // (TTA may follow an ID3v2 tag)
+    const uint64_t size = (static_cast<uint64_t>(d[6] & 0x7F) << 21) | (static_cast<uint64_t>(d[7] & 0x7F) << 14) |
+                          (static_cast<uint64_t>(d[8] & 0x7F) << 7) | static_cast<uint64_t>(d[9] & 0x7F);
+    if (size <= d.size() - 10 && starts("TTA1", 10 + static_cast<uint32_t>(size))) return AudioFileFormat::Tta;
+  }
+  if (starts("qoaf", 0)) return AudioFileFormat::Qoa;
+  if (starts("caff", 0) && d.size() >= 8 && d[4] == 0 && d[5] == 1) return AudioFileFormat::Caf;
   // WebM / Matroska: the EBML header (the sound of the file is its Opus or Vorbis track).
   if (d.size() >= 4 && d[0] == 0x1A && d[1] == 0x45 && d[2] == 0xDF && d[3] == 0xA3) return AudioFileFormat::Webm;
   // MP4/M4A: an 'ftyp' box right at the start (whether it has audio is for the decoder to say).
@@ -66,6 +79,8 @@ AudioFileFormat detect_audio_format(ConstByteView d) {
   // 27 bytes in, then the packet).
   if (starts("OggS", 0) && d.size() > 27 + 7) {
     const uint32_t body = 27 + d[26];
+    if (d.size() >= body + 5 && d[body] == 0x7F && d[body + 1] == 'F' && d[body + 2] == 'L' && d[body + 3] == 'A' && d[body + 4] == 'C')
+      return AudioFileFormat::Flac;
     if (d.size() >= body + 7 && d[body] == 1 && d[body + 1] == 'v' && d[body + 2] == 'o' && d[body + 3] == 'r' && d[body + 4] == 'b' && d[body + 5] == 'i' && d[body + 6] == 's')
       return AudioFileFormat::Vorbis;
     if (d.size() >= body + 8 && d[body] == 'O' && d[body + 1] == 'p' && d[body + 2] == 'u' && d[body + 3] == 's' && d[body + 4] == 'H' && d[body + 5] == 'e' && d[body + 6] == 'a' && d[body + 7] == 'd')

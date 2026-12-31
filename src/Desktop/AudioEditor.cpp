@@ -53,9 +53,9 @@ bool normalize_path(StringView in, String* out) {
 }
 
 const FileDialog::Filter kOpenFilters[] = {
-    {"Sounds and Audio Projects", "tcaudio;wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka"},
+    {"Sounds and Audio Projects", "tcaudio;wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf"},
     {"Audio Editor Projects", "tcaudio"},
-    {"Sounds", "wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka"},
+    {"Sounds", "wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf"},
     {"All Files", "*"}};
 constexpr uint32_t kOpenFilterCount = sizeof(kOpenFilters) / sizeof(kOpenFilters[0]);
 
@@ -68,6 +68,12 @@ const FileDialog::Filter kSaveFilters[] = {{"Audio Editor Projects", "tcaudio"},
                                            {"MP3 Sounds", "mp3"},
                                            {"Ogg Vorbis Sounds", "ogg"},
                                            {"Ogg Opus Sounds", "opus"},
+                                           {"WavPack Sounds", "wv"},
+                                           {"TTA Sounds", "tta"},
+                                           {"QOA Sounds", "qoa"},
+                                           {"CAF Sounds", "caf"},
+                                           {"ALAC Sounds", "m4a"},
+                                           {"Ogg FLAC Sounds", "oga"},
                                            {"All Files", "*"}};
 constexpr uint32_t kSaveFilterCount = sizeof(kSaveFilters) / sizeof(kSaveFilters[0]);
 
@@ -824,9 +830,10 @@ void AudioEditor::call_play(void* self, Control&) { static_cast<AudioEditor*>(se
 void AudioEditor::call_stop(void* self, Control&) { static_cast<AudioEditor*>(self)->stop_playback(); }
 void AudioEditor::call_about(void* self, Control&) {
   static_cast<AudioEditor*>(self)->show_about(
-      "Audio Editor records nothing, but it edits sounds: open WAV, AIFF, AU, FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4 or WebM files "
-      "(and its own .tcaudio projects), select a range in the waveform, cut, copy, paste, trim, amplify, normalize, fade, reverse, invert, "
-      "silence or change the sample rate, play it, and save or export it as .tcaudio, WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis or Ogg Opus.");
+      "Audio Editor records nothing, but it edits sounds: open WAV, AIFF, AU, FLAC, Ogg FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4, "
+      "WebM, WavPack, TTA, QOA, CAF or ALAC files (and its own .tcaudio projects), select a range in the waveform, cut, copy, paste, trim, "
+      "amplify, normalize, fade, reverse, invert, silence or change the sample rate, play it, and save or export it as .tcaudio, WAV, AIFF, "
+      "AU, FLAC, Ogg FLAC, AAC, MP3, Ogg Vorbis, Ogg Opus, WavPack, TTA, QOA, CAF or ALAC.");
 }
 
 void AudioEditor::on_menu_opening(void* self, Control&) { static_cast<AudioEditor*>(self)->update_menus(); }

@@ -1432,6 +1432,12 @@ add_executable(BOOTX64
   src/Media/Audio/OpusCelt.cpp
   src/Media/Audio/OpusFile.cpp
   src/Media/Audio/OpusSilk.cpp
+  src/Media/Audio/Alac.cpp
+  src/Media/Audio/AlacM4a.cpp
+  src/Media/Audio/Caf.cpp
+  src/Media/Audio/WavPack.cpp
+  src/Media/Audio/Tta.cpp
+  src/Media/Audio/Qoa.cpp
   src/Media/Audio/Mp4Audio.cpp
   src/Media/Mp4.cpp
   src/Media/Webm.cpp

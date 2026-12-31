@@ -29,8 +29,13 @@ namespace media {
 //         encode: 16-bit PCM.
 //   AIFF  decode: AIFF and AIFF-C with PCM 8/16/24/32-bit (big or little endian), float, A-law, mu-law. encode: 16-bit PCM.
 //   AU    decode: PCM 8/16/24/32-bit, float 32/64, A-law, mu-law. encode: 16-bit PCM.
-//   FLAC  decode: all of the format (1-8 channels, 4-32 bits, fixed and LPC predictors, all stereo modes, CRC-checked). encode:
-//         fixed predictors with Rice coding, adaptive stereo, 16-bit.
+//   FLAC  decode: all of the format (1-8 channels, 4-32 bits, fixed and LPC predictors, all stereo modes, CRC-checked), native
+//         and in Ogg. encode: fixed predictors with Rice coding, adaptive stereo, 16-bit; native and in Ogg (RFC 5334).
+//   ALAC  decode: 8-32-bit mono/stereo/up to 8 channels (to 16-bit), in CAF or M4A/M4A. encode: 16-bit mono or stereo in M4A.
+//   WavPack  decode: lossless 8/16/24/32-bit mono or stereo, false stereo and extra bits. encode: lossless 16-bit mono or stereo.
+//   TTA   decode: TTA1 8/16/24/32-bit mono or stereo. encode: lossless 16-bit mono or stereo.
+//   QOA   decode/encode: the open fixed-rate lossy codec (mono or stereo, 16-bit output/input).
+//   CAF   decode: PCM (8/16/24/32-bit, float, A-law, mu-law) and ALAC. encode: 16-bit PCM.
 //   MPEG audio  decode: Layer III (MP3), Layer II (MP2) and Layer I, MPEG-1, 2 and 2.5, mono and stereo.
 //         encode MP3: Layer III, MPEG-1 (2 granules of 1152 samples a frame) and MPEG-2/2.5 (1 granule of 576), mono or stereo, constant
 //         bitrate, standard sample rates 8000-48000 Hz; long blocks only (see Mp3Encoder.cpp).
@@ -67,9 +72,21 @@ bool looks_like_adts(ConstByteView data);
 // frames after the original: that is the transform delay of the format. Mono or stereo at one of the standard's 13 sampling rates.
 bool encode_aac(const AudioData& audio, uint32_t bitrate_bps, ByteBuffer* out);
 bool decode_webm_audio(ConstByteView data, AudioData* out);  // the first Opus or Vorbis track of a WebM / Matroska file
-bool decode_mp4_audio(ConstByteView data, AudioData* out);  // the first audio track of an MP4/M4A/MOV file: AAC-LC or MP3
+bool decode_mp4_audio(ConstByteView data, AudioData* out);  // the first audio track of an MP4/M4A/MOV file: AAC-LC, MP3 or ALAC
+bool decode_ogg_flac(ConstByteView data, AudioData* out);  // FLAC in Ogg (RFC 5334)
+bool encode_ogg_flac(const AudioData& audio, ByteBuffer* out);
+bool decode_caf(ConstByteView data, AudioData* out);
+bool encode_caf(const AudioData& audio, ByteBuffer* out);
+bool decode_wavpack(ConstByteView data, AudioData* out);
+bool encode_wavpack(const AudioData& audio, ByteBuffer* out);
+bool decode_tta(ConstByteView data, AudioData* out);
+bool encode_tta(const AudioData& audio, ByteBuffer* out);
+bool decode_qoa(ConstByteView data, AudioData* out);
+bool encode_qoa(const AudioData& audio, ByteBuffer* out);
+bool encode_alac_m4a(const AudioData& audio, ByteBuffer* out);  // one ALAC track in an M4A (MP4) file
 
-constexpr uint32_t kEncodableAudioFormats = 0x4FE;  // WAV, AIFF, AU, FLAC, Vorbis, MP3, AAC, Opus
+constexpr uint32_t kEncodableAudioFormats = 0xF4FE;  // WAV, AIFF, AU, FLAC, Vorbis, MP3, AAC, Opus, WavPack, TTA, QOA, CAF
+
 
 bool decode_audio(ConstByteView data, AudioData* out, AudioFileFormat* detected = nullptr);
 bool encode_audio(const AudioData& audio, AudioFileFormat format, ByteBuffer* out);
