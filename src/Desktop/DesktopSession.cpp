@@ -49,6 +49,7 @@ const KindName kKinds[] = {
     {Desktop::kAppPresenter, "presenter"},
     {Desktop::kAppVideoEditor, "videoeditor"},
     {Desktop::kAppModelEditor, "modeleditor"},
+    {Desktop::kAppAudioEditor, "audioeditor"},
     {Desktop::kAppPdf, "pdf"},
     {Desktop::kAppTransfer, "transfer"},
     {Desktop::kAppRemote, "remote"},
@@ -109,6 +110,7 @@ StringView tab_path(Frame* tab) {
     case Desktop::kAppPresenter: path = static_cast<Presenter*>(tab)->path(); break;
     case Desktop::kAppVideoEditor: path = static_cast<VideoEditor*>(tab)->path(); break;
     case Desktop::kAppModelEditor: path = static_cast<ModelEditor*>(tab)->path(); break;
+    case Desktop::kAppAudioEditor: path = static_cast<AudioEditor*>(tab)->path(); break;
     case Desktop::kAppPdf: path = static_cast<PdfViewer*>(tab)->path(); break;
     case Desktop::kAppBrowser: path = static_cast<WebBrowser*>(tab)->address(); break;
     default: break;   // the media player would start playing; a terminal has no file
@@ -338,6 +340,11 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     }
     case kAppModelEditor: {
       ModelEditor* e = open_model_editor(into);
+      if (e && is_file) e->open_file(path);
+      return e;
+    }
+    case kAppAudioEditor: {
+      AudioEditor* e = open_audio_editor(into);
       if (e && is_file) e->open_file(path);
       return e;
     }

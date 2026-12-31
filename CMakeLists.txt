@@ -707,6 +707,7 @@ add_executable(BOOTX64
   src/VideoEditor/Render.cpp
   src/VideoEditor/Export.cpp
   src/VideoEditor/Kdenlive.cpp
+  src/AudioEditor/Document.cpp
   src/Model3D/Mesh.cpp
   src/Model3D/Scene.cpp
   src/Document/Xps/XpsColor.cpp
@@ -1215,6 +1216,8 @@ add_executable(BOOTX64
   src/Desktop/Presenter.cpp
   src/Desktop/VideoEditor.cpp
   src/Desktop/VideoEditorDialogs.cpp
+  src/Desktop/AudioEditor.cpp
+  src/Desktop/AudioEditorDialogs.cpp
   src/Desktop/DatabaseConnectionDialog.cpp
   src/Desktop/DatabaseNavigator.cpp
   src/Desktop/DatabaseQuery.cpp
@@ -1288,6 +1291,7 @@ add_executable(BOOTX64
   src/Gui/Controls/SlideShowView.cpp
   src/Gui/Controls/TimelineView.cpp
   src/Gui/Controls/VideoMonitor.cpp
+  src/Gui/Controls/WaveformView.cpp
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp

@@ -79,6 +79,7 @@
 #include "Desktop/PdfViewer.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/VideoEditor.hpp"
+#include "Desktop/AudioEditor.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/ModelEditor.hpp"
 #include "Desktop/InstalledApps.hpp"
@@ -127,7 +128,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor, kAppEmail, kAppModelEditor };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor, kAppEmail, kAppModelEditor, kAppAudioEditor };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -191,6 +192,10 @@ class Desktop {
   void set_program_launcher(IProgramLauncher* launcher);
   Paint& paint() { return paint_; }
   ModelEditor& model_editor() { return model_editor_; }
+  // Opens an Audio Editor window: the first one is audio_editor() (when that is closed), further ones are made as needed and go away when closed.
+  AudioEditor* open_audio_editor(gui::TabFrame* into = nullptr);
+  AudioEditor& audio_editor() { return audio_editor_; }
+  uint32_t audio_editor_count() const;
   MediaPlayer& media_player() { return media_player_; }
   // The backlight the brightness keys change (nullptr: none, the keys do nothing). It must outlive the desktop.
   void set_backlight(hardware::IBacklight* backlight) { backlight_ = backlight; }
@@ -219,6 +224,8 @@ class Desktop {
     media_mixer_ = mixer;
     media_codecs_ = codecs;
     media_clock_ = clock;
+    audio_editor_.set_media_services(mixer);
+    for (auto& e : extra_audio_editors_) e->set_media_services(mixer);
     video_editor_.set_media_services(mixer, codecs, clock);
     for (auto& e : extra_video_editors_) e->set_media_services(mixer, codecs, clock);
     web_browser_.set_media_services(mixer, codecs, clock);
@@ -535,6 +542,7 @@ class Desktop {
  private:
   static void on_paint(void* self, gui::Control&);
   static void on_model_editor(void* self, gui::Control&);
+  static void on_audio_editor(void* self, gui::Control&);
   static void on_preference_changed(void* self, PreferenceId id, uint32_t value);
   void apply_color_mode(uint32_t option);
   static void on_media_player(void* self, gui::Control&);
@@ -656,6 +664,7 @@ class Desktop {
   static uint64_t unix_ms(void* self);
   void setup_paint(Paint& paint);
   void setup_model_editor(ModelEditor& editor);
+  void setup_audio_editor(AudioEditor& editor);
   void setup_terminal(Terminal& terminal);
   void setup_calculator(Calculator& calculator);
   void setup_calendar(Calendar& calendar);
@@ -670,6 +679,7 @@ class Desktop {
   Notepad* editor_for(StringView path);
   Paint* paint_for(StringView path);
   ModelEditor* model_editor_for(StringView path);
+  AudioEditor* audio_editor_for(StringView path);
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
   Presenter* presenter_for(StringView path);
@@ -715,6 +725,7 @@ class Desktop {
   FileProperties file_properties_;
   Paint paint_;
   ModelEditor model_editor_;
+  AudioEditor audio_editor_;
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
@@ -809,6 +820,7 @@ class Desktop {
   List<UniquePointer<Notepad>> extra_notepads_;
   List<UniquePointer<Paint>> extra_paints_;
   List<UniquePointer<ModelEditor>> extra_model_editors_;
+  List<UniquePointer<AudioEditor>> extra_audio_editors_;
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
   List<UniquePointer<Presenter>> extra_presenters_;
