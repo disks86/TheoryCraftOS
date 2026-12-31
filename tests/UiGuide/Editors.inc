@@ -24,6 +24,7 @@
 #include "Desktop/Paint.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/AudioEditor.hpp"
 #include "Desktop/ModelEditor.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/VideoEditor.hpp"
@@ -501,11 +502,177 @@ static void ui_guide_model_editor() {
   CHECK(a.live == 0);
 }
 
+
+static void ui_guide_audio_editor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    {
+      desktop::AudioEditor app(a);
+      app.set_notices(&notices);
+      CHECK(mgr.add_window(&app));
+      layout_checked(w);
+      MenuBar& bar = app.menu_bar();
+      audioedit::Document& doc = app.document();
+      // The title names the sound first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
+      CHECK(editors_new_title(app.title(), "Sound", "Audio Editor"));
+      CHECK(standard_menu_order(bar) && menus_have_access_keys(app, bar) && help_menu_ends_in_about(bar, "Audio Editor"));
+      CHECK(bar.find_item("File", "Exit") && !bar.find_item("File", "Close"));
+      Menu* edit = bar.menu(1);
+      CHECK(edit->item(0)->text.view().equals("Undo") && edit->item(1)->text.view().equals("Redo") && bar.find_item("Edit", "Delete")->shortcut.view().equals("Del"));
+      // Commands that need more input end in "...", the others do not.
+      CHECK(bar.find_item("File", "Open...") && bar.find_item("File", "Save As...") && bar.find_item("File", "Export...") &&
+            bar.find_item("Edit", "Insert Silence...") && bar.find_item("Effect", "Amplify...") && bar.find_item("Effect", "Normalize...") &&
+            bar.find_item("Effect", "Change Sample Rate...") && bar.find_item("File", "Save") && bar.find_item("Edit", "Select All") &&
+            bar.find_item("View", "Fit to Window") && bar.find_item("Transport", "Play / Pause"));
+      // What cannot work is disabled, not answered with a message.
+      bar.open_menu(1);
+      w.close_popup();
+      bar.open_menu(3);
+      w.close_popup();
+      bar.open_menu(4);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Undo") && !editors_item_enabled(bar, "Edit", "Redo") && !editors_item_enabled(bar, "Edit", "Cut") &&
+            !editors_item_enabled(bar, "Edit", "Copy") && !editors_item_enabled(bar, "Edit", "Paste") && !editors_item_enabled(bar, "Edit", "Delete") &&
+            !editors_item_enabled(bar, "Edit", "Select All") && !editors_item_enabled(bar, "Edit", "Select None") &&
+            !editors_item_enabled(bar, "Edit", "Duplicate") && !editors_item_enabled(bar, "Edit", "Trim to Selection"));
+      CHECK(!editors_item_enabled(bar, "Effect", "Amplify...") && !editors_item_enabled(bar, "Effect", "Normalize...") &&
+            !editors_item_enabled(bar, "Effect", "Fade In") && !editors_item_enabled(bar, "Effect", "Reverse") &&
+            !editors_item_enabled(bar, "Effect", "Invert") && !editors_item_enabled(bar, "Effect", "Silence") &&
+            !editors_item_enabled(bar, "Effect", "Change Sample Rate..."));
+      CHECK(!editors_item_enabled(bar, "File", "Export...") && !editors_item_enabled(bar, "Transport", "Play / Pause") &&
+            !editors_item_enabled(bar, "Transport", "Stop") && !editors_item_enabled(bar, "View", "Fit to Window"));
+      CHECK(editors_item_enabled(bar, "Edit", "Insert Silence..."));
+      CHECK(!choose(w, bar, "File", "Open...") && !choose(w, bar, "File", "Save As...") && !choose(w, bar, "File", "Export...") &&
+            !choose(w, bar, "Edit", "Undo") && !notices.showing());
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::kEscape);
+      CHECK(bar.open_menu_index() == -1);
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      bar.open_menu(0);
+      w.close_popup();
+      CHECK(editors_item_enabled(bar, "File", "Open...") && editors_item_enabled(bar, "File", "Save As...") && editors_item_enabled(bar, "File", "Save"));
+      // The keyboard alone: the waveform has the keyboard to start with; insert silence from the Edit menu.
+      CHECK(app.waveform().focused());
+      CHECK(choose(w, bar, "Edit", "Insert Silence...") && app.value_dialog().showing() && app.value_dialog().title().equals("Insert Silence"));
+      app.value_dialog().value_box().set_value(1);
+      app.value_dialog().ok_button().click();
+      CHECK(doc.frames() == 48000 && app.modified() && doc.can_undo());
+      ctrl(w, 'z');
+      CHECK(doc.frames() == 0 && !app.modified());
+      ctrl(w, 'y');
+      CHECK(doc.frames() == 48000 && app.modified());
+      // Select all, copy, duplicate and delete with the keyboard; undo restores.
+      ctrl(w, 'a');
+      CHECK(doc.has_selection() && doc.selection_frames() == 48000);
+      ctrl(w, 'c');
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(editors_item_enabled(bar, "Edit", "Paste") && editors_item_enabled(bar, "Edit", "Cut") && editors_item_enabled(bar, "Edit", "Copy") &&
+            editors_item_enabled(bar, "Edit", "Delete") && editors_item_enabled(bar, "Edit", "Duplicate"));
+      ctrl(w, 'd');
+      CHECK(doc.frames() == 96000);
+      press(w, key::kDelete);
+      CHECK(doc.frames() == 48000);
+      ctrl(w, 'z');
+      CHECK(doc.frames() == 96000);
+      ctrl(w, 'z');
+      CHECK(doc.frames() == 48000);
+      press(w, key::kEscape);
+      CHECK(!doc.has_selection());
+      // View shortcuts change the zoom, and fit it again.
+      const uint32_t zoom = app.waveform().zoom_level();
+      press(w, 0x2E, static_cast<uint8_t>(hardware::modifier::kLeftControl));
+      CHECK(app.waveform().zoom_level() == zoom + 1);
+      press(w, 0x2D, static_cast<uint8_t>(hardware::modifier::kLeftControl));
+      CHECK(app.waveform().zoom_level() == zoom);
+      press(w, 0x27, static_cast<uint8_t>(hardware::modifier::kLeftControl));
+      CHECK(app.waveform().zoom_level() < gui::WaveformView::kZoomCount);
+      // Effects from the menus: Reverse and Invert change the sound and Undo brings it back.
+      CHECK(choose(w, bar, "Effect", "Reverse") && app.modified());
+      ctrl(w, 'z');
+      CHECK(choose(w, bar, "Effect", "Invert") && app.modified());
+      ctrl(w, 'z');
+      // New with unsaved changes asks Save / Don't Save / Cancel; Esc leaves everything as it was.
+      gui::MessageDialog& ask = app.save_question();
+      CHECK(doc.frames() == 48000 && choose(w, bar, "Edit", "Duplicate") == false && !notices.showing());
+      ctrl(w, 'a');
+      ctrl(w, 'd');
+      CHECK(doc.frames() == 96000 && choose(w, bar, "File", "New") && ask.showing());
+      CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
+      press(w, key::kEscape);
+      CHECK(!ask.showing() && app.modified() && doc.frames() == 96000);
+      // Save needs a name first: Ctrl+S opens Save As with the sound's name and a .tcaudio extension.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") &&
+            dlg.name_box().text().ends_with(".tcaudio"));
+      dlg.name_box().set_text("take.tcaudio");
+      dlg.ok_button().click();
+      CHECK(app.title().equals("take.tcaudio - Audio Editor") && app.status_label().text().equals("Saved \"take.tcaudio\".") && !app.modified());
+      // Export offers every format the encoders write, with the bitrate only for the lossy formats.
+      app.select_none();
+      CHECK(!doc.has_selection());
+      CHECK(choose(w, bar, "File", "Export...") && app.export_dialog().showing() && app.export_dialog().title().equals("Export"));
+      gui::DropDown& formats = app.export_dialog().format_box();
+      CHECK(formats.item_count() == 8);
+      CHECK(formats.item(0).equals("WAV Sound (.wav)") && formats.item(1).equals("AIFF Sound (.aiff)") && formats.item(2).equals("AU Sound (.au)") &&
+            formats.item(3).equals("FLAC Sound (.flac)") && formats.item(4).equals("AAC Sound (.aac)") && formats.item(5).equals("MP3 Sound (.mp3)") &&
+            formats.item(6).equals("Ogg Vorbis Sound (.ogg)") && formats.item(7).equals("Ogg Opus Sound (.opus)"));
+      CHECK(!app.export_dialog().bitrate_box().enabled());
+      CHECK(!app.export_dialog().selection_box().enabled());
+      formats.choose(5);
+      CHECK(app.export_dialog().format() == audioedit::Format::Mp3 && app.export_dialog().bitrate_box().enabled() &&
+            app.export_dialog().file_box().text().ends_with(".mp3"));
+      formats.choose(6);
+      CHECK(app.export_dialog().format() == audioedit::Format::Vorbis && !app.export_dialog().bitrate_box().enabled() &&
+            app.export_dialog().file_box().text().ends_with(".ogg"));
+      formats.choose(7);
+      CHECK(app.export_dialog().format() == audioedit::Format::Opus && app.export_dialog().bitrate_box().enabled() &&
+            app.export_dialog().file_box().text().ends_with(".opus"));
+      formats.choose(4);
+      CHECK(app.export_dialog().format() == audioedit::Format::Aac && app.export_dialog().bitrate_box().enabled());
+      app.export_dialog().cancel_button().click();
+      CHECK(!app.export_dialog().showing());
+      // Messages are whole sentences that name the file and say what to do.
+      CHECK(!app.open_file("/gone.tcaudio") && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"gone.tcaudio\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
+      notices.ok_button().click();
+      CHECK(choose(w, bar, "Help", "About Audio Editor") && notices.showing() && notices.kind() == NoticeKind::Information &&
+            notices.title().equals("About Audio Editor"));
+      notices.ok_button().click();
+      // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
+      CHECK(choose(w, bar, "Effect", "Reverse") && app.modified());
+      app.close();
+      CHECK(app.manager() == &mgr && ask.showing());
+      press(w, key::kEscape);
+      CHECK(app.manager() == &mgr && !ask.showing());
+      CHECK(choose(w, bar, "File", "Exit") && ask.showing());
+      ask.alternate_button().click();
+      CHECK(app.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void ui_guide_editors() {
   ui_guide_word_processor();
   ui_guide_presenter();
   ui_guide_video_editor();
   ui_guide_model_editor();
+  ui_guide_audio_editor();
   // --- Text editor ---------------------------------------------------------------------------------------------------------------------------
   TestAllocator a;
   {
