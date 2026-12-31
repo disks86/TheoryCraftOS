@@ -28,7 +28,7 @@ using namespace gui;
 
 namespace {
 
-const FileDialog::Filter kExportFilters[] = {{"All Sounds", "wav;aiff;aif;au;flac;aac;mp3;ogg;opus;wv;tta;qoa;caf;m4a;oga"},
+const FileDialog::Filter kExportFilters[] = {{"All Sounds", "wav;aiff;aif;au;flac;aac;mp3;ogg;opus;wv;tta;qoa;caf;m4a;oga;spx"},
                                              {"WAV Sound", "wav"},
                                              {"AIFF Sound", "aiff"},
                                              {"AU Sound", "au"},
@@ -43,6 +43,7 @@ const FileDialog::Filter kExportFilters[] = {{"All Sounds", "wav;aiff;aif;au;fla
                                              {"CAF Sound", "caf"},
                                              {"ALAC Sound", "m4a"},
                                              {"Ogg FLAC Sound", "oga"},
+                                             {"Ogg Speex Sound", "spx"},
                                              {"All Files", "*"}};
 constexpr uint32_t kExportFilterCount = sizeof(kExportFilters) / sizeof(kExportFilters[0]);
 

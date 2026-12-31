@@ -18,7 +18,7 @@
 
 // The dialogs of the audio editor (desktop::AudioEditor, docs/AudioEditor.md):
 //  - ExportAudioDialog ("Export"): the file to write, its format (WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis, Ogg Opus,
-//    WavPack, TTA, QOA, CAF, ALAC or Ogg FLAC), the bitrate and whether only the selection is written. Browse... picks the file
+//    WavPack, TTA, QOA, CAF, ALAC, Ogg FLAC or Ogg Speex), the bitrate and whether only the selection is written. Browse... picks the file
 //    with the Save As dialog.
 //  - AudioValueDialog: one number (Amplify by a percent, Normalize to a peak percent, the length of inserted silence, the new sample
 //    rate). Both are modal; show() opens one and its result handler runs when it is dismissed.

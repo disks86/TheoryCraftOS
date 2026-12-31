@@ -38,6 +38,7 @@ bool decode_audio(ConstByteView data, AudioData* out, AudioFileFormat* detected)
     case AudioFileFormat::Tta: return decode_tta(data, out);
     case AudioFileFormat::Qoa: return decode_qoa(data, out);
     case AudioFileFormat::Caf: return decode_caf(data, out);
+    case AudioFileFormat::Speex: return decode_speex(data, out);
     case AudioFileFormat::Midi:   // not a recording: it is played by synthesizing (see Midi/MidiStream.hpp)
     case AudioFileFormat::Unknown: break;
   }
@@ -59,6 +60,7 @@ bool encode_audio(const AudioData& audio, AudioFileFormat format, ByteBuffer* ou
     case AudioFileFormat::Tta: return encode_tta(audio, out);
     case AudioFileFormat::Qoa: return encode_qoa(audio, out);
     case AudioFileFormat::Caf: return encode_caf(audio, out);
+    case AudioFileFormat::Speex: return encode_speex(audio, out);
     case AudioFileFormat::Midi:
     case AudioFileFormat::Mp4:
     case AudioFileFormat::Webm: break;  // not a sound codec of their own (containers, or played by a synthesizer)

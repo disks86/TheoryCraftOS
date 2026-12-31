@@ -81,7 +81,7 @@ right now is disabled, Play shows a check mark while playing, and the title is "
 
 Shortcuts: Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+E, Ctrl+Z, Ctrl+Y, Ctrl+X, Ctrl+C, Ctrl+V, Del, Ctrl+A, Ctrl+D,
 Ctrl+=, Ctrl+-, Ctrl+0, Home, End, Space and Esc. Save writes the `.tcaudio` project (an unknown extension gets
-`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac`, `.aac`, `.mp3`, `.ogg`, `.opus`, `.wv`, `.tta`, `.qoa`, `.caf`, `.m4a` and
-`.oga` write that format). A modified sound asks Save, Don't Save or Cancel before New, Open or Exit, using the document
+`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac`, `.aac`, `.mp3`, `.ogg`, `.opus`, `.wv`, `.tta`, `.qoa`, `.caf`, `.m4a`, `.oga` and
+`.spx` write that format). A modified sound asks Save, Don't Save or Cancel before New, Open or Exit, using the document
 frame's prompt. Export opens a dialog with the file name, the format, the bitrate when AAC, MP3 or Opus is chosen, and
 whether to export the selection only; the default file name follows the chosen format's extension.

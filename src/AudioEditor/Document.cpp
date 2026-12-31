@@ -75,6 +75,7 @@ const FormatInfo& format_info(Format format) {
       {Format::Caf, media::AudioFileFormat::Caf, "CAF Sound", ".caf", false},
       {Format::Alac, media::AudioFileFormat::Mp4, "ALAC Sound", ".m4a", false},
       {Format::OggFlac, media::AudioFileFormat::Flac, "Ogg FLAC Sound", ".oga", false},
+      {Format::Speex, media::AudioFileFormat::Speex, "Ogg Speex Sound", ".spx", true},
   };
   const uint32_t index = static_cast<uint32_t>(format);
   return kFormats[index < static_cast<uint32_t>(Format::kCount) ? index : 0];
@@ -82,10 +83,10 @@ const FormatInfo& format_info(Format format) {
 
 bool format_for_name(StringView path, Format* out) {
   static const char* kExt[] = {".wav", ".aiff", ".aif", ".au", ".flac", ".aac", ".mp3", ".ogg", ".opus",
-                               ".wv", ".tta", ".qoa", ".caf", ".m4a", ".oga"};
+                               ".wv", ".tta", ".qoa", ".caf", ".m4a", ".oga", ".spx"};
   static const Format kFmt[] = {Format::Wav, Format::Aiff, Format::Aiff, Format::Au, Format::Flac, Format::Aac,
                                Format::Mp3, Format::Vorbis, Format::Opus, Format::WavPack, Format::Tta, Format::Qoa,
-                               Format::Caf, Format::Alac, Format::OggFlac};
+                               Format::Caf, Format::Alac, Format::OggFlac, Format::Speex};
   const uint64_t slash = path.rfind('/');
   for (uint64_t i = 0; i < sizeof(kExt) / sizeof(kExt[0]); ++i) {
     const StringView e(kExt[i]);
@@ -103,7 +104,7 @@ bool format_for_name(StringView path, Format* out) {
 bool is_audio_name(StringView path) {
   static const char* kExt[] = {".wav", ".wave", ".aif", ".aiff", ".au", ".snd", ".flac", ".ogg", ".oga", ".opus",
                                ".mp3", ".aac", ".m4a", ".mp4", ".mov", ".weba", ".webm", ".mka", ".tcaudio",
-                               ".wv", ".tta", ".qoa", ".caf"};
+                               ".wv", ".tta", ".qoa", ".caf", ".spx"};
   const uint64_t slash = path.rfind('/');
   for (const char* ext : kExt) {
     const StringView e(ext);
@@ -387,6 +388,10 @@ Status Document::encode(Format format, ByteBuffer* out, bool selection_only, uin
   }
   if (format == Format::OggFlac) {
     if (!media::encode_ogg_flac(audio, out)) return Status::OutOfMemory;
+    return Status::Ok;
+  }
+  if (format == Format::Speex) {
+    if (!media::encode_speex(audio, out)) return Status::OutOfMemory;
     return Status::Ok;
   }
   if (!media::encode_audio(audio, info.file_format, out)) return Status::OutOfMemory;

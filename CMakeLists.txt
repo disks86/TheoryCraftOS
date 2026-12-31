@@ -1438,6 +1438,36 @@ add_executable(BOOTX64
   src/Media/Audio/WavPack.cpp
   src/Media/Audio/Tta.cpp
   src/Media/Audio/Qoa.cpp
+  src/Media/Audio/SpeexFile.cpp
+  src/Media/Audio/Speex/bits.cpp
+  src/Media/Audio/Speex/cb_search.cpp
+  src/Media/Audio/Speex/exc_10_16_table.cpp
+  src/Media/Audio/Speex/exc_10_32_table.cpp
+  src/Media/Audio/Speex/exc_20_32_table.cpp
+  src/Media/Audio/Speex/exc_5_256_table.cpp
+  src/Media/Audio/Speex/exc_5_64_table.cpp
+  src/Media/Audio/Speex/exc_8_128_table.cpp
+  src/Media/Audio/Speex/filters.cpp
+  src/Media/Audio/Speex/gain_table.cpp
+  src/Media/Audio/Speex/gain_table_lbr.cpp
+  src/Media/Audio/Speex/hexc_10_32_table.cpp
+  src/Media/Audio/Speex/hexc_table.cpp
+  src/Media/Audio/Speex/high_lsp_tables.cpp
+  src/Media/Audio/Speex/lpc.cpp
+  src/Media/Audio/Speex/lsp.cpp
+  src/Media/Audio/Speex/lsp_tables_nb.cpp
+  src/Media/Audio/Speex/ltp.cpp
+  src/Media/Audio/Speex/modes.cpp
+  src/Media/Audio/Speex/modes_wb.cpp
+  src/Media/Audio/Speex/nb_celp.cpp
+  src/Media/Audio/Speex/quant_lsp.cpp
+  src/Media/Audio/Speex/sb_celp.cpp
+  src/Media/Audio/Speex/speex.cpp
+  src/Media/Audio/Speex/speex_arena.cpp
+  src/Media/Audio/Speex/speex_callbacks.cpp
+  src/Media/Audio/Speex/stereo.cpp
+  src/Media/Audio/Speex/vq.cpp
+  src/Media/Audio/Speex/window.cpp
   src/Media/Audio/Mp4Audio.cpp
   src/Media/Mp4.cpp
   src/Media/Webm.cpp
@@ -1978,7 +2008,7 @@ endif()
 file(GLOB TCOS_CODEC_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/Hardware/VideoCodec/Software/*.cpp ${CMAKE_SOURCE_DIR}/src/Hardware/VideoCodec/ColorConvert.cpp
   ${CMAKE_SOURCE_DIR}/src/Hardware/VideoCodec/VideoProcess.cpp ${CMAKE_SOURCE_DIR}/src/Hardware/VideoCodec/Dxva/*.cpp
-  ${CMAKE_SOURCE_DIR}/src/Media/Audio/*.cpp ${CMAKE_SOURCE_DIR}/src/Media/AudioCodecs.cpp ${CMAKE_SOURCE_DIR}/src/Media/Image/*.cpp
+  ${CMAKE_SOURCE_DIR}/src/Media/Audio/*.cpp ${CMAKE_SOURCE_DIR}/src/Media/Audio/Speex/*.cpp ${CMAKE_SOURCE_DIR}/src/Media/AudioCodecs.cpp ${CMAKE_SOURCE_DIR}/src/Media/Image/*.cpp
   ${CMAKE_SOURCE_DIR}/src/Media/ImageCodecs.cpp ${CMAKE_SOURCE_DIR}/src/Audio/Resampler.cpp)
 set_source_files_properties(${TCOS_CODEC_SOURCES} PROPERTIES COMPILE_OPTIONS "${TCOS_CODEC_OPT_FLAG}")
 message(STATUS "Media codec optimization: ${TCOS_CODEC_OPT_FLAG}")

@@ -39,6 +39,7 @@ const char* audio_format_name(AudioFileFormat format) {
     case AudioFileFormat::Tta: return "TTA";
     case AudioFileFormat::Qoa: return "QOA";
     case AudioFileFormat::Caf: return "CAF";
+    case AudioFileFormat::Speex: return "Ogg Speex";
     case AudioFileFormat::Unknown: break;
   }
   return "unknown";
@@ -85,6 +86,8 @@ AudioFileFormat detect_audio_format(ConstByteView d) {
       return AudioFileFormat::Vorbis;
     if (d.size() >= body + 8 && d[body] == 'O' && d[body + 1] == 'p' && d[body + 2] == 'u' && d[body + 3] == 's' && d[body + 4] == 'H' && d[body + 5] == 'e' && d[body + 6] == 'a' && d[body + 7] == 'd')
       return AudioFileFormat::Opus;
+    if (d.size() >= body + 8 && d[body] == 'S' && d[body + 1] == 'p' && d[body + 2] == 'e' && d[body + 3] == 'e' && d[body + 4] == 'x' && d[body + 5] == ' ' && d[body + 6] == ' ' && d[body + 7] == ' ')
+      return AudioFileFormat::Speex;
   }
   return AudioFileFormat::Unknown;
 }

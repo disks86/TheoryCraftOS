@@ -81,7 +81,8 @@ static void test_formats() {
                            "tests/data/mono.mp3",      "tests/data/mono.ogg",       "tests/data/mono.m4a",   "tests/data/opus.ogg",
                            "tests/data/stereo.aac",    "tests/data/webm_ref_vorbis.ogg", "tests/data/pcm16.wv",
                            "tests/data/pcm16.tta",     "tests/data/pcm16.m4a",      "tests/data/pcm16_alac.caf",
-                           "tests/data/pcm16.oga",     "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa"};
+                           "tests/data/pcm16.oga",     "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa",
+                           "tests/data/pcm16.spx"};
     for (const char* path : files) {
       std::vector<uint8_t> bytes;
       if (!read_file(path, &bytes)) {
@@ -125,7 +126,7 @@ static void test_formats() {
 static void test_damaged_formats() {
   TestAllocator a;
   const char* paths[] = {"tests/data/pcm16.m4a", "tests/data/pcm16_alac.caf", "tests/data/pcm16.wv", "tests/data/pcm16.tta",
-                         "tests/data/pcm16.oga", "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa"};
+                         "tests/data/pcm16.oga", "tests/data/pcm16_pcm.caf", "tests/data/pcm16.qoa", "tests/data/pcm16.spx"};
   for (const char* path : paths) {
     std::vector<uint8_t> bytes;
     if (!read_file(path, &bytes) || bytes.empty()) continue;
@@ -205,6 +206,9 @@ static void test_project_and_exports() {
       } else if (f == Format::Opus) {
         CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == 48000);
         CHECK(decoded.frames() == doc.frames());   // the document is 48 kHz here
+      } else if (f == Format::Speex) {
+        CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == 32000);
+        CHECK(decoded.frames() == (doc.frames() * 32000 + 24000) / 48000);   // the document is 48 kHz here
       }
     }
   }
@@ -305,7 +309,7 @@ static void test_names() {
   CHECK(!is_project_name("/tmp/x.wav"));
   CHECK(is_audio_name("/a/b.wav") && is_audio_name("/a/b.MP3") && is_audio_name("/a/b.flac") && is_audio_name("/a/b.ogg") &&
         is_audio_name("/a/b.opus") && is_audio_name("/a/b.m4a") && is_audio_name("/a/b.aiff") && is_audio_name("/a/b.tcaudio") &&
-        is_audio_name("/a/b.wv") && is_audio_name("/a/b.tta") && is_audio_name("/a/b.qoa") && is_audio_name("/a/b.caf") && is_audio_name("/a/b.oga"));
+        is_audio_name("/a/b.wv") && is_audio_name("/a/b.tta") && is_audio_name("/a/b.qoa") && is_audio_name("/a/b.caf") && is_audio_name("/a/b.oga") && is_audio_name("/a/b.spx"));
   CHECK(!is_audio_name("/a/b.txt"));
   Format f = Format::Wav;
   CHECK(format_for_name("/x/y.flac", &f) && f == Format::Flac);
@@ -319,6 +323,7 @@ static void test_names() {
   CHECK(format_for_name("/x/y.caf", &f) && f == Format::Caf);
   CHECK(format_for_name("/x/y.m4a", &f) && f == Format::Alac);
   CHECK(format_for_name("/x/y.oga", &f) && f == Format::OggFlac);
+  CHECK(format_for_name("/x/y.spx", &f) && f == Format::Speex);
 }
 
 int main() {

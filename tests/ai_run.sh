@@ -32,7 +32,7 @@ for o in "${objects[@]}"; do [ -f "$o" ] || exit 1; done
 library="$out/media${SANITIZE:+-san}.a"
 if [ ! -f "$library" ]; then
   mkdir -p "$library.d"
-  ls src/Media/*.cpp src/Media/Audio/*.cpp src/Media/Image/*.cpp src/Midi/*.cpp src/Crypto/*.cpp src/Audio/*.cpp src/Hardware/VideoCodec/*.cpp src/Hardware/VideoCodec/Software/*.cpp | grep -v "CabinetService\|Windows" |
+  ls src/Media/*.cpp src/Media/Audio/*.cpp src/Media/Audio/Speex/*.cpp src/Media/Image/*.cpp src/Midi/*.cpp src/Crypto/*.cpp src/Audio/*.cpp src/Hardware/VideoCodec/*.cpp src/Hardware/VideoCodec/Software/*.cpp | grep -v "CabinetService\|Windows" |
     xargs -P "$(nproc)" -I{} sh -c 'g++ '"$flags"' -c {} -o "'"$library.d"'/$(echo {} | tr / _).o" 2>/dev/null || echo "(left out: {})"'
   ar rcs "$library" "$library.d"/*.o && rm -rf "$library.d"
 fi

@@ -449,6 +449,39 @@ static void test_lossy_audio_encode() {
     AudioData empty(a);
     CHECK(!encode_opus(empty, 64000, &out) && out.size() == 0);
   }
+  {  // Ogg Speex: narrowband, wideband and ultra-wideband, mono and stereo; output is at the mode rate.
+    struct Case { uint32_t rate, expect_rate, channels; };
+    const Case cases[] = {{8000, 8000, 1}, {16000, 16000, 2}, {32000, 32000, 1}, {48000, 32000, 2}, {11025, 16000, 1}};
+    for (const Case& c : cases) {
+      AudioData src(a), dec(a);
+      make_music(&src, c.rate, c.channels, c.rate / 2 + 123);
+      ByteBuffer out(a);
+      CHECK(encode_speex(src, &out));
+      AudioFileFormat detected = AudioFileFormat::Unknown;
+      CHECK(decode_audio(out.view(), &dec, &detected) && detected == AudioFileFormat::Speex);
+      const uint64_t expected = c.rate == c.expect_rate ? src.frame_count() : (src.frame_count() * c.expect_rate + c.rate / 2) / c.rate;
+      CHECK(dec.format().sample_rate == c.expect_rate && dec.format().channels == c.channels && dec.frame_count() == expected);
+      if (c.rate == c.expect_rate) {   // (the helper compares samples at the same rate)
+        const double corr = audio_correlation(src, dec);
+        if (corr < 0.45) printf("  speex %u Hz x%u: correlation %.3f\n", c.rate, c.channels, corr);
+        CHECK(corr >= 0.45);
+      }
+    }
+    AudioData src(a), dec(a), silent(a), one(a);
+    make_music(&src, 16000, 2, 8000);
+    ByteBuffer out(a);
+    CHECK((kEncodableAudioFormats & audio_format_bit(AudioFileFormat::Speex)) && encode_audio(src, AudioFileFormat::Speex, &out) && decode_audio(out.view(), &dec));
+    make_music(&silent, 16000, 2, 8000);
+    for (int16_t& v : silent.samples()) v = 0;
+    CHECK(encode_speex(silent, &out) && decode_speex(out.view(), &dec));
+    bool all_zero = true;
+    for (int16_t v : dec.samples()) all_zero = all_zero && v == 0;
+    CHECK(all_zero);
+    make_music(&one, 8000, 1, 1);
+    CHECK(encode_speex(one, &out) && decode_speex(out.view(), &dec) && dec.frame_count() == 1);
+    AudioData empty(a);
+    CHECK(!encode_speex(empty, &out) && out.size() == 0);
+  }
   CHECK(a.live == 0);
 }
 

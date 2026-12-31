@@ -440,7 +440,8 @@ UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocato
     case AudioFileFormat::WavPack:
     case AudioFileFormat::Tta:
     case AudioFileFormat::Qoa:
-    case AudioFileFormat::Caf: return open_decoded_stream(source, allocator);
+    case AudioFileFormat::Caf:
+    case AudioFileFormat::Speex: return open_decoded_stream(source, allocator);
     case AudioFileFormat::Midi: return midi::open_midi_stream(source, allocator);   // (in software; the media player offers MIDI hardware first)
     default: return none;
   }

@@ -36,6 +36,8 @@ namespace media {
 //   TTA   decode: TTA1 8/16/24/32-bit mono or stereo. encode: lossless 16-bit mono or stereo.
 //   QOA   decode/encode: the open fixed-rate lossy codec (mono or stereo, 16-bit output/input).
 //   CAF   decode: PCM (8/16/24/32-bit, float, A-law, mu-law) and ALAC. encode: 16-bit PCM.
+//   Speex decode: Ogg Speex narrowband (8 kHz), wideband (16 kHz) and ultra-wideband (32 kHz), mono or stereo, trimmed to the last
+//         granule position. encode: Ogg Speex at 8/16/32 kHz (the input is resampled to the mode rate); mono or stereo.
 //   MPEG audio  decode: Layer III (MP3), Layer II (MP2) and Layer I, MPEG-1, 2 and 2.5, mono and stereo.
 //         encode MP3: Layer III, MPEG-1 (2 granules of 1152 samples a frame) and MPEG-2/2.5 (1 granule of 576), mono or stereo, constant
 //         bitrate, standard sample rates 8000-48000 Hz; long blocks only (see Mp3Encoder.cpp).
@@ -83,9 +85,11 @@ bool decode_tta(ConstByteView data, AudioData* out);
 bool encode_tta(const AudioData& audio, ByteBuffer* out);
 bool decode_qoa(ConstByteView data, AudioData* out);
 bool encode_qoa(const AudioData& audio, ByteBuffer* out);
+bool decode_speex(ConstByteView data, AudioData* out);  // an Ogg Speex file
+bool encode_speex(const AudioData& audio, ByteBuffer* out);
 bool encode_alac_m4a(const AudioData& audio, ByteBuffer* out);  // one ALAC track in an M4A (MP4) file
 
-constexpr uint32_t kEncodableAudioFormats = 0xF4FE;  // WAV, AIFF, AU, FLAC, Vorbis, MP3, AAC, Opus, WavPack, TTA, QOA, CAF
+constexpr uint32_t kEncodableAudioFormats = 0x1F4FE;  // WAV, AIFF, AU, FLAC, Vorbis, MP3, AAC, Opus, WavPack, TTA, QOA, CAF, Speex
 
 
 bool decode_audio(ConstByteView data, AudioData* out, AudioFileFormat* detected = nullptr);

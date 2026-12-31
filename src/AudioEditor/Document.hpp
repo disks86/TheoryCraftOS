@@ -18,8 +18,8 @@
 
 // The audio editor's document (docs/AudioEditor.md): the whole sound in memory as 16-bit signed samples (mono or stereo), its sample
 // rate, the selected range of frames, the clipboard, and every edit, checked and undoable. It also reads every sound format the media
-// decoders know (WAV, AIFF, AU, FLAC, Ogg FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4, WebM, WavPack, TTA, QOA, CAF
-// and ALAC) and the editor's own .tcaudio project, and writes .tcaudio and every format the encoders have.
+// decoders know (WAV, AIFF, AU, FLAC, Ogg FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4, WebM, WavPack, TTA, QOA, CAF,
+// ALAC and Ogg Speex) and the editor's own .tcaudio project, and writes .tcaudio and every format the encoders have.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -49,7 +49,7 @@ enum class Status : uint8_t {
 const char* status_text(Status status);
 
 // The formats the editor can write. Opening works for every format media::decode_audio knows.
-enum class Format : uint8_t { Wav, Aiff, Au, Flac, Aac, Mp3, Vorbis, Opus, WavPack, Tta, Qoa, Caf, Alac, OggFlac, kCount };
+enum class Format : uint8_t { Wav, Aiff, Au, Flac, Aac, Mp3, Vorbis, Opus, WavPack, Tta, Qoa, Caf, Alac, OggFlac, Speex, kCount };
 
 struct FormatInfo {
   Format format;

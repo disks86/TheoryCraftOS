@@ -627,13 +627,13 @@ static void ui_guide_audio_editor() {
       CHECK(!doc.has_selection());
       CHECK(choose(w, bar, "File", "Export...") && app.export_dialog().showing() && app.export_dialog().title().equals("Export"));
       gui::DropDown& formats = app.export_dialog().format_box();
-      CHECK(formats.item_count() == 14);
+      CHECK(formats.item_count() == 15);
       CHECK(formats.item(0).equals("WAV Sound (.wav)") && formats.item(1).equals("AIFF Sound (.aiff)") && formats.item(2).equals("AU Sound (.au)") &&
             formats.item(3).equals("FLAC Sound (.flac)") && formats.item(4).equals("AAC Sound (.aac)") && formats.item(5).equals("MP3 Sound (.mp3)") &&
             formats.item(6).equals("Ogg Vorbis Sound (.ogg)") && formats.item(7).equals("Ogg Opus Sound (.opus)") &&
             formats.item(8).equals("WavPack Sound (.wv)") && formats.item(9).equals("TTA Sound (.tta)") && formats.item(10).equals("QOA Sound (.qoa)") &&
             formats.item(11).equals("CAF Sound (.caf)") && formats.item(12).equals("ALAC Sound (.m4a)") &&
-            formats.item(13).equals("Ogg FLAC Sound (.oga)"));
+            formats.item(13).equals("Ogg FLAC Sound (.oga)") && formats.item(14).equals("Ogg Speex Sound (.spx)"));
       CHECK(!app.export_dialog().bitrate_box().enabled());
       CHECK(!app.export_dialog().selection_box().enabled());
       formats.choose(5);
@@ -665,6 +665,9 @@ static void ui_guide_audio_editor() {
       formats.choose(13);
       CHECK(app.export_dialog().format() == audioedit::Format::OggFlac && !app.export_dialog().bitrate_box().enabled() &&
             app.export_dialog().file_box().text().ends_with(".oga"));
+      formats.choose(14);
+      CHECK(app.export_dialog().format() == audioedit::Format::Speex && !app.export_dialog().bitrate_box().enabled() &&
+            app.export_dialog().file_box().text().ends_with(".spx"));
       app.export_dialog().cancel_button().click();
       CHECK(!app.export_dialog().showing());
       // Messages are whole sentences that name the file and say what to do.

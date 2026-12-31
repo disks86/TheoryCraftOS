@@ -53,9 +53,9 @@ bool normalize_path(StringView in, String* out) {
 }
 
 const FileDialog::Filter kOpenFilters[] = {
-    {"Sounds and Audio Projects", "tcaudio;wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf"},
+    {"Sounds and Audio Projects", "tcaudio;wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf;spx"},
     {"Audio Editor Projects", "tcaudio"},
-    {"Sounds", "wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf"},
+    {"Sounds", "wav;wave;aif;aiff;au;snd;flac;ogg;oga;opus;mp3;aac;m4a;mp4;mov;weba;webm;mka;wv;tta;qoa;caf;spx"},
     {"All Files", "*"}};
 constexpr uint32_t kOpenFilterCount = sizeof(kOpenFilters) / sizeof(kOpenFilters[0]);
 
@@ -74,6 +74,7 @@ const FileDialog::Filter kSaveFilters[] = {{"Audio Editor Projects", "tcaudio"},
                                            {"CAF Sounds", "caf"},
                                            {"ALAC Sounds", "m4a"},
                                            {"Ogg FLAC Sounds", "oga"},
+                                           {"Ogg Speex Sounds", "spx"},
                                            {"All Files", "*"}};
 constexpr uint32_t kSaveFilterCount = sizeof(kSaveFilters) / sizeof(kSaveFilters[0]);
 
@@ -831,9 +832,9 @@ void AudioEditor::call_stop(void* self, Control&) { static_cast<AudioEditor*>(se
 void AudioEditor::call_about(void* self, Control&) {
   static_cast<AudioEditor*>(self)->show_about(
       "Audio Editor records nothing, but it edits sounds: open WAV, AIFF, AU, FLAC, Ogg FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4, "
-      "WebM, WavPack, TTA, QOA, CAF or ALAC files (and its own .tcaudio projects), select a range in the waveform, cut, copy, paste, trim, "
+      "WebM, WavPack, TTA, QOA, CAF, Ogg Speex or ALAC files (and its own .tcaudio projects), select a range in the waveform, cut, copy, paste, trim, "
       "amplify, normalize, fade, reverse, invert, silence or change the sample rate, play it, and save or export it as .tcaudio, WAV, AIFF, "
-      "AU, FLAC, Ogg FLAC, AAC, MP3, Ogg Vorbis, Ogg Opus, WavPack, TTA, QOA, CAF or ALAC.");
+      "AU, FLAC, Ogg FLAC, AAC, MP3, Ogg Vorbis, Ogg Opus, WavPack, TTA, QOA, CAF, Ogg Speex or ALAC.");
 }
 
 void AudioEditor::on_menu_opening(void* self, Control&) { static_cast<AudioEditor*>(self)->update_menus(); }
