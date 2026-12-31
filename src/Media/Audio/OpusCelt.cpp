@@ -22,6 +22,7 @@
 // code in Aac.cpp does; every buffer length is a compile-time constant and the sizes that depend on the input are bounded below it.
 #include "Math/FloatMath.hpp"
 #include "Media/Audio/OpusCelt.hpp"
+#include <stdio.h>
 
 namespace media {
 namespace opus {
@@ -1380,7 +1381,7 @@ void CeltDecoder::fft_impl(const FftState& st, Cpx* fout) {
 
 // The inverse MDCT of CELT (windowed, with the half-overlap in place): `in` is read with `stride` between coefficients, `out` receives
 // N/2 + overlap/2 samples that add to what is already there.
-void CeltDecoder::mdct_backward(const float* in, float* out, int shift, int stride) {
+void CeltDecoder::mdct_core(const float* in, float* out, int shift, int stride) {
   int N = 1920;
   const float* trig = trig_;
   for (int i = 0; i < shift; i++) {
@@ -1430,6 +1431,11 @@ void CeltDecoder::mdct_backward(const float* in, float* out, int shift, int stri
       yp1 -= 2;
     }
   }
+}
+
+void CeltDecoder::mdct_backward(const float* in, float* out, int shift, int stride) {
+  mdct_core(in, out, shift, stride);
+  const int overlap = kOverlap;
   {
     float* xp1 = out + overlap - 1;
     float* yp1 = out;
@@ -1443,6 +1449,18 @@ void CeltDecoder::mdct_backward(const float* in, float* out, int shift, int stri
       wp2--;
     }
   }
+}
+
+
+void CeltDecoder::forward_mdct(const float* in, float* out, float* work) {
+  // `in` is the folded time block v[0..959] that mdct_backward() would produce from the spectrum; recover the spectrum H from v,
+  // where v = C H and C is the core transform (norm 480). C is a DST-IV up to alternating signs, so C^T v is C applied to the
+  // sign-alternated v, divided by 480.
+  for (int i = 0; i < 120; i++) work[i] = 0;
+  float* vp = work + 1024;
+  for (int j = 0; j < 960; j++) vp[j] = (j & 1) ? in[j] : -in[j];
+  mdct_core(vp, work, 0, 1);
+  for (int k = 0; k < 960; k++) out[k] = ((k & 1) ? 1.f : -1.f) * work[60 + k] * (1.f / 480.f);
 }
 
 void CeltDecoder::synthesis(const float* X, float* out_syn[2], const float* old_band_e, int start, int eff_end, int C, int CC,

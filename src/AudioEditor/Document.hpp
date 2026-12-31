@@ -49,7 +49,7 @@ enum class Status : uint8_t {
 const char* status_text(Status status);
 
 // The formats the editor can write. Opening works for every format media::decode_audio knows.
-enum class Format : uint8_t { Wav, Aiff, Au, Flac, Aac, kCount };
+enum class Format : uint8_t { Wav, Aiff, Au, Flac, Aac, Mp3, Vorbis, Opus, kCount };
 
 struct FormatInfo {
   Format format;

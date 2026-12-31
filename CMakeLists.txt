@@ -1425,6 +1425,9 @@ add_executable(BOOTX64
   src/Media/Audio/Mp3.cpp
   src/Media/Audio/Aac.cpp
   src/Media/Audio/AacEncoder.cpp
+  src/Media/Audio/Mp3Encoder.cpp
+  src/Media/Audio/VorbisEncoder.cpp
+  src/Media/Audio/OpusEncoder.cpp
   src/Media/Audio/Opus.cpp
   src/Media/Audio/OpusCelt.cpp
   src/Media/Audio/OpusFile.cpp

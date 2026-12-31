@@ -138,11 +138,17 @@ static void test_project_and_exports() {
       const Status d = decoded.load(encoded.view());
       if (d != Status::Ok) printf("decode %s: %s\n", format_info(f).name, status_text(d));
       CHECK(d == Status::Ok);
-      if (f != Format::Aac) {
+      if (f == Format::Wav || f == Format::Aiff || f == Format::Au || f == Format::Flac || f == Format::Vorbis) {
         CHECK(decoded.frames() == doc.frames() && decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate());
-      } else {
+      } else if (f == Format::Aac) {
         CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate());
         CHECK(decoded.frames() > 0);
+      } else if (f == Format::Mp3) {
+        CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == doc.sample_rate());
+        CHECK(decoded.frames() >= doc.frames() && decoded.frames() <= doc.frames() + 3000);
+      } else if (f == Format::Opus) {
+        CHECK(decoded.channels() == doc.channels() && decoded.sample_rate() == 48000);
+        CHECK(decoded.frames() == doc.frames());   // the document is 48 kHz here
       }
     }
   }
@@ -247,7 +253,10 @@ static void test_names() {
   Format f = Format::Wav;
   CHECK(format_for_name("/x/y.flac", &f) && f == Format::Flac);
   CHECK(format_for_name("/x/y.aif", &f) && f == Format::Aiff);
-  CHECK(!format_for_name("/x/y.mp3", &f));
+  CHECK(format_for_name("/x/y.mp3", &f) && f == Format::Mp3);
+  CHECK(format_for_name("/x/y.ogg", &f) && f == Format::Vorbis);
+  CHECK(format_for_name("/x/y.opus", &f) && f == Format::Opus);
+  CHECK(!format_for_name("/x/y.m4a", &f));
 }
 
 int main() {

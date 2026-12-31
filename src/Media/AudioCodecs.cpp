@@ -48,14 +48,15 @@ bool encode_audio(const AudioData& audio, AudioFileFormat format, ByteBuffer* ou
     case AudioFileFormat::Au: return encode_au(audio, out);
     case AudioFileFormat::Flac: return encode_flac(audio, out);
     case AudioFileFormat::Aac: return encode_aac(audio, 0, out);
-    case AudioFileFormat::Vorbis:
-    case AudioFileFormat::Opus:
-    case AudioFileFormat::Mp3:
+    case AudioFileFormat::Vorbis: return encode_vorbis(audio, out);
+    case AudioFileFormat::Opus: return encode_opus(audio, 0, out);
+    case AudioFileFormat::Mp3: return encode_mp3(audio, 0, out);
     case AudioFileFormat::Midi:
     case AudioFileFormat::Mp4:
-    case AudioFileFormat::Webm: break;  // decode only
+    case AudioFileFormat::Webm: break;  // not a sound codec of their own (containers, or played by a synthesizer)
     case AudioFileFormat::Unknown: break;
   }
+  out->clear();
   return false;
 }
 

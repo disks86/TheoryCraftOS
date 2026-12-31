@@ -1293,6 +1293,55 @@ class Mp3Stream final : public StreamingPcmSource {
 
 }  // namespace
 
+
+// For the MP3 encoder (Mp3Encoder.cpp): one block of 18 subband time samples per subband (subband*18 + time) through the decoder's
+// synthesis filterbank, with persistent 15*64 state, into 576 int16 samples. It is the decoder's synth_granule() for one channel.
+namespace mp3enc {
+// Fills codes[table * 256 + (a << 4) + b] with (code_length << 24) | code for the huffman coding of magnitude pair (a, b)
+// (both 0..15; 15 stands for an escape value of 15 + linbits bits) in table 1..31, 0 where the table has no such pair.
+// The tables are the decoder's own (tabs/tabindex above), walked from the root: a negative leaf names the width and offset of
+// the next lookup, a positive leaf gives the remaining code length and the pair.
+namespace {
+void walk_huffman(const int16_t* codebook, int consumed, int relbase, int w, uint32_t bits, int plen, uint32_t* out, int depth) {
+  if (depth > 40) return;
+  for (int v = 0; v < (1 << w); ++v) {
+    const uint32_t next = (bits << w) | static_cast<uint32_t>(v);
+    const int total = plen + w;
+    const int leaf = codebook[relbase + v];
+    if (leaf >= 0) {
+      const int length = consumed + (leaf >> 8);
+      if (length > total || length <= 0) continue;
+      const uint32_t code = next >> (total - length);
+      const int a = leaf & 15, b = (leaf >> 4) & 15;
+      const int at = (a << 4) | b;
+      if (out[at] == 0) out[at] = (static_cast<uint32_t>(length) << 24) | code;
+    } else {
+      const int nw = leaf & 7;
+      if (nw == 0) continue;
+      walk_huffman(codebook, consumed + w, -(leaf >> 3), nw, next, total, out, depth + 1);
+    }
+  }
+}
+}  // namespace
+void build_huffman_codes(uint32_t* codes) {
+  for (int i = 0; i < 32 * 256; ++i) codes[i] = 0;
+  for (int table = 1; table < 32; ++table) {
+    if (table == 4 || table == 14) continue;  // (the standard leaves these two tables unused)
+    walk_huffman(tabs + tabindex[table], 0, 0, 5, 0, 0, codes + table * 256, 0);
+  }
+}
+
+void synth_block(const float* subband, int16_t* pcm, float* state) {
+  float grbuf[576];
+  for (int i = 0; i < 576; ++i) grbuf[i] = subband[i];
+  dct_ii(grbuf, 18);
+  float lins[33 * 64];
+  for (int i = 0; i < 15 * 64; ++i) lins[i] = state[i];
+  for (int i = 0; i < 18; i += 2) synth(grbuf + i, pcm + 32 * i, 1, lins + i * 64);
+  for (int i = 0; i < 15 * 64; ++i) state[i] = lins[18 * 64 + i];
+}
+}  // namespace mp3enc
+
 UniquePointer<audio::IPcmSource> open_mp3_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<Mp3Stream> stream = UniquePointer<Mp3Stream>::make(allocator, source, allocator);
   if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();

@@ -107,7 +107,7 @@ ExportAudioDialog::ExportAudioDialog(allocators::IAllocator& allocator)
   bitrate_.set_range(16000, 320000);
   bitrate_.set_step(16000);
   bitrate_.set_value(192000);
-  bitrate_row_.build("AAC bitrate (bits/s):", bitrate_);
+  bitrate_row_.build("Bitrate (bits/s):", bitrate_);
   selection_.set_text("Export the selection only");
   selection_row_.build("Part:", selection_);
   DialogRow* const rows[] = {&file_row_, &format_row_, &bitrate_row_, &selection_row_};
@@ -150,8 +150,9 @@ audioedit::Format ExportAudioDialog::format() const {
 }
 
 void ExportAudioDialog::update() {
-  const bool aac = format() == audioedit::Format::Aac;
-  bitrate_.set_enabled(aac);
+  const audioedit::Format f = format();
+  const bool lossy = f == audioedit::Format::Aac || f == audioedit::Format::Mp3 || f == audioedit::Format::Opus;
+  bitrate_.set_enabled(lossy);
   browse_.set_enabled(files_ != nullptr);
   export_.set_enabled(!file_.text().trimmed().empty());
 }

@@ -3,7 +3,7 @@
 Audio Editor is the kernel-mode application for editing sounds in the manner of Audacity: a sound is opened (or silence
 is inserted to start a new one), its waveform is shown, a range is selected and cut, copied, pasted, trimmed, duplicated,
 amplified, normalized, faded, reversed, inverted, silenced or resampled, played through the sound mixer, and saved as an
-Audio Editor project (`.tcaudio`) or exported as WAV, AIFF, AU, FLAC or AAC. It is in the Start menu, opens `.tcaudio`
+Audio Editor project (`.tcaudio`) or exported as WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis or Ogg Opus. It is in the Start menu, opens `.tcaudio`
 files from the file explorer (other sounds open in Media Player), and also opens sounds with File > Open or by dropping
 them on its window.
 
@@ -29,8 +29,9 @@ to 192000 Hz. `Document::load` accepts:
 - `.tcaudio` projects.
 
 Decoding uses `media::decode_audio`, so every format the machine's media decoders know opens. Encoding uses
-`media::encode_audio`, which has encoders for WAV, AIFF, AU, FLAC and AAC only: MP3, Ogg Vorbis, Ogg Opus, M4A and WebM
-can be opened and edited but not exported (the Export dialog offers the five formats it can write). A document is at
+`media::encode_audio`, which has encoders for WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis and Ogg Opus: M4A and WebM can be
+opened and edited but not exported. The MP3 encoder takes 8000-48000 Hz; the Opus encoder writes 48 kHz (other rates are
+resampled). The Export dialog offers the eight formats it can write. A document is at
 most 512 MB of file and 100000000 frames.
 
 A `.tcaudio` project is lossless: the 8-byte magic `TCAUDIO1`, the sample rate and channel count (little-endian 32-bit),
@@ -73,7 +74,7 @@ right now is disabled, Play shows a check mark while playing, and the title is "
 
 Shortcuts: Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+E, Ctrl+Z, Ctrl+Y, Ctrl+X, Ctrl+C, Ctrl+V, Del, Ctrl+A, Ctrl+D,
 Ctrl+=, Ctrl+-, Ctrl+0, Home, End, Space and Esc. Save writes the `.tcaudio` project (an unknown extension gets
-`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac` and `.aac` write that format). A modified sound asks Save, Don't Save or
+`.tcaudio`; `.wav`, `.aiff`, `.au`, `.flac`, `.aac`, `.mp3`, `.ogg` and `.opus` write that format). A modified sound asks Save, Don't Save or
 Cancel before New, Open or Exit, using the document frame's prompt. Export opens a dialog with the file name, the
-format, the AAC bitrate when AAC is chosen, and whether to export the selection only; the default file name follows the
+format, the bitrate when AAC, MP3 or Opus is chosen, and whether to export the selection only; the default file name follows the
 chosen format's extension.

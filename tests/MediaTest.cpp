@@ -309,6 +309,149 @@ static double aac_snr(const AudioData& src, const AudioData& dec) {
   return noise == 0 ? 99 : 10 * log10(sig / noise);
 }
 
+// The best correlation between `src` and `dec` over small delays (lossy encoders add a frame or more of delay).
+static double audio_correlation(const AudioData& src, const AudioData& dec, int64_t* best_lag = nullptr, int max_lag = 4000) {
+  const uint32_t sc = src.format().channels, dc = dec.format().channels;
+  const int64_t n = static_cast<int64_t>(src.frame_count() < dec.frame_count() ? src.frame_count() : dec.frame_count());
+  if (n < 3000) return 0;
+  double best = -2;
+  int64_t best_at = 0;
+  for (int64_t lag = -max_lag; lag <= max_lag; lag += (lag > -200 && lag < 200) ? 1 : 16) {
+    double xy = 0, xx = 0, yy = 0;
+    for (int64_t i = 1200; i + 1200 < n; i += 2) {
+      const int64_t j = i + lag;
+      if (j < 0 || j >= static_cast<int64_t>(dec.frame_count())) continue;
+      const double x = src.samples()[i * sc], y = dec.samples()[j * dc];
+      xy += x * y;
+      xx += x * x;
+      yy += y * y;
+    }
+    const double c = xy / (sqrt(xx * yy) + 1e-9);
+    if (c > best) {
+      best = c;
+      best_at = lag;
+    }
+  }
+  for (int64_t lag = best_at - 16; lag <= best_at + 16; ++lag) {
+    double xy = 0, xx = 0, yy = 0;
+    for (int64_t i = 1200; i + 1200 < n; ++i) {
+      const int64_t j = i + lag;
+      if (j < 0 || j >= static_cast<int64_t>(dec.frame_count())) continue;
+      const double x = src.samples()[i * sc], y = dec.samples()[j * dc];
+      xy += x * y;
+      xx += x * x;
+      yy += y * y;
+    }
+    const double c = xy / (sqrt(xx * yy) + 1e-9);
+    if (c > best) {
+      best = c;
+      best_at = lag;
+    }
+  }
+  if (best_lag) *best_lag = best_at;
+  return best;
+}
+
+static void test_lossy_audio_encode() {
+  TestAllocator a;
+  {  // MP3: standard rates, mono and stereo, constant bitrate round trip with recognizable audio.
+    struct Case { uint32_t rate, channels, bitrate; double min_corr; };
+    const Case cases[] = {{44100, 2, 128000, 0.8}, {44100, 1, 64000, 0.8}, {48000, 2, 192000, 0.8}, {22050, 2, 64000, 0.8}, {16000, 1, 32000, 0.8}, {8000, 1, 16000, 0.8},
+                          {32000, 2, 128000, 0.8}, {24000, 1, 48000, 0.8}, {12000, 1, 24000, 0.8}, {11025, 1, 24000, 0.8}};
+    for (const Case& c : cases) {
+      AudioData src(a), dec(a);
+      make_music(&src, c.rate, c.channels, c.rate / 2);
+      ByteBuffer out(a);
+      CHECK(encode_mp3(src, c.bitrate, &out));
+      AudioFileFormat detected = AudioFileFormat::Unknown;
+      CHECK(decode_audio(out.view(), &dec, &detected) && detected == AudioFileFormat::Mp3);
+      CHECK(dec.format().sample_rate == c.rate && dec.format().channels == c.channels);
+      CHECK(dec.frame_count() >= src.frame_count() / 2 && dec.frame_count() <= src.frame_count() + 6000);
+      const double corr = audio_correlation(src, dec);
+      if (corr < c.min_corr) { printf("  mp3 %u Hz x%u at %u: correlation %.3f\n", c.rate, c.channels, c.bitrate, corr); }
+      CHECK(corr >= c.min_corr);
+    }
+    // Default bitrate through encode_audio(), silence, a single frame, and an unsupported rate.
+    AudioData src(a), dec(a), silent(a), one(a), odd(a);
+    make_music(&src, 44100, 2, 20000);
+    ByteBuffer out(a);
+    CHECK((kEncodableAudioFormats & audio_format_bit(AudioFileFormat::Mp3)) && encode_audio(src, AudioFileFormat::Mp3, &out) && decode_audio(out.view(), &dec));
+    CHECK(audio_correlation(src, dec) > 0.75);
+    CHECK(encode_mp3(src, 0, &out));
+    make_music(&silent, 44100, 2, 10000);
+    for (int16_t& v : silent.samples()) v = 0;
+    CHECK(encode_mp3(silent, 128000, &out) && decode_mp3(out.view(), &dec));
+    for (int16_t v : dec.samples()) CHECK(v == 0);
+    make_music(&one, 44100, 1, 1);
+    CHECK(encode_mp3(one, 64000, &out) && decode_mp3(out.view(), &dec) && dec.frame_count() >= 1);
+    make_music(&odd, 12345, 1, 4000);
+    out.clear();
+    CHECK(!encode_mp3(odd, 64000, &out) && out.size() == 0);
+    AudioData empty(a);
+    CHECK(!encode_mp3(empty, 64000, &out) && out.size() == 0);
+  }
+  {  // Ogg Vorbis: exact frame count and sample rate, mono and stereo at several rates.
+    for (uint32_t rate : {8000u, 22050u, 44100u, 48000u, 192000u})
+      for (uint32_t ch : {1u, 2u}) {
+        AudioData src(a), dec(a);
+        make_music(&src, rate, ch, rate / 2 + 77);
+        ByteBuffer out(a);
+        CHECK(encode_vorbis(src, &out));
+        AudioFileFormat detected = AudioFileFormat::Unknown;
+        CHECK(decode_audio(out.view(), &dec, &detected) && detected == AudioFileFormat::Vorbis);
+        CHECK(dec.frame_count() == src.frame_count() && dec.format().sample_rate == rate && dec.format().channels == ch);
+        CHECK(audio_correlation(src, dec, nullptr, 4) > 0.9);
+      }
+    AudioData src(a), dec(a), silent(a), one(a);
+    make_music(&src, 44100, 2, 20000);
+    ByteBuffer out(a);
+    CHECK((kEncodableAudioFormats & audio_format_bit(AudioFileFormat::Vorbis)) && encode_audio(src, AudioFileFormat::Vorbis, &out) && decode_audio(out.view(), &dec));
+    make_music(&silent, 44100, 2, 10000);
+    for (int16_t& v : silent.samples()) v = 0;
+    CHECK(encode_vorbis(silent, &out) && decode_vorbis(out.view(), &dec));
+    for (int16_t v : dec.samples()) CHECK(v == 0);
+    make_music(&one, 8000, 1, 1);
+    CHECK(encode_vorbis(one, &out) && decode_vorbis(out.view(), &dec) && dec.frame_count() == 1);
+    AudioData empty(a);
+    CHECK(!encode_vorbis(empty, &out) && out.size() == 0);
+  }
+  {  // Ogg Opus: always 48 kHz output; 48 kHz input comes back the same length, other rates are resampled.
+    for (uint32_t ch : {1u, 2u}) {
+      AudioData src(a), dec(a);
+      make_music(&src, 48000, ch, 24000);
+      ByteBuffer out(a);
+      CHECK(encode_opus(src, 96000, &out));
+      AudioFileFormat detected = AudioFileFormat::Unknown;
+      CHECK(decode_audio(out.view(), &dec, &detected) && detected == AudioFileFormat::Opus);
+      CHECK(dec.format().sample_rate == 48000 && dec.format().channels == ch && dec.frame_count() == src.frame_count());
+      const double corr = audio_correlation(src, dec, nullptr, 400);
+      if (corr < 0.85) printf("  opus 48 kHz x%u: correlation %.3f\n", ch, corr);
+      CHECK(corr >= 0.85);
+    }
+    for (uint32_t rate : {8000u, 22050u, 44100u}) {
+      AudioData src(a), dec(a);
+      make_music(&src, rate, 1, rate / 4);
+      ByteBuffer out(a);
+      CHECK(encode_opus(src, 64000, &out) && decode_opus(out.view(), &dec));
+      const uint64_t expected = (static_cast<uint64_t>(src.frame_count()) * 48000 + rate / 2) / rate;
+      CHECK(dec.format().sample_rate == 48000 && dec.format().channels == 1 && dec.frame_count() == expected);
+    }
+    AudioData src(a), dec(a), silent(a), one(a);
+    make_music(&src, 48000, 2, 24000);
+    ByteBuffer out(a);
+    CHECK((kEncodableAudioFormats & audio_format_bit(AudioFileFormat::Opus)) && encode_audio(src, AudioFileFormat::Opus, &out) && decode_audio(out.view(), &dec));
+    make_music(&silent, 48000, 2, 12000);
+    for (int16_t& v : silent.samples()) v = 0;
+    CHECK(encode_opus(silent, 64000, &out) && decode_opus(out.view(), &dec));
+    for (int16_t v : dec.samples()) CHECK(v == 0);
+    make_music(&one, 48000, 1, 1);
+    CHECK(encode_opus(one, 64000, &out) && decode_opus(out.view(), &dec) && dec.frame_count() == 1);
+    AudioData empty(a);
+    CHECK(!encode_opus(empty, 64000, &out) && out.size() == 0);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_aac_encode() {
   TestAllocator a;
   struct Case { uint32_t rate, channels, bitrate; double min_snr; };
@@ -1064,6 +1207,7 @@ int main() {
   test_zlib();
   test_audio_roundtrip();
   test_aac_encode();
+  test_lossy_audio_encode();
   test_y4m();
   test_acceleration_and_fallback();
   test_media_front_door_audio_video();

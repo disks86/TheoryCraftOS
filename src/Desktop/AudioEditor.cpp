@@ -65,6 +65,9 @@ const FileDialog::Filter kSaveFilters[] = {{"Audio Editor Projects", "tcaudio"},
                                            {"AU Sounds", "au"},
                                            {"FLAC Sounds", "flac"},
                                            {"AAC Sounds", "aac"},
+                                           {"MP3 Sounds", "mp3"},
+                                           {"Ogg Vorbis Sounds", "ogg"},
+                                           {"Ogg Opus Sounds", "opus"},
                                            {"All Files", "*"}};
 constexpr uint32_t kSaveFilterCount = sizeof(kSaveFilters) / sizeof(kSaveFilters[0]);
 
@@ -823,7 +826,7 @@ void AudioEditor::call_about(void* self, Control&) {
   static_cast<AudioEditor*>(self)->show_about(
       "Audio Editor records nothing, but it edits sounds: open WAV, AIFF, AU, FLAC, Ogg Vorbis, Ogg Opus, MP3, AAC, M4A/MP4 or WebM files "
       "(and its own .tcaudio projects), select a range in the waveform, cut, copy, paste, trim, amplify, normalize, fade, reverse, invert, "
-      "silence or change the sample rate, play it, and save or export it as .tcaudio, WAV, AIFF, AU, FLAC or AAC.");
+      "silence or change the sample rate, play it, and save or export it as .tcaudio, WAV, AIFF, AU, FLAC, AAC, MP3, Ogg Vorbis or Ogg Opus.");
 }
 
 void AudioEditor::on_menu_opening(void* self, Control&) { static_cast<AudioEditor*>(self)->update_menus(); }

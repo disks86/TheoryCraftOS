@@ -43,12 +43,16 @@ class CeltDecoder {
   // Decodes one frame of `frame_size` samples per channel (120, 240, 480 or 960) whose bytes `dec` is reading (`len` of them).
   // Writes `frame_size * channels` interleaved samples scaled to +-1. Returns the frame size, or -1 if the frame is invalid.
   int decode(RangeDecoder& dec, int len, float* pcm, int frame_size);
+  // The forward MDCT of the encoder: out[0..959] = T * in[0..959], the adjoint of mdct_backward's transform stage, using `work`
+  // (2048 floats) as scratch. (A decoder method so that the encoder reuses the transform tables; decoding does not call it.)
+  void forward_mdct(const float* in, float* out, float* work);
 
  private:
   struct BandContext;
   void synthesis(const float* X, float* out_syn[2], const float* old_band_e, int start, int eff_end, int C, int CC, bool transient,
                  int LM, bool silence);
   void mdct_backward(const float* in, float* out, int shift, int stride);
+  void mdct_core(const float* in, float* out, int shift, int stride);
   void deemphasis(float* in[2], float* pcm, int N);
   void comb_filter(float* y, float* x, int T0, int T1, int N, float g0, float g1, int tapset0, int tapset1);
 
