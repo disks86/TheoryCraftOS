@@ -24,6 +24,7 @@
 #include "Desktop/Paint.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/ModelEditor.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/VideoEditor.hpp"
 
@@ -371,10 +372,140 @@ static void ui_guide_video_editor() {
   CHECK(a.live == 0);
 }
 
+static void ui_guide_model_editor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    {
+      desktop::ModelEditor app(a);
+      app.set_notices(&notices);
+      CHECK(mgr.add_window(&app));
+      layout_checked(w);
+      MenuBar& bar = app.menu_bar();
+      model3d::Scene& scene = app.scene();
+      // The title names the model first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
+      CHECK(editors_new_title(app.title(), "Model", "3D Editor"));
+      CHECK(standard_menu_order(bar) && menus_have_access_keys(app, bar) && help_menu_ends_in_about(bar, "3D Editor"));
+      CHECK(bar.find_item("File", "Exit") && !bar.find_item("File", "Close"));
+      Menu* edit = bar.menu(1);
+      CHECK(edit->item(0)->text.view().equals("Undo") && edit->item(1)->text.view().equals("Redo") && bar.find_item("Edit", "Delete")->shortcut.view().equals("Del"));
+      // Commands that need more input end in "...", the others do not.
+      CHECK(bar.find_item("File", "Open...") && bar.find_item("File", "Save As...") && bar.find_item("File", "Save") &&
+            bar.find_item("Add", "Cube") && bar.find_item("Object", "Reset Transform") && bar.find_item("Tools", "Move") &&
+            bar.find_item("View", "Frame All") && bar.find_item("Edit", "Duplicate") && bar.find_item("Help", "About 3D Editor"));
+      // What cannot work is disabled, not answered with a message.
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Undo") && !editors_item_enabled(bar, "Edit", "Redo"));
+      CHECK(!editors_item_enabled(bar, "File", "Open...") && !editors_item_enabled(bar, "File", "Save As...") &&
+            !editors_item_enabled(bar, "File", "Save"));
+      CHECK(!choose(w, bar, "File", "Open...") && !choose(w, bar, "File", "Save As...") && !choose(w, bar, "Edit", "Undo") && !notices.showing());
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::kEscape);
+      CHECK(bar.open_menu_index() == -1);
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      bar.open_menu(0);
+      w.close_popup();
+      CHECK(editors_item_enabled(bar, "File", "Open...") && editors_item_enabled(bar, "File", "Save As...") && editors_item_enabled(bar, "File", "Save"));
+      CHECK(editors_item_enabled(bar, "Edit", "Delete") && editors_item_enabled(bar, "Edit", "Duplicate") && editors_item_enabled(bar, "Edit", "Deselect") &&
+            editors_item_enabled(bar, "Object", "Reset Transform"));
+      CHECK(choose(w, bar, "Edit", "Deselect") && scene.selected_index() == -1);
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Delete") && !editors_item_enabled(bar, "Edit", "Duplicate") &&
+            !editors_item_enabled(bar, "Edit", "Deselect") && !editors_item_enabled(bar, "Object", "Reset Transform"));
+      CHECK(!choose(w, bar, "Edit", "Delete") && !choose(w, bar, "Object", "Reset Transform") && !notices.showing());
+      // Every tool of the strip is a menu command too, and the tool in use has the check mark.
+      const char* tool_names[] = {"Select", "Move", "Rotate", "Scale"};
+      CHECK(app.tools().tool_count() == 4);
+      for (uint32_t i = 0; i < app.tools().tool_count(); ++i)
+        CHECK(app.tools().tool_name(i).equals(tool_names[i]) && bar.find_item("Tools", tool_names[i]));
+      CHECK(choose(w, bar, "Tools", "Rotate") && app.viewport().tool() == ViewportTool::Rotate && app.tools().selected_tool() == 2);
+      bar.open_menu(5);
+      w.close_popup();
+      CHECK(bar.find_item("Tools", "Rotate")->checked() && !bar.find_item("Tools", "Select")->checked());
+      // G, R and S pick a tool while the view has the focus.
+      w.set_focus(&app.viewport());
+      press(w, key::kA + 6);   // G
+      CHECK(app.viewport().tool() == ViewportTool::Move && app.tools().selected_tool() == 1 && app.status_label().text().first(10).equals("Move tool:"));
+      press(w, key::kA + 17);  // R
+      CHECK(app.viewport().tool() == ViewportTool::Rotate && app.tools().selected_tool() == 2);
+      press(w, key::kA + 18);  // S
+      CHECK(app.viewport().tool() == ViewportTool::Scale && app.tools().selected_tool() == 3);
+      CHECK(choose(w, bar, "Tools", "Select") && app.viewport().tool() == ViewportTool::Select);
+      // View presets and Wireframe show a check mark when they are in effect.
+      CHECK(choose(w, bar, "View", "Top") && app.viewport().view_preset() == ViewPreset::Top);
+      bar.open_menu(2);
+      w.close_popup();
+      CHECK(bar.find_item("View", "Top")->checked() && !bar.find_item("View", "Perspective")->checked());
+      CHECK(choose(w, bar, "View", "Wireframe") && app.viewport().wireframe());
+      bar.open_menu(2);
+      w.close_popup();
+      CHECK(bar.find_item("View", "Wireframe")->checked());
+      CHECK(choose(w, bar, "View", "Perspective") && app.viewport().view_preset() == ViewPreset::Perspective);
+      // Add, duplicate, delete, undo and redo from the menus and the keyboard.
+      CHECK(choose(w, bar, "Add", "Cube") && scene.object_count() == 2 && app.modified() && scene.selected_index() == 1 &&
+            app.status_label().text().equals("Added Cube.001."));
+      ctrl(w, 'z');
+      CHECK(scene.object_count() == 1 && scene.selected_index() == -1);
+      ctrl(w, 'y');
+      CHECK(scene.object_count() == 2 && scene.selected_index() == 1);
+      ctrl(w, 'd');
+      CHECK(scene.object_count() == 3 && scene.selected_object()->name.view().equals("Cube.001.001"));
+      CHECK(choose(w, bar, "Edit", "Delete") && scene.object_count() == 2 && app.status_label().text().equals("Deleted the object."));
+      CHECK(choose(w, bar, "Edit", "Undo") && scene.object_count() == 3);
+      // New with unsaved changes asks Save / Don't Save / Cancel; Esc leaves everything as it was.
+      gui::MessageDialog& ask = app.save_question();
+      CHECK(choose(w, bar, "File", "New") && ask.showing() && scene.object_count() == 3 && !notices.showing());
+      CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
+      press(w, key::kEscape);
+      CHECK(!ask.showing() && app.modified() && scene.object_count() == 3);
+      // Save needs a name first: Save As offers the model's name as a .tc3d project.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") &&
+            dlg.name_box().text().first(6).equals("Model ") && dlg.name_box().text().ends_with(".tc3d"));
+      dlg.name_box().set_text("scene.tc3d");
+      dlg.ok_button().click();
+      CHECK(app.title().equals("scene.tc3d - 3D Editor") && app.status_label().text().equals("Saved \"scene.tc3d\".") && !app.modified());
+      // Messages are whole sentences that name the file and say what to do.
+      CHECK(!app.open_file("/gone.tc3d") && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"gone.tc3d\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
+      notices.ok_button().click();
+      CHECK(choose(w, bar, "Help", "About 3D Editor") && notices.showing() && notices.kind() == NoticeKind::Information &&
+            notices.title().equals("About 3D Editor"));
+      notices.ok_button().click();
+      // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
+      CHECK(choose(w, bar, "Add", "Torus") && app.modified());
+      app.close();
+      CHECK(app.manager() == &mgr && ask.showing());
+      press(w, key::kEscape);
+      CHECK(app.manager() == &mgr && !ask.showing());
+      CHECK(choose(w, bar, "File", "Exit") && ask.showing());
+      ask.alternate_button().click();
+      CHECK(app.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void ui_guide_editors() {
   ui_guide_word_processor();
   ui_guide_presenter();
   ui_guide_video_editor();
+  ui_guide_model_editor();
   // --- Text editor ---------------------------------------------------------------------------------------------------------------------------
   TestAllocator a;
   {
