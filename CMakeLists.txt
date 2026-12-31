@@ -707,6 +707,8 @@ add_executable(BOOTX64
   src/VideoEditor/Render.cpp
   src/VideoEditor/Export.cpp
   src/VideoEditor/Kdenlive.cpp
+  src/Model3D/Mesh.cpp
+  src/Model3D/Scene.cpp
   src/Document/Xps/XpsColor.cpp
   src/Document/Xps/XpsImage.cpp
   src/Document/Xps/XpsPackage.cpp
@@ -1231,6 +1233,7 @@ add_executable(BOOTX64
   src/Desktop/DesktopSession.cpp
   src/Desktop/NotificationLog.cpp
   src/Desktop/Paint.cpp
+  src/Desktop/ModelEditor.cpp
   src/Desktop/MediaPlayer.cpp
   src/Desktop/Graphics3DTest.cpp
   src/Desktop/CubeRenderer.cpp
@@ -1297,6 +1300,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ToolStrip.cpp
   src/Gui/Controls/ColorPalette.cpp
   src/Gui/Controls/DrawingCanvas.cpp
+  src/Gui/Controls/Viewport3D.cpp
   src/Gui/Controls/TabControl.cpp
   src/Gui/Controls/Accordion.cpp
   src/Gui/Controls/Pagination.cpp

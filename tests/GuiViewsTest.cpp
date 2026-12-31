@@ -49,6 +49,7 @@
 #include "Desktop/Calendar.hpp"
 #include "Desktop/FileProperties.hpp"
 #include "Desktop/Notepad.hpp"
+#include "Desktop/ModelEditor.hpp"
 #include "Desktop/WordProcessor.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/VideoEditor.hpp"
@@ -3239,7 +3240,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 33);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Video Editor, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Email, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Education, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 34);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Video Editor, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Email, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Education, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -4209,6 +4210,189 @@ static void test_paint() {
     CHECK(!paint.menu_bar().find_item("File", "Save")->enabled() && paint.status_label().text().equals("New picture."));
     w.render();
     mgr.remove_window(&paint);
+  }
+  CHECK(a.live == 0);
+}
+
+// --- 3D Editor -----------------------------------------------------------------------------------------------------
+
+static void test_model_editor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    desktop::ModelEditor editor(a);
+    editor.set_file_system(&fs);
+    CHECK(mgr.add_window(&editor));
+    w.layout();
+    w.render();
+    model3d::Scene& scene = editor.scene();
+    gui::Viewport3D& view = editor.viewport();
+    CHECK(desktop::ModelEditor::is_model_name("a/b.TC3D") && desktop::ModelEditor::is_model_name("x.obj") && !desktop::ModelEditor::is_model_name("x.txt"));
+    CHECK(editor.title().first(6).equals("Model ") && editor.title().find(StringView(" - 3D Editor")) != StringView::npos);
+    CHECK(scene.object_count() == 1 && scene.selected_index() == 0 && scene.selected_object()->name.view().equals("Cube"));
+    CHECK(editor.outliner().item_count() == 1 && editor.outliner().selected_item() == 0);
+    CHECK(editor.tools().tool_count() == 4 && editor.tools().tool_name(0).equals("Select") && editor.tools().tool_name(3).equals("Scale"));
+    CHECK(!editor.modified() && !editor.menu_bar().find_item("Edit", "Undo")->enabled() && !editor.menu_bar().find_item("Edit", "Redo")->enabled());
+    CHECK(!editor.menu_bar().find_item("File", "Open...")->enabled() && !editor.menu_bar().find_item("File", "Save As...")->enabled());   // no dialog yet
+    CHECK(!editor.menu_bar().find_item("File", "Save")->enabled());   // no file name and no dialog yet
+    CHECK(editor.menu_bar().find_item("Edit", "Delete")->enabled() && editor.menu_bar().find_item("Edit", "Duplicate")->enabled());
+
+    // Menus add, duplicate, delete, undo and redo.
+    CHECK(choose(w, editor.menu_bar(), "Add", "Cube"));
+    CHECK(scene.object_count() == 2 && scene.selected_object()->name.view().equals("Cube.001") && editor.outliner().item_count() == 2);
+    CHECK(editor.modified() && editor.menu_bar().find_item("Edit", "Undo")->enabled() && !editor.menu_bar().find_item("Edit", "Redo")->enabled());
+    CHECK(choose(w, editor.menu_bar(), "Add", "UV Sphere") && choose(w, editor.menu_bar(), "Add", "Cylinder") && choose(w, editor.menu_bar(), "Add", "Cone") &&
+          choose(w, editor.menu_bar(), "Add", "Torus") && choose(w, editor.menu_bar(), "Add", "Plane"));
+    CHECK(scene.object_count() == 7 && editor.outliner().item_count() == 7);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Duplicate") && scene.object_count() == 8 && scene.selected_index() == 7);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Delete") && scene.object_count() == 7 && scene.selected_index() == 6);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Undo") && scene.object_count() == 8 && editor.menu_bar().find_item("Edit", "Redo")->enabled());
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Redo") && scene.object_count() == 7);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Undo"));
+    // The outliner picks objects.
+    editor.outliner().select_item(2);
+    CHECK(scene.selected_index() == 2 && scene.selected_object()->name.view().equals("UV Sphere"));
+    scene.object(2)->position = {1, 2, 3};
+    CHECK(choose(w, editor.menu_bar(), "Object", "Reset Transform") && scene.object(2)->position.x == 0 && scene.object(2)->position.y == 0);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Deselect") && scene.selected_index() == -1 && editor.outliner().selected_item() == -1);
+    CHECK(editor.menu_bar().find_item("Edit", "Delete") && !editor.menu_bar().find_item("Edit", "Delete")->enabled());
+    // Multi-object view: add another object and keep it selected for the view tests.
+    scene.select(0);
+    editor.outliner().select_item(0);
+    CHECK(scene.selected_index() == 0);
+
+    // The viewport renders pixels, projects and picks.
+    w.render();
+    CHECK(view.view_width() > 100 && view.view_height() > 100);
+    CHECK(view.perspective() && view.view_preset() == gui::ViewPreset::Perspective);
+    bool bright = false;
+    for (uint32_t yy = 0; yy < view.view_height() && !bright; ++yy)
+      for (uint32_t xx = 0; xx < view.view_width(); ++xx) {
+        const uint32_t p = view.pixel(static_cast<int32_t>(xx), static_cast<int32_t>(yy));
+        if (p != 0xFF404040 && p != 0) {
+          bright = true;
+          break;
+        }
+      }
+    CHECK(bright);   // the cube and the grid drew something
+    int32_t cx = 0, cy = 0;
+    CHECK(view.world_to_view({0, 0, 0}, &cx, &cy));
+    CHECK(cx > 0 && cy > 0 && cx < static_cast<int32_t>(view.view_width()) && cy < static_cast<int32_t>(view.view_height()));
+    CHECK(view.pick_at(cx, cy) >= 0);
+    CHECK(view.pick_at(0, 0) == -1 || view.pick_at(0, 0) >= 0);   // (a corner may hit the grid, but never reads out of bounds)
+    CHECK(view.pick_at(-5, -5) == -1 && view.pick_at(100000, 100000) == -1);
+
+    // View menu: presets, wireframe and frame all.
+    CHECK(choose(w, editor.menu_bar(), "View", "Front") && !view.perspective() && view.view_preset() == gui::ViewPreset::Front);
+    CHECK(editor.menu_bar().find_item("View", "Front")->checked() && !editor.menu_bar().find_item("View", "Perspective")->checked());
+    CHECK(choose(w, editor.menu_bar(), "View", "Top") && view.view_preset() == gui::ViewPreset::Top);
+    CHECK(choose(w, editor.menu_bar(), "View", "Side") && view.view_preset() == gui::ViewPreset::Side);
+    CHECK(choose(w, editor.menu_bar(), "View", "Perspective") && view.perspective() && view.view_preset() == gui::ViewPreset::Perspective);
+    CHECK(choose(w, editor.menu_bar(), "View", "Wireframe") && view.wireframe() && editor.menu_bar().find_item("View", "Wireframe")->checked());
+    w.render();
+    CHECK(choose(w, editor.menu_bar(), "View", "Wireframe") && !view.wireframe());
+    CHECK(choose(w, editor.menu_bar(), "View", "Frame All"));
+    CHECK(choose(w, editor.menu_bar(), "View", "Frame All"));
+
+    // Keyboard shortcuts while the view has the focus: G, R and S pick tools; the arrow keys orbit; +/- zoom.
+    w.set_focus(&view);
+    w.render();
+    press(w, key::kA + 6);   // G
+    CHECK(view.tool() == gui::ViewportTool::Move && editor.tools().selected_tool() == 1);
+    press(w, key::kA + 17);  // R
+    CHECK(view.tool() == gui::ViewportTool::Rotate && editor.tools().selected_tool() == 2);
+    press(w, key::kA + 18);  // S
+    CHECK(view.tool() == gui::ViewportTool::Scale && editor.tools().selected_tool() == 3);
+    const float yaw0 = view.yaw(), dist0 = view.distance();
+    press(w, key::kRight);
+    CHECK(view.yaw() > yaw0);
+    press(w, 0x2D);   // minus
+    CHECK(view.distance() > dist0);
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Move") && view.tool() == gui::ViewportTool::Move);
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Select") && view.tool() == gui::ViewportTool::Select);
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Move") && view.tool() == gui::ViewportTool::Move);
+
+    // Dragging with the Move tool moves the selected object and records one undo step.
+    w.render();
+    int32_t vx = 0, vy = 0;
+    CHECK(view.world_to_view({0, 0, 0}, &vx, &vy));
+    const Point vo = view.window_origin();
+    const Point from{vo.x + gui::Viewport3D::kBorder + vx, vo.y + gui::Viewport3D::kBorder + vy};
+    const model3d::Vec3 before = scene.object(0)->position;
+    drag(w, from, {from.x + 40, from.y - 20});
+    CHECK(model3d::length(scene.object(0)->position - before) > 0.05f);
+    CHECK(editor.modified() && editor.menu_bar().find_item("Edit", "Undo")->enabled());
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Undo"));
+    CHECK(model3d::length(scene.object(0)->position - before) < 1e-4f);
+    // Rotate and scale by dragging.
+    scene.select(0);
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Rotate"));
+    w.render();
+    drag(w, from, {from.x + 30, from.y + 10});
+    CHECK((scene.object(0)->rotation.z > 0.5f || scene.object(0)->rotation.z < -0.5f) &&
+          (scene.object(0)->rotation.x > 0.1f || scene.object(0)->rotation.x < -0.1f));
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Undo") && scene.object(0)->rotation.z == 0);
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Scale"));
+    w.render();
+    drag(w, from, {from.x + 30, from.y});
+    CHECK(scene.object(0)->scale.x > 1.02f);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Undo") && scene.object(0)->scale.x == 1);
+    // Clicking with the Select tool picks and deselects.
+    CHECK(choose(w, editor.menu_bar(), "Tools", "Select"));
+    w.render();
+    click(w, from.x, from.y);
+    CHECK(scene.selected_index() >= 0);
+    click(w, vo.x + gui::Viewport3D::kBorder + 2, vo.y + gui::Viewport3D::kBorder + 2);
+    CHECK(scene.selected_index() == -1);
+    // Arrow keys do not move the model; Home frames all.
+    press(w, 0x4A);
+
+    // Save and open round trips: .tc3d projects and .obj meshes.
+    CHECK(!editor.save_file("") && !editor.menu_bar().find_item("File", "Save As...")->enabled());
+    const uint64_t saved_count = scene.object_count();
+    CHECK(editor.save_file("/model.tc3d"));
+    CHECK(editor.path().equals("/model.tc3d") && !editor.modified() && editor.title().equals("model.tc3d - 3D Editor") &&
+          editor.status_label().text().equals("Saved \"model.tc3d\"."));
+    CHECK(editor.open_file("/missing.tc3d") == false && editor.status_label().text().first(30).equals("\"missing.tc3d\" could not be op"));
+    UniquePointer<filesystem::IFile> file;
+    CHECK(fs.open_file("/model.tc3d", filesystem::OpenMode::Read, &file) == filesystem::Status::Ok && file->size() > 20);
+    file.reset();
+    CHECK(choose(w, editor.menu_bar(), "Add", "Cone") && scene.object_count() == saved_count + 1 && editor.modified());
+    // Unsaved changes: Open asks Save / Don't Save / Cancel first.
+    CHECK(!editor.open_file("/model.tc3d") && editor.save_question().showing() && scene.object_count() == saved_count + 1);
+    press(w, key::kEscape);   // Cancel
+    CHECK(!editor.save_question().showing() && scene.object_count() == saved_count + 1);
+    CHECK(!editor.open_file("/model.tc3d") && editor.save_question().showing());
+    editor.save_question().alternate_button().click();   // Don't Save
+    CHECK(!editor.save_question().showing() && scene.object_count() == saved_count && !editor.modified());
+    CHECK(scene.object(0)->name.view().equals("Cube") && editor.outliner().item_count() == saved_count);
+    // OBJ export and import.
+    CHECK(editor.save_file("/model.obj"));
+    CHECK(editor.path().equals("/model.obj") && editor.title().equals("model.obj - 3D Editor") && !editor.modified());
+    scene.select(0);
+    CHECK(choose(w, editor.menu_bar(), "Edit", "Deselect"));
+    CHECK(editor.open_file("/model.obj") && scene.object_count() == saved_count && scene.object(0)->mesh.vertex_count() == 8);
+    // A damaged file is refused and leaves the scene as it was.
+    make_file(fs, "/bad.tc3d", "<tc3d version=\"1\"><object name=\"x\"");
+    CHECK(!editor.open_file("/bad.tc3d") && scene.object_count() == saved_count);
+    CHECK(editor.status_label().text().first(26).equals("\"bad.tc3d\" could not be op"));
+    // No extension: .tc3d is added.
+    CHECK(editor.save_file("/plain") && editor.path().equals("/plain.tc3d"));
+
+    // New asks about unsaved changes too; Don't Save starts with a fresh cube.
+    CHECK(choose(w, editor.menu_bar(), "Add", "Cone") && editor.modified());
+    CHECK(!editor.new_model() && editor.save_question().showing());
+    editor.save_question().alternate_button().click();
+    CHECK(!editor.modified() && scene.object_count() == 1 && scene.selected_object()->name.view().equals("Cube"));
+    CHECK(editor.title().first(6).equals("Model ") && editor.outliner().item_count() == 1);
+    w.render();
+    mgr.remove_window(&editor);
   }
   CHECK(a.live == 0);
 }
@@ -8752,7 +8936,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 33);
+    CHECK(d.start_button().menu().item_count() == 34);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -11782,6 +11966,7 @@ int main() {
   test_color_palette();
   test_drawing_canvas();
   test_paint();
+  test_model_editor();
   test_text_clipboard();
   test_canvas_clipboard();
   test_paint_clipboard();

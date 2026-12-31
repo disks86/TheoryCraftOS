@@ -59,6 +59,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       remote_apps_(allocator),
       notepad_(allocator),
       paint_(allocator),
+      model_editor_(allocator),
       spreadsheet_(allocator),
       word_processor_(allocator),
       presenter_(allocator),
@@ -114,6 +115,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_explorers_(allocator),
       extra_notepads_(allocator),
       extra_paints_(allocator),
+      extra_model_editors_(allocator),
       extra_sheets_(allocator),
       extra_writers_(allocator),
       extra_presenters_(allocator),
@@ -169,6 +171,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Knowledge Base", {&Desktop::on_knowledge, this});
   start_.menu().add_item("Education", {&Desktop::on_education, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
+  start_.menu().add_item("3D Editor", {&Desktop::on_model_editor, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
   start_.menu().add_item("Video Viewer", {&Desktop::on_video_viewer, this});
   start_.menu().add_item("3D Test", {&Desktop::on_graphics_test, this});
@@ -252,6 +255,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   file_dialog_.set_clock(&now_us_);
   setup_notepad(notepad_);
   setup_paint(paint_);
+  setup_model_editor(model_editor_);
   setup_spreadsheet(spreadsheet_);
   setup_word_processor(word_processor_);
   setup_presenter(presenter_);
@@ -518,6 +522,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     vpn_connections_.set_file_system(fs);
     notepad_.set_file_system(fs);
     paint_.set_file_system(fs);
+    model_editor_.set_file_system(fs);
     spreadsheet_.set_file_system(fs);
     word_processor_.set_file_system(fs);
     presenter_.set_file_system(fs);
@@ -529,6 +534,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     for (auto& e : extra_explorers_) e->set_file_system(fs);
     for (auto& n : extra_notepads_) n->set_file_system(fs);
     for (auto& p : extra_paints_) p->set_file_system(fs);
+    for (auto& e : extra_model_editors_) e->set_file_system(fs);
     for (auto& s : extra_sheets_) s->set_file_system(fs);
     for (auto& w : extra_writers_) w->set_file_system(fs);
     for (auto& p : extra_presenters_) p->set_file_system(fs);
@@ -1016,6 +1022,13 @@ void Desktop::setup_paint(Paint& paint) {
   paint.set_file_system(fs_);
 }
 
+void Desktop::setup_model_editor(ModelEditor& editor) {
+  editor.set_app_kind(kAppModelEditor);
+  editor.set_notices(&notice_dialog_);
+  editor.set_file_dialog(&file_dialog_);
+  editor.set_file_system(fs_);
+}
+
 // The first window of a kind is a member of the desktop; when it is already open the next ones are made on the heap, each a little
 // lower and to the right of the last so that they do not hide each other, and are destroyed (reap_closed) after they are closed.
 template <class T>
@@ -1084,6 +1097,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
   switch (kind) {
     case kAppEditor: d->open_text_editor(host); break;
     case kAppPaint: d->open_paint(host); break;
+    case kAppModelEditor: d->open_model_editor(host); break;
     case kAppSheet: d->open_spreadsheet(host); break;
     case kAppWriter: d->open_word_processor(host); break;
     case kAppPresenter: d->open_presenter(host); break;
@@ -1140,6 +1154,7 @@ void Desktop::reap_closed() {
     sweep(extra_explorers_);
     sweep(extra_notepads_);
     sweep(extra_paints_);
+    sweep(extra_model_editors_);
     sweep(extra_sheets_);
     sweep(extra_writers_);
     sweep(extra_presenters_);
@@ -1191,6 +1206,11 @@ uint32_t Desktop::text_editor_count() const {
 uint32_t Desktop::paint_count() const {
   uint32_t n = paint_.manager() ? 1 : 0;
   for (const auto& e : extra_paints_) n += e->manager() ? 1 : 0;
+  return n;
+}
+uint32_t Desktop::model_editor_count() const {
+  uint32_t n = model_editor_.manager() ? 1 : 0;
+  for (const auto& e : extra_model_editors_) n += e->manager() ? 1 : 0;
   return n;
 }
 
@@ -1505,6 +1525,8 @@ void Desktop::on_new_terminal(void* self, Control&) { static_cast<Desktop*>(self
 
 Paint* Desktop::open_paint(TabFrame* into) { return open_instance(paint_, extra_paints_, &Desktop::setup_paint, into); }
 
+ModelEditor* Desktop::open_model_editor(TabFrame* into) { return open_instance(model_editor_, extra_model_editors_, &Desktop::setup_model_editor, into); }
+
 Spreadsheet* Desktop::open_spreadsheet(TabFrame* into) { return open_instance(spreadsheet_, extra_sheets_, &Desktop::setup_spreadsheet, into); }
 
 WordProcessor* Desktop::open_word_processor(TabFrame* into) { return open_instance(word_processor_, extra_writers_, &Desktop::setup_word_processor, into); }
@@ -1704,6 +1726,23 @@ Paint* Desktop::paint_for(StringView path) {
     look(paint_);
     for (auto& e : extra_paints_) look(*e);
     if (!found) found = blank ? blank : open_paint();
+    if (found) found->activate();
+  });
+  return found;
+}
+
+ModelEditor* Desktop::model_editor_for(StringView path) {
+  ModelEditor* found = nullptr;
+  window_.locked([&] {
+    ModelEditor* blank = nullptr;
+    auto look = [&](ModelEditor& e) {
+      if (!e.manager()) return;
+      if (e.path().equals(path)) found = &e;
+      else if (!blank && e.path().empty() && !e.modified()) blank = &e;
+    };
+    look(model_editor_);
+    for (auto& e : extra_model_editors_) look(*e);
+    if (!found) found = blank ? blank : open_model_editor();
     if (found) found->activate();
   });
   return found;
@@ -2135,6 +2174,8 @@ Frame* Desktop::unsaved_frame() {
   for (auto& n : extra_notepads_) look(*n, n->editor().modified());
   look(paint_, paint_.canvas().modified());
   for (auto& p : extra_paints_) look(*p, p->canvas().modified());
+  look(model_editor_, model_editor_.modified());
+  for (auto& e : extra_model_editors_) look(*e, e->modified());
   look(spreadsheet_, spreadsheet_.modified());
   for (auto& s : extra_sheets_) look(*s, s->modified());
   look(word_processor_, word_processor_.view().modified());
@@ -2191,6 +2232,7 @@ void Desktop::open_video_viewer() {
   }
 }
 void Desktop::on_paint(void* self, Control&) { static_cast<Desktop*>(self)->open_paint(); }
+void Desktop::on_model_editor(void* self, Control&) { static_cast<Desktop*>(self)->open_model_editor(); }
 void Desktop::on_media_player(void* self, Control&) { static_cast<Desktop*>(self)->open_media_player(); }
 void Desktop::on_graphics_test(void* self, Control&) { static_cast<Desktop*>(self)->open_graphics_test(); }
 void Desktop::on_text_editor(void* self, Control&) { static_cast<Desktop*>(self)->open_text_editor(); }
@@ -2225,7 +2267,7 @@ void Desktop::on_explorer_file(void* self, Control& sender) {
 }
 
 bool Desktop::can_show(StringView name) {
-  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || VideoEditor::is_project_name(name) || PdfViewer::is_pdf_name(name) || MediaPlayer::is_media_name(name)) return true;
+  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || VideoEditor::is_project_name(name) || ModelEditor::is_model_name(name) || PdfViewer::is_pdf_name(name) || MediaPlayer::is_media_name(name)) return true;
   constexpr StringView kTexts[] = {".txt", ".md", ".sql", ".ini", ".log", ".xml", ".json", ".c", ".h", ".cpp", ".py", ".js", ".css"};
   for (const StringView ending : kTexts)
     if (name.size() > ending.size() && name.last(ending.size()).equals_ignore_case(ending)) return true;
@@ -2267,6 +2309,10 @@ void Desktop::open_file(StringView file) {
   }
   if (VideoEditor::is_project_name(file)) {   // video projects open in the Video Editor
     if (VideoEditor* editor = video_editor_for(file)) editor->open_file(file);
+    return;
+  }
+  if (ModelEditor::is_model_name(file)) {   // 3D models open in the 3D Editor
+    if (ModelEditor* editor = model_editor_for(file)) editor->open_file(file);
     return;
   }
   if (PdfViewer::is_pdf_name(file)) {

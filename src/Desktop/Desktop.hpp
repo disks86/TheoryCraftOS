@@ -18,7 +18,7 @@
 
 // The desktop shell: a full-screen root window holding the desktop surface - where the window manager
 // stacks application windows - and a taskbar along the bottom with the Start button (its menu opens
-// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Maps", "Paint", "Media Player", "3D Test",
+// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Maps", "Paint", "3D Editor", "Media Player", "3D Test",
 // then the Windows and Linux applications installed on the system as "Name (Windows)" / "Name (Linux)" (InstalledApps.hpp: their Start menu
 // shortcuts and desktop entries, looked for again each time the menu opens; one starts in a new Terminal window),
 // "Notifications" (what the toasts said, for whoever missed one) and "About TheoryCraftOS" (ordinary windows; a second File Explorer, Text Editor or Paint opens a new window next to the first, as many as wanted,
@@ -80,6 +80,7 @@
 #include "Desktop/Presenter.hpp"
 #include "Desktop/VideoEditor.hpp"
 #include "Desktop/Paint.hpp"
+#include "Desktop/ModelEditor.hpp"
 #include "Desktop/InstalledApps.hpp"
 #include "Desktop/ProgramLauncher.hpp"
 #include "Desktop/Terminal.hpp"
@@ -126,7 +127,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor, kAppEmail };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor, kAppEmail, kAppModelEditor };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -189,6 +190,7 @@ class Desktop {
   // What the terminals run programs with (nullptr: they cannot). It must outlive the desktop.
   void set_program_launcher(IProgramLauncher* launcher);
   Paint& paint() { return paint_; }
+  ModelEditor& model_editor() { return model_editor_; }
   MediaPlayer& media_player() { return media_player_; }
   // The backlight the brightness keys change (nullptr: none, the keys do nothing). It must outlive the desktop.
   void set_backlight(hardware::IBacklight* backlight) { backlight_ = backlight; }
@@ -238,6 +240,10 @@ class Desktop {
   // Opens a paint window: the first one is paint() (when that is closed), further ones are made as needed and go away when closed.
   // Returns the window (nullptr if memory ran out).
   Paint* open_paint(gui::TabFrame* into = nullptr);
+  // Opens a 3D Editor window: the first one is model_editor() (when that is closed), further ones are made as needed and go away when closed.
+  // Returns the window (nullptr if memory ran out).
+  ModelEditor* open_model_editor(gui::TabFrame* into = nullptr);
+  uint32_t model_editor_count() const;
   Notepad& notepad() { return notepad_; }
   FileProperties& file_properties() { return file_properties_; }
   // Opens the properties window of the file or folder at `path`, or brings it forward showing that one. It is reached from the file explorer's
@@ -528,6 +534,7 @@ class Desktop {
 
  private:
   static void on_paint(void* self, gui::Control&);
+  static void on_model_editor(void* self, gui::Control&);
   static void on_preference_changed(void* self, PreferenceId id, uint32_t value);
   void apply_color_mode(uint32_t option);
   static void on_media_player(void* self, gui::Control&);
@@ -648,6 +655,7 @@ class Desktop {
   static bool open_script_window(void* self, WebBrowser& from, StringView address, StringView target, StringView content_type, StringView body);
   static uint64_t unix_ms(void* self);
   void setup_paint(Paint& paint);
+  void setup_model_editor(ModelEditor& editor);
   void setup_terminal(Terminal& terminal);
   void setup_calculator(Calculator& calculator);
   void setup_calendar(Calendar& calendar);
@@ -661,6 +669,7 @@ class Desktop {
   // The text editor / paint window to open a file in: the one that already shows it, an open empty one, or a new one.
   Notepad* editor_for(StringView path);
   Paint* paint_for(StringView path);
+  ModelEditor* model_editor_for(StringView path);
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
   Presenter* presenter_for(StringView path);
@@ -705,6 +714,7 @@ class Desktop {
   Notepad notepad_;
   FileProperties file_properties_;
   Paint paint_;
+  ModelEditor model_editor_;
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
@@ -798,6 +808,7 @@ class Desktop {
   List<UniquePointer<FileExplorer>> extra_explorers_;
   List<UniquePointer<Notepad>> extra_notepads_;
   List<UniquePointer<Paint>> extra_paints_;
+  List<UniquePointer<ModelEditor>> extra_model_editors_;
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
   List<UniquePointer<Presenter>> extra_presenters_;
