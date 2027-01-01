@@ -65,7 +65,8 @@ The other open formats are read and written as well:
 - X3D (`.x3d`): `IndexedFaceSet` with `Coordinate`, `Transform`/`Group` nesting, `rotation` (axis-angle), `DEF`/`USE`,
   `Material` diffuse colour, and the primitive nodes Box, Sphere, Cylinder and Cone.
 - 3MF (`.3mf`): an Open Packaging ZIP with `3D/3dmodel.model`; meshes, build-item and component transforms, units and
-  `basematerials` colours. Quads are triangulated on export.
+  colours from `colorgroup` (materials extension) and `basematerials` (core). The writer emits a `colorgroup`. Quads
+  are triangulated on export.
 
 Formats with proprietary or undocumented specifications (FBX, 3DS, MAX and the like) are not implemented because they
 cannot be implemented from a public specification. Textures and animations are not part of the editor's model and are

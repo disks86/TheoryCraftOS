@@ -19,7 +19,8 @@
 // The 3MF file format (3D Manufacturing Format core specification 1.x): an Open Packaging Conventions ZIP archive
 // that holds a 3D model part. The writer makes a package with [Content_Types].xml, _rels/.rels and
 // 3D/3dmodel.model; the reader finds the model through the package relationships (or 3D/3dmodel.model) and reads
-// mesh objects, component hierarchies, build transforms, units and base material colours. The package is
+// mesh objects, component hierarchies, build transforms, units and colours from base materials and colour groups.
+// The writer uses a colour group (the 3MF materials extension); the reader accepts both. The package is
 // untrusted: the ZIP reader checks its sizes and CRCs, and every number, index, count and nesting depth is checked
 // here.
 #include "Model3D/FormatInternal.hpp"
@@ -305,19 +306,18 @@ bool Scene::export_3mf(String* out) const {
   // --- 3D/3dmodel.model
   String model(allocator_);
   if (!model.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                    "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n"
+                    "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" "
+                    "xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n"
                     " <resources>\n"))
     return false;
-  if (!model.append("  <basematerials id=\"1\">\n")) return false;
+  if (!model.append("  <m:colorgroup id=\"1\">\n")) return false;
   for (uint64_t i = 0; i < objects_.count(); ++i) {
     const Object3D& o = *objects_[i];
-    if (!model.append("   <base name=\"")) return false;
-    if (!format_detail::append_xml(&model, o.name.view(), true)) return false;
-    if (!model.append("\" displaycolor=\"")) return false;
+    if (!model.append("   <m:color color=\"")) return false;
     if (!append_display_color(&model, o.color)) return false;
     if (!model.append("\"/>\n")) return false;
   }
-  if (!model.append("  </basematerials>\n")) return false;
+  if (!model.append("  </m:colorgroup>\n")) return false;
 
   const double deg = kPi / 180.0;
   for (uint64_t i = 0; i < objects_.count(); ++i) {
@@ -603,7 +603,8 @@ bool Scene::import_3mf(StringView data, String* error) {
     return true;
   };
 
-  auto parse_basematerials = [&]() -> bool {
+  // Reads a colour group: basematerials/base/displaycolor (core) or colorgroup/color/color (materials extension).
+  auto parse_material_group = [&](StringView item_name, StringView color_attr) -> bool {
     StringView raw_id;
     if (!r.attribute_local("id", &raw_id)) return fail(error, "The 3MF file has a material group without an id.");
     int64_t id = 0;
@@ -616,10 +617,10 @@ bool Scene::import_3mf(StringView data, String* error) {
     material.count = 0;
     const uint32_t depth = r.depth();
     while (r.next_child(depth)) {
-      if (!r.is("base")) continue;
+      if (!r.is(item_name)) continue;
       StringView raw_color;
       uint32_t color = 0xFFC0C0C0;
-      if (!r.attribute_local("displaycolor", &raw_color)) return fail(error, "The 3MF file has a material without a colour.");
+      if (!r.attribute_local(color_attr, &raw_color)) return fail(error, "The 3MF file has a material without a colour.");
       String decoded(allocator_);
       if (!xml::append_decoded(&decoded, raw_color)) return fail(error, "Not enough memory to open the 3MF file.");
       if (!parse_display_color(decoded.view(), &color)) return fail(error, "The 3MF file has a damaged material colour.");
@@ -658,7 +659,9 @@ bool Scene::import_3mf(StringView data, String* error) {
         if (r.is("object")) {
           if (!parse_object()) return false;
         } else if (r.is("basematerials")) {
-          if (!parse_basematerials()) return false;
+          if (!parse_material_group(StringView("base"), StringView("displaycolor"))) return false;
+        } else if (r.is("colorgroup")) {
+          if (!parse_material_group(StringView("color"), StringView("color"))) return false;
         }
       }
     } else if (r.is("build")) {

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include "Media/Zip.hpp"
 #include "Model3D/Mesh.hpp"
 #include "Model3D/Scene.hpp"
 
@@ -414,6 +415,29 @@ static void push_u32(std::string* out, uint32_t v, bool big) {
     for (int i = 0; i < 4; ++i) out->push_back(static_cast<char>(b[i]));
 }
 
+// A small 3MF package with one triangle whose object element has `object_attrs` and whose resources hold `resources`.
+static std::string make_3mf_model(TestAllocator& a, const std::string& resources, const std::string& object_attrs) {
+  std::string model = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                      "<model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" "
+                      "xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n <resources>\n";
+  model += resources;
+  model += "  <object id=\"2\" type=\"model\" name=\"Tri\"" + object_attrs +
+           ">\n   <mesh>\n    <vertices>\n"
+           "     <vertex x=\"0\" y=\"0\" z=\"0\"/>\n"
+           "     <vertex x=\"1\" y=\"0\" z=\"0\"/>\n"
+           "     <vertex x=\"0\" y=\"1\" z=\"0\"/>\n"
+           "    </vertices>\n    <triangles>\n"
+           "     <triangle v1=\"0\" v2=\"1\" v3=\"2\"/>\n"
+           "    </triangles>\n   </mesh>\n  </object>\n"
+           " </resources>\n <build>\n  <item objectid=\"2\"/>\n </build>\n</model>\n";
+  ByteBuffer archive(a);
+  media::ZipWriter zip(a, &archive);
+  const char* name = "3D/3dmodel.model";
+  if (!zip.add(StringView(name), ConstByteView(reinterpret_cast<const uint8_t*>(model.data()), model.size())) || !zip.finish()) return {};
+  const ConstByteView bytes = archive.view();
+  return std::string(reinterpret_cast<const char*>(bytes.data()), static_cast<size_t>(bytes.size()));
+}
+
 static void test_formats() {
   TestAllocator a;
   {
@@ -603,6 +627,40 @@ static void test_formats() {
       CHECK(!missing.import_gltf(StringView(gltf), &error, nullptr) && missing.object_count() == 1);
       CHECK(!missing.import_gltf(StringView("{\"asset\":{\"version\":\"2.0\"}"), &error, &loader) && missing.object_count() == 1);
       CHECK(!missing.import_gltf(StringView("garbage"), &error) && missing.object_count() == 1);
+    }
+
+    // 3MF colours: the writer emits a colour group, and the reader accepts base materials and colour groups.
+    {
+      const std::string base = make_3mf_model(a,
+          "  <basematerials id=\"1\">\n   <base name=\"Red\" displaycolor=\"#FFFF0000\"/>\n"
+          "   <base name=\"Blue\" displaycolor=\"#11223380\"/>\n  </basematerials>\n",
+          " pid=\"1\" pindex=\"1\"");
+      Scene loaded(a);
+      CHECK(loaded.import_3mf(StringView(base.data(), base.size()), &error));
+      CHECK(loaded.object_count() == 1 && loaded.object(0)->color == 0x80112233u);
+
+      const std::string group = make_3mf_model(a,
+          "  <m:colorgroup id=\"1\">\n   <m:color color=\"#FF0000\"/>\n   <m:color color=\"#336699FF\"/>\n  </m:colorgroup>\n",
+          " pid=\"1\" pindex=\"1\"");
+      Scene from_group(a);
+      CHECK(from_group.import_3mf(StringView(group.data(), group.size()), &error));
+      CHECK(from_group.object_count() == 1 && from_group.object(0)->color == 0xFF336699u);
+
+      const std::string bad_groups[] = {
+          make_3mf_model(a, "  <m:colorgroup id=\"1\">\n   <m:color color=\"#GG3366\"/>\n  </m:colorgroup>\n", " pid=\"1\" pindex=\"0\""),
+          make_3mf_model(a, "  <m:colorgroup id=\"1\">\n   <m:color/>\n  </m:colorgroup>\n", " pid=\"1\" pindex=\"0\""),
+          make_3mf_model(a, "  <m:colorgroup id=\"1\">\n   <m:color color=\"#FF336699\"/>\n  </m:colorgroup>\n", " pid=\"1\" pindex=\"1\""),
+          make_3mf_model(a,
+              "  <basematerials id=\"1\">\n   <base name=\"A\" displaycolor=\"#FF000000\"/>\n  </basematerials>\n"
+              "  <m:colorgroup id=\"1\">\n   <m:color color=\"#FF336699\"/>\n  </m:colorgroup>\n",
+              " pid=\"1\" pindex=\"0\""),
+      };
+      for (const std::string& doc : bad_groups) {
+        Scene bad(a);
+        CHECK(bad.add_primitive(Primitive::Cube));
+        String err(a);
+        CHECK(!bad.import_3mf(StringView(doc.data(), doc.size()), &err) && bad.object_count() == 1);
+      }
     }
 
     // Damaged files for every format are refused and leave the scene unchanged.
