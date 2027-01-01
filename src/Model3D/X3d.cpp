@@ -17,11 +17,13 @@
  */
 
 // X3D (.x3d, the ISO/IEC 19775 XML encoding, version 3.3) for the 3D Editor: one Transform per object with a Shape
-// holding an Appearance (diffuseColor) and an IndexedFaceSet (Coordinate, coordIndex), plus the X3D primitives Box,
-// Sphere, Cylinder and Cone. The reader follows Scene, Transform/Group/StaticGroup/Switch/Collision/Anchor/Billboard
-// nesting, Transform translation/rotation/scale/center/scaleOrientation, DEF/USE, Material colours and MetadataString
-// object names. Unknown nodes are passed over. Rotation fields are axis-angle in radians; the accumulated matrix is
-// split into the editor's scale, X-then-Y-then-Z Euler degrees and translation.
+// holding an Appearance (diffuseColor) and an IndexedFaceSet (Coordinate, coordIndex, Color and colorIndex), plus the
+// X3D primitives Box, Sphere, Cylinder and Cone. The reader follows Scene, Transform/Group/StaticGroup/Switch/Collision/
+// Anchor/Billboard nesting, Transform translation/rotation/scale/center/scaleOrientation, DEF/USE, Material colours,
+// per-vertex and per-face Color/colorIndex colours and MetadataString object names. An IndexedFaceSet with several
+// colours becomes one object per colour (each with the faces that use it). Unknown nodes are passed over. Rotation
+// fields are axis-angle in radians; the accumulated matrix is split into the editor's scale, X-then-Y-then-Z Euler
+// degrees and translation.
 #include "Model3D/FormatInternal.hpp"
 #include "Math/FloatMath.hpp"
 #include "Presentation/Xml.hpp"
@@ -280,7 +282,19 @@ bool Scene::export_x3d(String* out) const {
       }
       if (!text.append("-1 ")) return false;
     }
-    if (!text.append("\">\n          <Coordinate point=\"")) return false;
+    if (!text.append("\" colorIndex=\"")) return false;
+    for (uint64_t f = 0; f < o.mesh.face_count(); ++f) {
+      const Face& face = o.mesh.faces()[f];
+      for (uint8_t k = 0; k < face.count; ++k) {
+        if (!text.append("0 ")) return false;
+      }
+      if (!text.append("-1 ")) return false;
+    }
+    if (!text.append("\">\n          <Color color=\"")) return false;
+    if (!append_normalized(&text, color_channel(o.color, 16)) || !text.push_back(' ') || !append_normalized(&text, color_channel(o.color, 8)) || !text.push_back(' ') ||
+        !append_normalized(&text, color_channel(o.color, 0)))
+      return false;
+    if (!text.append("\"/>\n          <Coordinate point=\"")) return false;
     for (uint64_t v = 0; v < o.mesh.vertex_count(); ++v) {
       const Vec3& p = o.mesh.vertices()[v];
       if (v != 0 && !text.append(", ")) return false;
@@ -300,7 +314,7 @@ struct XNode {
   StringView tag;
   StringView def, use;
   StringView translation, rotation, scale, center, scale_orientation;
-  StringView point, coord_index, color, color_index, diffuse_color, transparency;
+  StringView point, coord_index, color, color_index, color_per_vertex, diffuse_color, transparency;
   StringView radius, height, size, bottom_radius;
   StringView meta_name, meta_value, which_choice;
   List<const XNode*> children;
@@ -347,6 +361,7 @@ const XNode* parse_node(xml::Reader& r, ParseContext& ctx) {
   node->coord_index = attr(r, "coordIndex");
   node->color = attr(r, "color");
   node->color_index = attr(r, "colorIndex");
+  node->color_per_vertex = attr(r, "colorPerVertex");
   node->diffuse_color = attr(r, "diffuseColor");
   node->transparency = attr(r, "transparency");
   node->radius = attr(r, "radius");
@@ -465,6 +480,23 @@ NumResult parse_float_list(StringView raw, String* scratch, List<float>* out, ui
     if (!parse_float(token, &v)) return NumResult::Bad;
     if (out->count() >= max) return NumResult::TooMany;
     if (!out->push_back(v)) return NumResult::Oom;
+  }
+  return NumResult::Ok;
+}
+
+bool parse_int_token(StringView token, int64_t* out);
+
+NumResult parse_int_list(StringView raw, String* scratch, List<int64_t>* out, uint64_t max) {
+  out->clear();
+  scratch->clear();
+  if (!xml::append_decoded(scratch, raw)) return NumResult::Oom;
+  NumberScanner scanner(scratch->view());
+  StringView token;
+  while (scanner.next_token(&token)) {
+    int64_t value = 0;
+    if (!parse_int_token(token, &value)) return NumResult::Bad;
+    if (out->count() >= max) return NumResult::TooMany;
+    if (!out->push_back(value)) return NumResult::Oom;
   }
   return NumResult::Ok;
 }
@@ -610,7 +642,7 @@ bool emit_object(TraverseContext& t, UniquePointer<Object3D>&& owned, const Mat4
   return true;
 }
 
-bool apply_material(TraverseContext& t, const XNode* material, Object3D* object, bool* colored) {
+bool apply_material(TraverseContext& t, const XNode* material, uint32_t* color) {
   if (!material) return true;
   if (has(material->diffuse_color)) {
     float rgb[3];
@@ -620,13 +652,12 @@ bool apply_material(TraverseContext& t, const XNode* material, Object3D* object,
       if (!parse_float_components(material->transparency, 1, &alpha, t)) return false;
       alpha = 1.0f - alpha;
     }
-    object->color = color_from_rgb(rgb[0], rgb[1], rgb[2], alpha);
-    *colored = true;
+    *color = color_from_rgb(rgb[0], rgb[1], rgb[2], alpha);
   }
   return true;
 }
 
-bool emit_indexed_face_set(TraverseContext& t, const XNode* geometry, Object3D* object, bool material_color) {
+bool emit_indexed_face_set(TraverseContext& t, const XNode* geometry, uint32_t default_color, List<UniquePointer<Object3D>>* out) {
   const XNode* coordinate = nullptr;
   const XNode* color_node = nullptr;
   for (uint64_t i = 0; i < geometry->children.count(); ++i) {
@@ -637,6 +668,19 @@ bool emit_indexed_face_set(TraverseContext& t, const XNode* geometry, Object3D* 
   }
   if (!coordinate || !has(coordinate->point)) return t.fail_with("The X3D file has an IndexedFaceSet without coordinates.");
   if (!has(geometry->coord_index)) return t.fail_with("The X3D file has an IndexedFaceSet without faces.");
+  if (color_node) {
+    color_node = resolve_use(*t.defs, color_node, 0);
+    if (!color_node) return t.fail_with("The X3D file is damaged.");
+  }
+  bool color_per_vertex = true;
+  if (has(geometry->color_per_vertex)) {
+    const StringView raw = format_detail::trim(geometry->color_per_vertex);
+    if (raw.equals("true") || raw.equals("1")) color_per_vertex = true;
+    else if (raw.equals("false") || raw.equals("0")) color_per_vertex = false;
+    else return t.fail_with("The X3D file is damaged.");
+  }
+
+  Mesh mesh(t.allocator);
   {
     List<float> coords(t.allocator);
     String scratch(t.allocator);
@@ -647,28 +691,82 @@ bool emit_indexed_face_set(TraverseContext& t, const XNode* geometry, Object3D* 
     if (result == NumResult::Oom) return t.fail_with("Not enough memory to open the X3D file.");
     if (coords.count() == 0 || coords.count() % 3 != 0 || coords.count() / 3 > kMaxVertices) return t.fail_with("The X3D file is too large.");
     for (uint64_t i = 0; i < coords.count(); i += 3)
-      if (!object->mesh.add_vertex({coords[i], coords[i + 1], coords[i + 2]})) return t.fail_with("Not enough memory to open the X3D file.");
-    const uint64_t vertex_count = object->mesh.vertex_count();
-    if (!has(geometry->coord_index)) return t.fail_with("The X3D file is damaged.");
-    scratch.clear();
+      if (!mesh.add_vertex({coords[i], coords[i + 1], coords[i + 2]})) return t.fail_with("Not enough memory to open the X3D file.");
+  }
+
+  List<uint32_t> colors(t.allocator);
+  if (color_node && has(color_node->color)) {
+    List<float> rgb(t.allocator);
+    String scratch(t.allocator);
+    const NumResult result = parse_float_list(color_node->color, &scratch, &rgb, 3000000);
+    if (result == NumResult::Bad) return t.fail_with("The X3D file is damaged.");
+    if (result == NumResult::TooMany) return t.fail_with("The X3D file is too large.");
+    if (result == NumResult::Oom) return t.fail_with("Not enough memory to open the X3D file.");
+    if (rgb.count() < 3 || rgb.count() % 3 != 0) return t.fail_with("The X3D file is damaged.");
+    for (uint64_t i = 0; i < rgb.count(); i += 3)
+      if (!colors.push_back(color_from_rgb(rgb[i], rgb[i + 1], rgb[i + 2], 1.0f))) return t.fail_with("Not enough memory to open the X3D file.");
+  }
+  const bool have_colors = colors.count() > 0;
+  List<uint32_t> flat_color_indices(t.allocator);
+  if (has(geometry->color_index)) {
+    if (!have_colors) return t.fail_with("The X3D file has a colour index without colours.");
+    List<int64_t> parsed(t.allocator);
+    String scratch(t.allocator);
+    const NumResult result = parse_int_list(geometry->color_index, &scratch, &parsed, 3000000);
+    if (result == NumResult::Bad) return t.fail_with("The X3D file has a damaged colour index.");
+    if (result == NumResult::TooMany) return t.fail_with("The X3D file is too large.");
+    if (result == NumResult::Oom) return t.fail_with("Not enough memory to open the X3D file.");
+    for (uint64_t i = 0; i < parsed.count(); ++i) {
+      const int64_t value = parsed[i];
+      if (value == -1) continue;
+      if (value < 0 || static_cast<uint64_t>(value) >= colors.count()) return t.fail_with("The X3D file refers to a colour that is not there.");
+      if (!flat_color_indices.push_back(static_cast<uint32_t>(value))) return t.fail_with("Not enough memory to open the X3D file.");
+    }
+  }
+
+  List<uint32_t> face_colors(t.allocator);
+  {
+    String scratch(t.allocator);
     if (!xml::append_decoded(&scratch, geometry->coord_index)) return t.fail_with("Not enough memory to open the X3D file.");
     NumberScanner scanner(scratch.view());
     StringView token;
     List<uint32_t> corners(t.allocator);
+    const uint64_t vertex_count = mesh.vertex_count();
+    const bool indexed_colors = has(geometry->color_index);
+    uint64_t color_cursor = 0;
+    uint64_t face_number = 0;
+    uint32_t face_color = default_color;
+    auto take_color = [&](uint64_t key, uint32_t* out_color) -> bool {
+      if (!have_colors) {
+        *out_color = default_color;
+        return true;
+      }
+      if (indexed_colors) {
+        if (color_cursor >= flat_color_indices.count()) return t.fail_with("The X3D file has a damaged colour index.");
+        *out_color = colors[flat_color_indices[color_cursor++]];
+      } else {
+        if (key >= colors.count()) return t.fail_with("The X3D file refers to a colour that is not there.");
+        *out_color = colors[key];
+      }
+      return true;
+    };
     auto close_face = [&]() -> bool {
       const uint64_t n = corners.count();
       if (n == 0) return true;
       if (n < 3) return t.fail_with("The X3D file has a damaged face.");
       if (n == 4) {
-        if (!object->mesh.add_quad(corners[0], corners[1], corners[2], corners[3]))
-          return t.fail_with(object->mesh.face_count() >= kMaxFaces ? StringView("The X3D file is too large.") : StringView("Not enough memory to open the X3D file."));
+        if (!mesh.add_quad(corners[0], corners[1], corners[2], corners[3]))
+          return t.fail_with(mesh.face_count() >= kMaxFaces ? StringView("The X3D file is too large.") : StringView("Not enough memory to open the X3D file."));
+        if (!face_colors.push_back(face_color)) return t.fail_with("Not enough memory to open the X3D file.");
       } else {
         for (uint64_t i = 1; i + 1 < n; ++i) {
-          if (!object->mesh.add_triangle(corners[0], corners[i], corners[i + 1]))
-            return t.fail_with(object->mesh.face_count() >= kMaxFaces ? StringView("The X3D file is too large.") : StringView("Not enough memory to open the X3D file."));
+          if (!mesh.add_triangle(corners[0], corners[i], corners[i + 1]))
+            return t.fail_with(mesh.face_count() >= kMaxFaces ? StringView("The X3D file is too large.") : StringView("Not enough memory to open the X3D file."));
+          if (!face_colors.push_back(face_color)) return t.fail_with("Not enough memory to open the X3D file.");
         }
       }
       corners.clear();
+      ++face_number;
       return true;
     };
     while (scanner.next_token(&token)) {
@@ -679,25 +777,71 @@ bool emit_indexed_face_set(TraverseContext& t, const XNode* geometry, Object3D* 
         continue;
       }
       if (value < 0 || static_cast<uint64_t>(value) >= vertex_count) return t.fail_with("The X3D file refers to vertices that are not there.");
+      if (have_colors) {
+        if (color_per_vertex) {
+          uint32_t c = default_color;
+          if (!take_color(static_cast<uint64_t>(value), &c)) return false;
+          if (corners.empty()) face_color = c;
+        } else if (corners.empty()) {
+          if (!take_color(face_number, &face_color)) return false;
+        }
+      }
       if (corners.count() >= 65536) return t.fail_with("The X3D file is too large.");
       if (!corners.push_back(static_cast<uint32_t>(value))) return t.fail_with("Not enough memory to open the X3D file.");
     }
     if (!close_face()) return false;
-    if (object->mesh.face_count() == 0) return t.fail_with("The X3D file has an empty object.");
+    if (have_colors && indexed_colors && color_cursor != flat_color_indices.count())
+      return t.fail_with("The X3D file has a damaged colour index.");
+    if (mesh.face_count() == 0) return t.fail_with("The X3D file has an empty object.");
   }
-  if (!material_color) {
-    bool color_set = false;
-    if (color_node && has(color_node->color)) {
-      List<float> rgb(t.allocator);
-      String scratch(t.allocator);
-      const NumResult result = parse_float_list(color_node->color, &scratch, &rgb, 3000000);
-      if (result == NumResult::Bad) return t.fail_with("The X3D file is damaged.");
-      if (result == NumResult::Oom) return t.fail_with("Not enough memory to open the X3D file.");
-      if (rgb.count() < 3) return t.fail_with("The X3D file is damaged.");
-      object->color = color_from_rgb(rgb[0], rgb[1], rgb[2], 1.0f);
-      color_set = true;
+
+  // The editor gives each object one colour: group the faces by colour, in the order the colours first appear.
+  struct FaceGroup {
+    FaceGroup(allocators::IAllocator& allocator, uint32_t c) : color(c), faces(allocator) {}
+    uint32_t color;
+    List<uint64_t> faces;
+  };
+  List<UniquePointer<FaceGroup>> groups(t.allocator);
+  for (uint64_t f = 0; f < mesh.face_count(); ++f) {
+    const uint32_t color = face_colors[f];
+    FaceGroup* group = nullptr;
+    for (uint64_t g = 0; g < groups.count(); ++g)
+      if (groups[g]->color == color) {
+        group = groups[g].get();
+        break;
+      }
+    if (!group) {
+      if (groups.count() >= kMaxObjects) return t.fail_with("The X3D file has too many objects.");
+      UniquePointer<FaceGroup> owned = UniquePointer<FaceGroup>::make(t.allocator, t.allocator, color);
+      if (!owned) return t.fail_with("Not enough memory to open the X3D file.");
+      group = owned.get();
+      if (!groups.push_back(static_cast<UniquePointer<FaceGroup>&&>(owned))) return t.fail_with("Not enough memory to open the X3D file.");
     }
-    if (!color_set) object->color = Scene::palette_color(t.objects);
+    if (!group->faces.push_back(f)) return t.fail_with("Not enough memory to open the X3D file.");
+  }
+  for (uint64_t g = 0; g < groups.count(); ++g) {
+    UniquePointer<Object3D> owned = UniquePointer<Object3D>::make(t.allocator, t.allocator);
+    if (!owned) return t.fail_with("Not enough memory to open the X3D file.");
+    owned->color = groups[g]->color;
+    List<int32_t> remap(t.allocator);
+    if (!remap.resize(mesh.vertex_count())) return t.fail_with("Not enough memory to open the X3D file.");
+    for (uint64_t v = 0; v < remap.count(); ++v) remap[v] = -1;
+    for (uint64_t f = 0; f < groups[g]->faces.count(); ++f) {
+      const Face& face = mesh.faces()[groups[g]->faces[f]];
+      uint32_t mapped[4] = {0, 0, 0, 0};
+      for (uint8_t k = 0; k < face.count; ++k) {
+        const uint32_t old = face.index(k);
+        if (remap[old] < 0) {
+          if (!owned->mesh.add_vertex(mesh.vertices()[old])) return t.fail_with("Not enough memory to open the X3D file.");
+          remap[old] = static_cast<int32_t>(owned->mesh.vertex_count() - 1);
+        }
+        mapped[k] = static_cast<uint32_t>(remap[old]);
+      }
+      const bool added = face.count == 4 ? owned->mesh.add_quad(mapped[0], mapped[1], mapped[2], mapped[3])
+                                         : owned->mesh.add_triangle(mapped[0], mapped[1], mapped[2]);
+      if (!added) return t.fail_with("Not enough memory to open the X3D file.");
+    }
+    if (!out->push_back(static_cast<UniquePointer<Object3D>&&>(owned))) return t.fail_with("Not enough memory to open the X3D file.");
   }
   return true;
 }
@@ -773,19 +917,22 @@ bool emit_shape(TraverseContext& t, const XNode* shape, const Mat4& world, Strin
   geometry = resolve_use(*t.defs, geometry, 0);
   if (!geometry) return t.fail_with("The X3D file is damaged.");
   material = material ? resolve_use(*t.defs, material, 0) : nullptr;
-  UniquePointer<Object3D> owned = UniquePointer<Object3D>::make(t.allocator, t.allocator);
-  if (!owned) return t.fail_with("Not enough memory to open the X3D file.");
-  Object3D* object = owned.get();
-  bool material_color = false;
-  if (material && !apply_material(t, material, object, &material_color)) return false;
-  if (geometry->tag.equals("IndexedFaceSet")) {
-    if (!emit_indexed_face_set(t, geometry, object, material_color)) return false;
-  } else {
-    if (!emit_primitive(t, geometry, object)) return false;
-    if (!material_color) object->color = Scene::palette_color(t.objects);
-  }
+  uint32_t default_color = Scene::palette_color(t.objects);
+  if (material && !apply_material(t, material, &default_color)) return false;
   StringView name = hint;
   if (has(shape->def) && !shape->def.empty()) name = shape->def;
+  if (geometry->tag.equals("IndexedFaceSet")) {
+    List<UniquePointer<Object3D>> built(t.allocator);
+    if (!emit_indexed_face_set(t, geometry, default_color, &built)) return false;
+    for (uint64_t i = 0; i < built.count(); ++i) {
+      if (!emit_object(t, static_cast<UniquePointer<Object3D>&&>(built[i]), world, name)) return false;
+    }
+    return true;
+  }
+  UniquePointer<Object3D> owned = UniquePointer<Object3D>::make(t.allocator, t.allocator);
+  if (!owned) return t.fail_with("Not enough memory to open the X3D file.");
+  if (!emit_primitive(t, geometry, owned.get())) return false;
+  owned->color = default_color;
   return emit_object(t, static_cast<UniquePointer<Object3D>&&>(owned), world, name);
 }
 

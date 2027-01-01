@@ -663,6 +663,74 @@ static void test_formats() {
       }
     }
 
+    // X3D Color and colorIndex: per-vertex and per-face colours.
+    {
+      String exported(a);
+      CHECK(scene.export_x3d(&exported));
+      const StringView x3d_text(exported.data(), exported.size());
+      CHECK(x3d_text.contains(StringView("<Color")) && x3d_text.contains(StringView("colorIndex=")));
+
+      const char* colored =
+          "<?xml version=\"1.0\"?><X3D profile=\"Interchange\" version=\"3.3\"><Scene>"
+          "<Shape><IndexedFaceSet solid=\"false\" coordIndex=\"0 1 2 -1 0 2 3 -1\" colorIndex=\"0 0 0 -1 1 1 1 -1\">"
+          "<Coordinate point=\"0 0 0, 1 0 0, 1 1 0, 0 1 0\"/><Color color=\"1 0 0, 0 1 0\"/>"
+          "</IndexedFaceSet></Shape></Scene></X3D>";
+      Scene per_vertex(a);
+      CHECK(per_vertex.import_x3d(StringView(colored), &error));
+      CHECK(per_vertex.object_count() == 2);
+      if (per_vertex.object_count() == 2) {
+        bool red = false, green = false;
+        for (uint64_t i = 0; i < 2; ++i) {
+          const Object3D& o = *per_vertex.object(i);
+          CHECK(o.mesh.face_count() == 1 && o.mesh.vertex_count() == 3);
+          red = red || o.color == 0xFFFF0000u;
+          green = green || o.color == 0xFF00FF00u;
+        }
+        CHECK(red && green);
+      }
+
+      const char* per_face =
+          "<?xml version=\"1.0\"?><X3D profile=\"Interchange\" version=\"3.3\"><Scene>"
+          "<Shape><IndexedFaceSet solid=\"false\" colorPerVertex=\"false\" coordIndex=\"0 1 2 -1 0 2 3 -1\" colorIndex=\"0 1\">"
+          "<Coordinate point=\"0 0 0, 1 0 0, 1 1 0, 0 1 0\"/><Color color=\"1 0 0, 0 1 0\"/>"
+          "</IndexedFaceSet></Shape></Scene></X3D>";
+      Scene from_faces(a);
+      CHECK(from_faces.import_x3d(StringView(per_face), &error));
+      CHECK(from_faces.object_count() == 2);
+      if (from_faces.object_count() == 2) {
+        bool red = false, green = false;
+        for (uint64_t i = 0; i < 2; ++i) {
+          const Object3D& o = *from_faces.object(i);
+          CHECK(o.mesh.face_count() == 1 && o.mesh.vertex_count() == 3);
+          red = red || o.color == 0xFFFF0000u;
+          green = green || o.color == 0xFF00FF00u;
+        }
+        CHECK(red && green);
+      }
+
+      // Without colorIndex, the colours are indexed by vertex.
+      const char* default_index =
+          "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1\">"
+          "<Coordinate point=\"0 0 0, 1 0 0, 0 1 0\"/><Color color=\"1 0 0, 0 1 0, 0 0 1\"/>"
+          "</IndexedFaceSet></Shape></Scene></X3D>";
+      Scene plain(a);
+      CHECK(plain.import_x3d(StringView(default_index), &error));
+      CHECK(plain.object_count() == 1 && plain.object(0)->color == 0xFFFF0000u);
+
+      const char* bad_x3d[] = {
+          "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1\" colorIndex=\"0 0 2 -1\"><Coordinate point=\"0 0 0, 1 0 0, 0 1 0\"/><Color color=\"1 0 0, 0 1 0\"/></IndexedFaceSet></Shape></Scene></X3D>",
+          "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1\" colorIndex=\"0 0\"><Coordinate point=\"0 0 0, 1 0 0, 0 1 0\"/><Color color=\"1 0 0, 0 1 0\"/></IndexedFaceSet></Shape></Scene></X3D>",
+          "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1\" colorPerVertex=\"maybe\"><Coordinate point=\"0 0 0, 1 0 0, 0 1 0\"/><Color color=\"1 0 0\"/></IndexedFaceSet></Shape></Scene></X3D>",
+          "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1\" colorIndex=\"0 0 0 -1\"><Coordinate point=\"0 0 0, 1 0 0, 0 1 0\"/></IndexedFaceSet></Shape></Scene></X3D>",
+      };
+      for (const char* doc : bad_x3d) {
+        Scene bad(a);
+        CHECK(bad.add_primitive(Primitive::Cube));
+        String err(a);
+        CHECK(!bad.import_x3d(StringView(doc), &err) && bad.object_count() == 1);
+      }
+    }
+
     // Damaged files for every format are refused and leave the scene unchanged.
     const char* all_paths[] = {"/m.gltf", "/m.glb", "/m.dae", "/m.x3d", "/m.3mf", "/m.stl", "/m.ply", "/m.obj", "/m.tc3d"};
     for (const char* path : all_paths) {

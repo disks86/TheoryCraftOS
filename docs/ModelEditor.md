@@ -62,8 +62,10 @@ The other open formats are read and written as well:
   and materials. Write: `.gltf` with an embedded base64 buffer and `.glb`; quads are triangulated.
 - COLLADA 1.4/1.5 (`.dae`): geometries (triangles, polylists, polygons, triangle strips and fans), nested nodes and
   `instance_node`, translate/rotate/scale/matrix transforms, diffuse colours, `Z_UP`/`Y_UP` conversion and units.
-- X3D (`.x3d`): `IndexedFaceSet` with `Coordinate`, `Transform`/`Group` nesting, `rotation` (axis-angle), `DEF`/`USE`,
-  `Material` diffuse colour, and the primitive nodes Box, Sphere, Cylinder and Cone.
+- X3D (`.x3d`): `IndexedFaceSet` with `Coordinate`, `Color` and `colorIndex` (per-vertex and per-face, with
+  `colorPerVertex`; an object with several colours becomes one object per colour), `Transform`/`Group` nesting,
+  `rotation` (axis-angle), `DEF`/`USE`, `Material` diffuse colour, and the primitive nodes Box, Sphere, Cylinder and
+  Cone. The writer adds a `Color`/`colorIndex` pair to each `IndexedFaceSet`.
 - 3MF (`.3mf`): an Open Packaging ZIP with `3D/3dmodel.model`; meshes, build-item and component transforms, units and
   colours from `colorgroup` (materials extension) and `basematerials` (core). The writer emits a `colorgroup`. Quads
   are triangulated on export.
