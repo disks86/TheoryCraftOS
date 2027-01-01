@@ -60,6 +60,7 @@ typedef enum TcosGlEscapeOp {
   TCOS_GL_OP_FLUSHED,                /* window; reply: 2 nothing drawn, 1 shown, 0 blit */
   TCOS_GL_OP_DESTROY_SURFACE,        /* window */
   TCOS_GL_OP_SURFACE_BUFFER,         /* window, back (0 front, 1 back); reply: allocation, sync, width, height, format */
+  TCOS_GL_OP_COPY_CONTEXT,           /* source, target (dxgk context handles), mask: wglCopyContext */
   TCOS_GL_OP_LAST
 } TcosGlEscapeOp;
 
@@ -104,5 +105,10 @@ typedef struct TcosGlSurfaceBuffer {
   uint64_t window;
   uint32_t allocation, sync, width, height, format;
 } TcosGlSurfaceBuffer;
+
+/* wglCopyContext: `mask` is the glPushAttrib bit mask of the state groups the target context takes from the source. */
+typedef struct TcosGlCopyContext {
+  uint32_t op, source, target, mask;
+} TcosGlCopyContext;
 
 #endif

@@ -1139,6 +1139,175 @@ EXPORT HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID riid, void **deb
 }
 EXPORT HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void) { return S_OK; }
 
+/* ---- the rest of Windows' exports of dxgi.dll ------------------------------------------------------------------------------------------------------------ */
+
+/* Windows' Direct3D 10 device-layer mechanism (the calls d3d10.dll makes into dxgi.dll). Layers register their table (id, init, get_size, create); the
+ * structure layouts are the ones Microsoft's dxgi.dll uses (Wine's dxgi_private.h records them). This system's Direct3D 10 device is made inside
+ * d3d10core.dll (a face of d3d11.dll's device) and never goes through this path, so no layer is normally registered; a program that registers layers
+ * itself gets them kept as Wine keeps them. */
+typedef struct DxgiLayerGetSizeArgs {
+  DWORD unknown0, unknown1;
+  DWORD *unknown2, *unknown3;
+  IDXGIAdapter *adapter;
+  WORD interface_major, interface_minor, version_build, version_revision;
+} DxgiLayerGetSizeArgs;
+typedef struct DxgiDeviceLayer {
+  UINT id;
+  HRESULT (WINAPI *init)(UINT id, DWORD *count, DWORD *values);
+  UINT (WINAPI *get_size)(UINT id, DxgiLayerGetSizeArgs *args, DWORD unknown);
+  HRESULT (WINAPI *create)(UINT id, void **layer_base, DWORD unknown, void *device_object, REFIID riid, void **device_layer);
+} DxgiDeviceLayer;
+#define DXGI_DEVICE_LAYER_D3D10_DEVICE 0xFFFFFFFFu
+static DxgiDeviceLayer *g_device_layers;
+static UINT g_device_layer_count;
+
+static BOOL get_device_layer(UINT id, DxgiDeviceLayer *out) {
+  BOOL found = FALSE;
+  EnterCriticalSection(&g_private_lock);
+  for (UINT i = 0; i < g_device_layer_count; ++i)
+    if (g_device_layers[i].id == id) { *out = g_device_layers[i]; found = TRUE; break; }
+  LeaveCriticalSection(&g_private_lock);
+  return found;
+}
+
+EXPORT HRESULT WINAPI DXGID3D10RegisterLayers(const void *layers, UINT count) {
+  if (count && !layers) return E_INVALIDARG;
+  if (!count) return S_OK;
+  EnterCriticalSection(&g_private_lock);
+  DxgiDeviceLayer *grown = HeapReAlloc(GetProcessHeap(), 0, g_device_layers, (SIZE_T)(g_device_layer_count + count) * sizeof *grown);
+  if (!grown) { LeaveCriticalSection(&g_private_lock); return E_OUTOFMEMORY; }
+  g_device_layers = grown;
+  memcpy(g_device_layers + g_device_layer_count, layers, (SIZE_T)count * sizeof *grown);
+  g_device_layer_count += count;
+  LeaveCriticalSection(&g_private_lock);
+  return S_OK;
+}
+
+/* The bytes a layered device needs: every layer's get_size for its id, added up. */
+EXPORT SIZE_T WINAPI DXGID3D10GetLayeredDeviceSize(const void *layers_ptr, UINT count) {
+  if (!layers_ptr || !count) return 0;
+  const DxgiDeviceLayer *layers = (const DxgiDeviceLayer *)layers_ptr;
+  SIZE_T total = 0;
+  for (UINT i = 0; i < count; ++i) {
+    if (!layers[i].get_size) continue;
+    DxgiLayerGetSizeArgs args;
+    memset(&args, 0, sizeof args);
+    args.interface_major = 10;
+    args.interface_minor = 1;
+    args.version_build = 4;
+    args.version_revision = 6000;
+    const SIZE_T n = layers[i].get_size(layers[i].id, &args, 0);
+    if (n > (SIZE_T)-1 - total) return (SIZE_T)-1;
+    total += n;
+  }
+  return total;
+}
+
+/* Creates a Direct3D 10 device through the registered layers, as Windows' d3d10.dll does: the module's D3D10CoreRegisterLayers registers its layers, and
+ * its D3D10 device layer makes the device. This system's d3d10core.dll has no SDK layer to register (D3D10CoreRegisterLayers answers
+ * DXGI_ERROR_SDK_COMPONENT_MISSING, as on Windows without the Graphics Tools), and its devices are made by D3D10CoreCreateDevice directly, so this
+ * path answers its result. A module that registers layers but has no D3D10 device layer gives E_FAIL, as Wine's does. */
+EXPORT HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory *factory, IDXGIAdapter *adapter, UINT flags, const void *levels, UINT level_count,
+                                             void **device) {
+  (void)factory; (void)flags; (void)levels; (void)level_count;
+  if (!device) return E_INVALIDARG;
+  *device = NULL;
+  if (!d3d10core) return E_INVALIDARG;
+  HMODULE mod = NULL;
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const char *)d3d10core, &mod)) return E_FAIL;
+  HRESULT (WINAPI *register_layers)(void) = (HRESULT (WINAPI *)(void))(void (*)(void))GetProcAddress(mod, "D3D10CoreRegisterLayers");
+  if (!register_layers) return E_FAIL;
+  const HRESULT hr = register_layers();
+  if (FAILED(hr)) return hr;
+  DxgiDeviceLayer layer;
+  if (!get_device_layer(DXGI_DEVICE_LAYER_D3D10_DEVICE, &layer)) return E_FAIL;
+  DWORD count = 0;
+  if (FAILED(layer.init(layer.id, &count, NULL))) return E_FAIL;
+  /* (the returned object of this path is Windows' dxgi_device wrapper, which this library does not have: its devices are d3d10core.dll's) */
+  DxgiLayerGetSizeArgs args;
+  memset(&args, 0, sizeof args);
+  args.adapter = adapter;
+  args.interface_major = 10;
+  args.interface_minor = 1;
+  args.version_build = 4;
+  args.version_revision = 6000;
+  (void)layer.get_size(layer.id, &args, 0);
+  return E_NOTIMPL;
+}
+
+/* The layered device of the SDK layers: this system has no SDK layer (see D3D11CoreCreateLayeredDevice, D3D12CoreCreateLayeredDevice), so there is no
+ * layered device to make. */
+EXPORT HRESULT WINAPI DXGID3D10CreateLayeredDevice(IDXGIAdapter *adapter, UINT flags, void *args, REFIID riid, void **device) {
+  (void)adapter; (void)flags; (void)args; (void)riid;
+  if (device) *device = NULL;
+  if (!device) return E_INVALIDARG;
+  return DXGI_ERROR_SDK_COMPONENT_MISSING;
+}
+/* ETW rundown of the Direct3D 10 layers: no ETW provider of this library's is registered, so there is nothing to run down. */
+EXPORT void WINAPI DXGID3D10ETWRundown(void) {}
+
+/* PIX's programmatic capture. No PIX capture component (WinPixGpuCapturer.dll / WinPixTimingCapturer.dll) exists in this system, so no capture can
+ * start or end: BeginCapture answers E_NOTIMPL (as it does for capture flags other than GPU or TIMING), EndCapture E_NOTIMPL, and the capture state
+ * is 0 (no capture). */
+EXPORT HRESULT WINAPI PIXBeginCapture(DWORD flags, const void *params) {
+  (void)params;
+  if (flags != 1u /* PIX_CAPTURE_TIMING */ && flags != 2u /* PIX_CAPTURE_GPU */) return E_NOTIMPL;
+  return E_NOTIMPL;      /* (no PIX capturer to record into) */
+}
+EXPORT HRESULT WINAPI PIXEndCapture(BOOL discard) { (void)discard; return E_NOTIMPL; }
+EXPORT DWORD WINAPI PIXGetCaptureState(void) { return 0; }
+
+/* The compatibility database (the shim entries of apphelp.dll / AcLayers.dll): this system has no such database, and none is attached to a process, so
+ * every lookup finds no entry and every compat query reports that none applies. Windows' signatures are ReShade's and Wine-based projects' recordings
+ * of dxgi.dll's exports. */
+EXPORT BOOL WINAPI CompatString(LPCSTR name, ULONG *size, LPSTR data, BOOL flag) {
+  (void)size; (void)data; (void)flag;
+  if (!name) return FALSE;
+  return FALSE;      /* (no compatibility entry) */
+}
+EXPORT BOOL WINAPI CompatValue(LPCSTR name, UINT64 *value) {
+  (void)value;
+  if (!name) return FALSE;
+  return FALSE;      /* (no compatibility entry) */
+}
+static char g_app_compat_name[256];
+static volatile LONG g_app_compat_set;
+EXPORT HRESULT WINAPI SetAppCompatStringPointer(SIZE_T unknown, const char *name) {
+  (void)unknown;
+  if (!name) return E_INVALIDARG;
+  EnterCriticalSection(&g_private_lock);
+  SIZE_T i = 0;
+  for (; name[i] && i + 1 < sizeof g_app_compat_name; ++i) g_app_compat_name[i] = name[i];
+  g_app_compat_name[i] = 0;
+  InterlockedExchange(&g_app_compat_set, 1);
+  LeaveCriticalSection(&g_private_lock);
+  return S_OK;
+}
+/* The compatibility resolution quirk: the sizes given are left as they are (no quirk applies) and the call reports that none was applied. */
+EXPORT HRESULT WINAPI ApplyCompatResolutionQuirking(UINT *width, UINT *height) {
+  (void)width; (void)height;
+  return S_FALSE;
+}
+/* The journal of DXGI's calls (a debug feature that a hosted debugger reads): no journal is kept here, so there is none to dump. */
+EXPORT HRESULT WINAPI DXGIDumpJournal(void *callback) { (void)callback; return E_NOTIMPL; }
+/* Reports the adapter's configuration to the system's telemetry: there is no telemetry receiver here. */
+EXPORT HRESULT WINAPI DXGIReportAdapterConfiguration(void *info) { (void)info; return E_NOTIMPL; }
+/* Reverts the process to side-by-side (Store package) behavior: a Windows 8.1 compatibility mode that this system does not have. */
+EXPORT HRESULT WINAPI DXGIRevertToSxS(void) { return E_NOTIMPL; }
+/* Enables or disables head-mounted-display emulation: no HMD emulation exists in this system. */
+EXPORT HRESULT WINAPI UpdateHMDEmulationStatus(BOOL emulated) { (void)emulated; return E_NOTIMPL; }
+/* Disables vblank virtualization (the stretch of vblank timing a program can ask for): presentations here always wait on the kernel's vblank event
+ * itself, so it is already off. */
+static volatile LONG g_vblank_virtualization_disabled;
+EXPORT HRESULT WINAPI DXGIDisableVBlankVirtualization(void) {
+  InterlockedExchange(&g_vblank_virtualization_disabled, 1);
+  return S_OK;
+}
+/* OpenAdapter10 / OpenAdapter10_2: the Direct3D 10/11 driver entry points (Windows 8.1's dxgi.dll); this system has no WDDM user-mode drivers, so
+ * there is no adapter to open (as d3d11.dll's exports of the same names answer). */
+EXPORT HRESULT WINAPI OpenAdapter10(void *open_data) { return open_data ? DXGI_ERROR_UNSUPPORTED : E_INVALIDARG; }
+EXPORT HRESULT WINAPI OpenAdapter10_2(void *open_data) { return open_data ? DXGI_ERROR_UNSUPPORTED : E_INVALIDARG; }
+
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
   (void)module;
   (void)reserved;

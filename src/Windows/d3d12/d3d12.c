@@ -243,6 +243,52 @@ EXPORT HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT count, const IID *iid
 /* The Agility SDK's classes (agility.inc): CLSID_D3D12SDKConfiguration, CLSID_D3D12DeviceFactory; the SDK layers' are missing. */
 EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **out) { return configuration_interface(clsid, riid, out); }
 
+/* ---- the rest of Windows' exports of d3d12.dll ----------------------------------------------------------------------------------------------------------- */
+
+/* The layered device (the SDK layers put themselves between a program and this core: d3d12sdklayers.dll). No SDK layer is part of this system - a debug
+ * interface is DXGI_ERROR_SDK_COMPONENT_MISSING, as on Windows without the Graphics Tools - and this library is the core itself (docs/WindowsUserMode.md,
+ * the Agility SDK), so there is no layer to register or to build a layered device of. The calls answer what Windows answers without the SDK component,
+ * as d3d11.dll's D3D11Core* calls do. */
+EXPORT HRESULT WINAPI D3D12CoreRegisterLayers(const void *layers, UINT_PTR count) {
+  if (!layers && count) return E_INVALIDARG;
+  return DXGI_ERROR_SDK_COMPONENT_MISSING;
+}
+EXPORT SIZE_T WINAPI D3D12CoreGetLayeredDeviceSize(const void *layers, UINT_PTR count) { (void)layers; (void)count; return 0; }
+EXPORT HRESULT WINAPI D3D12CoreCreateLayeredDevice(const void *layers, UINT_PTR count, const void *args, REFIID riid, void **device) {
+  (void)args; (void)riid;
+  if (device) *device = NULL;
+  if ((!layers && count) || !device) return E_INVALIDARG;
+  return DXGI_ERROR_SDK_COMPONENT_MISSING;
+}
+
+/* The PIX event hooks d3d12.dll gives d3d11on12.dll, d3d9on12.dll and DirectML.dll. No PIX event runtime is attached to this system: there is no event
+ * block to replace (0), no thread info (NULL), no wake-from-fence listener and no counter consumer. */
+EXPORT UINT64 WINAPI D3D12PIXEventsReplaceBlock(BOOL earliest_time) { (void)earliest_time; return 0; }
+EXPORT void *WINAPI D3D12PIXGetThreadInfo(void) { return NULL; }
+EXPORT void WINAPI D3D12PIXNotifyWakeFromFenceSignal(HANDLE event) { (void)event; }
+EXPORT void WINAPI D3D12PIXReportCounter(const WCHAR *name, float value) { (void)name; (void)value; }
+
+/* The compatibility database's behavior switches (and the app-compat string a program sets): this system has no compatibility database, so no switch has a
+ * value (GetBehaviorValue answers FALSE and leaves the output alone) and the string is only kept for a debugger to read. */
+EXPORT BOOL WINAPI GetBehaviorValue(const char *name, UINT64 *value) {
+  (void)value;
+  if (!name) return FALSE;
+  return FALSE;
+}
+static char g_app_compat_name[256];
+static volatile LONG g_app_compat_set;
+EXPORT HRESULT WINAPI SetAppCompatStringPointer(SIZE_T unknown, const char *name) {
+  (void)unknown;
+  if (!name) return E_INVALIDARG;
+  EnterCriticalSection(&g_private_lock);
+  SIZE_T i = 0;
+  for (; name[i] && i + 1 < sizeof g_app_compat_name; ++i) g_app_compat_name[i] = name[i];
+  g_app_compat_name[i] = 0;
+  InterlockedExchange(&g_app_compat_set, 1);
+  LeaveCriticalSection(&g_private_lock);
+  return S_OK;
+}
+
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
   (void)module;
   (void)reserved;

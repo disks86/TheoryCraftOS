@@ -67,6 +67,8 @@ static HRESULT own_draw_begin(Dev *d, OwnDraw *o, Surface *target, Surface *dept
   rs[D3DRS_DEPTHBIAS] = rs[D3DRS_SLOPESCALEDEPTHBIAS] = 0;
   rs[D3DRS_COLORWRITEENABLE] = 0xF;
   rs[D3DRS_CLIPPLANEENABLE] = 0;
+  rs[D3DRS_MULTISAMPLEANTIALIAS] = TRUE;
+  rs[D3DRS_MULTISAMPLEMASK] = 0xFFFFFFFFu;
   rs[D3DRS_SRGBWRITEENABLE] = FALSE;
   rs[D3DRS_SCISSORTESTENABLE] = scissor != NULL;
   if (scissor) s->scissor = *scissor;
@@ -187,6 +189,7 @@ static HRESULT STDMETHODCALLTYPE dev_Clear(Dev *d, DWORD rect_count, const D3DRE
   if (rect_count && !rects) rect_count = 0;      /* (a count with no rectangles: all of the viewport, as Direct3D 9 takes it) */
   else if (!rect_count && rects) return D3D_OK;  /* (rectangles with no count: nothing) */
   if (!flags || !d->target[0]) return D3D_OK;
+  if ((flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && depth && !msaa_match(d->target[0]->tex, depth->tex)) return D3DERR_INVALIDCALL;
   EnterCriticalSection(&d->lock);
   Tex *target = d->target[0]->tex;
   /* What is cleared: the viewport (in the target), and of that the rectangles and the scissor rectangle. Rectangles that are upside down are dropped. */
@@ -247,6 +250,7 @@ static HRESULT STDMETHODCALLTYPE dev_Clear(Dev *d, DWORD rect_count, const D3DRE
 /* A rectangle of a surface as B8G8R8A8 rows (`pitch` bytes apart): from the device for what it owns, else from the program's copy. */
 static HRESULT surface_read(Dev *d, Surface *s, const RECT *r, BYTE *out, UINT pitch) {
   Tex *t = s->tex;
+  if (t->samples != D3DMULTISAMPLE_NONE) return D3DERR_INVALIDCALL;
   const UINT w = sub_width(t, s->sub), h = sub_height(t, s->sub), rw = (UINT)(r->right - r->left);
   if (tex_device_owned(t)) {
     const UINT gb = gpu_bytes(t->format);
@@ -421,7 +425,8 @@ static HRESULT STDMETHODCALLTYPE dev_StretchRect(Dev *d, IDirect3DSurface9 *from
   const UINT sw = (UINT)(sr.right - sr.left), sh = (UINT)(sr.bottom - sr.top), dw = (UINT)(dr.right - dr.left), dh = (UINT)(dr.bottom - dr.top);
   if (st == dt && source->sub == dest->sub && sr.left < dr.right && dr.left < sr.right && sr.top < dr.bottom && dr.top < sr.bottom) return D3DERR_INVALIDCALL;      /* (overlapping) */
   if (st->depth || dt->depth) {
-    /* (depth buffers: whole, one size and format, none of a rectangle, outside BeginScene .. EndScene) */
+    /* (depth buffers: whole, one size and format, none of a rectangle, outside BeginScene .. EndScene; none of a multisampled one) */
+    if (st->samples != D3DMULTISAMPLE_NONE || dt->samples != D3DMULTISAMPLE_NONE) return D3DERR_INVALIDCALL;
     if (!st->depth || !dt->depth || from_rect || to_rect || st->format != dt->format || st->width != dt->width || st->height != dt->height || d->in_scene) return D3DERR_INVALIDCALL;
     EnterCriticalSection(&d->lock);
     for (UINT i = 0; i < d->clear_count; ++i) if (d->clears[i].depth == st) flush(d);      /* (its clear comes first) */
@@ -431,10 +436,39 @@ static HRESULT STDMETHODCALLTYPE dev_StretchRect(Dev *d, IDirect3DSurface9 *from
     LeaveCriticalSection(&d->lock);
     return D3D_OK;
   }
+  /* (a multisampled source: the whole of it is resolved into an ordinary surface of its size, and the copy carries on from that; a multisampled
+   * destination takes a draw from the source - a single-sampled copy of it when it is not a 2D texture the draw can sample) */
+  if (st->samples != D3DMULTISAMPLE_NONE) {
+    if (dt->depth || dxt_block(st->format)) return D3DERR_INVALIDCALL;
+    IDirect3DSurface9 *resolved = NULL;
+    HRESULT hr = surface_create(d, st->width, st->height, D3DUSAGE_RENDERTARGET, st->format, D3DPOOL_DEFAULT, 0, D3DMULTISAMPLE_NONE, 0, NULL, &resolved);
+    if (FAILED(hr)) return hr;
+    Surface *rs = surface_of(resolved);
+    EnterCriticalSection(&d->lock);
+    ID3D12GraphicsCommandList_ResolveSubresource(d->list, rs->tex->res, 0, st->res, 0, gpu_dxgi(st->format));
+    st->used = d->epoch;
+    rs->tex->used = d->epoch;
+    d->recorded = 1;
+    LeaveCriticalSection(&d->lock);
+    hr = dev_StretchRect(d, resolved, from_rect, to, to_rect, filter);
+    IDirect3DSurface9_Release(resolved);
+    return hr;
+  }
+  if (dt->samples != D3DMULTISAMPLE_NONE && !(st->res && st->kind == 0 && sub_level(st, source->sub) == 0 && !dxt_block(st->format))) {
+    const UINT w = sub_width(st, source->sub), h = sub_height(st, source->sub);
+    IDirect3DSurface9 *copy = NULL;
+    HRESULT hr = surface_create(d, w, h, D3DUSAGE_RENDERTARGET, dt->format, D3DPOOL_DEFAULT, 0, D3DMULTISAMPLE_NONE, 0, NULL, &copy);
+    if (FAILED(hr)) return hr;
+    hr = dev_StretchRect(d, from, NULL, copy, NULL, D3DTEXF_NONE);
+    if (SUCCEEDED(hr)) hr = dev_StretchRect(d, copy, from_rect, to, to_rect, filter);
+    IDirect3DSurface9_Release(copy);
+    return hr;
+  }
   if (format_is_palette(dt->format) || dxt_block(dt->format)) return D3DERR_INVALIDCALL;
   HRESULT hr = D3D_OK;
   EnterCriticalSection(&d->lock);
-  if (st->res && dt->res && sw == dw && sh == dh && st->kind == 0 && dt->kind == 0 && !dxt_block(st->format) && gpu_dxgi(st->format) == gpu_dxgi(dt->format)) {
+  if (st->res && dt->res && sw == dw && sh == dh && st->kind == 0 && dt->kind == 0 && st->samples == dt->samples && !dxt_block(st->format) &&
+      gpu_dxgi(st->format) == gpu_dxgi(dt->format)) {
     /* (one size and the same Direct3D 12 format: Direct3D 12's copy) */
     settle(d, dt->sampled);
     D3D12_TEXTURE_COPY_LOCATION a, b;

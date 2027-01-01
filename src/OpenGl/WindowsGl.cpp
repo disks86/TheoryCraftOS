@@ -241,6 +241,15 @@ uint32_t gl_escape(process::win32k::dxg::Session& s, process::win32k::Call& call
         return kAccessViolation;
       return 0;
     }
+    case TCOS_GL_OP_COPY_CONTEXT: {
+      if (size < sizeof(TcosGlCopyContext)) return kInvalidParameter;
+      const uint32_t source = le32_at(q + offsetof(TcosGlCopyContext, source));
+      const uint32_t target = le32_at(q + offsetof(TcosGlCopyContext, target));
+      const uint32_t mask = le32_at(q + offsetof(TcosGlCopyContext, mask));
+      uint32_t source_token = 0, target_token = 0;
+      if (!gl_token_of(s, source, &source_token) || !gl_token_of(s, target, &target_token)) return kInvalidHandle;
+      return to_nt(service->copy_context(pid, source_token, target_token, mask));
+    }
     default: return kInvalidParameter;
   }
 }

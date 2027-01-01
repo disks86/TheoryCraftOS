@@ -349,8 +349,28 @@ EXPORT BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
 }
 
 EXPORT BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
-  SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-  return FALSE;
+  if (!source || !target) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  /* (the destination context must not be current on any thread, as Windows requires; the source may be) */
+  if (thread_gl()->context == (ULONG)(ULONG_PTR)target) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  if (mask == 0) return TRUE;
+  gl_stream_flush();
+  TcosGlCopyContext r;
+  memset(&r, 0, sizeof(r));
+  r.op = TCOS_GL_OP_COPY_CONTEXT;
+  r.source = (ULONG)(ULONG_PTR)source;
+  r.target = (ULONG)(ULONG_PTR)target;
+  r.mask = mask;
+  if (gl_escape(&r, sizeof(r)) < 0) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  return TRUE;
 }
 
 /* ---- Presenting */
@@ -797,23 +817,497 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base, BOOL 
 }
 EXPORT BOOL WINAPI wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, FALSE); }
 EXPORT BOOL WINAPI wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, TRUE); }
-/* (outlines as polygons are not made: the programs that ask get FALSE, as from a driver without them) */
-EXPORT BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-EXPORT BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+/* ---- Outline font display lists -----------------------------------------------------------------------------------------------------------------------------
+ * wglUseFontOutlines builds one display list a glyph from its TrueType outline (GGO_NATIVE from gdi32: TTPOLYGONHEADER / TTPOLYCURVE records of quadratic
+ * curves, in device pixels of the selected font). Coordinates are divided by the font's height (the em square maps to 1.0), as the GLYPHMETRICSFLOAT values
+ * are. Curves are subdivided within the chordal deviation; lines become GL_LINE_LOOPs (plus their extrusion lines), polygons a scanline tessellation of the
+ * contours by the non-zero winding rule (front face at z = 0, and with extrusion > 0 a back face and side walls at z = -extrusion, each with its normal).
+ * Each list advances the modelview matrix by the glyph's cell increment, as Windows' do. Every record read from GDI is bounds-checked, and nothing is
+ * drawn until every glyph has been read (a failure makes no lists). */
+#define FONT_GL_LINE_LOOP 0x0002
+#define FONT_GL_TRIANGLES 0x0004
+#define FONT_GL_QUADS 0x0007
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
-  if (reason == DLL_PROCESS_ATTACH) {
-    InitializeCriticalSection(&g_device_lock);
-    g_tls = TlsAlloc();
-  } else if (reason == DLL_THREAD_DETACH || reason == DLL_PROCESS_DETACH) {
-    if (g_tls != TLS_OUT_OF_INDEXES) {
-      ThreadGl *t = (ThreadGl *)TlsGetValue(g_tls);
-      if (t) {
-        if (t->context) make_current(NULL, NULL, NULL);
-        TlsSetValue(g_tls, NULL);
-        HeapFree(GetProcessHeap(), 0, t);
+typedef struct { double x, y; } FontPt;
+
+typedef struct FontContour {
+  FontPt *pts;
+  int n, cap;
+} FontContour;
+
+typedef struct FontGlyph {
+  FontContour *contours;
+  int n, cap;
+} FontGlyph;
+
+static int font_contour_push(FontContour *c, FontPt p) {
+  if (c->n > 0) {
+    const FontPt *l = &c->pts[c->n - 1];
+    const double dx = l->x - p.x, dy = l->y - p.y;
+    if (dx * dx + dy * dy < 1e-24) return 1;      /* (the same point again) */
+  }
+  if (c->n == c->cap) {
+    const int grown = c->cap ? c->cap * 2 : 16;
+    if (grown < c->cap || grown > (1 << 22)) return 0;
+    FontPt *fresh = (FontPt *)HeapReAlloc(GetProcessHeap(), 0, c->pts, (SIZE_T)grown * sizeof(FontPt));
+    if (!fresh) return 0;
+    c->pts = fresh;
+    c->cap = grown;
+  }
+  c->pts[c->n++] = p;
+  return 1;
+}
+
+static double font_fixed(FIXED f) { return (double)f.value + (double)f.fract / 65536.0; }
+
+static int font_flat_enough(const FontPt *p, int n, double tol) {
+  /* (the greatest distance of the control points from the chord p[0]..p[n-1], squared: the curve stays within it of the chord, near enough) */
+  const double dx = p[n - 1].x - p[0].x, dy = p[n - 1].y - p[0].y;
+  const double len2 = dx * dx + dy * dy;
+  const double tol2 = tol * tol;
+  for (int i = 1; i < n - 1; ++i) {
+    const double vx = p[i].x - p[0].x, vy = p[i].y - p[0].y;
+    double d2;
+    if (len2 < 1e-24) d2 = vx * vx + vy * vy;
+    else {
+      double t = (vx * dx + vy * dy) / len2;
+      if (t < 0) t = 0;
+      if (t > 1) t = 1;
+      const double ex = vx - t * dx, ey = vy - t * dy;
+      d2 = ex * ex + ey * ey;
+    }
+    if (d2 > tol2) return 0;
+  }
+  return 1;
+}
+
+static int font_quad(FontContour *c, FontPt a, FontPt b, FontPt d, double tol, int depth) {
+  const FontPt curve[3] = {a, b, d};
+  if (depth >= 16 || font_flat_enough(curve, 3, tol)) return font_contour_push(c, d);
+  const FontPt ab = {(a.x + b.x) * 0.5, (a.y + b.y) * 0.5}, bd = {(b.x + d.x) * 0.5, (b.y + d.y) * 0.5};
+  const FontPt mid = {(ab.x + bd.x) * 0.5, (ab.y + bd.y) * 0.5};
+  if (!font_quad(c, a, ab, mid, tol, depth + 1)) return 0;
+  return font_quad(c, mid, bd, d, tol, depth + 1);
+}
+
+static int font_cubic(FontContour *c, FontPt a, FontPt b, FontPt d, FontPt e, double tol, int depth) {
+  const FontPt curve[4] = {a, b, d, e};
+  if (depth >= 16 || font_flat_enough(curve, 4, tol)) return font_contour_push(c, e);
+  const FontPt ab = {(a.x + b.x) * 0.5, (a.y + b.y) * 0.5};
+  const FontPt bc = {(b.x + d.x) * 0.5, (b.y + d.y) * 0.5};
+  const FontPt cd = {(d.x + e.x) * 0.5, (d.y + e.y) * 0.5};
+  const FontPt abc = {(ab.x + bc.x) * 0.5, (ab.y + bc.y) * 0.5};
+  const FontPt bcd = {(bc.x + cd.x) * 0.5, (bc.y + cd.y) * 0.5};
+  const FontPt mid = {(abc.x + bcd.x) * 0.5, (abc.y + bcd.y) * 0.5};
+  if (!font_cubic(c, a, ab, abc, mid, tol, depth + 1)) return 0;
+  return font_cubic(c, mid, bcd, cd, e, tol, depth + 1);
+}
+
+static void font_free_glyph(FontGlyph *g) {
+  for (int i = 0; i < g->n; ++i) if (g->contours[i].pts) HeapFree(GetProcessHeap(), 0, g->contours[i].pts);
+  if (g->contours) HeapFree(GetProcessHeap(), 0, g->contours);
+  g->contours = NULL;
+  g->n = g->cap = 0;
+}
+
+static int font_add_contour(FontGlyph *g, FontContour *c) {
+  if (c->n >= 3) {
+    const double dx = c->pts[0].x - c->pts[c->n - 1].x, dy = c->pts[0].y - c->pts[c->n - 1].y;
+    if (dx * dx + dy * dy < 1e-24) --c->n;      /* (the closing point repeated) */
+    if (c->n >= 2) {
+      if (g->n == g->cap) {
+        const int grown = g->cap ? g->cap * 2 : 8;
+        if (grown < g->cap || grown > 65536) return 0;
+        FontContour *fresh = (FontContour *)HeapReAlloc(GetProcessHeap(), 0, g->contours, (SIZE_T)grown * sizeof(FontContour));
+        if (!fresh) return 0;
+        g->contours = fresh;
+        g->cap = grown;
+      }
+      g->contours[g->n++] = *c;
+      c->pts = NULL;
+      c->n = c->cap = 0;
+      return 1;
+    }
+  }
+  if (c->pts) HeapFree(GetProcessHeap(), 0, c->pts);
+  c->pts = NULL;
+  c->n = c->cap = 0;
+  return 1;
+}
+
+/* Reads the GGO_NATIVE buffer of one glyph into its contours, divided by `em`. False if the records are damaged or memory ran out. */
+static int font_parse_outline(const unsigned char *buf, DWORD size, double em, double tol, FontGlyph *out) {
+  DWORD off = 0;
+  while (off + 16 <= size) {
+    TTPOLYGONHEADER head;
+    memcpy(&head, buf + off, 16);
+    if (head.dwType != TT_POLYGON_TYPE || head.cb < 16 || head.cb > size - off) return 0;
+    const DWORD poly_end = off + head.cb;
+    FontContour c = {NULL, 0, 0};
+    FontPt prev = {font_fixed(head.pfxStart.x) / em, font_fixed(head.pfxStart.y) / em};
+    if (!font_contour_push(&c, prev)) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+    DWORD at = off + 16;
+    while (at + 4 <= poly_end) {
+      WORD type, count;
+      memcpy(&type, buf + at, 2);
+      memcpy(&count, buf + at + 2, 2);
+      if (count == 0 || (DWORD)count > 65535u) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+      const DWORD curve_bytes = 4 + (DWORD)count * 8;
+      if (curve_bytes < 4 || curve_bytes > poly_end - at) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+      POINTFX pts[256];
+      const POINTFX *apfx = pts;
+      POINTFX *allocated = NULL;
+      if (count > 256) {
+        allocated = (POINTFX *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * sizeof(POINTFX));
+        if (!allocated) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+        apfx = allocated;
+      }
+      for (WORD i = 0; i < count; ++i) memcpy((void *)&apfx[i], buf + at + 4 + (DWORD)i * 8, 8);
+      int ok = 1;
+      if (type == TT_PRIM_LINE) {
+        for (WORD i = 0; i < count && ok; ++i) {
+          const FontPt q = {font_fixed(apfx[i].x) / em, font_fixed(apfx[i].y) / em};
+          ok = font_contour_push(&c, q);
+          prev = q;
+        }
+      } else if (type == TT_PRIM_QSPLINE) {
+        for (WORD i = 0; i + 1 < count && i + 1 < count && ok; ++i) {
+          const FontPt ctrl = {font_fixed(apfx[i].x) / em, font_fixed(apfx[i].y) / em};
+          FontPt end = {font_fixed(apfx[i + 1].x) / em, font_fixed(apfx[i + 1].y) / em};
+          if (i + 2 < count) end = (FontPt){(ctrl.x + end.x) * 0.5, (ctrl.y + end.y) * 0.5};
+          ok = font_quad(&c, prev, ctrl, end, tol, 0);
+          prev = end;
+        }
+        if (count == 1 && ok) {
+          const FontPt q = {font_fixed(apfx[0].x) / em, font_fixed(apfx[0].y) / em};
+          ok = font_contour_push(&c, q);
+          prev = q;
+        }
+      } else if (type == TT_PRIM_CSPLINE) {
+        if (count % 3 != 0) ok = 0;
+        for (WORD i = 0; i + 2 < count && ok; i += 3) {
+          FontPt b = {font_fixed(apfx[i].x) / em, font_fixed(apfx[i].y) / em};
+          FontPt d = {font_fixed(apfx[i + 1].x) / em, font_fixed(apfx[i + 1].y) / em};
+          FontPt e = {font_fixed(apfx[i + 2].x) / em, font_fixed(apfx[i + 2].y) / em};
+          if (font_flat_enough((const FontPt[4]){prev, b, d, e}, 4, tol)) {
+            ok = font_contour_push(&c, e);
+          } else {
+            const FontPt ab = {(prev.x + b.x) * 0.5, (prev.y + b.y) * 0.5};
+            const FontPt bc = {(b.x + d.x) * 0.5, (b.y + d.y) * 0.5};
+            const FontPt cd = {(d.x + e.x) * 0.5, (d.y + e.y) * 0.5};
+            const FontPt abc = {(ab.x + bc.x) * 0.5, (ab.y + bc.y) * 0.5};
+            const FontPt bcd = {(bc.x + cd.x) * 0.5, (bc.y + cd.y) * 0.5};
+            const FontPt mid = {(abc.x + bcd.x) * 0.5, (abc.y + bcd.y) * 0.5};
+            ok = font_cubic(&c, prev, ab, abc, mid, tol, 0) && font_cubic(&c, mid, bcd, cd, e, tol, 0);
+          }
+          prev = e;
+        }
+      } else {
+        ok = 0;
+      }
+      if (allocated) HeapFree(GetProcessHeap(), 0, allocated);
+      if (!ok) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+      at += curve_bytes;
+    }
+    if (at != poly_end || !font_add_contour(out, &c)) { if (c.pts) HeapFree(GetProcessHeap(), 0, c.pts); return 0; }
+    off = poly_end;
+  }
+  return off == size;
+}
+
+typedef struct FontEdge {
+  double x0, y0, x1, y1;
+  int dir;
+} FontEdge;
+
+typedef struct FontCross {
+  double x;
+  int edge;
+} FontCross;
+
+/* Scanline tessellation of a glyph's contours by the non-zero winding rule. Calls `emit` with each triangle (front, counter-clockwise about +z). */
+typedef int (*FontTriangleFn)(void *ctx, FontPt a, FontPt b, FontPt d, int front);
+static int font_triangulate(const FontGlyph *g, FontTriangleFn emit, void *ctx) {
+  int total = 0;
+  for (int i = 0; i < g->n; ++i) total += g->contours[i].n;
+  if (total < 3 || total > (1 << 20)) return 1;
+  FontEdge *edges = (FontEdge *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)total * sizeof(FontEdge));
+  double *ys = (double *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)total * sizeof(double));
+  if (!edges || !ys) {
+    if (edges) HeapFree(GetProcessHeap(), 0, edges);
+    if (ys) HeapFree(GetProcessHeap(), 0, ys);
+    return 0;
+  }
+  int ne = 0, ny = 0;
+  for (int i = 0; i < g->n; ++i) {
+    const FontContour *c = &g->contours[i];
+    for (int j = 0; j < c->n; ++j) {
+      const FontPt a = c->pts[j], b = c->pts[(j + 1) % c->n];
+      ys[ny++] = a.y;
+      if (a.y == b.y) continue;
+      FontEdge e;
+      if (a.y < b.y) { e.x0 = a.x; e.y0 = a.y; e.x1 = b.x; e.y1 = b.y; e.dir = 1; }
+      else { e.x0 = b.x; e.y0 = b.y; e.x1 = a.x; e.y1 = a.y; e.dir = -1; }
+      edges[ne++] = e;
+    }
+  }
+  /* sort the y coordinates (insertion sort: a glyph has at most a few hundred points) */
+  for (int i = 1; i < ny; ++i) {
+    const double v = ys[i];
+    int j = i - 1;
+    while (j >= 0 && ys[j] > v) { ys[j + 1] = ys[j]; --j; }
+    ys[j + 1] = v;
+  }
+  int ok = 1;
+  FontCross *cross = NULL;
+  int ccap = 0;
+  for (int k = 0; k + 1 < ny && ok; ++k) {
+    const double y0 = ys[k], y1 = ys[k + 1];
+    if (!(y1 > y0)) continue;
+    const double mid = (y0 + y1) * 0.5;
+    int nc = 0;
+    for (int e = 0; e < ne; ++e) {
+      if (!(edges[e].y0 <= mid && mid < edges[e].y1)) continue;
+      if (nc == ccap) {
+        const int grown = ccap ? ccap * 2 : 64;
+        if (grown < ccap || grown > 65536) { ok = 0; break; }
+        FontCross *fresh = (FontCross *)HeapReAlloc(GetProcessHeap(), 0, cross, (SIZE_T)grown * sizeof(FontCross));
+        if (!fresh) { ok = 0; break; }
+        cross = fresh;
+        ccap = grown;
+      }
+      const FontEdge *ed = &edges[e];
+      const double t = (mid - ed->y0) / (ed->y1 - ed->y0);
+      cross[nc].x = ed->x0 + (ed->x1 - ed->x0) * t;
+      cross[nc].edge = e;
+      ++nc;
+    }
+    /* sort the crossings by x */
+    for (int i = 1; i < nc; ++i) {
+      const FontCross v = cross[i];
+      int j = i - 1;
+      while (j >= 0 && cross[j].x > v.x) { cross[j + 1] = cross[j]; --j; }
+      cross[j + 1] = v;
+    }
+    int wind = 0, left = -1;
+    for (int i = 0; i < nc && ok; ++i) {
+      const int before = wind;
+      wind += edges[cross[i].edge].dir;
+      if (before == 0 && wind != 0) {
+        left = i;
+      } else if (before != 0 && wind == 0 && left >= 0) {
+        const FontEdge *el = &edges[cross[left].edge], *er = &edges[cross[i].edge];
+        const double xl0 = el->x0 + (el->x1 - el->x0) * (y0 - el->y0) / (el->y1 - el->y0);
+        const double xl1 = el->x0 + (el->x1 - el->x0) * (y1 - el->y0) / (el->y1 - el->y0);
+        const double xr0 = er->x0 + (er->x1 - er->x0) * (y0 - er->y0) / (er->y1 - er->y0);
+        const double xr1 = er->x0 + (er->x1 - er->x0) * (y1 - er->y0) / (er->y1 - er->y0);
+        if (xl0 < xr0 || xl1 < xr1) {
+          const FontPt a = {xl0, y0}, b = {xr0, y0}, c = {xr1, y1}, d = {xl1, y1};
+          if (!emit(ctx, a, b, c, 1) || !emit(ctx, a, c, d, 1)) { ok = 0; break; }
+        }
+        left = -1;
       }
     }
   }
+  if (cross) HeapFree(GetProcessHeap(), 0, cross);
+  HeapFree(GetProcessHeap(), 0, edges);
+  HeapFree(GetProcessHeap(), 0, ys);
+  return ok;
+}
+
+typedef struct { int reverse; double z; } FontEmitCtx;
+
+static int font_emit_triangle(void *ctx, FontPt a, FontPt b, FontPt d, int front) {
+  (void)front;
+  FontEmitCtx *c = (FontEmitCtx *)ctx;
+  if (!c->reverse) {
+    glVertex3d(a.x, a.y, c->z);
+    glVertex3d(b.x, b.y, c->z);
+    glVertex3d(d.x, d.y, c->z);
+  } else {
+    glVertex3d(a.x, a.y, c->z);
+    glVertex3d(d.x, d.y, c->z);
+    glVertex3d(b.x, b.y, c->z);
+  }
+  return 1;
+}
+
+/* 1 / sqrt(x): a positive start above the root (doubling) and Newton's method, which then falls to it. */
+static double font_rsqrt(double x) {
+  if (!(x > 0.0)) return 0.0;
+  double g = 1.0;
+  int k = 0;
+  while (g * g < x && k++ < 1024) g *= 2.0;
+  for (int i = 0; i < 24; ++i) g = 0.5 * (g + x / g);
+  return 1.0 / g;
+}
+
+static void font_emit_glyph(const FontGlyph *g, int polygon, double extrusion) {
+  if (polygon) {
+    glNormal3d(0.0, 0.0, 1.0);
+    glBegin(FONT_GL_TRIANGLES);
+    FontEmitCtx front = {0, 0.0};
+    (void)font_triangulate(g, font_emit_triangle, &front);
+    glEnd();
+    if (extrusion > 0.0) {
+      glNormal3d(0.0, 0.0, -1.0);
+      glBegin(FONT_GL_TRIANGLES);
+      FontEmitCtx back = {1, -extrusion};
+      (void)font_triangulate(g, font_emit_triangle, &back);
+      glEnd();
+      glBegin(FONT_GL_QUADS);
+      for (int i = 0; i < g->n; ++i) {
+        const FontContour *c = &g->contours[i];
+        double area2 = 0.0;
+        for (int j = 0; j < c->n; ++j) {
+          const FontPt a = c->pts[j], b = c->pts[(j + 1) % c->n];
+          area2 += a.x * b.y - b.x * a.y;
+        }
+        const int ccw = area2 > 0.0;
+        for (int j = 0; j < c->n; ++j) {
+          const FontPt a = c->pts[j], b = c->pts[(j + 1) % c->n];
+          const double dx = b.x - a.x, dy = b.y - a.y;
+          if (dx * dx + dy * dy < 1e-24) continue;
+          const double inv = font_rsqrt(dx * dx + dy * dy);
+          const double nx = (ccw ? dy : -dy) * inv, ny = (ccw ? -dx : dx) * inv;
+          glNormal3d(nx, ny, 0.0);
+          if (ccw) {
+            glVertex3d(a.x, a.y, 0.0);
+            glVertex3d(a.x, a.y, -extrusion);
+            glVertex3d(b.x, b.y, -extrusion);
+            glVertex3d(b.x, b.y, 0.0);
+          } else {
+            glVertex3d(a.x, a.y, 0.0);
+            glVertex3d(b.x, b.y, 0.0);
+            glVertex3d(b.x, b.y, -extrusion);
+            glVertex3d(a.x, a.y, -extrusion);
+          }
+        }
+      }
+      glEnd();
+    }
+    return;
+  }
+  for (int i = 0; i < g->n; ++i) {
+    const FontContour *c = &g->contours[i];
+    glBegin(FONT_GL_LINE_LOOP);
+    for (int j = 0; j < c->n; ++j) glVertex3d(c->pts[j].x, c->pts[j].y, 0.0);
+    glEnd();
+    if (extrusion > 0.0) {
+      glBegin(FONT_GL_LINE_LOOP);
+      for (int j = 0; j < c->n; ++j) glVertex3d(c->pts[j].x, c->pts[j].y, -extrusion);
+      glEnd();
+      glBegin(0x0001 /* GL_LINES */);
+      for (int j = 0; j < c->n; ++j) {
+        glVertex3d(c->pts[j].x, c->pts[j].y, 0.0);
+        glVertex3d(c->pts[j].x, c->pts[j].y, -extrusion);
+      }
+      glEnd();
+    }
+  }
+}
+
+static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm_out, BOOL wide) {
+  if (!dc || !GetCurrentObject(dc, OBJ_FONT)) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  if (format != WGL_FONT_LINES && format != WGL_FONT_POLYGONS) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (!(deviation >= 0.0f) || !(extrusion >= 0.0f)) {      /* (also refuses a NaN) */
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (count == 0) return TRUE;
+  TEXTMETRICW tm;
+  memset(&tm, 0, sizeof(tm));
+  if (!GetTextMetricsW(dc, &tm)) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  double em = tm.tmHeight < 0 ? -(double)tm.tmHeight : (double)tm.tmHeight;
+  if (!(em >= 1.0)) em = 1.0;      /* (the em square maps to 1.0) */
+  const double tol = deviation > 0.0f ? (double)deviation : 1.0 / em;      /* (one design unit) */
+  static const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+  FontGlyph *glyphs = (FontGlyph *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)count * sizeof(FontGlyph));
+  GLYPHMETRICS *metrics = (GLYPHMETRICS *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)count * sizeof(GLYPHMETRICS));
+  if (!glyphs || !metrics) {
+    if (glyphs) HeapFree(GetProcessHeap(), 0, glyphs);
+    if (metrics) HeapFree(GetProcessHeap(), 0, metrics);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  int ok = 1;
+  DWORD error = 0;
+  for (DWORD i = 0; i < count && ok; ++i) {
+    const UINT ch = first + i;
+    GLYPHMETRICS gm;
+    memset(&gm, 0, sizeof(gm));
+    DWORD needed = wide ? GetGlyphOutlineW(dc, ch, GGO_NATIVE, &gm, 0, NULL, &identity)
+                        : GetGlyphOutlineA(dc, ch, GGO_NATIVE, &gm, 0, NULL, &identity);
+    if (needed == GDI_ERROR) {
+      ok = 0;
+      error = ERROR_GEN_FAILURE;
+      break;
+    }
+    if (needed) {
+      unsigned char *buf = (unsigned char *)HeapAlloc(GetProcessHeap(), 0, needed);
+      if (!buf) {
+        ok = 0;
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        break;
+      }
+      const DWORD got = wide ? GetGlyphOutlineW(dc, ch, GGO_NATIVE, &gm, needed, buf, &identity)
+                             : GetGlyphOutlineA(dc, ch, GGO_NATIVE, &gm, needed, buf, &identity);
+      if (got == GDI_ERROR || got > needed || !font_parse_outline(buf, got, em, tol, &glyphs[i])) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        ok = 0;
+        error = got == GDI_ERROR ? ERROR_GEN_FAILURE : ERROR_INVALID_DATA;
+        break;
+      }
+      HeapFree(GetProcessHeap(), 0, buf);
+    }
+    metrics[i] = gm;
+  }
+  if (ok) {
+    for (DWORD i = 0; i < count; ++i) {
+      glNewList(base + i, GL_COMPILE);
+      font_emit_glyph(&glyphs[i], format == WGL_FONT_POLYGONS, (double)extrusion);
+      glTranslated((double)metrics[i].gmCellIncX / em, (double)metrics[i].gmCellIncY / em, 0.0);
+      glEndList();
+    }
+    if (gm_out) {
+      for (DWORD i = 0; i < count; ++i) {
+        gm_out[i].gmfBlackBoxX = (FLOAT)((double)metrics[i].gmBlackBoxX / em);
+        gm_out[i].gmfBlackBoxY = (FLOAT)((double)metrics[i].gmBlackBoxY / em);
+        gm_out[i].gmfptGlyphOrigin.x = (FLOAT)((double)metrics[i].gmptGlyphOrigin.x / em);
+        gm_out[i].gmfptGlyphOrigin.y = (FLOAT)((double)metrics[i].gmptGlyphOrigin.y / em);
+        gm_out[i].gmfCellIncX = (FLOAT)((double)metrics[i].gmCellIncX / em);
+        gm_out[i].gmfCellIncY = (FLOAT)((double)metrics[i].gmCellIncY / em);
+      }
+    }
+  }
+  for (DWORD i = 0; i < count; ++i) font_free_glyph(&glyphs[i]);
+  HeapFree(GetProcessHeap(), 0, glyphs);
+  HeapFree(GetProcessHeap(), 0, metrics);
+  if (!ok) {
+    SetLastError(error);
+    return FALSE;
+  }
   return TRUE;
+}
+
+EXPORT BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) {
+  return use_font_outlines(dc, first, count, base, deviation, extrusion, format, gm, FALSE);
+}
+EXPORT BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) {
+  return use_font_outlines(dc, first, count, base, deviation, extrusion, format, gm, TRUE);
+}
+/* (the debug runtime's entry point: nothing to debug in the retail runtime, answers 0 as Windows' does) */
+EXPORT GLint WINAPI glDebugEntry(GLint unknown1, GLint unknown2) {
+  (void)unknown1;
+  (void)unknown2;
+  return 0;
 }

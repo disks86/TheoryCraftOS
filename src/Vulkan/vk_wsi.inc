@@ -190,13 +190,24 @@ VKAPI VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKH
   *count = n;
   return n < sc->n ? VK_INCOMPLETE : VK_SUCCESS;
 }
+/* True when the surface's current extent is no longer the swapchain's (a resized window): the swapchain is suboptimal (VK_KHR_swapchain). Platforms that cannot
+ * say (a Wayland window takes its buffers' size, and vk_os_surface_extent is false for it) report no change. */
+static bool swapchain_suboptimal(const Swapchain *sc) {
+  if (!sc || !sc->surface) return false;
+  uint32_t w = 0, h = 0;
+  if (!vk_os_surface_extent(sc->surface, &w, &h) || w == 0 || h == 0) return false;
+  return w != sc->w || h != sc->h;
+}
 VKAPI VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *index) {
   Swapchain *sc = (Swapchain *)swapchain;
   (void)device, (void)semaphore;
 #if VK_OS_COMPOSITOR_SURFACES
   if (compositor_surface(sc->surface)) {
     const VkResult r = vk_os_acquire(sc, timeout, index);
-    if (r == VK_SUCCESS && fence) ((Fence *)fence)->signaled = true;      /* (the image is free when it is handed out: nothing more to wait for) */
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+      if (fence) ((Fence *)fence)->signaled = true;      /* (the image is free when it is handed out: nothing more to wait for) */
+      if (r == VK_SUCCESS && swapchain_suboptimal(sc)) return VK_SUBOPTIMAL_KHR;
+    }
     return r;
   }
 #endif
@@ -204,7 +215,7 @@ VKAPI VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR 
   *index = sc->next;
   sc->next = (sc->next + 1) % sc->n;
   if (fence) ((Fence *)fence)->signaled = true;
-  return VK_SUCCESS;
+  return swapchain_suboptimal(sc) ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 VKAPI VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi) {
   Queue *q = (Queue *)queue;
@@ -214,9 +225,10 @@ VKAPI VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKH
     if (pi->pImageIndices[i] >= sc->n) return VK_ERROR_OUT_OF_DATE_KHR;
 #if VK_OS_COMPOSITOR_SURFACES
     if (compositor_surface(sc->surface)) {      /* (every submission has run when vkQueueSubmit returned: the image holds the frame) */
-      const VkResult r = vk_os_present(sc, pi->pImageIndices[i]);
+      VkResult r = vk_os_present(sc, pi->pImageIndices[i]);
+      if (r == VK_SUCCESS && swapchain_suboptimal(sc)) r = VK_SUBOPTIMAL_KHR;
       if (pi->pResults) pi->pResults[i] = r;
-      if (r != VK_SUCCESS) result = r;
+      if (r != VK_SUCCESS && (result == VK_SUCCESS || r != VK_SUBOPTIMAL_KHR)) result = r;
       continue;
     }
 #endif
@@ -229,8 +241,9 @@ VKAPI VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKH
     put32(args, 88, 4);   /* flip */
     KmtStatus st = kmt(TCOS_DXG_PRESENT, args);
     VkResult r = STATUS_OK(st) ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
+    if (r == VK_SUCCESS && swapchain_suboptimal(sc)) r = VK_SUBOPTIMAL_KHR;
     if (pi->pResults) pi->pResults[i] = r;
-    if (r != VK_SUCCESS) result = r;
+    if (r != VK_SUCCESS && (result == VK_SUCCESS || r != VK_SUBOPTIMAL_KHR)) result = r;
   }
   return result;
 }

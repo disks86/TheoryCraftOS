@@ -109,18 +109,46 @@ pixel centres and the rasterizer's is added at the end of every vertex shader (a
 input; 256 KiB of indices): every upload buffer is there three times -
 in the program, in the kernel, on the device - and the kernel could not make rings of several megabytes resident beside each other.
 
+## The other exports
+
+All of Windows' exports of the modern (10.0) `d3d9.dll` are implemented (none is a stub):
+
+- `Direct3DCreate9On12` / `Direct3DCreate9On12Ex` return this library's Direct3D 9 Ex factory (a Direct3D 9 device here is already a Direct3D 12 device;
+  the arguments' own device and queues are not used, as Wine ignores them, and `IDirect3DDevice9On12` is `E_NOINTERFACE`).
+- `D3DPERF_BeginEvent` / `EndEvent` / `GetStatus` / `QueryRepeatFrame` / `SetMarker` / `SetRegion` / `SetOptions`: the PIX profiling API. No profiler is
+  attached here, so events answer 0, `GetStatus` 0, `QueryRepeatFrame` `FALSE`, and markers and regions go only to an attached profiler; the
+  profiling-permission option is kept.
+- `Direct3DShaderValidatorCreate9` (`shader_validator.h`): a validator object per call with one reference. It checks the call order (the version token,
+  the end token, a callback after an earlier diagnostic), a declaration of an input register past the shader model's count (0x12C) and a use of an
+  input register that was not declared (0x167), reporting the two call-order diagnostics (0xEF, 0xF0) as Windows' tests record them. A failed shader
+  still takes its later instructions with `S_OK` and `End` answers `E_FAIL`. Not done: the other diagnostics of Microsoft's validator (their message ids
+  are undocumented) are not reported individually.
+- `DebugSetMute` / `DebugSetLevel` (the retail runtime has no debug messages to mute and level 0), `Direct3D9EnableMaximizedWindowedModeShim` (the
+  compatibility flag is kept; the window behavior the fix works around is not implemented, the call answers `FALSE`), ordinal 16 without a name
+  (`Direct3D9ForceHybridEnumeration`: the flag is kept; the system enumerates the adapter the display is on, so there is no second order to choose),
+  and `PSGPError` / `PSGPSampleTexture` (callbacks of Windows' software vertex-processing helper, which this d3d9.dll does not have, so there is no PSGP
+  handle to report to or sample for). `CreateDXGIFactory2` is not a Windows export of d3d9.dll and is no longer exported by this one either.
+
 ## What is not there
 
-- Of a program's shaders: what the translator refuses (above) - loops more than four deep and 1D samplers. The caps say 3.0 although not every
-  3.0 shader can be made.
+- Of a program's shaders: what the translator refuses (above) - loops more than four deep (Direct3D 9's hardware limit; the software pipeline's 24 is
+  not offered) and 1D samplers. The caps say 3.0 although not every 3.0 shader can be made.
 - Software vertex processing keeps the hardware's limits: 256 float constants for vertex shaders, not the 8192 of Direct3D 9's software
   pipeline. `ProcessVertices` with a program's vertex shader (no CPU interpreter of the shader models).
 - Of fog: a vertex without a second colour brings the fog factor 1 (no fog), as the reference implementation (dxvk's fixed-function vertex
   stage) does.
 - Of texture coordinates: projection for vertices that are pixels already.
 - Of the texture stages: the dot product writes the colour only, with the alpha by its own operation - not checked against Direct3D 9.
-- Multisampling of any kind (`CheckDeviceMultiSampleType` says D3DERR_NOTAVAILABLE, a multisampled surface is D3DERR_INVALIDCALL), compressed
-  volumes, volume targets and cubes of depth (the kernel does not sample a cube of depth; a texture of INTZ, DF24 or DF16 is 2D only). A depth
+- Multisampling is limited to the kernel's multisampled images: 4-byte colour targets (the 8-bit formats) and 4-byte depth formats, 2, 4 or 8
+  samples on the CPU renderer (the adapter's sample counts), with the standard sample pattern. `CheckDeviceMultiSampleType` reports one quality
+  level for a maskable type; `D3DMULTISAMPLE_NONMASKABLE` has one quality level for each sample count (quality *n* picks the *n*th count). A
+  multisampled surface is a default-pool render target or depth buffer, not lockable and not shared; `LockRect`, `GetDC`,
+  `GetRenderTargetData` and `UpdateSurface` refuse it, as do a multisampled target and depth buffer of different sample types or qualities.
+  `StretchRect` resolves a multisampled source whole into a single-sampled temporary target before the copy or scale, and draws into a
+  multisampled destination with the destination's sample count. Multisampled swap chains use `D3DSWAPEFFECT_DISCARD`, have no lockable back
+  buffer, and resolve the back buffer on `Present`. `D3DRS_MULTISAMPLEANTIALIAS` and `D3DRS_MULTISAMPLEMASK` are kept as state but not applied
+  (the pipeline has no sample mask), and the caps do not claim `D3DPRASTERCAPS_MULTISAMPLE_TOGGLE`.
+- Compressed volumes, volume targets and cubes of depth (the kernel does not sample a cube of depth; a texture of INTZ, DF24 or DF16 is 2D only). A depth
   texture of the depth formats (`D3DUSAGE_DEPTHSTENCIL`, the shadow-map formats INTZ / DF24 / DF16 too) is a shadow map: a lookup compares its
   third coordinate with the depths, filtered as the sampler filters.
 - Several render targets with a gap between them, or of different sizes (Direct3D 12 here takes neither).
@@ -150,14 +178,16 @@ every kind of argument, the bump environment operations (moved coordinates, the 
 is off, no texture passes on, what is not read is not in the key); keys of any bytes, buffers that are too small, and shaders shortened
 or with a bit turned.
 
-`tests/windows/d3d9test.c` (363 checks, with `d3d9test_api.inc`): the Direct3D object and the adapter, a device on a window, clears, vertices that are pixels (to
+`tests/windows/d3d9test.c` (391 checks, with `d3d9test_api.inc`): the Direct3D object and the adapter, a device on a window, clears, vertices that are pixels (to
 the pixel) and vertices through the matrices, vertex and index buffers, culling, fans, textures of 32 and 16 bits, the stage operations,
 the alpha test, blending, depth, the scissor rectangle, state blocks, the program's shaders (a vertex shader with the fixed-function pixel
 stage, vertex and pixel shaders of 1.1, 2.0 and 3.0 from FVF vertices and from a vertex buffer through a declaration, constants of both
 stages, a pixel shader that samples and discards, a pixel shader after the fixed-function vertex stage, pixel shaders 1.1 and 1.4, the alpha test and fog - by depth and by a vertex shader's factor - after a pixel shader), the fixed-function pipeline's alpha test
 with each kind of function and its fog by the pixel's depth (by z, and by w under a perspective projection) and by the vertex (also by the distance: range fog; and by what vertices that are pixels bring - their w, and the factor in the second colour's alpha), drawing into a texture and sampling it, `GetRenderTargetData`,
 `Present`, `Reset`, lighting (the lights kept and read back, ambient, a directional light by its angle, the colour sources, normals through the world matrix, a point light's distance and range, a spotlight's cone, the specular colour lit and unlit), texture coordinates (a texture matrix that moves and scales, projection, the set a stage reads, coordinates generated from the position), the texture stages (three and eight stages in a row, a stage with no texture and one switched off, every kind of argument, the operations that multiply, add, subtract, blend and take three arguments, the dot product, the temporary register, the alpha through the stages, the specular colour after them, and eighty set-ups one after the other - more than the device keeps shaders and pipelines for), and that everything is gone with its last reference. Also cube and volume textures (each face and slice
-sampled by a program's pixel shader, a face filled through its surface, a cube sampler with nothing set) and DXT1, DXT3 and DXT5 textures.
+sampled by a program's pixel shader, a face filled through its surface, a cube sampler with nothing set), DXT1, DXT3 and DXT5 textures, and multisampling
+(`CheckDeviceMultiSampleType`, multisampled render targets and depth buffers, per-sample coverage and depth, resolve through `StretchRect`,
+single-sampled to multisampled copies, a multisampled swap chain's `Reset` and `Present`).
 `d3d9test_api.inc` adds the device's API beyond drawing, each part checking that the device's references are as they were after it: clears
 of rectangles, ColorFill, StretchRect and UpdateSurface of parts and between sizes, UpdateTexture, GetDC, additional swap chains and their
 buffers, the front buffer, gamma and the cursor, palettes, the levels of textures as objects, private data, the kinds of state blocks and

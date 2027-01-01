@@ -286,7 +286,7 @@ static UINT draw_targets(const Dev *d, Surface **out) {
   const UINT w = sub_width(d->target[0]->tex, d->target[0]->sub), h = sub_height(d->target[0]->tex, d->target[0]->sub);
   for (; n < TARGETS && d->target[n]; ++n) {
     const Surface *s = d->target[n];
-    if (sub_width(s->tex, s->sub) != w || sub_height(s->tex, s->sub) != h) break;
+    if (sub_width(s->tex, s->sub) != w || sub_height(s->tex, s->sub) != h || !msaa_match(s->tex, d->target[0]->tex)) break;
     out[n] = d->target[n];
   }
   return n;
@@ -335,6 +335,7 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   const DWORD *rs = d->state.rs;
   Pipeline key;
   memset(&key, 0, sizeof key);
+  if (d->depth && !msaa_match(d->target[0]->tex, d->depth->tex)) return NULL;      /* (a depth buffer of another sample type than the target: no draw) */
   if (native) {
     key.native = 1;
     memcpy(key.input_place, native->place, sizeof key.input_place);
@@ -344,6 +345,7 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
                                                                                                                                  : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   key.depth_format = d->depth ? (DWORD)depth_dxgi(d->depth->tex->format) : 0;
   key.target_format = (DWORD)gpu_dxgi(d->target[0]->tex->format);
+  key.samples = tex_sample_count(d->target[0]->tex);
   {
     Surface *targets[TARGETS];
     key.targets = draw_targets(d, targets);
@@ -494,7 +496,8 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   for (UINT i = 1; i < key.targets; ++i) pd.RTVFormats[i] = (DXGI_FORMAT)key.extra_format[i - 1];
   if (d->depth) pd.DSVFormat = (DXGI_FORMAT)key.depth_format;
   pd.PrimitiveTopologyType = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)key.topology;
-  pd.SampleDesc.Count = 1;
+  pd.SampleDesc.Count = key.samples;
+  pd.SampleDesc.Quality = 0;
   ID3D12PipelineState *state = NULL;
   /* (the pixel shader's constants come after the vertex shader's. d->d12 is the device this library made with d3d12.dll: a failure is no pipeline) */
   if (FAILED(TcosD3D12PipelineOptions(d->d12, vs ? vs->registers : VERTEX_REGISTERS, 0))) return NULL;
@@ -1159,6 +1162,7 @@ static HRESULT draw_native(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, BOOL 
 static HRESULT draw(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, const Source *sources, UINT first_vertex, UINT vertices, const BYTE *indices, UINT index_bytes, INT index_base) {
   const UINT elements = primitive_elements(type, primitives);
   if (!elements || !d->target[0]) return D3DERR_INVALIDCALL;
+  if (d->depth && !msaa_match(d->target[0]->tex, d->depth->tex)) return D3DERR_INVALIDCALL;      /* (the depth buffer must have the target's samples) */
   Layout layout;
   D3DVERTEXELEMENT9 fvf[16];
   const D3DVERTEXELEMENT9 *declared = d->state.decl ? d->state.decl->elements : fvf;

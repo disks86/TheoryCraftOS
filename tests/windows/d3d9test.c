@@ -1519,6 +1519,135 @@ static void test_render_to_texture(void) {
   IDirect3DTexture9_Release(target);
 }
 
+/* A pixel of a multisampled target: the whole of it resolved into an ordinary target of its size, then fetched through GetRenderTargetData. */
+static DWORD resolved_pixel(IDirect3DSurface9 *target, int x, int y) {
+  D3DSURFACE_DESC desc;
+  IDirect3DSurface9 *single = NULL, *memory = NULL;
+  DWORD p = 0xDEADBEEF;
+  if (FAILED(IDirect3DSurface9_GetDesc(target, &desc))) return p;
+  if (SUCCEEDED(IDirect3DDevice9_CreateRenderTarget(g_device, desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &single, NULL)) && single &&
+      SUCCEEDED(IDirect3DDevice9_StretchRect(g_device, target, NULL, single, NULL, D3DTEXF_NONE)) &&
+      SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(g_device, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &memory, NULL)) && memory &&
+      SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(g_device, single, memory))) {
+    D3DLOCKED_RECT locked;
+    if (SUCCEEDED(IDirect3DSurface9_LockRect(memory, &locked, NULL, D3DLOCK_READONLY)) && locked.pBits) {
+      p = ((const DWORD *)((const BYTE *)locked.pBits + (size_t)y * locked.Pitch))[x];
+      IDirect3DSurface9_UnlockRect(memory);
+    }
+  }
+  if (memory) IDirect3DSurface9_Release(memory);
+  if (single) IDirect3DSurface9_Release(single);
+  return p;
+}
+
+static void test_multisample(void) {
+  /* CheckDeviceMultiSampleType: the maskable types the adapter has samples of, one quality level each (the standard pattern); NONMASKABLE has one level
+   * for each sample count; 16 bits of depth and compressed formats have none; 15 samples is a type Windows does not have. */
+  DWORD levels = 0;
+  HRESULT hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, D3DMULTISAMPLE_NONE, &levels);
+  check(hr == D3D_OK && levels == 1, "CheckDeviceMultiSampleType: NONE, one quality level");
+  levels = 0;
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, D3DMULTISAMPLE_4_SAMPLES, &levels);
+  check(hr == D3D_OK && levels == 1, "... 4 samples, one quality level");
+  levels = 0;
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_D24S8, TRUE, D3DMULTISAMPLE_2_SAMPLES, &levels);
+  check(hr == D3D_OK && levels == 1, "... 2 samples of D24S8");
+  levels = 0;
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_A8R8G8B8, TRUE, D3DMULTISAMPLE_8_SAMPLES, &levels);
+  check(hr == D3D_OK && levels == 1, "... 8 samples of A8R8G8B8");
+  levels = 99;
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, D3DMULTISAMPLE_15_SAMPLES, &levels);
+  check(hr == D3DERR_NOTAVAILABLE && levels == 1, "... 15 samples is not there (one quality level said)");
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_UNKNOWN, TRUE, D3DMULTISAMPLE_NONE, &levels);
+  check(hr == D3DERR_INVALIDCALL, "... an unknown format is refused");
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, (D3DMULTISAMPLE_TYPE)17, &levels);
+  check(hr == D3DERR_INVALIDCALL, "... a type past 16 is refused");
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_DXT5, TRUE, D3DMULTISAMPLE_4_SAMPLES, &levels);
+  check(hr == D3DERR_NOTAVAILABLE, "... DXT5 has no samples");
+  levels = 0;
+  hr = IDirect3D9_CheckDeviceMultiSampleType(g_d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, D3DMULTISAMPLE_NONMASKABLE, &levels);
+  check(hr == D3D_OK && levels >= 1, "... NONMASKABLE: one quality level for each sample count");
+
+  /* targets and depth buffers */
+  IDirect3DSurface9 *ms = NULL, *bad = NULL, *memory = NULL, *ms_depth = NULL, *other_depth = NULL, *source = NULL, *back = NULL;
+  D3DSURFACE_DESC desc;
+  memset(&desc, 0, sizeof desc);
+  hr = IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &ms, NULL);
+  if (SUCCEEDED(hr) && ms) IDirect3DSurface9_GetDesc(ms, &desc);
+  check(hr == D3D_OK && ms && desc.Width == SIZE && desc.Height == SIZE && desc.MultiSampleType == D3DMULTISAMPLE_4_SAMPLES && desc.MultiSampleQuality == 0,
+        "CreateRenderTarget: 4 samples, quality 0");
+  check(IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_4_SAMPLES, 1, FALSE, &bad, NULL) == D3DERR_INVALIDCALL,
+        "... quality 1 is refused");
+  check(IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_4_SAMPLES, 0, TRUE, &bad, NULL) == D3DERR_INVALIDCALL,
+        "... a lockable multisampled target is refused");
+  check(IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, (D3DMULTISAMPLE_TYPE)3, 0, FALSE, &bad, NULL) == D3DERR_INVALIDCALL,
+        "... a sample count the adapter does not have is refused");
+  check(IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_DXT5, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &bad, NULL) == D3DERR_INVALIDCALL,
+        "... a compressed multisampled target is refused");
+  if (ms) {
+    D3DLOCKED_RECT locked;
+    HDC dc = NULL;
+    check(IDirect3DSurface9_LockRect(ms, &locked, NULL, 0) == D3DERR_INVALIDCALL && IDirect3DSurface9_GetDC(ms, &dc) == D3DERR_INVALIDCALL,
+          "... it cannot be locked nor have its DC");
+    if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &memory, NULL)) && memory) {
+      check(IDirect3DDevice9_GetRenderTargetData(g_device, ms, memory) == D3DERR_INVALIDCALL, "... nor fetched with GetRenderTargetData");
+      check(IDirect3DDevice9_UpdateSurface(g_device, memory, NULL, ms, NULL) == D3DERR_INVALIDCALL, "... nor written with UpdateSurface");
+    }
+  }
+  check(IDirect3DDevice9_CreateDepthStencilSurface(g_device, SIZE, SIZE, D3DFMT_D24S8, D3DMULTISAMPLE_4_SAMPLES, 0, TRUE, &ms_depth, NULL) == D3D_OK && ms_depth,
+        "CreateDepthStencilSurface: 4 samples of D24S8");
+  check(IDirect3DDevice9_CreateDepthStencilSurface(g_device, SIZE, SIZE, D3DFMT_D16, D3DMULTISAMPLE_4_SAMPLES, 0, TRUE, &bad, NULL) == D3DERR_INVALIDCALL,
+        "... D16 has no samples");
+
+  if (ms && ms_depth) {
+    IDirect3DDevice9_GetBackBuffer(g_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+    check(IDirect3DDevice9_SetRenderTarget(g_device, 0, ms) == D3D_OK && IDirect3DDevice9_SetDepthStencilSurface(g_device, ms_depth) == D3D_OK &&
+          IDirect3DDevice9_Clear(g_device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFF0000, 1.0f, 0) == D3D_OK,
+          "a multisampled target and depth buffer are set and cleared");
+    /* coverage: a green quad over half of pixel 8 and pixel 48, red elsewhere; the whole of a pixel in the middle is green, the covered edge pixels are
+     * a blend of the two (the samples the triangle covers are green, the rest red), every sample in the same colour where the quad covers all or none */
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, FALSE);
+    IDirect3DDevice9_BeginScene(g_device);
+    screen_quad(8.25f, 0, 48.25f, SIZE, 0.5f, 0xFF00FF00);
+    IDirect3DDevice9_EndScene(g_device);
+    const DWORD outside = resolved_pixel(ms, 0, 32) & 0xFFFFFF, inside = resolved_pixel(ms, 32, 32) & 0xFFFFFF, edge = resolved_pixel(ms, 8, 32) & 0xFFFFFF;
+    check(outside == 0xFF0000 && inside == 0x00FF00, "resolved pixels: red outside the quad, green inside it");
+    check(red(edge) > 0 && green(edge) > 0, "... an edge pixel mixes the samples the triangle covers and those it does not");
+    /* depth: three quads one over another at different depths; the nearest (green, 0.2) wins */
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    IDirect3DDevice9_Clear(g_device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
+    IDirect3DDevice9_BeginScene(g_device);
+    screen_quad(0, 0, SIZE, SIZE, 0.9f, 0xFF0000FF);
+    screen_quad(0, 0, SIZE, SIZE, 0.2f, 0xFF00FF00);
+    screen_quad(0, 0, SIZE, SIZE, 0.8f, 0xFFFF0000);
+    IDirect3DDevice9_EndScene(g_device);
+    check((resolved_pixel(ms, 32, 32) & 0xFFFFFF) == 0x00FF00, "a multisampled depth buffer keeps the nearest of three quads");
+    /* a single-sampled source into a multisampled target through StretchRect */
+    if (SUCCEEDED(IDirect3DDevice9_CreateRenderTarget(g_device, SIZE, SIZE, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &source, NULL)) && source) {
+      IDirect3DDevice9_ColorFill(g_device, source, NULL, 0xFF0000FF);
+      check(IDirect3DDevice9_StretchRect(g_device, source, NULL, ms, NULL, D3DTEXF_NONE) == D3D_OK && (resolved_pixel(ms, 32, 32) & 0xFFFFFF) == 0x0000FF,
+            "StretchRect from a single-sampled target into a multisampled one");
+    }
+    /* a depth buffer with another sample type than the target is refused */
+    if (SUCCEEDED(IDirect3DDevice9_CreateDepthStencilSurface(g_device, SIZE, SIZE, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &other_depth, NULL)) && other_depth) {
+      check(IDirect3DDevice9_SetDepthStencilSurface(g_device, other_depth) == D3D_OK &&
+            IDirect3DDevice9_Clear(g_device, 0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0) == D3DERR_INVALIDCALL,
+            "Clear of a single-sampled depth buffer against a multisampled target is refused");
+    }
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    if (back) IDirect3DDevice9_SetRenderTarget(g_device, 0, back);
+  }
+  if (other_depth) IDirect3DSurface9_Release(other_depth);
+  if (source) IDirect3DSurface9_Release(source);
+  if (back) IDirect3DSurface9_Release(back);
+  if (ms_depth) IDirect3DSurface9_Release(ms_depth);
+  if (memory) IDirect3DSurface9_Release(memory);
+  if (bad) IDirect3DSurface9_Release(bad);
+  if (ms) IDirect3DSurface9_Release(ms);
+}
+
 static void test_present_and_reset(void) {
   clear(0xFF2040C0);
   check(IDirect3DDevice9_Present(g_device, NULL, NULL, NULL, NULL) == D3D_OK, "Present");
@@ -1535,12 +1664,37 @@ static void test_present_and_reset(void) {
   D3DSURFACE_DESC desc;
   DWORD z = 9;
   memset(&desc, 0, sizeof desc);
-  const HRESULT hr = IDirect3DDevice9_Reset(g_device, &pp);
+  HRESULT hr = IDirect3DDevice9_Reset(g_device, &pp);
   if (SUCCEEDED(hr) && SUCCEEDED(IDirect3DDevice9_GetBackBuffer(g_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back) IDirect3DSurface9_GetDesc(back, &desc);
   IDirect3DDevice9_GetRenderState(g_device, D3DRS_ZENABLE, &z);
   check(hr == D3D_OK && desc.Width == 96 && desc.Height == 48 && z == D3DZB_FALSE, "Reset: a back buffer of the new size, the states as a new device has them (no depth buffer now)");
   if (back) IDirect3DSurface9_Release(back);
   check(IDirect3DDevice9_GetDepthStencilSurface(g_device, &back) == D3DERR_NOTFOUND, "... and no depth buffer to get");
+  /* a multisampled swap chain with its own depth buffer: Reset, Clear, Present resolves the back buffer for the display */
+  memset(&pp, 0, sizeof pp);
+  pp.BackBufferWidth = SIZE;
+  pp.BackBufferHeight = SIZE;
+  pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+  pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  pp.hDeviceWindow = g_window;
+  pp.Windowed = TRUE;
+  pp.EnableAutoDepthStencil = TRUE;
+  pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+  pp.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES;
+  pp.MultiSampleQuality = 0;
+  memset(&desc, 0, sizeof desc);
+  hr = IDirect3DDevice9_Reset(g_device, &pp);
+  back = NULL;
+  if (SUCCEEDED(hr) && SUCCEEDED(IDirect3DDevice9_GetBackBuffer(g_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back) IDirect3DSurface9_GetDesc(back, &desc);
+  check(hr == D3D_OK && desc.Width == SIZE && desc.Height == SIZE && desc.MultiSampleType == D3DMULTISAMPLE_4_SAMPLES && desc.MultiSampleQuality == 0,
+        "Reset: a 4-sample back buffer and auto depth buffer");
+  check(IDirect3DDevice9_Clear(g_device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF00FF00, 1.0f, 0) == D3D_OK &&
+        IDirect3DDevice9_Present(g_device, NULL, NULL, NULL, NULL) == D3D_OK,
+        "... cleared and presented (the back buffer resolved for the display)");
+  if (back) IDirect3DSurface9_Release(back);
+  pp.Flags = D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
+  check(IDirect3DDevice9_Reset(g_device, &pp) == D3DERR_INVALIDCALL && IDirect3DDevice9_TestCooperativeLevel(g_device) == D3DERR_DEVICENOTRESET,
+        "... a lockable multisampled back buffer is refused and leaves the device not reset");
 }
 
 /* ---- cube and volume textures ------------------------------------------------------------------------------------------------------------------------------------------ */
@@ -2299,6 +2453,7 @@ int main(void) {
     test_shadow_formats();
     test_pixel_shader_3_more();
     test_api();
+    test_multisample();
     test_present_and_reset();
     check(IDirect3DDevice9_Release(g_device) == 0, "the device is gone with its last reference");
   }

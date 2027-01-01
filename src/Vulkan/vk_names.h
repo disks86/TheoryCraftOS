@@ -30,7 +30,9 @@
 #define vkCmdDraw dx_vkCmdDraw
 #define vkCmdDrawIndexed dx_vkCmdDrawIndexed
 #define vkCmdDrawIndexedIndirect dx_vkCmdDrawIndexedIndirect
+#define vkCmdDrawIndexedIndirectCount dx_vkCmdDrawIndexedIndirectCount
 #define vkCmdDrawIndirect dx_vkCmdDrawIndirect
+#define vkCmdDrawIndirectCount dx_vkCmdDrawIndirectCount
 #define vkCmdEndQuery dx_vkCmdEndQuery
 #define vkCmdEndRenderPass dx_vkCmdEndRenderPass
 #define vkCmdExecuteCommands dx_vkCmdExecuteCommands
@@ -158,6 +160,7 @@
 #define vkResetDescriptorPool dx_vkResetDescriptorPool
 #define vkResetEvent dx_vkResetEvent
 #define vkResetFences dx_vkResetFences
+#define vkResetQueryPool dx_vkResetQueryPool
 #define vkSetEvent dx_vkSetEvent
 #define vkTrimCommandPool dx_vkTrimCommandPool
 #define vkUnmapMemory dx_vkUnmapMemory

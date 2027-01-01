@@ -65,7 +65,7 @@ static HRESULT shared_open(Dev *d, HANDLE handle, UINT kind, UINT width, UINT he
   if (!same) { ID3D12Resource_Release(res); return D3DERR_INVALIDCALL; }
   EnterCriticalSection(&d->lock);
   hr = tex_make_kind(d, kind, width, height, slices, levels ? levels : rd.MipLevels, usage | ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ? D3DUSAGE_RENDERTARGET : 0), format,
-                     pool, flags, res, out);
+                     pool, flags, res, D3DMULTISAMPLE_NONE, 0, out);
   LeaveCriticalSection(&d->lock);
   ID3D12Resource_Release(res);
   if (SUCCEEDED(hr)) (*out)->shared = handle;
@@ -95,7 +95,7 @@ static HRESULT texture_create(Dev *d, UINT kind, UINT width, UINT height, UINT s
       if (kind != 0 || levels != 1 || !*shared) return D3DERR_INVALIDCALL;
       Tex *t = NULL;
       EnterCriticalSection(&d->lock);
-      HRESULT hr = tex_make_kind(d, 0, width, height, 1, 1, usage, format, pool, TEX_MEMORY, NULL, &t);
+      HRESULT hr = tex_make_kind(d, 0, width, height, 1, 1, usage, format, pool, TEX_MEMORY, NULL, D3DMULTISAMPLE_NONE, 0, &t);
       LeaveCriticalSection(&d->lock);
       if (FAILED(hr)) return hr;
       t->user_memory = *shared;
@@ -108,7 +108,8 @@ static HRESULT texture_create(Dev *d, UINT kind, UINT width, UINT height, UINT s
     flags |= TEX_SHARED;
   }
   EnterCriticalSection(&d->lock);
-  const HRESULT hr = tex_make_kind(d, kind, width, height, slices, levels, usage, format, pool, pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ? TEX_MEMORY | flags : flags, NULL, out);
+  const HRESULT hr = tex_make_kind(d, kind, width, height, slices, levels, usage, format, pool, pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ? TEX_MEMORY | flags : flags, NULL,
+                                   D3DMULTISAMPLE_NONE, 0, out);
   LeaveCriticalSection(&d->lock);
   if (SUCCEEDED(hr) && shared) *shared = (*out)->shared;
   return hr;
@@ -122,7 +123,14 @@ static HRESULT surface_create(Dev *d, UINT width, UINT height, DWORD usage, D3DF
                               IDirect3DSurface9 **out) {
   if (!out) return D3DERR_INVALIDCALL;
   *out = NULL;
-  if (samples != D3DMULTISAMPLE_NONE) return D3DERR_INVALIDCALL;      /* (CheckDeviceMultiSampleType: no multisampling here, of any kind) */
+  if (samples != D3DMULTISAMPLE_NONE) {
+    /* (a multisampled surface is a render target or depth buffer of the default pool, not lockable, not shared; CheckDeviceMultiSampleType says which types the
+     * adapter has, and the quality level must be one of them) */
+    if (shared || pool != D3DPOOL_DEFAULT || (flags & TEX_LOCKABLE)) return D3DERR_INVALIDCALL;
+    const BOOL depth = format_is_depth(format);
+    if (depth ? (usage & D3DUSAGE_RENDERTARGET) != 0 : (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != D3DUSAGE_RENDERTARGET) return D3DERR_INVALIDCALL;
+    if (!msaa_format_ok(format) || (UINT)samples > D3DMULTISAMPLE_16_SAMPLES || !msaa_count_of(samples, quality)) return D3DERR_INVALIDCALL;
+  }
   if (dxt_block(format) && ((width & 3) || (height & 3))) return D3DERR_INVALIDCALL;      /* (a compressed surface of its own is whole blocks; a texture's levels need not be) */
   if (!shared) return surface_alone(d, width, height, usage, format, pool, flags, samples, quality, out);
   if (!d->ex) return E_NOTIMPL;      /* (as for textures) */

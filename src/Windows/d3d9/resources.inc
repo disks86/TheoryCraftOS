@@ -557,6 +557,48 @@ static void tex_destroy(DxObj *o) {
   if (!t->internal && !t->surface_alone) default_resource_gone(d, t->pool);
 }
 
+/* ---- multisampling ---------------------------------------------------------------------------------------------------------------------------------- */
+
+/* What a multisampled target or depth buffer can be: the kernel's multisampled images are render targets and depth buffers of four bytes a pixel (the
+ * 8-bit colour formats, which all the others become here as B8G8R8A8, and the 32-bit depth formats), not 16-bit, not wide, not compressed. */
+static BOOL msaa_format_ok(D3DFORMAT format) {
+  if (format_is_depth(format)) return depth_bytes(format) == 4;
+  return format_is_target(format) && !format_is_wide(format) && !dxt_block(format) && !format_is_palette(format) && !format_is_yuv(format) && !format_is_signed(format);
+}
+/* The quality levels of a multisample type: one (the standard sample pattern) for a maskable type and D3DMULTISAMPLE_NONE; for
+ * D3DMULTISAMPLE_NONMASKABLE, one for each sample count the adapter has (quality n picks the nth count). */
+static UINT msaa_levels(D3DMULTISAMPLE_TYPE samples) {
+  if (samples != D3DMULTISAMPLE_NONMASKABLE) return 1;
+  const UINT bits = adapter_sample_counts();
+  UINT count = 0;
+  for (UINT n = 2; n <= D3DMULTISAMPLE_16_SAMPLES; ++n) if ((bits >> n) & 1) ++count;
+  return count;
+}
+/* The samples a pixel of a multisampled resource of `samples` and quality `quality` has: 0 when the device cannot make one. */
+static UINT msaa_count_of(D3DMULTISAMPLE_TYPE samples, DWORD quality) {
+  if (samples == D3DMULTISAMPLE_NONE) return 1;
+  const UINT bits = adapter_sample_counts();
+  if (samples == D3DMULTISAMPLE_NONMASKABLE) {
+    UINT seen = 0;
+    for (UINT n = 2; n <= D3DMULTISAMPLE_16_SAMPLES; ++n)
+      if ((bits >> n) & 1) { if (seen == quality) return n; ++seen; }
+    return 0;
+  }
+  if ((UINT)samples > D3DMULTISAMPLE_16_SAMPLES || quality != 0 || !((bits >> (UINT)samples) & 1)) return 0;
+  return (UINT)samples;
+}
+static BOOL msaa_supported(D3DFORMAT format, D3DMULTISAMPLE_TYPE samples, DWORD quality) {
+  if (samples == D3DMULTISAMPLE_NONE) return TRUE;
+  if ((UINT)samples > D3DMULTISAMPLE_16_SAMPLES || !msaa_format_ok(format)) return FALSE;
+  return msaa_count_of(samples, quality) != 0;
+}
+/* Whether two resources are paired as a target and depth buffer must have the same sample type and quality (Direct3D 9's rule). */
+static BOOL msaa_match(const Tex *a, const Tex *b) {
+  if (a->samples != b->samples) return FALSE;
+  return a->samples == D3DMULTISAMPLE_NONE || a->quality == b->quality;
+}
+static UINT tex_sample_count(const Tex *t) { return t->samples == D3DMULTISAMPLE_NONE ? 1 : msaa_count_of(t->samples, t->quality); }
+
 /* Makes the views of a target or depth buffer in the device's heaps (again, when the resource behind changed). */
 static void tex_make_view(Dev *d, Tex *t) {
   if (t->depth) {
@@ -580,7 +622,7 @@ static void tex_make_view(Dev *d, Tex *t) {
 /* A texture, or what stands behind a surface. `existing`: the Direct3D 12 texture to use (a swap chain's buffer), a reference is taken. `kind`: 0 a 2D texture,
  * 1 a volume of `slices`, 3 a cube (Tex.kind). It is made with one reference (of the device too), or with none if TEX_IMPLICIT or TEX_INTERNAL. */
 static HRESULT tex_make_kind(Dev *d, UINT kind, UINT width, UINT height, UINT slices, UINT levels, DWORD usage, D3DFORMAT format, D3DPOOL pool, UINT flags, ID3D12Resource *existing,
-                             Tex **out) {
+                             D3DMULTISAMPLE_TYPE samples, DWORD quality, Tex **out) {
   *out = NULL;
   const BOOL depth = format_is_depth(format), memory_only = (flags & TEX_MEMORY) != 0;
   if (width == 0 || height == 0 || width > 4096 || height > 4096 || (!depth && !format_bytes(format) && !dxt_block(format) && !format_is_yuv(format))) return D3DERR_INVALIDCALL;
@@ -608,6 +650,15 @@ static HRESULT tex_make_kind(Dev *d, UINT kind, UINT width, UINT height, UINT sl
   if (kind && !adapter_mipmapped_layers()) levels = 1;      /* (cubes and volumes of one level where the kernel keeps one: the caps have no MIPCUBEMAP) */
   if (target || depth) levels = kind == 0 && target && !(flags & (TEX_ALONE | TEX_IMPLICIT)) ? levels : 1;
   if (levels > MAX_LEVELS) levels = MAX_LEVELS;
+  /* (a multisampled resource: a render target or depth buffer of one level, default pool, not lockable, not shared; the standard sample pattern) */
+  UINT render_samples = 1;
+  if (samples != D3DMULTISAMPLE_NONE) {
+    if ((!target && !depth) || kind != 0 || levels != 1 || memory_only || existing || pool != D3DPOOL_DEFAULT) return D3DERR_INVALIDCALL;
+    if ((flags & TEX_LOCKABLE) || (depth && format_depth_lockable(format))) return D3DERR_INVALIDCALL;
+    if (!msaa_format_ok(format)) return D3DERR_INVALIDCALL;
+    render_samples = msaa_count_of(samples, quality);
+    if (!render_samples) return D3DERR_INVALIDCALL;
+  }
   const BOOL implicit = (flags & (TEX_IMPLICIT | TEX_INTERNAL)) != 0;
   Tex *t = child_new_ex(sizeof *t, d, kind == 3 ? (const void *)&cube_vtbl : kind == 1 ? (const void *)&vol_vtbl : (const void *)&tex_vtbl,
                         kind == 3 ? g_cube_iids : kind == 1 ? g_vol_iids : g_tex_iids, tex_destroy, implicit);
@@ -621,6 +672,8 @@ static HRESULT tex_make_kind(Dev *d, UINT kind, UINT width, UINT height, UINT sl
   t->format = format;
   t->usage = usage;
   t->pool = pool;
+  t->samples = samples;
+  t->quality = quality;
   t->internal = (flags & TEX_INTERNAL) != 0 || (flags & TEX_IMPLICIT) != 0;
   t->surface_alone = (flags & TEX_ALONE) != 0;
   t->lockable = (flags & TEX_LOCKABLE) != 0 || (depth && format_depth_lockable(format));
@@ -638,7 +691,7 @@ static HRESULT tex_make_kind(Dev *d, UINT kind, UINT width, UINT height, UINT sl
     D3D12_RESOURCE_DESC rd = {kind == 1 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height,
                               (UINT16)(kind == 1 ? slices : kind == 3 ? 6 : 1), (UINT16)t->kmips,
                               depth ? depth_dxgi(format) : gpu_dxgi(format),
-                              {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE};
+                              {render_samples, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE};
     /* (Direct3D 12 knows a cube only by its views; the kernel has to know it now. A shared one gets a global share handle, the legacy kind Direct3D 9 hands out,
      * and carries its description for the device that opens it) */
     BOOL told = TRUE;      /* (d->d12 is the device this library made with d3d12.dll; should it not be its, nothing is made) */
@@ -680,7 +733,11 @@ static HRESULT tex_make_kind(Dev *d, UINT kind, UINT width, UINT height, UINT sl
   return D3D_OK;
 }
 static HRESULT tex_make(Dev *d, UINT width, UINT height, UINT levels, DWORD usage, D3DFORMAT format, D3DPOOL pool, UINT flags, ID3D12Resource *existing, Tex **out) {
-  return tex_make_kind(d, 0, width, height, 1, levels, usage, format, pool, flags, existing, out);
+  return tex_make_kind(d, 0, width, height, 1, levels, usage, format, pool, flags, existing, D3DMULTISAMPLE_NONE, 0, out);
+}
+static HRESULT tex_make_samples(Dev *d, UINT width, UINT height, UINT levels, DWORD usage, D3DFORMAT format, D3DPOOL pool, UINT flags, D3DMULTISAMPLE_TYPE samples, DWORD quality,
+                                Tex **out) {
+  return tex_make_kind(d, 0, width, height, 1, levels, usage, format, pool, flags, NULL, samples, quality, out);
 }
 
 /* The levels a program sees: one of a texture that makes its others (D3DUSAGE_AUTOGENMIPMAP). */
@@ -705,6 +762,7 @@ static void tex_add_dirty(Tex *t, UINT face, UINT level, const RECT *rect) {
 
 /* Whether the program may lock a subresource of the texture: not one of D3DPOOL_DEFAULT that is not dynamic (or a target or depth buffer that is not lockable). */
 static BOOL tex_lockable(const Tex *t) {
+  if (t->samples != D3DMULTISAMPLE_NONE) return FALSE;      /* (a multisampled surface cannot be locked: Direct3D 9 refuses it) */
   if (t->pool != D3DPOOL_DEFAULT) return TRUE;
   if (t->target || t->depth) return t->lockable;
   return (t->usage & D3DUSAGE_DYNAMIC) != 0 || !t->res || t->surface_alone;      /* (an off-screen plain surface of the default pool may be locked) */
@@ -716,7 +774,7 @@ static HRESULT tex_lock(Tex *t, UINT sub, D3DLOCKED_RECT *out, const RECT *rect,
   Dev *d = t->c.dev;
   if (!out) return D3DERR_INVALIDCALL;
   const UINT bytes = format_bytes(t->format), block = dxt_block(t->format);
-  if (sub >= tex_subresources(t) || (t->locked[sub] & 0x80000000u) || !tex_lockable(t)) return D3DERR_INVALIDCALL;
+  if (t->samples != D3DMULTISAMPLE_NONE || sub >= tex_subresources(t) || (t->locked[sub] & 0x80000000u) || !tex_lockable(t)) return D3DERR_INVALIDCALL;
   if (t->depth && !t->lockable) return D3DERR_INVALIDCALL;
   if (!t->depth && !bytes && !block && !format_is_yuv(t->format)) return D3DERR_INVALIDCALL;
   const UINT w = sub_width(t, sub), h = sub_height(t, sub);
@@ -1220,12 +1278,10 @@ static HRESULT surface_alone(Dev *d, UINT width, UINT height, DWORD usage, D3DFO
   *out = NULL;
   Tex *t = NULL;
   EnterCriticalSection(&d->lock);
-  HRESULT hr = tex_make(d, width, height, 1, usage, format, pool, flags | TEX_ALONE | TEX_INTERNAL, NULL, &t);
+  HRESULT hr = tex_make_samples(d, width, height, 1, usage, format, pool, flags | TEX_ALONE | TEX_INTERNAL, samples, quality, &t);
   LeaveCriticalSection(&d->lock);
   if (FAILED(hr)) return hr;
   t->internal = 0;
-  t->samples = samples;
-  t->quality = quality;
   Surface *s = surface_make(d, t, SURFACE_ALONE, NULL);
   if (!s) { obj_free(OBJ(t)); return E_OUTOFMEMORY; }
   t->c.kept = 1;      /* (it goes with its surface) */

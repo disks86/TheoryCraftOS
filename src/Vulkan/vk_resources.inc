@@ -487,65 +487,146 @@ VKAPI VkResult VKAPI_CALL vkResetEvent(VkDevice device, VkEvent e) {
   *(uint32_t *)e = 0;
   return VK_SUCCESS;
 }
-/* Queries: timestamps. Every submission has run when vkQueueSubmit returns, so a timestamp is the time when the commands before it have run (the CPU's clock, in
- * nanoseconds: timestampPeriod 1); the pool keeps the values and whether each is there. Occlusion and pipeline statistics queries are not done. */
+/* Queries: timestamps, occlusion counts and pipeline statistics.
+ * - Timestamps are the time when the commands before them have run (the CPU's clock, nanoseconds: timestampPeriod 1): a submission has run when vkQueueSubmit returns.
+ * - Occlusion (kernel query kind 0) and pipeline statistics (kind 11) are the kernel's Direct3D queries (CommandStream.hpp BeginQuery / EndQuery): the pool owns a
+ *   kAllocQueryResult allocation (8 bytes a value; 1 value occlusion, 11 pipeline statistics in graphics::PipelineStatistic order, which is Vulkan's bit order), and
+ *   the command buffer's BeginQuery / EndQuery write the packets. Results are read by locking that allocation (the kernel completes pending results there).
+ * The goal keeps, per query, whether it has ended and its value(s) are there. */
 typedef struct QueryPool {
-  uint64_t *value;
-  uint8_t *available;
+  Device *dev;
+  VkQueryType type;
   uint32_t count;
+  uint32_t values;              /* 64-bit values a query's kernel result holds: 1 timestamp or occlusion, 11 pipeline statistics */
+  uint32_t stride;              /* bytes a query takes in the result allocation (values * 8) */
+  VkQueryPipelineStatisticFlags statistics;   /* the statistic bits asked for (VK_QUERY_TYPE_PIPELINE_STATISTICS) */
+  KMT_HANDLE alloc;             /* the kAllocQueryResult allocation (0: timestamps, which need none) */
+  uint64_t *value;              /* timestamps: their values */
+  uint8_t *available;           /* per query: it has ended and its result is there */
 } QueryPool;
 
 static uint64_t now_ns(void) { return vk_os_now_ns(); }
 
+static uint32_t query_statistic_count(const QueryPool *p) {
+  uint32_t n = 0;
+  for (uint32_t m = p->statistics & 0x3FFu; m; m &= m - 1) ++n;
+  return n;
+}
+
 VKAPI VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *alloc, VkQueryPool *out) {
-  (void)device, (void)alloc;
-  if (ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount == 0 || ci->queryCount > (1u << 20)) return VK_ERROR_FEATURE_NOT_PRESENT;
+  Device *d = (Device *)device;
+  (void)alloc;
+  if (!ci || ci->queryCount == 0 || ci->queryCount > (1u << 16)) return VK_ERROR_FEATURE_NOT_PRESENT;
+  const uint32_t features = d->pd->caps.features;
+  uint32_t values = 1;
+  uint32_t stride = 8;
+  switch (ci->queryType) {
+    case VK_QUERY_TYPE_TIMESTAMP: break;
+    case VK_QUERY_TYPE_OCCLUSION:
+      if (!(features & FEAT_OCCLUSION_QUERIES)) return VK_ERROR_FEATURE_NOT_PRESENT;
+      break;
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      if ((features & (FEAT_OCCLUSION_QUERIES | FEAT_STATISTICS_QUERIES)) != (FEAT_OCCLUSION_QUERIES | FEAT_STATISTICS_QUERIES)) return VK_ERROR_FEATURE_NOT_PRESENT;
+      if (!ci->pipelineStatistics || (ci->pipelineStatistics & ~0x3FFu)) return VK_ERROR_FEATURE_NOT_PRESENT;
+      values = 11;      /* (the kernel writes all kPipelineStatisticCount values in bit order) */
+      stride = values * 8;
+      break;
+    default: return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+  const uint64_t bytes = (uint64_t)ci->queryCount * stride;
+  if (bytes > (64ull << 20)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   QueryPool *p = vk_alloc(sizeof(QueryPool));
   if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-  p->count = ci->queryCount;
-  p->value = vk_alloc(sizeof(uint64_t) * p->count);
+  p->dev = d, p->type = ci->queryType, p->count = ci->queryCount;
+  p->values = values, p->stride = stride, p->statistics = ci->pipelineStatistics;
+  p->value = ci->queryType == VK_QUERY_TYPE_TIMESTAMP ? vk_alloc(sizeof(uint64_t) * p->count) : NULL;
   p->available = vk_alloc(p->count);
-  if (!p->value || !p->available) {
+  if (!p->available || (ci->queryType == VK_QUERY_TYPE_TIMESTAMP && !p->value)) {
     vk_free(p->value), vk_free(p->available), vk_free(p);
     return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  if (ci->queryType != VK_QUERY_TYPE_TIMESTAMP) {
+    const uint64_t size = (bytes + 15) & ~15ull;
+    if (!kmt_make_buffer(d, size, A_QUERY, &p->alloc)) {
+      vk_free(p->value), vk_free(p->available), vk_free(p);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
   }
   *out = (VkQueryPool)p;
   return VK_SUCCESS;
 }
 VKAPI void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool pool, const VkAllocationCallbacks *alloc) {
   QueryPool *p = (QueryPool *)pool;
-  (void)device, (void)alloc;
+  (void)alloc;
   if (!p) return;
+  if (p->alloc) kmt_free((Device *)device, p->alloc);
   vk_free(p->value), vk_free(p->available), vk_free(p);
+}
+VKAPI void VKAPI_CALL vkResetQueryPool(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count) {
+  QueryPool *p = (QueryPool *)pool;
+  (void)device;
+  if (!p || first > p->count || count > p->count - first) return;
+  for (uint32_t q = 0; q < count; ++q) p->available[first + q] = 0;
+}
+
+/* Reads the result of query `q` (value `index` of it) from the pool: `base` is the locked result allocation (NULL when it could not be locked). */
+static uint64_t query_value(const QueryPool *p, const uint8_t *base, uint32_t q, uint32_t index) {
+  if (p->type == VK_QUERY_TYPE_TIMESTAMP) return p->value[q];
+  uint64_t v = 0;
+  if (base) memcpy(&v, base + (uint64_t)q * p->stride + (uint64_t)index * 8, 8);
+  return v;
 }
 
 /* The results of queries first .. first + count - 1 into `data` (`stride` bytes apart) as vkGetQueryPoolResults and vkCmdCopyQueryPoolResults write them. false: one is not there. */
 static bool query_results(const QueryPool *p, uint32_t first, uint32_t count, uint8_t *data, uint64_t size, uint64_t stride, VkQueryResultFlags flags) {
-  bool all = true;
+  if (!p) return false;
   const uint32_t word = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
-  const uint32_t need = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 * word : word;
+  const uint32_t nvals = p->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? query_statistic_count(p) : 1u;
+  const uint64_t need = (uint64_t)nvals * word + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? word : 0);
+  if (need > size) return false;
+  const uint8_t *base = NULL;
+  if (p->alloc) {
+    base = kmt_lock(p->dev, p->alloc, 0, LOCK_READ_ONLY);
+    if (!base) return false;
+  }
+  bool all = true;
   for (uint32_t q = 0; q < count && first + q < p->count; ++q) {
-    if ((uint64_t)q * stride + need > size) break;
-    uint8_t *at = data + (uint64_t)q * stride;
-    const bool there = p->available[first + q] != 0;
+    if (q && stride > (size - need) / q) break;      /* (the offset q * stride stays inside `size`; no wrap) */
+    const uint64_t off = (uint64_t)q * stride;
+    if (off > size - need) break;
+    uint8_t *at = data + off;
+    const bool there = p->available[first + q] != 0 && (p->type == VK_QUERY_TYPE_TIMESTAMP || base != NULL);
     all &= there;
     if (there || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
-      const uint64_t v = there ? p->value[first + q] : 0;
-      if (word == 8) memcpy(at, &v, 8);
-      else put32(at, 0, (uint32_t)v);
+      uint32_t out = 0;
+      if (p->type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        for (uint32_t b = 0; b < 11; ++b) {
+          if (!(p->statistics & (1u << b))) continue;
+          const uint64_t v = there ? query_value(p, base, first + q, b) : 0;
+          if (word == 8) memcpy(at + (uint64_t)out * 8, &v, 8);
+          else put32(at, out * 4, (uint32_t)v);
+          ++out;
+        }
+      } else {
+        const uint64_t v = there ? query_value(p, base, first + q, 0) : 0;
+        if (word == 8) memcpy(at, &v, 8);
+        else put32(at, 0, (uint32_t)v);
+      }
     }
     if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
-      if (word == 8) put64(at, 8, there ? 1 : 0);
-      else put32(at, 4, there ? 1 : 0);
+      if (word == 8) put64(at, (unsigned)((uint64_t)nvals * 8), there ? 1 : 0);
+      else put32(at, nvals * 4, there ? 1 : 0);
     }
   }
+  if (base) kmt_unlock(p->dev, p->alloc);
   return all;
 }
 VKAPI VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags flags) {
   (void)device;
   QueryPool *p = (QueryPool *)pool;
   if (!p || !data || first > p->count || count > p->count - first) return VK_ERROR_DEVICE_LOST;
-  /* (a query that was written has its value already; one that was not will not get one by waiting: a wait gives NOT_READY too rather than hang) */
+  /* (every submission has run when vkQueueSubmit returns, so an ended query's result is there at once; one that no command buffer ended will not get one by waiting,
+   * so a wait answers NOT_READY too rather than hang) */
   return query_results(p, first, count, data, size, stride, flags) ? VK_SUCCESS : VK_NOT_READY;
 }
 

@@ -145,6 +145,17 @@ kernel's Venus device (`TCOS_VULKAN_BACKEND=dxg`), and on virgl when the device 
   one sample, not linear) is a pass that only clears it, in the stream, done by the GPU. A vertex buffer is used directly when it is one binding of 32-bit
   floats with the stride the pipeline expects; otherwise (normalised or integer formats, several bindings, instancing, other strides) the vertices are gathered into a temporary
   buffer of floats. Every submission has run when `vkQueueSubmit` returns, so fences, semaphores and events only keep a state.
+* **Indirect draws** (`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and `vkCmdDrawIndirectCount` / `vkCmdDrawIndexedIndirectCount`): the argument array (and the draw count,
+  clamped to `maxDrawCount` and to what the buffer holds) is read from the buffer's host memory when the command runs, after the stream before it has run (so GPU writes into it
+  are there); offset, count and stride are bounds-checked before a read (`stride` at least the command structure's size). The draws then go into the stream like `vkCmdDraw` /
+  `vkCmdDrawIndexed`.
+* **Queries**: timestamps are the CPU's clock (nanoseconds) when the commands before them have run. Occlusion (`VK_QUERY_TYPE_OCCLUSION`: one value, the samples that pass) and
+  pipeline statistics (`VK_QUERY_TYPE_PIPELINE_STATISTICS`: the bits asked for, written in bit order) are the kernel's Direct3D queries (`BeginQuery` kinds 0 and 11, `EndQuery`):
+  the pool owns a `kAllocQueryResult` allocation; `vkCmdResetQueryPool` / `vkResetQueryPool` clear availability; `vkGetQueryPoolResults` (32- or 64-bit, stride, `PARTIAL`,
+  `WITH_AVAILABILITY`, `VK_SUCCESS` / `VK_NOT_READY`) and `vkCmdCopyQueryPoolResults` read it. A query open across a stream flush ends in the old stream and begins again in the new
+  one with `kQueryAccumulate`; a stream takes at most 256 kernel query slots (the driver flushes before that), and at most 64 queries can be open at once (more is
+  `VK_ERROR_FEATURE_NOT_PRESENT` on the command buffer). `occlusionQueryPrecise` and `pipelineStatisticsQuery` follow the adapter's `kFeatureOcclusionQueries` and
+  `kFeatureStatisticsQueries`.
 * **Dispatches** (`vkCmdDispatch`, `vkCmdDispatchIndirect`) are a stream of their own: the pipeline, the constants, the storage buffers (`BindUav`), `Dispatch`. When it has run, what
   the GPU wrote into the written storage buffers (the bound ranges) is copied back into their host memory (`buf_readback`), so the copies the CPU does, the uniform data, an
   indirect dispatch's group counts and a mapped memory all see it. Storage buffers in draws are bound the same way (read-only ones need the adapter's `kFeatureStorageInDraws`, written
@@ -170,8 +181,7 @@ capability and timestamp-query lines.
 
 ## Not done
 
-Geometry and tessellation shaders, storage images, texel buffers, occlusion and pipeline statistics queries (timestamps are done: the CPU's clock when the commands before them
-have run), indirect draws, sparse resources, input attachments, a second queue family, depth/stencil
+Geometry and tessellation shaders, storage images, texel buffers, sparse resources, input attachments, a second queue family, depth/stencil
 images that are also sampled (the kernel's depth images have no CPU view),
 `gl_NumWorkGroups`, more than 4 written and 4 read-only storage buffers a pipeline, arrays of storage buffers indexed dynamically, Vulkan 1.1 and later
 (`vkEnumerateInstanceVersion` says 1.0). A draw that writes a storage buffer another draw of the same pass reads from mapped memory may see the old contents (the copy back is when
@@ -179,9 +189,10 @@ the pass's stream has run). Kernel limits Godot's renderers run into next: array
 have one mip level, an 8-bit colour format and cannot be drawn into, and uniform data is the push constant block (`maxUniformBufferRange` 4096, below Vulkan's 16384). A window is not composed: a swapchain flips the whole display. The exports of the core that are not implemented are linked in as functions
 that answer `VK_ERROR_FEATURE_NOT_PRESENT` (`src/Windows/stubs/vulkan-1.inc`). Not validated on real GPUs: only the CPU renderer and what QEMU gives (virgl, standard VGA) run it.
 
-Linux: X surfaces copy each frame through the X connection (no MIT-SHM / DRI3 / Present, no `VK_SUBOPTIMAL_KHR` when the window is resized; the image is drawn at the
-window's top left at its own size). The installed `libvulkan.so.1` is still the driver itself (no layers); the ICD build is there for the real
-loader, which has been tried on the emulator only (not in QEMU), and the image does not install the loader. Wayland: a finite acquire timeout is not kept (it waits
-until an image is released), no explicit sync (not needed while submissions run to the end in `vkQueueSubmit`), no `VK_KHR_present_wait` / `present_id`, no
+Linux: X surfaces copy each frame through the X connection (no MIT-SHM / DRI3 / Present; the image is drawn at the
+window's top left at its own size). `vkAcquireNextImageKHR` and `vkQueuePresentKHR` answer `VK_SUBOPTIMAL_KHR` when an X window's current size is not the swapchain's extent
+(a Wayland window takes its buffers' size, so it has no window extent to compare). The installed `libvulkan.so.1` is still the driver itself (no layers); the ICD build is there for the real
+loader, which has been tried on the emulator only (not in QEMU), and the image does not install the loader. Wayland: a finite acquire timeout is kept (the swapchain's event
+queue is polled with short sleeps until the deadline, then `VK_TIMEOUT`), no explicit sync (not needed while submissions run to the end in `vkQueueSubmit`), no `VK_KHR_present_wait` / `present_id`, no
 `VK_EXT_swapchain_maintenance1`, only B8G8R8A8_UNORM (no sRGB or 10-bit formats), no `VK_SUBOPTIMAL_KHR` on a window resize (a Wayland window takes its buffers' size anyway).
 `libvulkan.so.1` with Wayland has been run for x86-64 only (the development machine has no other C library), on the emulator and natively in QEMU.

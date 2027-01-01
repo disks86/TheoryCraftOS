@@ -144,6 +144,7 @@ static void chain_free_buffers(SwapChain *c) {
   }
   for (UINT i = 0; i <= MAX_BACK_BUFFERS; ++i) {
     if (c->buffer[i]) { obj_free(OBJ(c->buffer[i])); c->buffer[i] = NULL; }
+    if (c->present[i]) { ID3D12Resource_Release(c->present[i]); c->present[i] = NULL; }
   }
   c->count = 0;
 }
@@ -171,7 +172,17 @@ static HRESULT present_parameters_check(Dev *d, const D3DPRESENT_PARAMETERS *pp,
   if (pp->SwapEffect == D3DSWAPEFFECT_COPY && pp->BackBufferCount > 1) return D3DERR_INVALIDCALL;
   if (pp->SwapEffect == D3DSWAPEFFECT_FLIPEX && pp->BackBufferCount < 1) return D3DERR_INVALIDCALL;
   if (!pp->hDeviceWindow && !focus && !(ex && pp->Windowed)) return D3DERR_INVALIDCALL;      /* (a windowed 9Ex device may have no window: PresentEx names one) */
-  if (pp->MultiSampleType != D3DMULTISAMPLE_NONE) return D3DERR_INVALIDCALL;
+  if (pp->MultiSampleType != D3DMULTISAMPLE_NONE) {
+    /* (a multisampled swap chain: DISCARD only, no lockable back buffer, a back buffer format and a depth buffer format the adapter has samples of, and a
+     * quality level that is one of the type's) */
+    if ((UINT)pp->MultiSampleType > D3DMULTISAMPLE_16_SAMPLES || pp->SwapEffect != D3DSWAPEFFECT_DISCARD) return D3DERR_INVALIDCALL;
+    if (pp->Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) return D3DERR_INVALIDCALL;
+    D3DDISPLAYMODEEX mode;
+    display_current(&mode);
+    const D3DFORMAT back = pp->BackBufferFormat == D3DFMT_UNKNOWN ? mode.Format : pp->BackBufferFormat;
+    if (!msaa_format_ok(back) || !msaa_count_of(pp->MultiSampleType, pp->MultiSampleQuality)) return D3DERR_INVALIDCALL;
+    if (pp->EnableAutoDepthStencil && (!msaa_format_ok(pp->AutoDepthStencilFormat) || !msaa_count_of(pp->MultiSampleType, pp->MultiSampleQuality))) return D3DERR_INVALIDCALL;
+  }
   if (pp->Flags & ~(DWORD)(D3DPRESENTFLAG_LOCKABLE_BACKBUFFER | D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL | D3DPRESENTFLAG_DEVICECLIP | D3DPRESENTFLAG_VIDEO |
                            D3DPRESENTFLAG_NOAUTOROTATE | D3DPRESENTFLAG_UNPRUNEDMODE | D3DPRESENTFLAG_OVERLAY_LIMITEDRGB | D3DPRESENTFLAG_OVERLAY_YCbCr_BT709 |
                            D3DPRESENTFLAG_OVERLAY_YCbCr_xvYCC | D3DPRESENTFLAG_RESTRICTED_CONTENT | D3DPRESENTFLAG_RESTRICT_SHARED_RESOURCE_DRIVER))
@@ -233,13 +244,27 @@ static HRESULT chain_make_buffers(Dev *d, SwapChain *c) {
   HRESULT hr = presenter->lpVtbl->CreateBackBuffers(presenter, pp->BackBufferCount + 1, pp->BackBufferWidth, pp->BackBufferHeight, DXGI_FORMAT_B8G8R8A8_UNORM, 0, made);
   presenter->lpVtbl->Release(presenter);
   if (FAILED(hr)) return hr == E_OUTOFMEMORY ? D3DERR_OUTOFVIDEOMEMORY : D3DERR_NOTAVAILABLE;
+  const BOOL msaa = pp->MultiSampleType != D3DMULTISAMPLE_NONE;
   for (UINT i = 0; i <= pp->BackBufferCount; ++i) {
-    Tex *t = NULL;
-    if (SUCCEEDED(hr))
+    if (FAILED(hr)) {
+      if (made[i]) made[i]->lpVtbl->Release(made[i]);
+      continue;
+    }
+    if (msaa) {
+      c->present[i] = (ID3D12Resource *)made[i];      /* (takes the reference CreateBackBuffers gave: the image the back buffer is resolved into) */
+      if (i < pp->BackBufferCount) {
+        Tex *t = NULL;
+        hr = tex_make_samples(d, pp->BackBufferWidth, pp->BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, pp->BackBufferFormat, D3DPOOL_DEFAULT, TEX_IMPLICIT,
+                              pp->MultiSampleType, pp->MultiSampleQuality, &t);
+        c->buffer[i] = t;
+      }
+    } else {
+      Tex *t = NULL;
       hr = tex_make(d, pp->BackBufferWidth, pp->BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, pp->BackBufferFormat, D3DPOOL_DEFAULT,
                     TEX_IMPLICIT | ((pp->Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) ? TEX_LOCKABLE : 0), (ID3D12Resource *)made[i], &t);
-    if (made[i]) made[i]->lpVtbl->Release(made[i]);
-    c->buffer[i] = t;
+      if (made[i]) made[i]->lpVtbl->Release(made[i]);
+      c->buffer[i] = t;
+    }
   }
   if (FAILED(hr)) { chain_free_buffers(c); return hr; }
   c->count = pp->BackBufferCount;
@@ -310,6 +335,16 @@ static void wait_for_vblank(Dev *d, UINT count) {
 /* The flips of FLIP and DISCARD: the front buffer is the one shown, each back buffer takes the one after it, the last the old front buffer. */
 static void chain_flip(Dev *d, SwapChain *c) {
   if (c->pp.SwapEffect == D3DSWAPEFFECT_COPY || !c->count) return;
+  if (c->pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+    /* (the multisampled back buffers stay where they are - DISCARD's contents are gone -; the images they are resolved into move on) */
+    ID3D12Resource *front = c->present[c->count];
+    c->present[c->count] = c->present[0];
+    for (UINT i = 0; i + 1 < c->count; ++i) c->present[i] = c->present[i + 1];
+    c->present[c->count - 1] = front;
+    d->targets_dirty = 1;
+    d->tables_valid = 0;
+    return;
+  }
   ID3D12Resource *front = c->buffer[c->count]->res;
   c->buffer[c->count]->res = c->buffer[0]->res;
   for (UINT i = 0; i + 1 < c->count; ++i) c->buffer[i]->res = c->buffer[i + 1]->res;
@@ -380,13 +415,20 @@ static HRESULT chain_present(SwapChain *c, const RECT *src, const RECT *dst, HWN
   ITcosPresenter *presenter = NULL;
   if (FAILED(ID3D12CommandQueue_QueryInterface(d->queue, &IID_ITcosPresenter, (void **)&presenter))) return D3DERR_DEVICELOST;
   EnterCriticalSection(&d->lock);
+  if (c->pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+    /* (a multisampled back buffer is resolved into the queue's image shown next: the samples averaged) */
+    ID3D12GraphicsCommandList_ResolveSubresource(d->list, c->present[0], 0, c->buffer[0]->res, 0, gpu_dxgi(c->pp.BackBufferFormat));
+    c->buffer[0]->used = d->epoch;
+    d->recorded = 1;
+  }
   flush(d);
+  ID3D12Resource *shown = c->pp.MultiSampleType != D3DMULTISAMPLE_NONE ? c->present[0] : c->buffer[0]->res;
   /* (all of the buffer into all of the window's client area: on the GPU where the window can show it so - ITcosPresenter::PresentToWindow, which the desktop
    * stretches over the client area as StretchDIBits would; a part of the buffer, a part of the window, a dirty region or a gamma ramp go through the pixels) */
   const int whole = c->pp.Windowed && !src && !dst && !(dirty && c->pp.SwapEffect == D3DSWAPEFFECT_COPY && dirty->rdh.nCount);
-  HRESULT hr = whole ? presenter->lpVtbl->PresentToWindow(presenter, (IUnknown *)c->buffer[0]->res, window) : S_FALSE;
+  HRESULT hr = whole ? presenter->lpVtbl->PresentToWindow(presenter, (IUnknown *)shown, window) : S_FALSE;
   const int pictured = hr == S_OK;
-  if (!pictured) hr = presenter->lpVtbl->ReadBackBuffer(presenter, (IUnknown *)c->buffer[0]->res, c->pixels, w * 4);
+  if (!pictured) hr = presenter->lpVtbl->ReadBackBuffer(presenter, (IUnknown *)shown, c->pixels, w * 4);
   if (SUCCEEDED(hr)) chain_flip(d, c);
   LeaveCriticalSection(&d->lock);
   presenter->lpVtbl->Release(presenter);

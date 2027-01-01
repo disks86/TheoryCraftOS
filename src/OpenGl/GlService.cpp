@@ -156,6 +156,18 @@ GlStatus GlService::share_objects(uint64_t pid, uint32_t source, uint32_t contex
   return GlStatus::Ok;
 }
 
+GlStatus GlService::copy_context(uint64_t pid, uint32_t source, uint32_t target, uint32_t mask) {
+  SharedPointer<Process> p = process(pid, false);
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
+  kernel::ScopedMutex g(p->lock);
+  Context* from = p->find(source);
+  Context* to = p->find(target);
+  if (!from || !to) [[unlikely]] return GlStatus::InvalidHandle;
+  if (to->thread) [[unlikely]] return GlStatus::Busy;      // (the destination must not be current on any thread, as Windows requires)
+  if (mask && from != to) to->api->copy_state_from(*from->api, mask);
+  return GlStatus::Ok;
+}
+
 GlService::Surface* GlService::surface_for(Process& p, const SurfaceRequest& r) {
   Surface* s = p.surface(r.window);
   if (s) {

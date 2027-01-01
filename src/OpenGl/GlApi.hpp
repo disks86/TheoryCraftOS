@@ -114,6 +114,10 @@ class GlApi {
   // only for a context without objects).
   void join_group(ShareGroup& group);
 
+  // wglCopyContext: this context takes the state groups `mask` (the glPushAttrib bits) of `source` - what glPushAttrib saves and glPopAttrib puts back, which is what
+  // Windows lets wglCopyContext copy (pixel pack/unpack, render mode, selection and feedback state, and object bindings are not among them).
+  void copy_state_from(const GlApi& source, uint32_t mask);
+
   // The window surface drawn to (null: none, draws go nowhere and reads give nothing). The first surface a context gets sets its viewport and scissor, as GL says.
   void bind_surface(GlSurface* surface);
   GlSurface* surface() const { return surface_; }
@@ -218,6 +222,8 @@ class GlApi {
 
   struct AttribFrame;
   List<UniquePointer<AttribFrame>> attrib_stack_;
+  void capture_attrib(AttribFrame* frame) const;
+  void apply_attrib_frame(const AttribFrame& frame, uint32_t mask);
   struct ClientFrame;
   List<UniquePointer<ClientFrame>> client_stack_;
 

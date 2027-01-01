@@ -30,7 +30,9 @@
 #undef vkCmdDraw
 #undef vkCmdDrawIndexed
 #undef vkCmdDrawIndexedIndirect
+#undef vkCmdDrawIndexedIndirectCount
 #undef vkCmdDrawIndirect
+#undef vkCmdDrawIndirectCount
 #undef vkCmdEndQuery
 #undef vkCmdEndRenderPass
 #undef vkCmdExecuteCommands
@@ -158,6 +160,7 @@
 #undef vkResetDescriptorPool
 #undef vkResetEvent
 #undef vkResetFences
+#undef vkResetQueryPool
 #undef vkSetEvent
 #undef vkTrimCommandPool
 #undef vkUnmapMemory
@@ -443,8 +446,7 @@ VKAPI void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffe
     vn_vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
     return;
   }
-  vn_not_offered("vkCmdDrawIndexedIndirectCount");
-  return;
+  dx_vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 VKAPI void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
   if (vn_selected()) {
@@ -458,8 +460,7 @@ VKAPI void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBu
     vn_vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
     return;
   }
-  vn_not_offered("vkCmdDrawIndirectCount");
-  return;
+  dx_vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 VKAPI void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
   if (vn_selected()) {
@@ -1754,8 +1755,7 @@ VKAPI void VKAPI_CALL vkResetQueryPool(VkDevice device, VkQueryPool queryPool, u
     vn_vkResetQueryPool(device, queryPool, firstQuery, queryCount);
     return;
   }
-  vn_not_offered("vkResetQueryPool");
-  return;
+  dx_vkResetQueryPool(device, queryPool, firstQuery, queryCount);
 }
 VKAPI VkResult VKAPI_CALL vkSetEvent(VkDevice device, VkEvent event) {
   if (vn_selected()) {

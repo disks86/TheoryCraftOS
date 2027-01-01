@@ -296,7 +296,7 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, V
   l->maxDescriptorSetStorageBuffers = storage ? UAV_SLOTS + SRV_SLOTS : 0;
   l->maxDescriptorSetStorageBuffersDynamic = storage ? 4 : 0;
   l->maxDrawIndexedIndexValue = 0xFFFFFFFFu;
-  l->maxDrawIndirectCount = 1;
+  l->maxDrawIndirectCount = 0xFFFFFFFFu;   /* (vkCmdDrawIndirectCount reads the count from a buffer at submit time) */
   l->maxSamplerLodBias = 2.0f, l->maxSamplerAnisotropy = (c->features2 & FEAT2_SAMPLER_STATE) ? 16.0f : 1.0f;
   l->maxViewports = (c->features2 & FEAT2_VIEWPORTS) ? 16 : 1;
   l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = dim;
@@ -338,6 +338,9 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical, VkP
   f->samplerAnisotropy = (pd->caps.features2 & FEAT2_SAMPLER_STATE) != 0;
   f->fragmentStoresAndAtomics = (pd->caps.features & FEAT_FRAGMENT_STORES) != 0;
   f->vertexPipelineStoresAndAtomics = (pd->caps.features & FEAT_VERTEX_STORES) != 0;
+  const bool occlusion = (pd->caps.features & FEAT_OCCLUSION_QUERIES) != 0;
+  f->occlusionQueryPrecise = occlusion;      /* (the kernel counts the samples that pass, CommandStream.hpp BeginQuery kind 0) */
+  f->pipelineStatisticsQuery = occlusion && (pd->caps.features & FEAT_STATISTICS_QUERIES) != 0;
   f->largePoints = VK_FALSE;
   f->multiViewport = (pd->caps.features2 & FEAT2_VIEWPORTS) != 0;
   f->depthBounds = (pd->caps.features2 & FEAT2_DEPTH_BOUNDS) != 0;

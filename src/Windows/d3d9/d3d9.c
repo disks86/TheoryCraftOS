@@ -58,6 +58,7 @@
 #include "sm_to_dxbc.h"
 #include "ff_lighting.h"
 #include "ff_stages.h"
+#include "shader_validator.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
@@ -341,6 +342,7 @@ typedef struct Pipeline {
   DWORD targets;                 /* the render targets drawn into (1 .. 4) */
   DWORD extra_format[3];         /* the formats of targets 1 .. 3 */
   DWORD extra_write;             /* their D3DRS_COLORWRITEENABLE1 .. 3, four bits each */
+  DWORD samples;                 /* the samples a pixel of the targets has (1: not multisampled) */
   /* the vertices read in place (draw_native): 1, and for each input of the vertex shader where it is (stream | type << 8 | offset << 16) and how it steps
    * (0 per vertex; 0x80000000 | n: per instance, every n instances) */
   DWORD native, input_place[SHADER_INPUTS], input_rate[SHADER_INPUTS];
@@ -367,6 +369,7 @@ struct SwapChain {
   HWND window;                   /* the window Present shows the picture in, unless told another */
   UINT count;                    /* back buffers */
   Tex *buffer[MAX_BACK_BUFFERS + 1];     /* the back buffers, then the front buffer */
+  ID3D12Resource *present[MAX_BACK_BUFFERS + 1];   /* (a multisampled chain: the queue's images the back buffers are resolved into, then the front buffer's) */
   Surface *surface[MAX_BACK_BUFFERS];    /* ... the back buffers as surfaces */
   D3DGAMMARAMP ramp;
   int ramp_set;                  /* a ramp other than the identity is set */
@@ -584,6 +587,7 @@ static const GUID *const g_query_iids[] = {&IID_IDirect3DQuery9, NULL};
 
 static void record_pending_clears(Dev *d);
 static int adapter_mipmapped_layers(void);
+static UINT adapter_sample_counts(void);
 static void queries_before_submit(Dev *d);
 static void queries_after_submit(Dev *d);
 static void queries_before_draw(Dev *d);

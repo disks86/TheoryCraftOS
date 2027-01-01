@@ -341,11 +341,7 @@ struct GlApi::ClientFrame {
   uint32_t client_unit = 0;
 };
 
-void GlApi::glPushAttrib(GLbitfield mask) {
-  if (attrib_stack_.count() >= kMaxAttribStack) { error(GL_STACK_OVERFLOW); return; }
-  UniquePointer<AttribFrame> frame = UniquePointer<AttribFrame>::make(a_);
-  if (!frame) { error(GL_OUT_OF_MEMORY); return; }
-  frame->mask = mask;
+void GlApi::capture_attrib(AttribFrame* frame) const {
   frame->fx = fx_;
   frame->blend = gl_.blend_; frame->cull = gl_.cull_; frame->depth_test = gl_.depth_test_; frame->stencil_test = gl_.stencil_test_; frame->scissor_test = gl_.scissor_test_; frame->offset_fill = gl_.offset_fill_; frame->dither = gl_.dither_;
   for (int i = 0; i < 4; ++i) { frame->blend_color[i] = gl_.blend_color_[i]; frame->cmask[i] = gl_.cmask_[i]; frame->clear_color[i] = gl_.clear_color_[i]; frame->vp[i] = gl_.vp_[i]; frame->sc[i] = gl_.sc_[i]; }
@@ -359,13 +355,33 @@ void GlApi::glPushAttrib(GLbitfield mask) {
   frame->active_unit = gl_.active_unit_;
   for (uint32_t i = 0; i < webgl::kMaxTextureUnits; ++i) frame->units[i] = gl_.units_[i];
   frame->desktop = gl_.desktop;
+}
+
+void GlApi::glPushAttrib(GLbitfield mask) {
+  if (attrib_stack_.count() >= kMaxAttribStack) { error(GL_STACK_OVERFLOW); return; }
+  UniquePointer<AttribFrame> frame = UniquePointer<AttribFrame>::make(a_);
+  if (!frame) { error(GL_OUT_OF_MEMORY); return; }
+  frame->mask = mask;
+  capture_attrib(frame.get());
   attrib_stack_.push_back(static_cast<UniquePointer<AttribFrame>&&>(frame));
+}
+
+void GlApi::copy_state_from(const GlApi& source, uint32_t mask) {
+  if (this == &source || mask == 0) return;
+  UniquePointer<AttribFrame> frame = UniquePointer<AttribFrame>::make(a_);
+  if (!frame) return;
+  frame->mask = mask;
+  source.capture_attrib(frame.get());
+  apply_attrib_frame(*frame, mask);
 }
 
 void GlApi::glPopAttrib() {
   if (attrib_stack_.count() == 0) { error(GL_STACK_UNDERFLOW); return; }
   const AttribFrame& f = *attrib_stack_[attrib_stack_.count() - 1];
-  const uint32_t m = f.mask;
+  apply_attrib_frame(f, f.mask);
+}
+
+void GlApi::apply_attrib_frame(const AttribFrame& f, uint32_t m) {
   FixedState& x = fx_;
   const FixedState& o = f.fx;
   webgl::DesktopState& ds = gl_.desktop;
@@ -461,9 +477,9 @@ void GlApi::glPopAttrib() {
     if (f.read_buffer != default_read_buffer_) { default_read_buffer_ = f.read_buffer; surface_generation_ = 0; surface_changed(); }
   }
   if (m & GL_ACCUM_BUFFER_BIT) for (int i = 0; i < 4; ++i) x.accum_clear[i] = o.accum_clear[i];
-  attrib_stack_.remove_at(attrib_stack_.count() - 1);
   ++fx_generation_;
 }
+
 
 void GlApi::glPushClientAttrib(GLbitfield mask) {
   if (client_stack_.count() >= kMaxClientAttribStack) { error(GL_STACK_OVERFLOW); return; }

@@ -1,7 +1,9 @@
 LIBRARY d3d9.dll
 EXPORTS
 ; The ordinals Windows gives these exports (scripts/sync-ordinals.py)
+Direct3D9ForceHybridEnumeration @16 NONAME
 Direct3DCreate9On12 @20
+Direct3DCreate9On12Ex @21
 Direct3DShaderValidatorCreate9 @24
 PSGPError @25
 PSGPSampleTexture @26

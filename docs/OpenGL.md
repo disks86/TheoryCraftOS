@@ -28,7 +28,7 @@ program ── libEGL.so.1 ──────────── /dev/dxg TCOS_DX
 | `src/OpenGl/GlService.*` | All processes' contexts, share groups and surfaces; per-process lock; cleaned up at process exit. It is the kernel side of the D3DKMT OpenGL escape and submission path. |
 | `src/OpenGl/WindowsGl.cpp` | Connects `GlService` to win32k's D3DKMT services and dxgkrnl: the ClientHint OpenGL context hooks, the GL escapes and presents, and the GL submitter the dxg-worker calls for queued streams. |
 | `src/OpenGl/GlTransport.h` | The shared wire layout of the GL transport: `TcosGlCreateData`, the GL escape operations and structures, and the fixed offsets of `D3DKMTSubmitCommand` and `D3DKMTPresent` for an OpenGL context (`opengl32.dll` and `libEGL` include it). |
-| `src/Windows/opengl32/opengl32.c` | WGL: contexts, `wglMakeCurrent` (windows and memory DCs), swaps and presenting, `wglShareLists`, `wglGetProcAddress`, `WGL_ARB_create_context(_profile)`, `WGL_ARB_pixel_format`, `WGL_ARB_extensions_string`, `WGL_ARB_make_current_read`, `WGL_EXT_swap_control`, font bitmaps. gdi32's `SwapBuffers` calls `wglSwapBuffers` when opengl32 is loaded. |
+| `src/Windows/opengl32/opengl32.c` | WGL: contexts, `wglMakeCurrent` (windows and memory DCs), swaps and presenting, `wglShareLists`, `wglCopyContext` (the glPushAttrib state groups, copied in the kernel through `TCOS_GL_OP_COPY_CONTEXT`), `wglGetProcAddress`, `WGL_ARB_create_context(_profile)`, `WGL_ARB_pixel_format`, `WGL_ARB_extensions_string`, `WGL_ARB_make_current_read`, `WGL_EXT_swap_control`, font bitmaps, and `wglUseFontOutlinesA`/`W` (display lists from the glyph outlines of `GetGlyphOutline` GGO_NATIVE: quadratic and cubic curves subdivided within the chordal deviation; line loops or a non-zero-winding scanline tessellation of front, back and side polygons with extrusion and normals, in em-normalised units, each list advancing the modelview matrix by the cell increment). `glDebugEntry` answers 0 as on Windows. gdi32's `SwapBuffers` calls `wglSwapBuffers` when opengl32 is loaded. |
 | `src/Windows/glu32/glu32.c`, `image.inc`, `quadric.inc`, `tess.inc`, `nurbs.inc` | GLU over `opengl32.dll`: error strings (`gluErrorString`, `gluErrorUnicodeStringEXT`) and `gluGetString`; `gluOrtho2D`, `gluPerspective`, `gluLookAt`, `gluPickMatrix`, `gluProject`, `gluUnProject`; `gluScaleImage` and `gluBuild1DMipmaps`/`gluBuild2DMipmaps` with pixel storage modes, common GL formats/types and area filtering; quadric state, callbacks and `gluSphere`/`gluDisk`/`gluPartialDisk`/`gluCylinder`; the polygon tessellator (all winding rules, boundary-only output, holes, intersections with combine callbacks, edge flags and the GLU 1.0 polygon calls); the NURBS renderer (rational B-spline curves and surfaces, trimming curves and PWL trims, sampling methods, outline modes, culling and the GLU 1.3 tessellator callbacks). |
 
 The engine (`src/WebGl/GlContext`) gained, for desktop GL only (WebGL behaviour is unchanged): shared object tables (rebindable for `wglShareLists`), default framebuffer images
@@ -107,8 +107,8 @@ works out its next commands while the last ones are drawn.
   alpha test, logic op, depth/blend, lighting, colour material, fog, textures and environments, client and buffer arrays, mapping, interleaved arrays, display lists (with copied
   client data and padded bitmaps), pixel paths and accumulation, attribute stacks, `glGet`, selection, feedback, ES and desktop GLSL programs, FBOs, evaluators, the core profile,
   share-group moves, the service, random and truncated streams.
-- In the OS: `tests/windows/opengltest.c` (51 checks: pixel formats, contexts, fixed function, textures, lists, VBOs and shaders through `wglGetProcAddress`, font lists, shared
-  contexts, a 3.3 core context, swaps) and Wine's `opengl32` test (`tests/windows/wine/opengl32`, 4111 checks, 299 failing when written).
+- In the OS: `tests/windows/opengltest.c` (pixel formats, contexts, fixed function, textures, lists, VBOs and shaders through `wglGetProcAddress`, font lists,
+  `wglCopyContext` and the outline-font argument checks, shared contexts, a 3.3 core context, swaps) and Wine's `opengl32` test (`tests/windows/wine/opengl32`, 4111 checks, 299 failing when written).
   Build the program into `build/winetests/opengl32_own.exe` (`x86_64-w64-mingw32-gcc -O1 -o build/winetests/opengl32_own.exe tests/windows/opengltest.c -lopengl32 -lgdi32 -luser32`)
   and run `scripts/winetest.sh opengl32 own opengl` from a short path (a symlink to the checkout, with `build` a symlink to a build directory configured from it).
 - piglit's `.shader_test` files (`PiglitShaderTest`, fetched by `tests/fetch_piglit.sh`; run it from the checkout so it finds `tests/data/piglit/shader_test.xfail`).
@@ -151,16 +151,21 @@ the one copy of the state in `libEGL.so.1`.
     export fails, the surface goes over to `wl_shm`.
   - *`wl_shm` buffers* otherwise, or with `TCOS_EGL_SHM=1` in the environment: the front image (top row first, B G R A) is read straight into the buffer
     (`ARGB8888`, or `XRGB8888` for a config without alpha; one copy through the program, and the compositor's).
+  - `EGL_EXT_present_opaque` (`EGL_PRESENT_OPAQUE_EXT` as a window surface attribute, queried back by `eglQuerySurface`; `EGL_FALSE` on pbuffers): an opaque
+    surface gets `XRGB8888` buffers and dmabufs (its alpha is ignored by the compositor), and `eglCopyBuffers` answers `EGL_BAD_ACCESS` as the extension says.
+  - `EGL_EXT_buffer_age` (`EGL_BUFFER_AGE_EXT`): the kernel's swap exchanges the front and back images, so a window's back buffer after a swap holds the frame
+    before it: the age is 1 after the first swap and 0 before it (and on a pbuffer).
 - **GBM window surfaces** are `gbm_surface`s: one EGL surface each, of the `gbm_surface`'s fixed size. A swap exports the GL front allocation as a dmabuf and
   imports it into a buffer of the surface that nobody holds (`tcos_gbm_surface_take_fd`, `src/Linux/libgbm/tcos_gbm.h`: the private functions libEGL uses), which
   `gbm_surface_lock_front_buffer` then gives the program; when there is no device allocation the front pixels are read back into a plain surface buffer. With all
   three buffers held (locked, or queued and not yet locked) the swap is `EGL_BAD_ALLOC`; locking the newest frame lets go of older queued ones.
-- **Images** (`EGL_KHR_image_base`, `EGL_EXT_image_dma_buf_import`, `EGL_EXT_image_dma_buf_import_modifiers`, `GL_OES_EGL_image`). `eglCreateImage(KHR)` takes
+- **Images** (`EGL_KHR_image_base`, `EGL_EXT_image_dma_buf_import`, `EGL_EXT_image_dma_buf_import_modifiers`, `EGL_MESA_image_dma_buf_export`, `GL_OES_EGL_image`). `eglCreateImage(KHR)` takes
   `EGL_LINUX_DMA_BUF_EXT` with one plane: `'AR24'`, `'XR24'`, `'AB24'` or `'XB24'`, linear (or no modifier), a pitch of at least the width's bytes, the plane inside
   the descriptor's bytes (checked with `lseek`), no context. The image holds a duplicate of the descriptor. `glEGLImageTargetTexture2DOES` maps it (between
   `DMA_BUF_IOCTL_SYNC` start and end), converts it to RGBA and gives it to the bound 2D texture with `glTexImage2D`: a copy made at that call, so later changes of
   the image are not seen until it is called again. An unknown image is `GL_INVALID_OPERATION`. `eglQueryDmaBufFormatsEXT` lists the four formats,
-  `eglQueryDmaBufModifiersEXT` the linear layout only.
+  `eglQueryDmaBufModifiersEXT` the linear layout only. `eglExportDMABUFImageQueryMESA` and `eglExportDMABUFImageMESA` give an image's format, one plane (linear
+  modifier), stride, offset and a duplicate of its descriptor (`EGL_BAD_PARAMETER` for an image that is not this display's).
 - **Objects.** Handles are pointers checked against their display's lists, so a stale or made-up one is an EGL error. A context or surface destroyed while current
   goes when it is released (EGL's "marked for deletion"); `eglTerminate` marks everything. A context current on another thread is `EGL_BAD_ACCESS` (the kernel's
   `STATUS_RESOURCE_IN_USE`). Each thread's command buffer is allocated on first use (only a pointer is in thread-local storage, as a library opened with `dlopen`
@@ -186,8 +191,8 @@ the one copy of the state in `libEGL.so.1`.
   on the GPU), and the framed window showed the last frame. (It needed `clock_nanosleep`, Linux system call 230, which glibc's `nanosleep` makes: added.) With the
   GPU buffers, the same: 86 on VGA (the desktop drew the window's 19 GPU buffers from their CPU view, the VGA path) and on virgl (19 drawn in place, none from
   the CPU), and `eglgbm` passed its 91 on both.
-- **Not done.** No GLX (X11 programs), dmabuf export (`EGL_MESA_image_dma_buf_export`), images of anything but dmabufs (textures, renderbuffers:
-  `EGL_KHR_gl_texture_2D_image`), `GL_OES_EGL_image_external` (`samplerExternalOES`), YUV or multi-plane images, buffer age, `EGL_EXT_present_opaque`, sRGB window
+- **Not done.** No GLX (X11 programs), images of anything but dmabufs (textures, renderbuffers:
+  `EGL_KHR_gl_texture_2D_image`), `GL_OES_EGL_image_external` (`samplerExternalOES`), YUV or multi-plane images, sRGB window
   surfaces, multisampled configs, OpenGL ES 1.x or 3.1+, a read surface other than the draw surface (the context reads where it draws), or binding pbuffers to
   textures. The kernel's GL does not draw into a GPU buffer itself: its frame is read from its own images and copied into the buffer's image by the CPU (one copy
   in the kernel, none through the program; on virgl a read back from the GPU and an upload). An EGL image is a copy made when it is bound to a texture, not
@@ -498,6 +503,9 @@ same 1/16/64/256-cube grid as the other APIs, and its GPU time comes from a `GL_
   Dxgkrnl's back ends turn into each device's form: virgl TGSI, Venus SPIR-V, SVGA3D tokens, and the CPU renderer's native functions. Intel Gen9 and V3D still take
   only fixed shader kernels in Dxgkrnl, so GL on them uses the CPU-renderer adapter. Selection and feedback stay on the CPU; the picture is read back only for GDI
   bitmaps, memory DCs and other windows that cannot show a device picture (desktop windows and Wayland/GBM surfaces present the device image without a CPU copy).
-- No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, `wglUseFontOutlines`, overlay planes, `wglCopyContext`, GL 4.x beyond the few 4.3/4.5
-  queries programs call unconditionally.
+- No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, overlay planes (the layer-plane functions answer as a driver without
+  overlays), the legacy GLS metafile functions (`Glmf*`: the kernel's GDI metafiles have no GLS records), GL 4.x beyond the few 4.3/4.5
+  queries programs call unconditionally. `wglUseFontOutlines` needs an outline font: the built-in font is a bitmap one, so without a font provider behind GDI's
+  `GetGlyphOutline` (`IGdiFontProvider::outline`) the outline formats answer `GDI_ERROR` and the call fails with `ERROR_GEN_FAILURE`, as Windows fails on a raster
+  font.
 - Wine's test still fails on rendering into DIBs (bitmap formats' read-back of GDI contents), some pixel-format choice details, and object-name expectations after sharing.

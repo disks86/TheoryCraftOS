@@ -60,7 +60,17 @@ the device's own getters and setters), the profiles (`D3D10Get*ShaderProfile`: s
   system has no HLSL compiler: its `d3dcompiler_47.dll` answers `E_NOTIMPL` (it answered `S_OK` with no code before, which callers crashed on), so a program
   that compiles at run time needs Microsoft's `d3dcompiler_47.dll` next to it.
 
-**dxgi.dll**: a factory of `CreateDXGIFactory` is DXGI 1.0's (`IDXGIFactory` alone; Direct3D 10 makes its factories so), `IDXGIFactory::CreateSwapChain`
+**dxgi.dll**: every export Windows' `dxgi.dll` (10.0) has is implemented. Besides the factories, the Direct3D 10 device-layer calls are there:
+`DXGID3D10RegisterLayers` keeps the layers a module registers, `DXGID3D10GetLayeredDeviceSize` adds up their `get_size`, `DXGID3D10CreateDevice` calls the
+module's `D3D10CoreRegisterLayers` (this system's `d3d10core.dll` answers `DXGI_ERROR_SDK_COMPONENT_MISSING`, as on Windows without the Graphics Tools) and
+`DXGID3D10CreateLayeredDevice` answers `DXGI_ERROR_SDK_COMPONENT_MISSING` (there are no SDK layers to build a layered device from); `DXGID3D10ETWRundown` has
+no ETW provider to run down. `PIXBeginCapture` / `PIXEndCapture` answer `E_NOTIMPL` (no PIX capture component exists in this system to record into),
+`PIXGetCaptureState` 0. `CompatString` / `CompatValue` / `ApplyCompatResolutionQuirking` find no compatibility entry (this system has no compatibility
+database), `SetAppCompatStringPointer` keeps the name, `DXGIDumpJournal` / `DXGIReportAdapterConfiguration` / `DXGIRevertToSxS` /
+`UpdateHMDEmulationStatus` answer `E_NOTIMPL` (no journal, telemetry receiver, side-by-side mode or HMD emulation), and `DXGIDisableVBlankVirtualization`
+answers `S_OK` (presentation already waits on the kernel's vblank event itself). Open gap: the compatibility database and the PIX capture tooling.
+
+A factory of `CreateDXGIFactory` is DXGI 1.0's (`IDXGIFactory` alone; Direct3D 10 makes its factories so), `IDXGIFactory::CreateSwapChain`
 refuses a description without a window (`DXGI_ERROR_INVALID_CALL`) or with a format no swap chain has (`E_INVALIDARG`), and a texture made `GDI_COMPATIBLE`
 gives a device context (`IDXGISurface1::GetDC` / `ReleaseDC`: a memory DC with a DIB section of the texels, put back into the texture at `ReleaseDC`).
 

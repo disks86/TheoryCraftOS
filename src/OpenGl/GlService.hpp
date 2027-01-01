@@ -61,6 +61,8 @@ class GlService {
   GlStatus delete_context(uint64_t pid, uint32_t handle);
   // wglShareLists: `context` (which has no objects yet) takes the objects of `source`.
   GlStatus share_objects(uint64_t pid, uint32_t source, uint32_t context);
+  // wglCopyContext: `target` takes the state groups `mask` of `source` (neither changes its objects or its share group).
+  GlStatus copy_context(uint64_t pid, uint32_t source, uint32_t target, uint32_t mask);
   // Makes `context` current on thread `thread` with the surface (0: none current). A context current on another thread is Busy.
   GlStatus make_current(uint64_t pid, uint64_t thread, uint32_t context, const SurfaceRequest& surface);
   // Runs a command stream in the thread's current context; *result is the last result.

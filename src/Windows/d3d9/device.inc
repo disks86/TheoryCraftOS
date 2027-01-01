@@ -25,7 +25,7 @@
 /* What the kernel's 3D device can do (its features words), asked once: bit 10 of features2 is mipmapped layers (the levels of cubes and volumes), bit 5 of
  * features several render targets at once. */
 static volatile LONG g_adapter_known;      /* (0 not asked yet, 1 asked) */
-static UINT g_adapter_features, g_adapter_features2;
+static UINT g_adapter_features, g_adapter_features2, g_adapter_sample_counts;
 static void adapter_features(void) {
   if (g_adapter_known) return;
   KmtAdapter adapters[1];
@@ -35,10 +35,16 @@ static void adapter_features(void) {
     if (KMT_OK(kmt_adapter_caps(adapters[0].handle, &caps))) {
       g_adapter_features = caps.features;
       g_adapter_features2 = caps.features2;
+      g_adapter_sample_counts = caps.sample_counts;
     }
     kmt_close_adapter(adapters[0].handle);
   }
   InterlockedExchange(&g_adapter_known, 1);
+}
+/* Bit n of the sample counts: the adapter makes images of n samples (2, 4 and 8 on the CPU renderer). */
+static UINT adapter_sample_counts(void) {
+  adapter_features();
+  return g_adapter_sample_counts;
 }
 static int adapter_mipmapped_layers(void) {
   adapter_features();
@@ -300,7 +306,10 @@ static HRESULT targets_make(Dev *d, D3DPRESENT_PARAMETERS *pp) {
   bind(&d->target[0], c->surface[0]);
   if (pp->EnableAutoDepthStencil) {
     Tex *t = NULL;
-    hr = tex_make(d, pp->BackBufferWidth, pp->BackBufferHeight, 1, D3DUSAGE_DEPTHSTENCIL, pp->AutoDepthStencilFormat, D3DPOOL_DEFAULT, TEX_IMPLICIT, NULL, &t);
+    if (pp->MultiSampleType != D3DMULTISAMPLE_NONE)
+      hr = tex_make_samples(d, pp->BackBufferWidth, pp->BackBufferHeight, 1, D3DUSAGE_DEPTHSTENCIL, pp->AutoDepthStencilFormat, D3DPOOL_DEFAULT, TEX_IMPLICIT,
+                            pp->MultiSampleType, pp->MultiSampleQuality, &t);
+    else hr = tex_make(d, pp->BackBufferWidth, pp->BackBufferHeight, 1, D3DUSAGE_DEPTHSTENCIL, pp->AutoDepthStencilFormat, D3DPOOL_DEFAULT, TEX_IMPLICIT, NULL, &t);
     if (FAILED(hr)) return hr;
     d->auto_depth = surface_make(d, t, SURFACE_IMPLICIT, NULL);
     if (!d->auto_depth) { obj_free(OBJ(t)); return E_OUTOFMEMORY; }
@@ -554,7 +563,7 @@ static HRESULT dev_start(Dev *d, D3DPRESENT_PARAMETERS *pp) {
   /* (and a white volume and cube, for samplers declared as those with nothing of their kind set; an adapter without them has none, and gets the 2D one) */
   for (UINT kind = 1; kind <= 3; kind += 2) {
     Tex *t = NULL;
-    if (FAILED(tex_make_kind(d, kind, 1, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, TEX_INTERNAL, NULL, &t))) continue;
+    if (FAILED(tex_make_kind(d, kind, 1, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, TEX_INTERNAL, NULL, D3DMULTISAMPLE_NONE, 0, &t))) continue;
     d->blank_kind[kind] = t;
     for (UINT sub = 0; sub < tex_subresources(t); ++sub) {
       t->shadow[sub] = mem_alloc(4);
@@ -651,11 +660,13 @@ static HRESULT STDMETHODCALLTYPE d3d_CheckDeviceFormat(Direct3D *o, UINT adapter
 static HRESULT STDMETHODCALLTYPE d3d_CheckDeviceMultiSampleType(Direct3D *o, UINT adapter, D3DDEVTYPE type, D3DFORMAT format, BOOL windowed, D3DMULTISAMPLE_TYPE samples,
                                                                 DWORD *levels) {
   (void)o; (void)type; (void)windowed;
-  if (adapter != 0 || (UINT)samples > D3DMULTISAMPLE_16_SAMPLES) return D3DERR_INVALIDCALL;
+  if (adapter != 0 || (UINT)samples > D3DMULTISAMPLE_16_SAMPLES || format == D3DFMT_UNKNOWN) return D3DERR_INVALIDCALL;
   if (!format_is_target(format) && !format_is_depth(format)) { if (levels) *levels = 0; return D3DERR_NOTAVAILABLE; }
-  if (samples != D3DMULTISAMPLE_NONE) { if (levels) *levels = 0; return D3DERR_NOTAVAILABLE; }
-  if (levels) *levels = 1;
-  return D3D_OK;
+  if (samples == D3DMULTISAMPLE_NONE) { if (levels) *levels = 1; return D3D_OK; }
+  const UINT count = msaa_levels(samples);
+  if (levels) *levels = count;
+  if (samples == D3DMULTISAMPLE_NONMASKABLE) return count && msaa_format_ok(format) && adapter_sample_counts() ? D3D_OK : D3DERR_NOTAVAILABLE;
+  return msaa_supported(format, samples, 0) ? D3D_OK : D3DERR_NOTAVAILABLE;
 }
 static HRESULT STDMETHODCALLTYPE d3d_CheckDepthStencilMatch(Direct3D *o, UINT adapter, D3DDEVTYPE type, D3DFORMAT display, D3DFORMAT target, D3DFORMAT depth) {
   (void)o; (void)type;
@@ -785,6 +796,111 @@ EXPORT HRESULT WINAPI Direct3DCreate9Ex(UINT sdk_version, IDirect3D9Ex **out) {
   if (!out) return D3DERR_INVALIDCALL;
   *out = (IDirect3D9Ex *)direct3d_make(1);
   return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+/* ---- the rest of Windows' exports of d3d9.dll ----------------------------------------------------------------------------------------------------------------- */
+
+/* The arguments of Direct3DCreate9On12 (d3d9on12.h's D3D9ON12_ARGS; mingw has no header for it). */
+typedef struct TcosD3D9On12Args {
+  BOOL Enable9On12;
+  IUnknown *pD3D12Device;
+  IUnknown *ppD3D12Queues[2];
+  UINT NumQueues;
+  UINT NodeMask;
+} TcosD3D9On12Args;
+
+/* Direct3D 9 already runs on Direct3D 12 here (docs/Direct3D9.md): the device Direct3D 9 makes is this system's Direct3D 12 device, so 9On12 is how this d3d9.dll
+ * always works. The arguments (a program's own Direct3D 12 device and queues) are not used, as Wine ignores them too: a device this library did not make could
+ * not drive its allocations through d3d12.dll's private calls. The factory returned is an Ex one (Direct3DCreate9On12Ex's), as Wine's is; a program asks a
+ * device for IDirect3DDevice9On12 and gets E_NOINTERFACE, as Wine's test_d3d9on12 expects. */
+EXPORT IDirect3D9 *WINAPI Direct3DCreate9On12(UINT sdk_version, TcosD3D9On12Args *args, UINT count) {
+  (void)sdk_version; (void)args; (void)count;
+  return (IDirect3D9 *)direct3d_make(1);
+}
+EXPORT HRESULT WINAPI Direct3DCreate9On12Ex(UINT sdk_version, TcosD3D9On12Args *args, UINT count, IDirect3D9Ex **out) {
+  (void)sdk_version; (void)args; (void)count;
+  if (!out) return D3DERR_INVALIDCALL;
+  *out = NULL;
+  *out = (IDirect3D9Ex *)direct3d_make(1);
+  return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+/* The PIX performance-tracing API of Direct3D 9. No profiler (PIX) is attached to this system: Windows' documented answers without one are 0 for an event's
+ * nesting level (BeginEvent and EndEvent), 0 for GetStatus ("is PIX profiling the program"), FALSE for QueryRepeatFrame, and markers, regions and options are
+ * recorded only for an attached profiler. The profiling-permission option is kept for D3DPERF_SetOptions(1) (a program that denies profiling still reads back
+ * understandable state through a debugger; this runtime keeps it). */
+EXPORT int WINAPI D3DPERF_BeginEvent(D3DCOLOR color, const WCHAR *name) { (void)color; (void)name; return 0; }
+EXPORT int WINAPI D3DPERF_EndEvent(void) { return 0; }
+EXPORT DWORD WINAPI D3DPERF_GetStatus(void) { return 0; }
+EXPORT BOOL WINAPI D3DPERF_QueryRepeatFrame(void) { return FALSE; }
+EXPORT void WINAPI D3DPERF_SetMarker(D3DCOLOR color, const WCHAR *name) { (void)color; (void)name; }
+EXPORT void WINAPI D3DPERF_SetRegion(D3DCOLOR color, const WCHAR *name) { (void)color; (void)name; }
+static volatile LONG g_d3dperf_options;
+EXPORT void WINAPI D3DPERF_SetOptions(DWORD options) { InterlockedExchange(&g_d3dperf_options, (LONG)options); }
+
+/* The debug runtime's messages: the retail runtime this is has none to mute or to give a level for (Wine's d3d8 and d3d9 do the same). */
+EXPORT void WINAPI DebugSetMute(void) {}
+EXPORT int WINAPI DebugSetLevel(void) { return 0; }
+
+/* Windows' compatibility fix that lets old programs run maximized without a window-style bug. The flag is kept; this system's full-screen/window handling for
+ * Direct3D 9 does not have the bug the fix works around, so it stays off (FALSE, as the retail runtime when the fix is not applied). */
+static volatile LONG g_maximized_windowed_shim;
+EXPORT BOOL WINAPI Direct3D9EnableMaximizedWindowedModeShim(BOOL enable) {
+  InterlockedExchange(&g_maximized_windowed_shim, enable ? 1 : 0);
+  return FALSE;
+}
+
+/* Ordinal 16, exported without a name by Windows (Direct3D9ForceHybridEnumeration): the compatibility shim for hybrid-GPU laptops asking for the discrete
+ * adapter's enumeration order. The setting is kept; this system enumerates the adapter the kernel's display is on, one per display, so there is no second
+ * enumeration order to choose. */
+static volatile LONG g_force_hybrid_enumeration;
+__attribute__((used)) void WINAPI Direct3D9ForceHybridEnumeration(BOOL enable) {
+  InterlockedExchange(&g_force_hybrid_enumeration, enable ? 1 : 0);
+}
+
+/* The PSGP (pixel-shader generated pipeline) callbacks: Windows calls these from its software vertex-processing helper to report an error or sample a texture.
+ * This d3d9.dll has no PSGP helper (its fixed-function and program vertex work runs through d3d12.dll's shaders) and no PSGP handle exists, so there is
+ * nothing to report an error to or sample a texture for. The signatures are the ones of Windows' exports (the handles are opaque). */
+EXPORT void WINAPI PSGPError(void *psgp, unsigned code, unsigned data) { (void)psgp; (void)code; (void)data; }
+EXPORT void WINAPI PSGPSampleTexture(void *psgp, unsigned stage, const float (*coords)[4], unsigned count, float (*out)[4]) {
+  (void)psgp; (void)stage; (void)coords; (void)count; (void)out;
+}
+
+/* The shader validator (shader_validator.h). Each call makes an object of its own (one reference, released to 0), as Windows' does; the checks report the
+ * diagnostics Windows' tests record, and querying the object for any interface other than its own table answers E_NOINTERFACE as Wine's does. */
+typedef struct ShaderValidator ShaderValidator;
+struct ShaderValidatorVtbl {
+  HRESULT (WINAPI *QueryInterface)(ShaderValidator *self, REFIID riid, void **out);
+  ULONG (WINAPI *AddRef)(ShaderValidator *self);
+  ULONG (WINAPI *Release)(ShaderValidator *self);
+  long (WINAPI *Begin)(ShaderValidator *self, ShaderValidatorReport report, void *context, DWORD_PTR arg3);
+  long (WINAPI *Instruction)(ShaderValidator *self, const char *file, int line, const DWORD *tokens, unsigned count);
+  long (WINAPI *End)(ShaderValidator *self);
+};
+struct ShaderValidator { const struct ShaderValidatorVtbl *vtbl; LONG refs; ShaderValidatorState state; };
+static HRESULT WINAPI validator_QueryInterface(ShaderValidator *self, REFIID riid, void **out) { (void)self; (void)riid; if (out) *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI validator_AddRef(ShaderValidator *self) { return (ULONG)InterlockedIncrement(&self->refs); }
+static ULONG WINAPI validator_Release(ShaderValidator *self) {
+  const LONG n = InterlockedDecrement(&self->refs);
+  if (n <= 0) mem_free(self);
+  return (ULONG)n;
+}
+static long WINAPI validator_Begin(ShaderValidator *self, ShaderValidatorReport report, void *context, DWORD_PTR arg3) {
+  (void)arg3;
+  return sv_begin(&self->state, report, context) ? S_OK : E_FAIL;
+}
+static long WINAPI validator_Instruction(ShaderValidator *self, const char *file, int line, const DWORD *tokens, unsigned count) {
+  return sv_instruction(&self->state, file, line, (const uint32_t *)tokens, count) ? S_OK : E_FAIL;
+}
+static long WINAPI validator_End(ShaderValidator *self) { return sv_end(&self->state) ? S_OK : E_FAIL; }
+static const struct ShaderValidatorVtbl g_validator_vtbl = {
+    validator_QueryInterface, validator_AddRef, validator_Release, validator_Begin, validator_Instruction, validator_End};
+EXPORT void *WINAPI Direct3DShaderValidatorCreate9(void) {
+  ShaderValidator *v = mem_alloc(sizeof *v);
+  if (!v) return NULL;
+  v->vtbl = &g_validator_vtbl;
+  v->refs = 1;
+  return v;
 }
 
 /* ---- ddraw.dll's private calls ---------------------------------------------------------------------------------------------------------------------------- */

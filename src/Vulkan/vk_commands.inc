@@ -5,7 +5,8 @@
 enum {
   C_BEGIN_PASS = 1, C_NEXT_SUBPASS, C_END_PASS, C_BIND_PIPE, C_BIND_VB, C_BIND_IB, C_BIND_SETS, C_PUSH, C_VIEWPORT, C_SCISSOR, C_DRAW, C_DRAW_INDEXED, C_COPY_BUF, C_COPY_BUF2IMG,
   C_COPY_IMG2BUF, C_COPY_IMG, C_BLIT, C_CLEAR_COLOR, C_CLEAR_DS, C_CLEAR_ATT, C_FILL, C_UPDATE, C_EXEC, C_RESOLVE, C_DISPATCH, C_DISPATCH_INDIRECT, C_TIMESTAMP, C_RESET_QUERIES,
-  C_COPY_QUERIES, C_SET_LINE_WIDTH, C_SET_DEPTH_BIAS, C_SET_BLEND_CONSTANTS, C_SET_DEPTH_BOUNDS, C_SET_STENCIL, C_SET_EVENT, C_RESET_EVENT, C_WAIT_EVENTS
+  C_COPY_QUERIES, C_SET_LINE_WIDTH, C_SET_DEPTH_BIAS, C_SET_BLEND_CONSTANTS, C_SET_DEPTH_BOUNDS, C_SET_STENCIL, C_SET_EVENT, C_RESET_EVENT, C_WAIT_EVENTS, C_DRAW_INDIRECT,
+  C_DRAW_INDEXED_INDIRECT, C_DRAW_INDIRECT_COUNT, C_DRAW_INDEXED_INDIRECT_COUNT, C_BEGIN_QUERY, C_END_QUERY
 };
 /* The bind points: graphics and compute have pipelines and descriptor sets of their own. */
 enum { BP_GRAPHICS = 0, BP_COMPUTE = 1 };
@@ -242,14 +243,28 @@ VKAPI void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer b, uint32_t indices, uint
   c->a = indices, c->b = instances, c->c = first_index, c->d = (uint64_t)(uint32_t)vertex_offset, c->e = first_instance;
 }
 VKAPI void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
-  (void)buffer, (void)offset, (void)count, (void)stride;
-  CmdBuf *cb = (CmdBuf *)b;
-  if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
+  if (!buffer || count == 0 || stride < sizeof(VkDrawIndirectCommand)) return;
+  Cmd *c = record(b, C_DRAW_INDIRECT);
+  c->a = (uint64_t)(uintptr_t)buffer, c->b = offset, c->c = count, c->d = stride;
 }
 VKAPI void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
-  (void)buffer, (void)offset, (void)count, (void)stride;
-  CmdBuf *cb = (CmdBuf *)b;
-  if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
+  if (!buffer || count == 0 || stride < sizeof(VkDrawIndexedIndirectCommand)) return;
+  Cmd *c = record(b, C_DRAW_INDEXED_INDIRECT);
+  c->a = (uint64_t)(uintptr_t)buffer, c->b = offset, c->c = count, c->d = stride;
+}
+VKAPI void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                                             uint32_t stride) {
+  if (!buffer || !countBuffer || maxDrawCount == 0 || stride < sizeof(VkDrawIndirectCommand)) return;
+  Cmd *c = record(b, C_DRAW_INDIRECT_COUNT);
+  c->a = (uint64_t)(uintptr_t)buffer, c->b = offset, c->c = (uint64_t)(uintptr_t)countBuffer;
+  c->d = countBufferOffset, c->e = maxDrawCount, c->n = stride;
+}
+VKAPI void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                                                    uint32_t maxDrawCount, uint32_t stride) {
+  if (!buffer || !countBuffer || maxDrawCount == 0 || stride < sizeof(VkDrawIndexedIndirectCommand)) return;
+  Cmd *c = record(b, C_DRAW_INDEXED_INDIRECT_COUNT);
+  c->a = (uint64_t)(uintptr_t)buffer, c->b = offset, c->c = (uint64_t)(uintptr_t)countBuffer;
+  c->d = countBufferOffset, c->e = maxDrawCount, c->n = stride;
 }
 VKAPI void VKAPI_CALL vkCmdDispatch(VkCommandBuffer b, uint32_t x, uint32_t y, uint32_t z) {
   Cmd *c = record(b, C_DISPATCH);
@@ -352,8 +367,14 @@ VKAPI void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer b, uint32_t n, const VkEve
   c->n = n;
   c->p = keep(b, e, sizeof(VkEvent) * n);
 }
-VKAPI void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { (void)b, (void)p, (void)q, (void)f; }
-VKAPI void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q) { (void)b, (void)p, (void)q; }
+VKAPI void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q, VkQueryControlFlags f) {
+  Cmd *c = record(b, C_BEGIN_QUERY);
+  c->a = (uint64_t)(uintptr_t)p, c->b = q, c->n = f;
+}
+VKAPI void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q) {
+  Cmd *c = record(b, C_END_QUERY);
+  c->a = (uint64_t)(uintptr_t)p, c->b = q;
+}
 VKAPI void VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer b, VkQueryPool p, uint32_t f, uint32_t c) {
   Cmd *cmd = record(b, C_RESET_QUERIES);
   cmd->a = (uint64_t)(uintptr_t)p, cmd->b = f, cmd->c = c;
@@ -370,6 +391,12 @@ VKAPI void VKAPI_CALL vkCmdCopyQueryPoolResults(VkCommandBuffer b, VkQueryPool p
 }
 
 /* ---- running a command buffer ---------------------------------------------------------------------------------------------------------------------------------------- */
+/* A query begun in the command buffer being run and not ended yet: the kernel query kind (0 occlusion count, 11 pipeline statistics) and where its result goes in
+ * the pool's kAllocQueryResult allocation. flush() ends it in the stream being run and begins it again in the next one with kQueryAccumulate. */
+typedef struct ActiveQuery {
+  QueryPool *pool;
+  uint32_t query, kind, offset;
+} ActiveQuery;
 typedef struct Exec {
   Device *d;
   const Caps *caps;
@@ -421,6 +448,10 @@ typedef struct Exec {
   KMT_HANDLE bound_pipe;
   bool dirty_pipe, dirty_state, dirty_vb, dirty_ib;
   uint32_t topology_sent;
+  ActiveQuery *active_q;       /* the queries begun and not ended (ended across a flush, then begun again adding to their count) */
+  uint32_t nactive_q, cap_active_q;
+  uint32_t queries_in_stream;  /* (the kernel takes kMaxOcclusionQueries BeginQuery in a stream: the stream is flushed before the limit) */
+  bool finishing;              /* (the last flush of the submission: open queries end there and are not begun again) */
   bool failed;
   VkResult error;
 } Exec;
@@ -453,9 +484,17 @@ static int alloc_index(Exec *x, KMT_HANDLE a) {
   return (int)x->nalloc++;
 }
 
-/* Runs the stream written so far. */
+/* Runs the stream written so far. Queries still open end in it (their counts are written) and, unless this is the last flush of the submission, begin again in the fresh
+ * stream adding to what they counted (kQueryAccumulate). */
 static void flush(Exec *x) {
   if (x->bytes == 0) return;
+  for (uint32_t i = 0; i < x->nactive_q; ++i) {
+    ActiveQuery *q = &x->active_q[i];
+    int idx = alloc_index(x, q->pool->alloc);
+    if (idx < 0) continue;
+    uint32_t w[2] = {(uint32_t)idx, q->offset};
+    if (!packet(x, OP_END_QUERY, w, 2)) x->failed = true;
+  }
   uint8_t args[128];
   memset(args, 0, sizeof args);
   put32(args, 0, x->d->ctx);
@@ -486,10 +525,28 @@ static void flush(Exec *x) {
   x->topology_sent = 0xFFFFFFFFu;
   x->bound_pipe = 0;
   x->depth_bounds_on = false;
+  x->queries_in_stream = 0;
+  if (x->nactive_q && !x->finishing) {
+    for (uint32_t i = 0; i < x->nactive_q; ++i) {
+      ActiveQuery *q = &x->active_q[i];
+      int idx = alloc_index(x, q->pool->alloc);
+      if (idx < 0) {
+        if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+        continue;
+      }
+      uint32_t w[3] = {(uint32_t)idx, q->offset, q->kind | (1u << 16)};      /* kQueryAccumulate */
+      if (!packet(x, OP_BEGIN_QUERY, w, 3)) {
+        x->failed = true;
+        continue;
+      }
+      ++x->queries_in_stream;
+    }
+  }
 }
 
 static bool ensure_room(Exec *x, uint32_t words) {
-  if (x->bytes + words * 4 + 256 <= x->d->dma_bytes && x->nalloc + 8 <= x->d->alloc_entries) return true;
+  /* (the margin leaves room for the EndQuery packets flush() writes for the open queries: 3 words each) */
+  if (x->bytes + words * 4 + 256 + x->nactive_q * 12 <= x->d->dma_bytes && x->nalloc + 8 <= x->d->alloc_entries) return true;
   if (!x->stream_open) {
     flush(x);
     return true;
@@ -1263,6 +1320,65 @@ static void exec_resolve_region(const VkImageResolve *r, Img *src, Img *dst) {
   kmt_unlock(src->dev, src->alloc);
 }
 
+/* vkCmdDrawIndirect / vkCmdDrawIndexedIndirect: the argument array is read when the command buffer runs, after the stream before it has run (so what the GPU
+ * commands before wrote into the buffer is in its memory). Bounds (offset, count, stride) are checked before a single byte is read. */
+static void exec_indirect_draw(Exec *x, const Cmd *c, bool indexed) {
+  Buf *b = (Buf *)(uintptr_t)c->a;
+  const uint64_t off = c->b, stride = c->d, count = c->c;
+  const uint64_t arg = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+  if (!b || !b->mem || count == 0 || stride < arg) return;
+  if (off > b->size || count > (b->size - off) / stride) return;      /* (count * stride cannot wrap: it is at most b->size - off) */
+  bool reopen = x->stream_open;
+  if (reopen) end_stream_pass(x);
+  flush(x);
+  if (reopen && x->rp) begin_stream_pass(x);
+  const uint8_t *base = b->mem->data + b->off + off;
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint8_t *at = base + i * stride;
+    if (indexed) {
+      VkDrawIndexedIndirectCommand cmd;
+      memcpy(&cmd, at, sizeof cmd);
+      do_draw(x, cmd.indexCount, cmd.instanceCount, cmd.firstIndex, cmd.vertexOffset, cmd.firstInstance, true);
+    } else {
+      VkDrawIndirectCommand cmd;
+      memcpy(&cmd, at, sizeof cmd);
+      do_draw(x, cmd.vertexCount, cmd.instanceCount, cmd.firstVertex, 0, cmd.firstInstance, false);
+    }
+  }
+}
+
+/* vkCmdDrawIndirectCount / vkCmdDrawIndexedIndirectCount: the draw count is the 32-bit value in countBuffer at countBufferOffset, clamped to maxDrawCount and
+ * to what the argument buffer holds. */
+static void exec_indirect_draw_count(Exec *x, const Cmd *c, bool indexed) {
+  Buf *b = (Buf *)(uintptr_t)c->a, *cbuf = (Buf *)(uintptr_t)c->c;
+  const uint64_t off = c->b, stride = c->n, count_off = c->d, max = c->e;
+  const uint64_t arg = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+  if (!b || !b->mem || !cbuf || !cbuf->mem || max == 0 || stride < arg) return;
+  if (count_off > cbuf->size || cbuf->size - count_off < 4) return;
+  if (off > b->size) return;
+  bool reopen = x->stream_open;
+  if (reopen) end_stream_pass(x);
+  flush(x);
+  if (reopen && x->rp) begin_stream_pass(x);
+  uint32_t n = 0;
+  memcpy(&n, cbuf->mem->data + cbuf->off + count_off, 4);
+  if ((uint64_t)n > max) n = (uint32_t)max;
+  if ((uint64_t)n > (b->size - off) / stride) n = (uint32_t)((b->size - off) / stride);
+  const uint8_t *base = b->mem->data + b->off + off;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint8_t *at = base + (uint64_t)i * stride;
+    if (indexed) {
+      VkDrawIndexedIndirectCommand cmd;
+      memcpy(&cmd, at, sizeof cmd);
+      do_draw(x, cmd.indexCount, cmd.instanceCount, cmd.firstIndex, cmd.vertexOffset, cmd.firstInstance, true);
+    } else {
+      VkDrawIndirectCommand cmd;
+      memcpy(&cmd, at, sizeof cmd);
+      do_draw(x, cmd.vertexCount, cmd.instanceCount, cmd.firstVertex, 0, cmd.firstInstance, false);
+    }
+  }
+}
+
 static void run_cmds(Exec *x, CmdBuf *cb);
 
 static void exec_one(Exec *x, const Cmd *c) {
@@ -1411,6 +1527,83 @@ static void exec_one(Exec *x, const Cmd *c) {
     case C_DRAW_INDEXED:
       do_draw(x, (uint32_t)c->a, (uint32_t)c->b, (uint32_t)c->c, (int)(uint32_t)c->d, (uint32_t)c->e, true);
       break;
+    case C_DRAW_INDIRECT:
+      exec_indirect_draw(x, c, false);
+      break;
+    case C_DRAW_INDEXED_INDIRECT:
+      exec_indirect_draw(x, c, true);
+      break;
+    case C_DRAW_INDIRECT_COUNT:
+      exec_indirect_draw_count(x, c, false);
+      break;
+    case C_DRAW_INDEXED_INDIRECT_COUNT:
+      exec_indirect_draw_count(x, c, true);
+      break;
+    case C_BEGIN_QUERY: {
+      QueryPool *p = (QueryPool *)(uintptr_t)c->a;
+      const uint32_t q = (uint32_t)c->b;
+      if (!p || p->type == VK_QUERY_TYPE_TIMESTAMP || q >= p->count) break;
+      bool open = false;
+      for (uint32_t i = 0; i < x->nactive_q; ++i)
+        if (x->active_q[i].pool == p && x->active_q[i].query == q) open = true;
+      if (open) break;      /* (a query begun again while open: nothing to do) */
+      /* The kernel takes kMaxOcclusionQueries BeginQuery packets in a stream: flush before the limit. (flush re-begins the open queries, adding them to the new stream.) */
+      if (x->queries_in_stream + x->nactive_q + 8 >= 200) flush(x);
+      if (x->queries_in_stream >= 250 || x->nactive_q >= 64) {
+        if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+        break;
+      }
+      if (x->nactive_q == x->cap_active_q) {
+        uint32_t ncap = x->cap_active_q ? x->cap_active_q * 2 : 16;
+        if (ncap > 64) ncap = 64;
+        ActiveQuery *grown = vk_alloc(sizeof(ActiveQuery) * ncap);
+        if (!grown) {
+          if (!x->error) x->error = VK_ERROR_OUT_OF_HOST_MEMORY;
+          break;
+        }
+        if (x->active_q) memcpy(grown, x->active_q, sizeof(ActiveQuery) * x->nactive_q);
+        vk_free(x->active_q);
+        x->active_q = grown, x->cap_active_q = ncap;
+      }
+      int idx = alloc_index(x, p->alloc);
+      if (idx < 0) {
+        if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+        break;
+      }
+      ActiveQuery aq;
+      aq.pool = p, aq.query = q, aq.kind = p->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 11u : 0u, aq.offset = q * p->stride;
+      uint32_t w[3] = {(uint32_t)idx, aq.offset, aq.kind};
+      if (!packet(x, OP_BEGIN_QUERY, w, 3)) {
+        x->failed = true;
+        break;
+      }
+      ++x->queries_in_stream;
+      x->active_q[x->nactive_q++] = aq;
+      break;
+    }
+    case C_END_QUERY: {
+      QueryPool *p = (QueryPool *)(uintptr_t)c->a;
+      const uint32_t q = (uint32_t)c->b;
+      if (!p || q >= p->count) break;
+      uint32_t found = 0xFFFFFFFFu;
+      for (uint32_t i = 0; i < x->nactive_q; ++i)
+        if (x->active_q[i].pool == p && x->active_q[i].query == q) found = i;
+      if (found == 0xFFFFFFFFu) break;      /* (a query that was not begun: nothing was counted) */
+      ActiveQuery aq = x->active_q[found];
+      int idx = alloc_index(x, p->alloc);
+      if (idx < 0) {
+        if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+        break;
+      }
+      uint32_t w[2] = {(uint32_t)idx, aq.offset};
+      if (!packet(x, OP_END_QUERY, w, 2)) {
+        x->failed = true;
+        break;
+      }
+      p->available[q] = 1;
+      x->active_q[found] = x->active_q[--x->nactive_q];
+      break;
+    }
     case C_COPY_BUF: {
       flush(x);
       Buf *src = (Buf *)(uintptr_t)c->a, *dst = (Buf *)(uintptr_t)c->b;
@@ -1615,14 +1808,15 @@ static void exec_one(Exec *x, const Cmd *c) {
       break;
     case C_RESET_QUERIES: {
       QueryPool *p = (QueryPool *)(uintptr_t)c->a;
-      for (uint64_t q = c->b; p && q < c->b + c->c && q < p->count; ++q) p->available[q] = 0;
+      if (p && c->b <= p->count && c->c <= p->count - c->b)
+        for (uint64_t q = c->b; q < c->b + c->c; ++q) p->available[q] = 0;
       break;
     }
     case C_TIMESTAMP: {
       /* (inside a pass the stream is still being written: the time is when the draws before it have been sent, not run) */
       QueryPool *p = (QueryPool *)(uintptr_t)c->a;
       if (!x->stream_open) flush(x);
-      if (p && c->b < p->count) p->value[c->b] = now_ns(), p->available[c->b] = 1;
+      if (p && p->type == VK_QUERY_TYPE_TIMESTAMP && c->b < p->count) p->value[c->b] = now_ns(), p->available[c->b] = 1;
       break;
     }
     case C_COPY_QUERIES: {
@@ -1651,10 +1845,13 @@ static VkResult submit_cmdbuf(Device *d, CmdBuf *cb) {
   x->d = d, x->caps = &d->pd->caps;
   x->dirty_pipe = x->dirty_state = true;
   x->topology_sent = 0xFFFFFFFFu;
+  x->finishing = false;
   run_cmds(x, cb);
+  x->finishing = true;      /* (queries left open end in the last stream but are not begun again) */
   end_stream_pass(x);
   flush(x);
   for (uint32_t i = 0; i < x->ntemps; ++i) kmt_free(d, x->temps[i]);
+  vk_free(x->active_q);
   VkResult result = cb->error != VK_SUCCESS ? cb->error : x->error != VK_SUCCESS ? x->error : (x->failed || cb->failed) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
   vk_free(x);
   return result;
