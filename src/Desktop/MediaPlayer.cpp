@@ -32,7 +32,7 @@ using filesystem::OpenMode;
 using filesystem::Status;
 
 namespace {
-const char kMediaExtensions[] = "wav;aif;aiff;au;flac;ogg;mp3;aac;m4a;mid;midi;kar;rmi;avi;mp4;m4v;mov;webm;mkv;weba;mka;opus;gif;apng;webp;y4m";
+const char kMediaExtensions[] = "wav;aif;aiff;au;flac;ogg;mp3;aac;m4a;mid;midi;kar;rmi;avi;mp4;m4v;mov;3gp;3g2;f4v;webm;mkv;weba;mka;opus;gif;apng;webp;y4m;ivf;mpg;mpeg;mpe;ts;m2ts;mts;vob;ogv;ogm;flv;m2v;m1v;mpv;h264;264";
 const FileDialog::Filter kFilters[] = {{"Media files", kMediaExtensions}, {"All files", "*"}};
 constexpr const char* kNothingOpen = "Choose File > Open to play a sound or video file.";
 
@@ -353,8 +353,10 @@ bool MediaPlayer::open_source(StringView name) {
   uint8_t head[16384];
   const uint64_t got = source.read(0, ByteView(head, source.size() < sizeof head ? source.size() : sizeof head));
   const media::AudioFileFormat format = media::detect_audio_format(ConstByteView(head, got));
-  // Sound first, except MP4 and WebM (which may hold a movie): that is tried as video, then as sound.
-  const bool try_video = format == media::AudioFileFormat::Unknown || format == media::AudioFileFormat::Mp4 || format == media::AudioFileFormat::Webm;
+  // Sound first, except files that hold a movie (MP4, WebM and the other video containers, whatever codec comes first): that is tried as video,
+  // then as sound.
+  const bool try_video = format == media::AudioFileFormat::Unknown || format == media::AudioFileFormat::Mp4 || format == media::AudioFileFormat::Webm ||
+                         media::detect_video_file(ConstByteView(head, got)) != media::VideoFileFormat::Unknown;
   video::OpenResult video_result = video::OpenResult::Unsupported;
   if (try_video && video_player_) {
     video_result = video_player_->open_media(source);

@@ -1664,9 +1664,14 @@ add_executable(BOOTX64
   src/Media/MseHub.cpp
   src/Media/Eme.cpp
   src/Media/VideoFiles.cpp
+  src/Media/VideoContainer.cpp
   src/Media/MediaCodecs.cpp
   src/Video/AviFile.cpp
   src/Video/AviWriter.cpp
+  src/Video/OggFile.cpp
+  src/Video/MpegStreamFile.cpp
+  src/Video/FlvFile.cpp
+  src/Video/IvfFile.cpp
   src/Video/VideoPlayer.cpp
   src/Hardware/VideoCodec/VideoTypes.cpp
   src/Hardware/VideoCodec/VideoFrameBuffer.cpp
@@ -1897,6 +1902,7 @@ add_executable(BOOTX64
   src/Hardware/VideoCodec/Intel/IntelAv1Session.cpp
   src/Hardware/VideoCodec/Intel/IntelMediaVideoEngine.cpp
   src/Hardware/VideoCodec/Software/SoftwareVideoCodec.cpp
+  src/Hardware/VideoCodec/Software/Theora.cpp
   src/Hardware/Printer/PrinterTypes.cpp
   src/Hardware/Printer/Halftone.cpp
   src/Hardware/Printer/PrintJob.cpp

@@ -29,6 +29,7 @@
 #include "Media/ByteSource.hpp"
 #include "Media/Image.hpp"
 #include "Media/Mp4.hpp"
+#include "Media/VideoContainer.hpp"
 #include "Media/Webm.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "Video/AviFile.hpp"
@@ -45,8 +46,8 @@ enum class OpenResult : uint8_t {
   OutOfMemory,
 };
 
-// Plays an AVI file (or, with open_media(), an MP4 / MOV file with H.264, VP9 or AV1 video, a WebM / Matroska file with VP8, VP9 or AV1 video and Opus or Vorbis sound, or a GIF, APNG, animated WebP or Y4M file -
-// decoded up front into frames that carry their own durations, and silent): the picture through a video decoder session from the machine's codec devices,
+// Plays an AVI file (or, with open_media(), an MP4 / MOV / 3GP file, a WebM / Matroska file, an Ogg Theora file, an MPEG transport or program stream, FLV, IVF, raw MPEG/H.264 video, or a GIF, APNG, animated WebP or Y4M file -
+// the last four decoded up front into frames that carry their own durations, and silent): the picture through a video decoder session from the machine's codec devices,
 // the sound (if the file has PCM audio and a mixer is given) through an audio::AudioPlayer. The sound is the clock
 // while it plays - the picture follows it, skipping frames when decoding falls behind - and with no sound the picture
 // follows the system clock. update() does the work and must be called often (every 10 ms or so) while playing, or
@@ -135,6 +136,7 @@ class VideoPlayer {
   OpenResult open_images();
   OpenResult open_mp4(media::IByteSource& source);
   OpenResult open_webm(media::IByteSource& source);
+  OpenResult open_container(media::IByteSource& source, media::VideoFileFormat format);
   OpenResult finish_avi();
   bool open_y4m_stream(media::IByteSource& source, OpenResult* result);
   int64_t y4m_start_us(uint64_t frame) const { return static_cast<int64_t>((frame * 1000 * y4m_rate_den_ / y4m_rate_num_) * 1000); }
@@ -144,6 +146,7 @@ class VideoPlayer {
   bool seq_build_avi();
   bool seq_build_mp4(const media::Mp4Track& track);
   bool seq_build_webm(const media::WebmTrack& track);
+  bool seq_build_container();
   void seq_clear();
   void open_audio();
   void start_audio(audio::IPcmSource* source);
@@ -187,7 +190,7 @@ class VideoPlayer {
   bool image_mode_ = false;
   // Streams whose pictures come out of the decoder later than they go in (H.264): packets are fed in decode order, and
   // the pictures come back in display order, each display position being a "frame" for the player.
-  enum class SeqSource : uint8_t { None, Avi, Mp4, Webm };
+  enum class SeqSource : uint8_t { None, Avi, Mp4, Webm, Container };
   SeqSource seq_source_ = SeqSource::None;
   media::Mp4File mp4_a_, mp4_b_;     // (two, so that continue_media() can read the new file before it lets go of the old one)
   media::Mp4File* mp4_ = &mp4_a_;    // the one of the file that is open
@@ -195,6 +198,9 @@ class VideoPlayer {
   const media::Mp4Track* mp4_track_ = nullptr;
   media::WebmFile webm_;
   const media::WebmTrack* webm_track_ = nullptr;
+  UniquePointer<media::VideoContainerFile> container_;
+  const media::ContainerAudioTrack* container_audio_ = nullptr;
+  int64_t container_origin_us_ = 0;
   int64_t webm_origin_us_ = 0;       // the time of the first picture in the file: the video starts there
   bool seq_one_to_one_ = false;      // a decoder that gives its picture (if the packet shows one) at once: a packet without a picture is a hidden frame
   List<uint32_t> seq_dec_of_rank_;  // decode index of the frame at each display position

@@ -17,6 +17,7 @@
  */
 
 #include "Media/AudioStreaming.hpp"
+#include "Media/VideoContainer.hpp"
 #include "Midi/MidiStream.hpp"
 #include "Media/Audio/Pcm.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -408,7 +409,174 @@ UniquePointer<audio::IPcmSource> open_decoded_stream(IByteSource& source, alloca
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 
+// The sound packets of a container as one continuous byte stream (AAC packets from FLV are wrapped in ADTS).
+class ContainerAudioByteSource final : public IByteSource {
+ public:
+  ContainerAudioByteSource(const VideoContainerFile& container, IByteSource& source, allocators::IAllocator& allocator)
+      : container_(container), source_(source), track_(*container.audio()), allocator_(allocator), starts_(allocator), scratch_(allocator) {
+    parse_config();
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < track_.samples.count(); ++i) {
+      starts_.push_back(at);
+      at += uint64_t{track_.samples[i].size} + (adts_ ? 7 : 0);
+      if (at < uint64_t{track_.samples[i].size}) {   // (overflow: refuse the whole stream)
+        total_ = 0;
+        return;
+      }
+    }
+    total_ = at;
+  }
+  const ContainerAudioTrack* track() const { return &track_; }
+  uint64_t size() const override { return total_; }
+  uint64_t read(uint64_t offset, ByteView out) override {
+    if (offset >= total_ || track_.samples.count() == 0) return 0;
+    uint64_t done = 0;
+    while (done < out.size() && offset + done < total_) {
+      const uint64_t pos = offset + done;
+      uint32_t lo = 0, hi = static_cast<uint32_t>(track_.samples.count());
+      while (lo + 1 < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (starts_[mid] <= pos) lo = mid;
+        else hi = mid;
+      }
+      const uint32_t idx = lo;
+      const uint64_t within = pos - starts_[idx];
+      const uint32_t raw = track_.samples[idx].size;
+      const uint32_t per = raw + (adts_ ? 7 : 0);
+      uint64_t part = per - within;
+      if (part > out.size() - done) part = out.size() - done;
+      uint64_t copied = 0;
+      if (adts_ && within < 7) {
+        uint8_t h[7];
+        adts_header(raw, h);
+        const uint64_t n = 7 - within < part ? 7 - within : part;
+        out.subview(done, n).copy_from(ConstByteView(h + within, n));
+        copied += n;
+      }
+      if (copied < part) {
+        if (!load(idx)) return done + copied;
+        const ConstByteView payload = scratch_.view();
+        const uint64_t skip = within + copied - (adts_ ? 7 : 0);
+        if (skip < payload.size()) {
+          uint64_t n = payload.size() - skip;
+          if (n > part - copied) n = part - copied;
+          out.subview(done + copied, n).copy_from(payload.subview(skip, n));
+          copied += n;
+        }
+      }
+      done += copied;
+      if (copied == 0) break;
+    }
+    return done;
+  }
+
+ private:
+  void parse_config() {
+    if (track_.codec != ContainerAudioCodec::Aac) return;
+    // A packet that already begins with an ADTS sync word is not wrapped again.
+    uint8_t first[2] = {};
+    if (track_.samples.count() > 0 && track_.samples[0].size >= 2 &&
+        read_exact(source_, track_.samples[0].offset, ByteView(first)) && first[0] == 0xFF && (first[1] & 0xF6) == 0xF0)
+      return;
+    const ConstByteView cfg = track_.config.view();
+    if (cfg.size() < 2) return;
+    uint64_t bitpos = 0;
+    auto take = [&](uint32_t count) -> uint32_t {
+      uint32_t v = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t byte = bitpos / 8;
+        const uint32_t bit = 7 - static_cast<uint32_t>(bitpos % 8);
+        const uint32_t value = byte < cfg.size() ? (cfg[byte] >> bit) & 1u : 0;
+        v = (v << 1) | value;
+        ++bitpos;
+      }
+      return v;
+    };
+    uint32_t aot = take(5);
+    if (aot == 31) aot = 32 + take(6);
+    const uint32_t freq = take(4);
+    uint32_t rate = track_.sample_rate;
+    if (freq == 15) {
+      rate = take(24);
+      if (rate == 0) return;
+    }
+    const uint32_t channels = take(4);
+    uint32_t freq_index = 15;
+    static const uint32_t kRates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    for (uint32_t i = 0; i < 13; ++i)
+      if (kRates[i] == rate) {
+        freq_index = i;
+        break;
+      }
+    if (freq < 13) freq_index = freq;
+    if (freq_index >= 13) return;
+    profile_ = aot >= 1 && aot <= 4 ? static_cast<uint8_t>(aot - 1) : 1;
+    freq_index_ = static_cast<uint8_t>(freq_index);
+    const uint32_t ch = channels ? channels : track_.channels;
+    channel_config_ = static_cast<uint8_t>(ch > 7 ? 7 : ch);
+    adts_ = true;
+  }
+  void adts_header(uint32_t payload, uint8_t* h) const {
+    const uint32_t frame = payload + 7;
+    h[0] = 0xFF;
+    h[1] = 0xF1;   // MPEG-4, layer 0, no CRC
+    h[2] = static_cast<uint8_t>(((profile_ & 3u) << 6) | ((freq_index_ & 0xFu) << 2) | ((channel_config_ >> 2) & 1u));
+    h[3] = static_cast<uint8_t>(((channel_config_ & 3u) << 6) | ((frame >> 11) & 3u));
+    h[4] = static_cast<uint8_t>((frame >> 3) & 0xFFu);
+    h[5] = static_cast<uint8_t>(((frame & 7u) << 5) | 0x1Fu);
+    h[6] = 0xFC;
+  }
+  bool load(uint32_t index) {
+    if (cached_ == index) return true;
+    if (!container_.read_audio_sample(source_, index, &scratch_)) return false;
+    cached_ = index;
+    return true;
+  }
+
+  const VideoContainerFile& container_;
+  IByteSource& source_;
+  const ContainerAudioTrack& track_;
+  allocators::IAllocator& allocator_;
+  List<uint64_t> starts_;
+  ByteBuffer scratch_;
+  uint64_t total_ = 0;
+  uint32_t cached_ = 0xFFFFFFFFu;
+  bool adts_ = false;
+  uint8_t profile_ = 1, freq_index_ = 4, channel_config_ = 2;
+};
+
+class ContainerAudioStream final : public audio::IPcmSource {
+ public:
+  ContainerAudioStream(const VideoContainerFile& container, IByteSource& source, allocators::IAllocator& allocator)
+      : allocator_(allocator), bytes_(container, source, allocator) {}
+  bool open() {
+    if (!bytes_.size()) return false;
+    const ContainerAudioTrack* track = bytes_.track();
+    if (!track) return false;
+    if (track->codec == ContainerAudioCodec::Aac) stream_ = open_aac_stream(bytes_, allocator_);
+    else if (track->codec == ContainerAudioCodec::MpegAudio) stream_ = open_mp3_stream(bytes_, allocator_);
+    if (!stream_) stream_ = open_decoded_stream(bytes_, allocator_);
+    return stream_ && stream_->frame_count() > 0 && stream_->format().valid();
+  }
+  audio::StreamFormat format() const override { return stream_ ? stream_->format() : audio::StreamFormat(); }
+  uint64_t frame_count() const override { return stream_ ? stream_->frame_count() : 0; }
+  uint32_t read(uint64_t frame, ByteView out) override { return stream_ ? stream_->read(frame, out) : 0; }
+
+ private:
+  allocators::IAllocator& allocator_;
+  ContainerAudioByteSource bytes_;
+  UniquePointer<audio::IPcmSource> stream_;
+};
+
 }  // namespace
+
+UniquePointer<audio::IPcmSource> open_container_audio_stream(const VideoContainerFile& container, IByteSource& source, allocators::IAllocator& allocator) {
+  UniquePointer<audio::IPcmSource> none;
+  if (!container.audio() || container.audio()->samples.count() == 0 || container.audio()->codec == ContainerAudioCodec::Unknown) return none;
+  UniquePointer<ContainerAudioStream> stream = UniquePointer<ContainerAudioStream>::make(allocator, container, source, allocator);
+  if (!stream || !stream->open()) [[unlikely]] return none;
+  return UniquePointer<audio::IPcmSource>(util::move(stream));
+}
 
 UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocators::IAllocator& allocator, AudioFileFormat* detected) {
   UniquePointer<audio::IPcmSource> none;
@@ -443,7 +611,28 @@ UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocato
     case AudioFileFormat::Caf:
     case AudioFileFormat::Speex: return open_decoded_stream(source, allocator);
     case AudioFileFormat::Midi: return midi::open_midi_stream(source, allocator);   // (in software; the media player offers MIDI hardware first)
-    default: return none;
+    default: {
+      // An Ogg video file starts with its Theora stream, so the first page is not a sound header. Pick the Vorbis, Opus, FLAC or Speex
+      // stream pages inside it.
+      const ConstByteView h = head.view();
+      if (h.size() >= 4 && h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') {
+        auto has = [&](const char* tag, uint64_t n) {
+          if (h.size() < n) return false;
+          for (uint64_t i = 0; i + n <= h.size(); ++i) {
+            bool same = true;
+            for (uint64_t k = 0; k < n; ++k)
+              if (h[i + k] != static_cast<uint8_t>(tag[k])) { same = false; break; }
+            if (same) return true;
+          }
+          return false;
+        };
+        if (has("\x01vorbis", 7)) return open_vorbis_stream(source, allocator);
+        if (has("OpusHead", 8)) return open_opus_stream(source, allocator);
+        if (has("Speex   ", 8)) return open_decoded_stream(source, allocator);
+        if (has("\x7f" "FLAC", 5)) return open_decoded_stream(source, allocator);
+      }
+      return none;
+    }
   }
 }
 

@@ -127,7 +127,18 @@ class OpusPageReader {
       if (++guard > 1u << 24) return false;
       const uint64_t next = pos + page.size();
       if (!have_serial) {
-        if (!(page.flags & 2)) return false;  // the first page must begin a stream
+        // (an Ogg file may hold other logical streams first, such as Theora in a video: pick the Opus one)
+        if (!(page.flags & 2) || page.segments == 0) {
+          pos = next;
+          continue;
+        }
+        if (!read_body(page)) [[unlikely]] return false;
+        const uint32_t first_len = page.lacing[0];
+        if (first_len < 8 || body_.size() < 8 || body_.view()[0] != 'O' || body_.view()[1] != 'p' || body_.view()[2] != 'u' || body_.view()[3] != 's' ||
+            body_.view()[4] != 'H' || body_.view()[5] != 'e' || body_.view()[6] != 'a' || body_.view()[7] != 'd') {
+          pos = next;
+          continue;
+        }
         serial = page.serial;
         have_serial = true;
       }

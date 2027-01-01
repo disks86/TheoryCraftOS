@@ -18,6 +18,7 @@
 
 #include "Desktop/FileProperties.hpp"
 #include "Desktop/DirectoryListing.hpp"
+#include "Media/VideoContainer.hpp"
 #include "Desktop/FileByteSource.hpp"
 #include "Desktop/FileStatus.hpp"
 #include "Desktop/FileTransfer.hpp"
@@ -523,6 +524,15 @@ void FileProperties::add_video(StringView path, ConstByteView head, uint64_t siz
     append_duration(&text, webm.duration_us() > 0 ? static_cast<uint64_t>(webm.duration_us() / 1000) : 0);
     add_row("Length", text.view());
     if (audio) add_audio_line(audio->sample_rate, audio->channels);
+  } else {
+    UniquePointer<media::VideoContainerFile> container = media::open_video_container(source, format, allocator());
+    if (!container) return;
+    append_pixels(&text, container->width(), container->height());
+    add_row("Dimensions", text.view());
+    text.clear();
+    append_duration(&text, container->duration_us() > 0 ? static_cast<uint64_t>(container->duration_us() / 1000) : 0);
+    add_row("Length", text.view());
+    if (const media::ContainerAudioTrack* audio = container->audio()) add_audio_line(audio->sample_rate, audio->channels);
   }
 }
 

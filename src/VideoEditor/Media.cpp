@@ -48,9 +48,10 @@ bool read_all(media::IByteSource& source, uint64_t limit, ByteBuffer* out, Probe
   return true;
 }
 
-// The sound of a file: an AVI file's own stream, or what open_audio_stream() makes of the file.
-UniquePointer<audio::IPcmSource> open_sound(media::IByteSource& file, bool avi, UniquePointer<video::AviFile>* avi_file, allocators::IAllocator& allocator) {
-  if (avi) {
+// The sound of a file: an AVI file's own stream, a container reader's sound track, or what open_audio_stream() makes of the file.
+UniquePointer<audio::IPcmSource> open_sound(media::IByteSource& file, media::VideoFileFormat format, UniquePointer<video::AviFile>* avi_file,
+                                            UniquePointer<media::VideoContainerFile>* container_out, allocators::IAllocator& allocator) {
+  if (format == media::VideoFileFormat::Avi) {
     UniquePointer<video::AviFile> reader = UniquePointer<video::AviFile>::make(allocator, allocator);
     if (!reader || !reader->open(file)) return UniquePointer<audio::IPcmSource>();
     const video::AviAudioInfo& info = reader->audio();
@@ -59,6 +60,19 @@ UniquePointer<audio::IPcmSource> open_sound(media::IByteSource& file, bool avi, 
     if (pcm && avi_file) *avi_file = static_cast<UniquePointer<video::AviFile>&&>(reader);
     else if (pcm) pcm.reset();   // (nobody to keep the reader it reads from)
     return pcm;
+  }
+  if (format == media::VideoFileFormat::Ogg || format == media::VideoFileFormat::MpegTs || format == media::VideoFileFormat::MpegPs ||
+      format == media::VideoFileFormat::Ivf || format == media::VideoFileFormat::Flv || format == media::VideoFileFormat::MpegVideo) {
+    UniquePointer<media::VideoContainerFile> reader = media::open_video_container(file, format, allocator);
+    if (reader && reader->audio()) {
+      UniquePointer<audio::IPcmSource> pcm = media::open_container_audio_stream(*reader, file, allocator);
+      if (pcm && container_out) {
+        *container_out = util::move(reader);
+        return pcm;
+      }
+    }
+    if (format == media::VideoFileFormat::Ogg) return media::open_audio_stream(file, allocator);   // (the audio layer reads the Vorbis/Opus stream pages)
+    return UniquePointer<audio::IPcmSource>();
   }
   return media::open_audio_stream(file, allocator);
 }
@@ -110,7 +124,8 @@ ProbeResult probe_media(const MediaServices& services, StringView path, allocato
         const uint32_t frames = player.frame_count();
         player.close();
         UniquePointer<video::AviFile> avi;
-        UniquePointer<audio::IPcmSource> sound = open_sound(*file, video_format == media::VideoFileFormat::Avi, &avi, allocator);
+        UniquePointer<media::VideoContainerFile> container;
+        UniquePointer<audio::IPcmSource> sound = open_sound(*file, video_format, &avi, &container, allocator);
         out->has_audio = sound && usable_format(sound->format()) && sound->frame_count() > 0;
         out->has_video = true;
         if (frames <= 1 && !out->has_audio) {
@@ -156,6 +171,7 @@ MediaSource::MediaSource(allocators::IAllocator& allocator) : allocator_(allocat
 MediaSource::~MediaSource() {
   // (in this order: the readers go before the files they read)
   sound_.reset();
+  sound_container_.reset();
   avi_.reset();
   player_.reset();
   sound_file_.reset();
@@ -170,7 +186,7 @@ UniquePointer<MediaSource> MediaSource::open(const MediaItem& item, const MediaS
   if (!s) [[unlikely]] return none;
   s->file_ = services.files->open(item.path.view());
   if (!s->file_) return none;
-  bool avi = false;
+  media::VideoFileFormat video_format = media::VideoFileFormat::Unknown;
   if (item.kind == MediaKind::Picture) {
     ByteBuffer data(allocator);
     ProbeResult why = ProbeResult::Ok;
@@ -187,14 +203,14 @@ UniquePointer<MediaSource> MediaSource::open(const MediaItem& item, const MediaS
     ByteBuffer head(allocator);
     const uint64_t wanted = s->file_->size() < kHeadBytes ? s->file_->size() : kHeadBytes;
     if (!head.append_filled(wanted, [&](ByteView v) { return media::read_exact(*s->file_, 0, v); })) return none;
-    avi = media::detect_video_file(head.view()) == media::VideoFileFormat::Avi;
+    video_format = media::detect_video_file(head.view());
     s->player_ = UniquePointer<video::VideoPlayer>::make(allocator, *services.clock, *services.codecs, allocator);
     if (!s->player_ || s->player_->open_media(*s->file_) != video::OpenResult::Ok) return none;
     if (!item.has_audio) return s;
   }
   // The sound reads the file through a source of its own (its decoder and the picture's go to different places in it).
   s->sound_file_ = services.files->open(item.path.view());
-  if (s->sound_file_) s->sound_ = open_sound(*s->sound_file_, avi, &s->avi_, allocator);
+  if (s->sound_file_) s->sound_ = open_sound(*s->sound_file_, video_format, &s->avi_, &s->sound_container_, allocator);
   if (s->sound_ && usable_format(s->sound_->format())) {
     const audio::StreamFormat f = s->sound_->format();
     s->rate_ = f.sample_rate;

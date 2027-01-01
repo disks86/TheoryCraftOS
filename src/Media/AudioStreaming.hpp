@@ -34,7 +34,12 @@
 
 namespace media {
 
+class VideoContainerFile;
+
 UniquePointer<audio::IPcmSource> open_audio_stream(IByteSource& source, allocators::IAllocator& allocator, AudioFileFormat* detected = nullptr);
+
+// The sound track of a container opened by open_video_container() (MPEG audio or AAC), decoded as it plays.
+UniquePointer<audio::IPcmSource> open_container_audio_stream(const VideoContainerFile& container, IByteSource& source, allocators::IAllocator& allocator);
 
 // The pieces open_audio_stream() is made of; each returns null if the file is not that kind of sound (or is damaged).
 UniquePointer<audio::IPcmSource> open_wav_stream(IByteSource& source, allocators::IAllocator& allocator);

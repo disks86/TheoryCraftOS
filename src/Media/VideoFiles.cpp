@@ -77,6 +77,12 @@ const char* video_file_format_name(VideoFileFormat format) {
     case VideoFileFormat::AnimatedWebp: return "animated WebP";
     case VideoFileFormat::Mp4: return "MP4";
     case VideoFileFormat::Webm: return "WebM";
+    case VideoFileFormat::Ogg: return "Ogg Theora";
+    case VideoFileFormat::MpegTs: return "MPEG transport stream";
+    case VideoFileFormat::MpegPs: return "MPEG program stream";
+    case VideoFileFormat::Ivf: return "IVF";
+    case VideoFileFormat::Flv: return "FLV";
+    case VideoFileFormat::MpegVideo: return "MPEG video";
     default: return "unknown";
   }
 }
@@ -86,6 +92,25 @@ VideoFileFormat detect_video_file(ConstByteView data) {
   if (starts_with(data, "YUV4MPEG2 ")) return VideoFileFormat::Y4m;
   if (looks_like_mp4(data)) return VideoFileFormat::Mp4;
   if (looks_like_webm(data)) return VideoFileFormat::Webm;
+  if (starts_with(data, "OggS")) {   // (only an Ogg with a Theora video stream: other Ogg files are sound)
+    for (uint64_t i = 0; i + 7 <= data.size(); ++i)
+      if (data[i] == 0x80 && starts_with(data.subview(i + 1, data.size() - i - 1), "theora")) return VideoFileFormat::Ogg;
+    return VideoFileFormat::Unknown;
+  }
+  if (starts_with(data, "DKIF")) return VideoFileFormat::Ivf;
+  if (data.size() >= 4 && data[0] == 'F' && data[1] == 'L' && data[2] == 'V' && data[3] == 1) return VideoFileFormat::Flv;
+  if (data.size() >= 188 && data[0] == 0x47 && (data.size() < 376 || (data[188] == 0x47 && (data.size() < 752 || data[376] == 0x47)))) return VideoFileFormat::MpegTs;
+  if (data.size() >= 192 && data[4] == 0x47 && (data.size() < 384 || (data[196] == 0x47 && (data.size() < 576 || data[388] == 0x47)))) return VideoFileFormat::MpegTs;
+  if (data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0xBA) return VideoFileFormat::MpegPs;
+  // MPEG and H.264 start codes: 00 00 01 xx, with optional leading zero bytes (Annex B allows them, and files often begin with a four-byte start code).
+  for (uint32_t at = 0; at < 16 && at + 4 <= data.size() && at < 2; ++at) {
+    if (data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1) {
+      const uint8_t code = data[at + 3];
+      if (code == 0xB3) return VideoFileFormat::MpegVideo;   // MPEG-1/2 sequence header
+      // H.264 Annex B (SPS/PPS/IDR/...): the NAL unit type is the low 5 bits, with the forbidden bit clear.
+      if ((code & 0x80) == 0 && (code & 0x1F) >= 1 && (code & 0x1F) <= 23) return VideoFileFormat::MpegVideo;
+    }
+  }
   const ImageFormat image = detect_image_format(data);
   if (image == ImageFormat::Gif) return VideoFileFormat::Gif;
   if (image == ImageFormat::Png && is_apng(data)) return VideoFileFormat::Apng;

@@ -31,6 +31,7 @@
 #include "Hardware/VideoCodec/SystemVideoCodecs.hpp"
 #include "Media/ByteSource.hpp"
 #include "Media/Image.hpp"
+#include "Media/VideoContainer.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "Video/AviFile.hpp"
@@ -93,6 +94,7 @@ class MediaSource {
   UniquePointer<media::IByteSource> sound_file_;
   UniquePointer<video::VideoPlayer> player_;
   UniquePointer<video::AviFile> avi_;          // an AVI file's sound
+  UniquePointer<media::VideoContainerFile> sound_container_;   // the container reader its sound comes from
   UniquePointer<audio::IPcmSource> sound_;
   media::Image still_;
   ByteBuffer raw_;                              // a read of the sound in the file's own layout

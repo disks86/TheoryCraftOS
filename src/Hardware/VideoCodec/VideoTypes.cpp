@@ -33,6 +33,7 @@ const char* codec_name(VideoCodec codec) {
     case VideoCodec::Vc1: return "VC-1";
     case VideoCodec::Mpeg4: return "MPEG-4";
     case VideoCodec::H263: return "H.263";
+    case VideoCodec::Theora: return "Theora";
   }
   return "?";
 }

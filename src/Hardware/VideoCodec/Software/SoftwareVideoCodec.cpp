@@ -28,6 +28,7 @@
 #include "Hardware/VideoCodec/Software/Av1.hpp"
 #include "Hardware/VideoCodec/Software/Vp8.hpp"
 #include "Hardware/VideoCodec/Software/Vp9.hpp"
+#include "Hardware/VideoCodec/Software/Theora.hpp"
 #include "Hardware/VideoCodec/VideoFrameBuffer.hpp"
 
 namespace hardware {
@@ -360,6 +361,52 @@ class Mpeg4Adapter final : public IVideoDecoder {
   VideoCodecStatistics stats_;
 };
 
+// Decodes Theora: packets are frames; pictures come out in display order, one per frame that shows one.
+class TheoraAdapter final : public IVideoDecoder {
+ public:
+  TheoraAdapter(allocators::IAllocator& allocator, const DecoderConfig& config) : config_(config), dec_(allocator), out_(allocator) {}
+
+  bool prepare() { return config_.codec_config.empty() || dec_.configure(config_.codec_config); }
+
+  VideoCodec codec() const override { return VideoCodec::Theora; }
+  SubmitResult submit(const VideoPacket& packet) override {
+    if (dec_.ready()) return SubmitResult::Full;
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
+      ++stats_.errors;
+      return SubmitResult::Invalid;
+    }
+    ++stats_.packets;
+    stats_.bytes += packet.data.size();
+    return SubmitResult::Accepted;
+  }
+  bool receive(VideoFrame* frame) override {
+    VideoFrame in;
+    if (!dec_.receive(&in)) return false;
+    if (!out_.allocate({in.format.width, in.format.height, config_.output}) || !convert_frame(in, out_)) {
+      ++stats_.errors;
+      return false;
+    }
+    *frame = out_.frame(in.pts_us, in.keyframe);
+    frame->limited_range = in.limited_range && config_.output != PixelFormat::Bgra8888;
+    ++stats_.frames;
+    return true;
+  }
+  void flush() override { dec_.flush(); }
+  void reset() override { dec_.reset(); }
+  VideoFormat output_format() const override {
+    VideoFormat f = dec_.output_format();
+    f.pixel_format = config_.output;
+    return f;
+  }
+  VideoCodecStatistics statistics() const override { return stats_; }
+
+ private:
+  DecoderConfig config_;
+  TheoraDecoder dec_;
+  VideoFrameBuffer out_;
+  VideoCodecStatistics stats_;
+};
+
 // Decodes VP8: a packet is one frame (as WebM and IVF store them); a picture comes out per packet that shows one.
 class Vp8Adapter final : public IVideoDecoder {
  public:
@@ -663,6 +710,11 @@ UniquePointer<IVideoDecoder> SoftwareVideoCodec::create_decoder(const DecoderCon
   if (config.codec == VideoCodec::Mpeg4 || config.codec == VideoCodec::H263) {
     UniquePointer<Mpeg4Adapter> mpeg4 = UniquePointer<Mpeg4Adapter>::make(allocator_, allocator_, config);
     if (mpeg4 && mpeg4->prepare()) return UniquePointer<IVideoDecoder>(util::move(mpeg4));
+    return UniquePointer<IVideoDecoder>();
+  }
+  if (config.codec == VideoCodec::Theora) {
+    UniquePointer<TheoraAdapter> theora = UniquePointer<TheoraAdapter>::make(allocator_, allocator_, config);
+    if (theora && theora->prepare()) return UniquePointer<IVideoDecoder>(util::move(theora));
     return UniquePointer<IVideoDecoder>();
   }
   if (config.codec == VideoCodec::Vp8) return UniquePointer<IVideoDecoder>(UniquePointer<Vp8Adapter>::make(allocator_, allocator_, config));

@@ -68,7 +68,8 @@ bool has_extension(StringView path, StringView extension) {
   return true;
 }
 
-constexpr StringView kMediaExtensions[] = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".y4m", ".ivf", ".mpg", ".mpeg", ".ts", ".ogv",
+constexpr StringView kMediaExtensions[] = {".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".f4v", ".mkv", ".webm", ".avi", ".y4m", ".ivf", ".mpg", ".mpeg", ".mpe", ".ts", ".m2ts", ".mts", ".vob", ".ogv", ".ogm",
+                                           ".flv", ".m2v", ".m1v", ".mpv", ".h264", ".264",
                                            ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".aif", ".aiff",
                                            ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".qoi", ".tga", ".tif", ".tiff", ".webp", ".ppm", ".pnm"};
 
@@ -86,8 +87,8 @@ StringView folder_of(StringView path) {
   return slash == StringView::npos ? StringView() : slash == 0 ? path.first(1) : path.first(slash);
 }
 const FileDialog::Filter kMediaFilters[] = {{"Videos, Sounds and Pictures",
-                                             "mp4;m4v;mov;mkv;webm;avi;y4m;ivf;mpg;mpeg;ts;ogv;wav;mp3;flac;ogg;opus;m4a;aac;aif;aiff;png;jpg;jpeg;bmp;gif;qoi;tga;tif;tiff;webp;ppm;pnm"},
-                                            {"Videos", "mp4;m4v;mov;mkv;webm;avi;y4m;ivf;mpg;mpeg;ts;ogv"},
+                                             "mp4;m4v;mov;3gp;3g2;f4v;mkv;webm;avi;y4m;ivf;mpg;mpeg;mpe;ts;m2ts;mts;vob;ogv;ogm;flv;m2v;m1v;mpv;h264;264;wav;mp3;flac;ogg;opus;m4a;aac;aif;aiff;png;jpg;jpeg;bmp;gif;qoi;tga;tif;tiff;webp;ppm;pnm"},
+                                            {"Videos", "mp4;m4v;mov;3gp;3g2;f4v;mkv;webm;avi;y4m;ivf;mpg;mpeg;mpe;ts;m2ts;mts;vob;ogv;ogm;flv;m2v;m1v;mpv;h264;264"},
                                             {"Sounds", "wav;mp3;flac;ogg;opus;m4a;aac;aif;aiff"},
                                             {"Pictures", "png;jpg;jpeg;bmp;gif;qoi;tga;tif;tiff;webp;ppm;pnm"},
                                             {"All Files", "*"}};

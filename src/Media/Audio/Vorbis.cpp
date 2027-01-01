@@ -1043,8 +1043,17 @@ class VorbisStream final : public StreamingPcmSource {
       if (pos + size > source_.size()) break;
       const uint32_t page_serial = le32(v.data() + 14);
       if (!have_serial) {
-        serial = page_serial;
-        have_serial = true;
+        // (an Ogg file may hold other logical streams first, such as Theora in a video: pick the Vorbis one)
+        const uint32_t body = 27 + segments;
+        const uint32_t first_len = segments ? v[27] : 0;
+        if ((v[5] & 2) && first_len >= 7 && body + 7 <= v.size() && v[body] == 1 && v[body + 1] == 'v' && v[body + 2] == 'o' && v[body + 3] == 'r' &&
+            v[body + 4] == 'b' && v[body + 5] == 'i' && v[body + 6] == 's') {
+          serial = page_serial;
+          have_serial = true;
+        } else {
+          pos += size;
+          continue;
+        }
       }
       if (page_serial == serial) {
         Page page;

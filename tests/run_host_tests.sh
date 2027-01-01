@@ -516,6 +516,11 @@ for t in "${WANTED[@]}"; do
                       src/Hardware/GraphicsProcessingUnit/AMD/Gcn/*.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Acpi/AmlInterpreter.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Crypto/Crypto.cpp src/Math/FloatMath.cpp src/Hardware/Monitor/Edid.cpp ;;
     VideoProcessTest) build_and_run VideoProcessTest tests/VideoProcessTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/MotionEstimator.cpp ;;
     VideoPlayerTest) build_and_run VideoPlayerTest tests/VideoPlayerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
+    TheoraTest) build_and_run TheoraTest tests/TheoraTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
+    OggFileTest) build_and_run OggFileTest tests/OggFileTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
+    MpegStreamFileTest) build_and_run MpegStreamFileTest tests/MpegStreamFileTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
+    FlvFileTest) build_and_run FlvFileTest tests/FlvFileTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
+    IvfFileTest) build_and_run IvfFileTest tests/IvfFileTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
     WebmTest) build_and_run WebmTest tests/WebmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
     MseTest) build_and_run MseTest tests/MseTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $video_player ;;
     VideoServiceTest)

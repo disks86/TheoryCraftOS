@@ -47,6 +47,9 @@ void VideoPlayer::release() {
   webm_.clear();
   webm_track_ = nullptr;
   webm_origin_us_ = 0;
+  container_.reset();
+  container_audio_ = nullptr;
+  container_origin_us_ = 0;
   source_ = nullptr;
   packet_.clear();
   {
@@ -271,6 +274,16 @@ void VideoPlayer::seq_clear() {
 
 bool VideoPlayer::seq_packet(uint32_t decode_index, VideoPacket* packet) const {
   if (seq_source_ == SeqSource::Avi) return file_.frame(decode_index, packet);
+  if (seq_source_ == SeqSource::Container) {
+    if (!container_ || !source_ || decode_index >= container_->video_sample_count()) return false;
+    packet_.clear();
+    if (!container_->read_video_sample(*source_, decode_index, &packet_) || packet_.size() == 0) return false;
+    packet->data = packet_.view();
+    const int64_t pts = container_->video_sample(decode_index).pts_us - container_origin_us_;
+    packet->pts_us = pts < 0 ? 0 : pts;
+    packet->keyframe = seq_sync_[decode_index] != 0;
+    return true;
+  }
   if (seq_source_ == SeqSource::Webm) {
     if (!webm_track_ || !source_) return false;
     packet_.clear();
@@ -300,6 +313,63 @@ bool VideoPlayer::seq_build_avi() {
   }
   if (!seq_times_.push_back(file_.frame_time_us(n))) [[unlikely]] return false;
   seq_source_ = SeqSource::Avi;
+  return true;
+}
+
+// A container reader's video track: samples are in decode order and their presentation times give the display order.
+bool VideoPlayer::seq_build_container() {
+  if (!container_) return false;
+  const uint32_t n = container_->video_sample_count();
+  if (n == 0) return false;
+  List<int64_t> pts(allocator_);
+  List<uint32_t> scratch(allocator_);
+  if (!pts.reserve(n) || !scratch.reserve(n) || !seq_dec_of_rank_.reserve(n) || !seq_rank_of_dec_.reserve(n) || !seq_sync_.reserve(n) ||
+      !seq_times_.reserve(n + 1)) [[unlikely]]
+    return false;
+  int64_t origin = container_->video_sample(0).pts_us;
+  for (uint32_t i = 1; i < n; ++i)
+    if (container_->video_sample(i).pts_us < origin) origin = container_->video_sample(i).pts_us;
+  container_origin_us_ = origin;
+  for (uint32_t i = 0; i < n; ++i) {
+    const media::ContainerSample& s = container_->video_sample(i);
+    int64_t t = s.pts_us - origin;
+    if (t < 0) t = 0;
+    if (!pts.push_back(t) || !seq_dec_of_rank_.push_back(i) || !scratch.push_back(i) || !seq_rank_of_dec_.push_back(0) ||
+        !seq_sync_.push_back(s.keyframe ? 1 : 0)) [[unlikely]]
+      return false;
+  }
+  uint32_t* a = &seq_dec_of_rank_[0];
+  uint32_t* b = &scratch[0];
+  for (uint64_t width = 1; width < n; width *= 2) {
+    for (uint64_t lo = 0; lo < n; lo += 2 * width) {
+      const uint64_t mid = lo + width < n ? lo + width : n, hi = lo + 2 * width < n ? lo + 2 * width : n;
+      uint64_t i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) b[k++] = pts[a[j]] < pts[a[i]] ? a[j++] : a[i++];
+      while (i < mid) b[k++] = a[i++];
+      while (j < hi) b[k++] = a[j++];
+    }
+    uint32_t* t = a;
+    a = b;
+    b = t;
+  }
+  if (a != &seq_dec_of_rank_[0])
+    for (uint32_t i = 0; i < n; ++i) seq_dec_of_rank_[i] = a[i];
+  int64_t previous = 0;
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t d = seq_dec_of_rank_[r];
+    seq_rank_of_dec_[d] = r;
+    int64_t t = pts[d];
+    if (t < previous) t = previous;
+    previous = t;
+    if (!seq_times_.push_back(t)) [[unlikely]] return false;
+  }
+  int64_t last = n >= 2 ? pts[seq_dec_of_rank_[n - 1]] - pts[seq_dec_of_rank_[n - 2]] : 33333;
+  if (last <= 0) last = 33333;
+  int64_t end = previous + last;
+  const int64_t declared = container_->duration_us() - origin;
+  if (declared > end) end = declared;
+  if (!seq_times_.push_back(end)) [[unlikely]] return false;
+  seq_source_ = SeqSource::Container;
   return true;
 }
 
@@ -479,6 +549,11 @@ OpenResult VideoPlayer::open_media(ConstByteView data) {
     memory_.reset(data);
     return open_webm(memory_);
   }
+  if (format == media::VideoFileFormat::Ogg || format == media::VideoFileFormat::MpegTs || format == media::VideoFileFormat::MpegPs ||
+      format == media::VideoFileFormat::Ivf || format == media::VideoFileFormat::Flv || format == media::VideoFileFormat::MpegVideo) {
+    memory_.reset(data);
+    return open_container(memory_, format);
+  }
   kernel::ScopedMutex guard(mutex_);
   release();
   // GIF, APNG and Y4M are videos; any other picture format opens as a video of one frame.
@@ -490,7 +565,8 @@ OpenResult VideoPlayer::open_media(ConstByteView data) {
 }
 
 OpenResult VideoPlayer::open_media(media::IByteSource& source) {
-  uint8_t head[16] = {};
+  // Enough for the magic of every format the container readers and detect_video_file() need (TS sync frames, Ogg Theora header tag).
+  uint8_t head[4096] = {};
   const uint64_t got = source.read(0, ByteView(head));
   const media::VideoFileFormat format = media::detect_video_file(ConstByteView(head, got));
   if (format == media::VideoFileFormat::Avi) {
@@ -504,6 +580,9 @@ OpenResult VideoPlayer::open_media(media::IByteSource& source) {
   }
   if (format == media::VideoFileFormat::Mp4) return open_mp4(source);
   if (format == media::VideoFileFormat::Webm) return open_webm(source);
+  if (format == media::VideoFileFormat::Ogg || format == media::VideoFileFormat::MpegTs || format == media::VideoFileFormat::MpegPs ||
+      format == media::VideoFileFormat::Ivf || format == media::VideoFileFormat::Flv || format == media::VideoFileFormat::MpegVideo)
+    return open_container(source, format);
   if (format == media::VideoFileFormat::Y4m) {
     OpenResult result = OpenResult::Unsupported;
     if (open_y4m_stream(source, &result)) return result;   // (else it is read whole, below)
@@ -617,6 +696,58 @@ bool VideoPlayer::open_y4m_stream(media::IByteSource& source, OpenResult* result
   publish_clock();
   *result = OpenResult::Ok;
   return true;
+}
+
+// Ogg Theora, MPEG transport/program/raw video, FLV and IVF: read by their media container reader.
+OpenResult VideoPlayer::open_container(media::IByteSource& source, media::VideoFileFormat format) {
+  kernel::ScopedMutex guard(mutex_);
+  release();
+  container_ = media::open_video_container(source, format, allocator_);
+  if (!container_) [[unlikely]] return OpenResult::Unsupported;
+  source_ = &source;
+  DecoderConfig config;
+  config.codec = container_->video_codec();
+  config.width = container_->width();
+  config.height = container_->height();
+  config.output = PixelFormat::Bgra8888;
+  codec_config_.clear();
+  if (!codec_config_.append(container_->video_config())) [[unlikely]] {
+    release();
+    return OpenResult::OutOfMemory;
+  }
+  config.codec_config = codec_config_.view();
+  decoder_ = codecs_.create_decoder(config);
+  if (!decoder_) {
+    release();
+    return OpenResult::NoDecoder;
+  }
+  if (!seq_build_container()) [[unlikely]] {
+    release();
+    return OpenResult::OutOfMemory;
+  }
+  seq_one_to_one_ = config.codec == VideoCodec::Vp8 || config.codec == VideoCodec::Vp9 || config.codec == VideoCodec::Av1 || config.codec == VideoCodec::Theora;
+  width_ = container_->width();
+  height_ = container_->height();
+  duration_us_ = seq_times_[seq_times_.count() - 1];
+  current_frame_ = 0;
+  if (!seq_show(0)) {
+    release();
+    return OpenResult::NoDecoder;
+  }
+  have_picture_ = true;
+  if (mixer_) {
+    container_audio_ = container_->audio();
+    if (container_audio_) {
+      audio_stream_ = media::open_container_audio_stream(*container_, source, allocator_);
+      if (audio_stream_) start_audio(audio_stream_.get());
+    } else if (format == media::VideoFileFormat::Ogg) {
+      audio_stream_ = media::open_audio_stream(source, allocator_);
+      if (audio_stream_) start_audio(audio_stream_.get());
+    }
+  }
+  state_ = VideoState::Stopped;
+  publish_clock();
+  return OpenResult::Ok;
 }
 
 // An MP4 / MOV / 3GP file: its H.264, VP9, AV1, MPEG-4 Part 2 or H.263 video track read sample by sample, and its audio track (AAC or MP3) decoded as it plays.

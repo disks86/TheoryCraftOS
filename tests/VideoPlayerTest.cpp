@@ -497,6 +497,85 @@ static void test_player_mpeg4_h263() {
   }
 }
 
+// Ogg Theora, MPEG transport/program/raw streams, FLV and IVF through the player (fixtures made with host ffmpeg).
+static void test_player_containers() {
+  struct Case {
+    const char* file;
+    uint32_t w, h, frames;
+  };
+  const Case cases[] = {{"theora_420.ogv", 64, 48, 8},       {"ogv_theora.ogv", 64, 48, 13},      {"theora_vorbis.ogv", 64, 48, 5},
+                        {"mpegstream_mpeg2.ts", 64, 48, 5},   {"mpegstream_mpeg2.mpg", 64, 48, 5}, {"mpegstream_mpeg2.m2v", 64, 48, 5},
+                        {"mpegstream_mpeg1.mpg", 64, 48, 10}, {"mpegstream_h264.ts", 64, 48, 5},   {"mpegstream_h264.h264", 64, 48, 5},
+                        {"flv_h264_aac.flv", 64, 48, 5},      {"flv_h264_mp3.flv", 64, 48, 5},     {"av1_intra.ivf", 64, 48, 3},
+                        {"vp9_intra.ivf", 64, 48, 3},         {"vp8_intra.ivf", 64, 48, 4},        {"av1_inter.ivf", 95, 63, 14}};
+  for (const Case& c : cases) {
+    TestAllocator a;
+    {
+      const std::vector<uint8_t> file = read_data(c.file);
+      CHECK(!file.empty());
+      NoPci pci;
+      hardware::SystemVideoCodecs codecs(pci, a);
+      codecs.initialize();
+      FakeClock clock;
+      VideoPlayer player(clock, codecs, a);
+      media::MemoryByteSource source(ConstByteView(file.data(), file.size()));
+      const OpenResult opened = player.open_media(source);
+      CHECK(opened == OpenResult::Ok && player.frame_count() == c.frames && player.frame_width() == c.w && player.frame_height() == c.h);
+      if (opened != OpenResult::Ok) {
+        printf("  %s: open result %d frames %u (%ux%u)\n", c.file, static_cast<int>(opened), player.frame_count(), player.frame_width(), player.frame_height());
+        continue;
+      }
+      CHECK(player.picture() != nullptr);
+      player.seek(player.duration_us() / 2);
+      CHECK(player.picture() != nullptr);
+      player.seek(player.duration_us() - 1);
+      CHECK(player.current_frame() + 1 == c.frames || player.current_frame() == c.frames - 1);
+      CHECK(player.picture() != nullptr);
+      player.close();
+    }
+    CHECK(a.live == 0);
+  }
+}
+
+// Sound of the new containers through the mixer and through open_audio_stream (for the video editor's sound).
+static void test_container_audio() {
+  const char* with_audio[] = {"theora_vorbis.ogv", "mpegstream_mpeg2_mp2.ts", "mpegstream_mpeg2_mp2.mpg", "mpegstream_mpeg2_aac.ts",
+                              "mpegstream_h264.ts", "flv_h264_aac.flv", "flv_h264_mp3.flv"};
+  for (const char* name : with_audio) {
+    TestAllocator a;
+    {
+      FakeDevice dev;
+      audio::AudioMixer mixer(dev, a);
+      CHECK(mixer.initialize());
+      const std::vector<uint8_t> file = read_data(name);
+      CHECK(!file.empty());
+      NoPci pci;
+      hardware::SystemVideoCodecs codecs(pci, a);
+      codecs.initialize();
+      FakeClock clock;
+      VideoPlayer player(clock, codecs, a, &mixer);
+      media::MemoryByteSource source(ConstByteView(file.data(), file.size()));
+      const OpenResult opened = player.open_media(source);
+      CHECK(opened == OpenResult::Ok && player.has_audio());
+      if (opened != OpenResult::Ok || !player.has_audio()) {
+        printf("  %s: audio open result %d\n", name, static_cast<int>(opened));
+        continue;
+      }
+      CHECK(player.audio()->duration() > 0 && player.audio()->sample_rate() > 0);
+      CHECK(player.play());
+      for (int i = 0; i < 10 && player.playing(); ++i) {
+        player.update();
+        mixer.pump();
+        dev.play_all();
+      }
+      CHECK(player.position_us() > 0);
+      player.close();
+      mixer.pump();
+    }
+    CHECK(a.live == 0);
+  }
+}
+
 int main() {
   test_avi_roundtrip();
   test_avi_keyframes();
@@ -505,6 +584,8 @@ int main() {
   test_player_with_audio();
   test_player_streams();
   test_player_mpeg4_h263();
+  test_player_containers();
+  test_container_audio();
   if (g_failed) { printf("%d check(s) failed\n", g_failed); return 1; }
   printf("video player tests passed\n");
   return 0;

@@ -16,6 +16,7 @@ either format, and keeps its projects wherever the user saves them (by default i
 | `src/VideoEditor/Export.hpp` | `Exporter`: the project (or a part of it) as an MP4 or WAV file, a frame at a time |
 | `src/VideoEditor/Kdenlive.hpp` | Kdenlive projects: `kdenlive::read` (a `.kdenlive` or `.mlt` document into a project) and `kdenlive::write`, with a `Report` of what is not carried over |
 | `src/Media/Mp4Writer.hpp` | `media::Mp4Writer`: an MP4 file of an H.264 track and an AAC track (`moov` at the end, no fragments) |
+| `src/Media/VideoContainer.hpp` | `VideoContainerFile`: the readers of Ogg Theora, MPEG TS/PS, FLV, IVF and raw MPEG video |
 | `src/Media/ByteSink.hpp` | `media::IByteSink`, where written files go (a file, or memory in the tests) |
 | `src/Gui/Controls/TimelineView.hpp` | The timeline control: ruler, track headers with mute/hide/lock switches, clips moved, trimmed and dropped, zone, guides, snapping, zoom |
 | `src/Gui/Controls/VideoMonitor.hpp` | The monitor: the picture under the playhead, and the frames while playing |
@@ -40,7 +41,10 @@ opacity, brightness, contrast, saturation, size and place in the frame, fades in
 transition (dissolve, or a wipe in one of four directions) over the clip before it or the tracks below. Media are video files, sound
 files, still pictures, plain colours and titles (text drawn by the editor, with size, boldness, colour, alignment, place and an
 optional dark box). Video files are read through the media player's `video::VideoPlayer`, so every format and decoder it has works
-here; sounds through `media::open_audio_stream` (and the AVI file's own stream).
+here: AVI, MP4/MOV/3GP, WebM/Matroska, Ogg Theora, MPEG transport streams (`.ts`, `.m2ts`, `.mts`) and program streams (`.mpg`,
+`.mpeg`, `.vob`), FLV (H.264/HEVC/VP9/AV1), IVF (VP8/VP9/AV1), raw MPEG/H.264 video (`.m2v`, `.m1v`, `.mpv`, `.h264`, `.264`),
+Y4M and animated GIF/APNG/WebP files. The video codecs are Theora, H.264, H.265, MPEG-1/2, MPEG-4 Part 2, H.263, VC-1, VP8, VP9,
+AV1, Motion JPEG and raw pictures. Sounds through `media::open_audio_stream` (and the AVI file's own stream).
 
 Every change is checked first (a clip must fit where it goes, its media must reach) and leaves the project as it was when it fails.
 Everything can be undone: the project keeps snapshots of its XML, grouped where one command makes several changes (paste, detach
@@ -197,7 +201,7 @@ can be used meanwhile (File > Stop Export ends it and deletes the unfinished fil
   hand-written 22.12 sample) were not tried. Clip groups (Kdenlive links a clip's picture and sound) are not written, so Kdenlive moves
   the two apart. The editor converts no colour spaces: SD media tagged as BT.709 (or HD media as 601) look up to 6 % different in
   Kdenlive.
-- Export is MP4 (H.264 and AAC) and WAV only: no WebM, no AVI, no other codecs, and no hardware encoder is chosen on purpose (the
+- Export is MP4 (H.264 and AAC) and WAV only: no WebM, no AVI, no Ogg Theora and no FLV export, and no hardware encoder is chosen on purpose (the
   system's video codecs decide).
 - Sound of another sample rate is resampled linearly.
 - One clip is selected at a time; there are no groups, no keyframed effects, no thumbnails or waveforms in the timeline clips, and no

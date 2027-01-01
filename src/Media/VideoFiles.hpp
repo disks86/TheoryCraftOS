@@ -22,13 +22,15 @@
 
 namespace media {
 
-// Video containers that are read by decoding all their pictures up front into an Image whose frames carry their own
-// durations: the player shows them like any other video. (AVI is read by video::AviFile, MP4 and MOV by media::Mp4File, WebM and Matroska by media::WebmFile.)
+// The video file formats: AVI (video::AviFile), MP4/MOV/3GP and QuickTime (media::Mp4File), WebM/Matroska (media::WebmFile),
+// Ogg Theora, MPEG transport/program streams, FLV, IVF and raw MPEG/H.264 video (media::VideoContainerFile, see VideoContainer.hpp), and the
+// formats that are read by decoding all their pictures up front into an Image whose frames carry their own durations. The player shows them
+// all like any other video.
 //
 //   GIF, APNG, animated WebP  animated pictures: decode_image() already yields the frames and delays.
 //   Y4M        YUV4MPEG2 uncompressed video: 4:2:0, 4:2:2, 4:4:4 and mono, progressive; decoded to RGB with the BT.601
 //              limited-range matrix (mono: the luma as grey, full range).
-enum class VideoFileFormat : uint8_t { Unknown, Avi, Gif, Apng, Y4m, AnimatedWebp, Mp4, Webm };
+enum class VideoFileFormat : uint8_t { Unknown, Avi, Gif, Apng, Y4m, AnimatedWebp, Mp4, Webm, Ogg, MpegTs, MpegPs, Ivf, Flv, MpegVideo };
 const char* video_file_format_name(VideoFileFormat format);
 VideoFileFormat detect_video_file(ConstByteView data);
 
