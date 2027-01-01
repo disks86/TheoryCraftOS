@@ -565,4 +565,6 @@ void install_settings() {
   register_handler(N::NtUserScaleSystemMetricForDPIWithoutCache, svc_scale_system_metric);
 }
 
+void shutdown_settings() { g_settings.reset(); }
+
 }  // namespace process::win32k::user_misc

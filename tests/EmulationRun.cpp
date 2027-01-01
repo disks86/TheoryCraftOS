@@ -806,6 +806,7 @@ int main(int argc, char** argv) {
     }
   }
 #ifdef TCOS_EMU_DXG
+  process::win32k::shutdown();      // (the modules' state points into the allocator, which is going away)
   process::win32k::dxg::shutdown_for_tests();      // (the layer's records point into the kernel and the allocator, which are going away)
   dxgk::set_system_kernel(nullptr);
 #endif

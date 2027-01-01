@@ -595,4 +595,6 @@ void install_clipboard() {
   register_handler(N::NtUserGetPriorityClipboardFormat, svc_get_priority_format);
 }
 
+void shutdown_clipboard() { g_clipboard.reset(); }
+
 }  // namespace process::win32k::user_misc

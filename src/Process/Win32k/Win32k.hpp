@@ -181,6 +181,8 @@ bool dispatch(Process& process, const SyscallRequest& request, uint64_t* result)
 
 // Registers the services of every module in this build and hooks win32k into the Windows system-call interface. Safe to call more than once.
 void install();
+// Drops every module's state while the allocator and object manager it was made with are alive. Host programs call it at teardown; the kernel never needs to.
+void shutdown();
 // The module installers (each in its own file); install() calls them all. install_dxg() lives in Dxg/ and is called by the kernel because it needs the Direct3D kernel.
 void install_gdi();
 void install_user();

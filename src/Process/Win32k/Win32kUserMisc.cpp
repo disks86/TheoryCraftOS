@@ -144,6 +144,19 @@ void window_destroyed(uint32_t hwnd) {
   menu_window_destroyed(hwnd);
 }
 
+void shutdown() {
+  shutdown_accelerators();
+  shutdown_clipboard();
+  shutdown_cursors();
+  shutdown_dwm();
+  shutdown_input();
+  shutdown_keyboard();
+  shutdown_menus();
+  shutdown_settings();
+  shutdown_shell();
+  g_records.reset();
+}
+
 }  // namespace user_misc
 
 void install_user_misc() {

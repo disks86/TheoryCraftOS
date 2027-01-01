@@ -55,6 +55,20 @@ class EmulatedProcess final : public process::IProcessRuntime {
       if (s.used && !s.finished && s.token == me) return s.tid;
     return process_->id();
   }
+  // The registers of a thread of this process: those its CPU has now (the calling thread's are the ones its system call was entered with, because its CPU is stopped at
+  // the system-call instruction). set_context changes them for when the thread runs again: at once for another thread, and for the calling thread when its call returns
+  // (finish_syscall then puts the call's result in RAX, as Windows does).
+  bool get_context(uint64_t id, process::X86Context* out) override {
+    if (!out) return false;
+    for (const Slot& s : slots_)
+      if (s.used && !s.finished && s.cpu && s.tid == id) return s.cpu->get_x86_context(out);
+    return false;
+  }
+  bool set_context(uint64_t id, const process::X86Context& context) override {
+    for (Slot& s : slots_)
+      if (s.used && !s.finished && s.cpu && s.tid == id) return s.cpu->set_x86_context(context);
+    return false;
+  }
   bool start_thread(const process::ThreadStart& start, bool suspended) override;
   bool resume_thread(uint64_t id) override;
   void request_terminate(uint64_t id, uint32_t code) override;

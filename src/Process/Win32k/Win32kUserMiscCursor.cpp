@@ -565,4 +565,6 @@ void install_cursors() {
   if (!handler_of(uint32_t(N::NtUserGetClipCursor))) register_handler(N::NtUserGetClipCursor, svc_get_clip_cursor, false);      // (the window manager has its own when both modules are installed)
 }
 
+void shutdown_cursors() { g_cursors.reset(); }
+
 }  // namespace process::win32k::user_misc

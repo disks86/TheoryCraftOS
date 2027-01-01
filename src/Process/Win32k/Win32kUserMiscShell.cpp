@@ -232,4 +232,6 @@ void install_shell() {
   register_handler(N::NtUserMessageBeep, svc_message_beep);
 }
 
+void shutdown_shell() { g_shell.reset(); }
+
 }  // namespace process::win32k::user_misc

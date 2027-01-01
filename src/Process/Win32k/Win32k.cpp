@@ -19,6 +19,8 @@
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsStartup.hpp"
+#include "Process/Win32k/Win32kComposition.hpp"
+#include "Process/Win32k/Win32kGdi.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
 
@@ -346,6 +348,13 @@ bool wait_loop(Call& call, uint64_t timeout_ns, bool (*attempt)(void* context), 
     if (runtime) runtime->lock();
     sync.lock();
   }
+}
+
+void shutdown() {
+  user::reset_state();
+  user_misc::shutdown();
+  composition::shutdown();
+  gdi::shutdown();
 }
 
 void install() {

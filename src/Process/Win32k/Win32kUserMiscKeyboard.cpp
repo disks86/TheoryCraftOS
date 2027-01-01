@@ -714,4 +714,6 @@ void install_keyboard() {
   register_handler(N::NtUserSetThreadLayoutHandles, svc_set_thread_layout_handles);
 }
 
+void shutdown_keyboard() { g_keyboard.reset(); g_ime.reset(); }
+
 }  // namespace process::win32k::user_misc

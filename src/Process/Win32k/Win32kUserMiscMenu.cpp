@@ -719,4 +719,6 @@ void install_menus() {
   register_handler(N::NtUserSetSystemMenu, svc_set_system_menu);
 }
 
+void shutdown_menus() { g_menus.reset(); }
+
 }  // namespace process::win32k::user_misc

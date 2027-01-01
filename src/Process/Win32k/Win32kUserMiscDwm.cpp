@@ -217,4 +217,6 @@ void install_dwm() {
   register_handler(N::NtUserGetWindowCompositionAttribute, svc_get_composition_attribute);
 }
 
+void shutdown_dwm() { g_dwm.reset(); }
+
 }  // namespace process::win32k::user_misc

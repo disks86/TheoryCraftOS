@@ -172,6 +172,17 @@ void install_keyboard();
 void install_input();
 void install_shell();
 void install_dwm();
+// Drops every family's state while the allocator it was made with is alive (host programs call it when the program ends; the kernel never needs to).
+void shutdown();
+void shutdown_accelerators();
+void shutdown_clipboard();
+void shutdown_cursors();
+void shutdown_dwm();
+void shutdown_input();
+void shutdown_keyboard();
+void shutdown_menus();
+void shutdown_settings();
+void shutdown_shell();
 // Per-family process teardown (system lock held) and window teardown.
 void menus_process_exited(uint64_t pid);
 void cursors_process_exited(uint64_t pid);

@@ -381,4 +381,6 @@ void install_input() {
   register_handler(N::NtUserInjectTouchInput, svc_inject_touch_input);
 }
 
+void shutdown_input() { g_input.reset(); }
+
 }  // namespace process::win32k::user_misc

@@ -106,4 +106,6 @@ void install_accelerators() {
   register_handler(N::NtUserDestroyAcceleratorTable, svc_destroy);
 }
 
+void shutdown_accelerators() { g_accel.reset(); }
+
 }  // namespace process::win32k::user_misc
