@@ -395,6 +395,10 @@ static void ui_guide_model_editor() {
       layout_checked(w);
       MenuBar& bar = app.menu_bar();
       model3d::Scene& scene = app.scene();
+      CHECK(desktop::ModelEditor::is_model_name("a/b.TC3D") && desktop::ModelEditor::is_model_name("x.obj") && desktop::ModelEditor::is_model_name("x.stl") &&
+            desktop::ModelEditor::is_model_name("x.ply") && desktop::ModelEditor::is_model_name("x.gltf") && desktop::ModelEditor::is_model_name("x.glb") &&
+            desktop::ModelEditor::is_model_name("x.dae") && desktop::ModelEditor::is_model_name("x.x3d") && desktop::ModelEditor::is_model_name("x.3mf") &&
+            !desktop::ModelEditor::is_model_name("x.txt") && !desktop::ModelEditor::is_model_name("x.fbx"));
       // The title names the model first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
       CHECK(editors_new_title(app.title(), "Model", "3D Editor"));
       CHECK(standard_menu_order(bar) && menus_have_access_keys(app, bar) && help_menu_ends_in_about(bar, "3D Editor"));
@@ -478,9 +482,24 @@ static void ui_guide_model_editor() {
       ctrl(w, 's');
       CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") &&
             dlg.name_box().text().first(6).equals("Model ") && dlg.name_box().text().ends_with(".tc3d"));
+      // The dialog offers a filter for every model format.
+      gui::DropDown& types = dlg.type_box();
+      CHECK(types.item_count() == 10);
+      CHECK(types.item(0).equals("3D Models") && types.item(1).equals("3D Editor Projects") && types.item(2).equals("Wavefront OBJ") &&
+            types.item(3).equals("STL Models") && types.item(4).equals("PLY Models") && types.item(5).equals("glTF Models") &&
+            types.item(6).equals("COLLADA Models") && types.item(7).equals("X3D Models") && types.item(8).equals("3MF Models") &&
+            types.item(9).equals("All Files"));
       dlg.name_box().set_text("scene.tc3d");
       dlg.ok_button().click();
       CHECK(app.title().equals("scene.tc3d - 3D Editor") && app.status_label().text().equals("Saved \"scene.tc3d\".") && !app.modified());
+      const std::string project_path(app.path().data(), app.path().size());
+      CHECK(StringView(project_path.data(), project_path.size()).ends_with(".tc3d"));
+      // The Open dialog has the same filters.
+      CHECK(choose(w, bar, "File", "Open...") && dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Open && dlg.type_box().item_count() == 10 &&
+            dlg.type_box().item(0).equals("3D Models") && dlg.type_box().item(5).equals("glTF Models") &&
+            dlg.type_box().item(7).equals("X3D Models") && dlg.type_box().item(8).equals("3MF Models"));
+      dlg.cancel_button().click();
+      CHECK(!dlg.showing());
       // Messages are whole sentences that name the file and say what to do.
       CHECK(!app.open_file("/gone.tc3d") && notices.showing() && notices.kind() == NoticeKind::Error &&
             notices.message().equals("\"gone.tc3d\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
@@ -488,6 +507,27 @@ static void ui_guide_model_editor() {
       CHECK(choose(w, bar, "Help", "About 3D Editor") && notices.showing() && notices.kind() == NoticeKind::Information &&
             notices.title().equals("About 3D Editor"));
       notices.ok_button().click();
+      // The chosen filter gives a name without an extension its extension.
+      CHECK(choose(w, bar, "File", "Save As...") && dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save);
+      dlg.type_box().choose(8);
+      dlg.name_box().set_text("/filtered");
+      dlg.ok_button().click();
+      CHECK(!dlg.showing() && app.path().equals("/filtered.3mf") && !app.modified());
+      // Every format saves and opens through the file system; STL and PLY combine the objects.
+      const char* formats[] = {"/model.stl", "/model.ply", "/model.gltf", "/model.glb", "/model.dae", "/model.x3d", "/model.3mf"};
+      for (const char* path : formats) {
+        CHECK(app.open_file(StringView(project_path.data(), project_path.size())) && scene.object_count() == 3);
+        CHECK(app.save_file(path));
+        CHECK(app.path().equals(path) && app.title().ends_with(" - 3D Editor") && !app.modified());
+        UniquePointer<filesystem::IFile> file;
+        CHECK(fs.open_file(path, filesystem::OpenMode::Read, &file) == filesystem::Status::Ok && file->size() > 0);
+        file.reset();
+        CHECK(app.open_file(path) && !app.modified());
+        if (StringView(path).ends_with(".stl") || StringView(path).ends_with(".ply"))
+          CHECK(scene.object_count() == 1 && scene.object(0)->mesh.vertex_count() > 0 && scene.object(0)->mesh.face_count() > 0);
+        else
+          CHECK(scene.object_count() == 3 && scene.object(0)->name.view().equals("Cube"));
+      }
       // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
       CHECK(choose(w, bar, "Add", "Torus") && app.modified());
       app.close();

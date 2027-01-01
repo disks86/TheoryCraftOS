@@ -4384,6 +4384,7 @@ static void test_model_editor() {
     // The other open model formats round trip through the file system too.
     const char* extra_formats[] = {"/model.stl", "/model.ply", "/model.gltf", "/model.glb", "/model.dae", "/model.x3d", "/model.3mf"};
     for (const char* path : extra_formats) {
+      CHECK(editor.open_file("/model.tc3d") && scene.object_count() == saved_count);
       CHECK(editor.save_file(path));
       CHECK(editor.path().equals(path) && !editor.modified());
       CHECK(editor.open_file(path) && !editor.modified());

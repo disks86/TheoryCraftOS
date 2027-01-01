@@ -63,7 +63,7 @@ class ModelEditor : public DocumentFrame {
   // The commands behind File > Open and File > Save As: they show the dialog and carry on when a file is picked.
   void ask_open();
   void ask_save_as();
-  // True if a file name ends in .tc3d or .obj (case does not matter).
+  // True if a file name has a model extension the editor reads or writes (case does not matter).
   static bool is_model_name(StringView name) { return model3d::Scene::is_model_name(name); }
 
   model3d::Scene& scene() { return scene_; }

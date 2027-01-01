@@ -33,16 +33,6 @@ namespace {
 
 uint32_t g_models = 0;   // numbers the new models: "Model 1", "Model 2"...
 
-char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
-
-bool ends_with_ci(StringView path, StringView suffix) {
-  if (path.size() < suffix.size()) return false;
-  const uint64_t start = path.size() - suffix.size();
-  for (uint64_t i = 0; i < suffix.size(); ++i)
-    if (lower(path[start + i]) != lower(suffix[i])) return false;
-  return true;
-}
-
 // The text with a leading '/' and no surrounding blanks.
 bool normalize(StringView in, String* out) {
   uint64_t from = 0, to = in.size();
@@ -610,7 +600,8 @@ bool ModelEditor::write_model(StringView requested) {
     if (!fs_) say("There is no disk to save models on.");
     return false;
   }
-  if (!ends_with_ci(path.view(), ".tc3d") && !ends_with_ci(path.view(), ".obj")) {
+  model3d::ModelFormat format = model3d::ModelFormat::Tc3d;
+  if (!model3d::Scene::format_of(path.view(), &format)) {
     if (!path.append(".tc3d")) [[unlikely]] {
       save_abandoned();
       return false;
