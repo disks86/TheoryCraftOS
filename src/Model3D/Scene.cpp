@@ -36,15 +36,6 @@ bool fail(String* error, StringView message) {
 }
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
-
-bool ends_with_ci(StringView path, StringView suffix) {
-  if (path.size() < suffix.size()) return false;
-  const uint64_t start = path.size() - suffix.size();
-  for (uint64_t i = 0; i < suffix.size(); ++i)
-    if (lower(path[start + i]) != lower(suffix[i])) return false;
-  return true;
-}
 
 // The next space-separated token of `rest`, which is moved past it.
 bool next_token(StringView* rest, StringView* token) {
@@ -128,6 +119,14 @@ uint64_t total_undo_bytes(const List<String>& list) {
 }  // namespace
 
 // --- Number and colour text ---------------------------------------------------------------
+
+bool append_xml_text(String* out, StringView text, bool attribute) {
+  return presentation::xml::append_escaped(out, text, attribute);
+}
+
+namespace format_detail {
+bool append_xml(String* out, StringView text, bool attribute) { return append_xml_text(out, text, attribute); }
+}  // namespace format_detail
 
 bool append_float(String* out, float value) {
   if (!out) return false;
@@ -279,7 +278,7 @@ uint32_t Scene::primitive_color(Primitive kind) {
   return 0xFFC0C0C0;
 }
 
-bool Scene::is_model_name(StringView path) { return ends_with_ci(path, ".tc3d") || ends_with_ci(path, ".obj"); }
+uint32_t Scene::palette_color(uint64_t index) { return primitive_color(static_cast<Primitive>(index % kPrimitiveCount)); }
 
 void Scene::select(int32_t index) {
   if (index < 0 || static_cast<uint64_t>(index) >= objects_.count()) selected_ = -1;

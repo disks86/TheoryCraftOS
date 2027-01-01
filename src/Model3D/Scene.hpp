@@ -17,10 +17,11 @@
  */
 
 // The 3D Editor's scene: the objects that make up a model (each a mesh with a name, a position, a rotation around the
-// X, Y and Z axes in degrees, a scale and a colour), which one is selected, undo and redo, and the two file formats:
-// the editor's own .tc3d project (XML) and the read/write of .obj meshes. Files are untrusted: the parsers check every
-// number, index, count and size, and refuse a damaged file with a message instead of touching memory out of bounds.
-// Undo and redo hold serialized snapshots of the whole scene (at most kMaxUndo of them), so every change is one call.
+// X, Y and Z axes in degrees, a scale and a colour), which one is selected, undo and redo, and the file formats: the
+// editor's own .tc3d project (XML), Wavefront .obj, STL, PLY, glTF 2.0 (.gltf and .glb), COLLADA (.dae), X3D (.x3d)
+// and 3MF (.3mf). Files are untrusted: the parsers check every number, index, count and size, and refuse a damaged
+// file with a message instead of touching memory out of bounds. Undo and redo hold serialized snapshots of the whole
+// scene (at most kMaxUndo of them), so every change is one call.
 #pragma once
 #include <stdint.h>
 #include "Model3D/Mesh.hpp"
@@ -35,6 +36,17 @@ constexpr uint32_t kMaxObjects = 512;
 constexpr uint32_t kMaxNameBytes = 128;
 constexpr uint32_t kMaxUndo = 64;
 constexpr uint64_t kMaxUndoBytes = 16 * 1024 * 1024;
+
+// Where import_gltf() gets buffers that live in another file beside the model (buffer.uri in a .gltf file).
+class ResourceLoader {
+ public:
+  virtual ~ResourceLoader() = default;
+  // Loads the file named `uri` (as written in the model) into `out`. False if it is missing or unreadable.
+  [[nodiscard]] virtual bool load(StringView uri, String* out) = 0;
+};
+
+// The model file formats the editor reads and writes, chosen by file extension.
+enum class ModelFormat : uint8_t { Tc3d, Obj, Stl, Ply, Gltf, Glb, Dae, X3d, ThreeMf };
 
 struct Object3D {
   String name;
@@ -96,8 +108,40 @@ class Scene {
   // Replaces the whole scene (one object per `o` group, or one called "Object") and clears the history.
   [[nodiscard]] bool import_obj(StringView text, String* error = nullptr);
 
-  // True for the file names the editor opens and saves: .tc3d and .obj, in any letter case.
+  // --- STL (.stl): ASCII or binary read, binary write; all objects are combined with their transforms applied.
+  [[nodiscard]] bool export_stl(String* out) const;
+  [[nodiscard]] bool import_stl(StringView data, String* error = nullptr);
+
+  // --- PLY (.ply): ASCII, binary little-endian and binary big-endian read, ASCII write; combined with transforms.
+  [[nodiscard]] bool export_ply(String* out) const;
+  [[nodiscard]] bool import_ply(StringView data, String* error = nullptr);
+
+  // --- glTF 2.0: .gltf (JSON with embedded data or external buffers) and .glb (binary container).
+  [[nodiscard]] bool export_gltf(String* out) const;
+  [[nodiscard]] bool export_glb(String* out) const;
+  [[nodiscard]] bool import_gltf(StringView data, String* error = nullptr, ResourceLoader* loader = nullptr);
+  [[nodiscard]] bool import_glb(StringView data, String* error = nullptr, ResourceLoader* loader = nullptr) { return import_gltf(data, error, loader); }
+
+  // --- COLLADA 1.4/1.5 (.dae, XML).
+  [[nodiscard]] bool export_dae(String* out) const;
+  [[nodiscard]] bool import_dae(StringView text, String* error = nullptr);
+
+  // --- X3D (.x3d, XML).
+  [[nodiscard]] bool export_x3d(String* out) const;
+  [[nodiscard]] bool import_x3d(StringView text, String* error = nullptr);
+
+  // --- 3MF (.3mf, Open Packaging ZIP with XML).
+  [[nodiscard]] bool export_3mf(String* out) const;
+  [[nodiscard]] bool import_3mf(StringView data, String* error = nullptr);
+
+  // --- Dispatch by file extension (PathView for the format; false for an unknown extension)
+  [[nodiscard]] bool export_model(StringView path, String* out) const;
+  [[nodiscard]] bool import_model(StringView path, StringView data, String* error = nullptr, ResourceLoader* loader = nullptr);
+  static bool format_of(StringView path, ModelFormat* out);
+  // True for the file names the editor opens and saves: .tc3d, .obj, .stl, .ply, .gltf, .glb, .dae, .x3d and .3mf, in any letter case.
   static bool is_model_name(StringView path);
+  // The colour the editor gives an imported object with no colour of its own (the primitive palette, by index).
+  static uint32_t palette_color(uint64_t index);
 
  private:
   struct RawFace {

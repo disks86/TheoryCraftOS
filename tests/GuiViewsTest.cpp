@@ -4233,7 +4233,10 @@ static void test_model_editor() {
     w.render();
     model3d::Scene& scene = editor.scene();
     gui::Viewport3D& view = editor.viewport();
-    CHECK(desktop::ModelEditor::is_model_name("a/b.TC3D") && desktop::ModelEditor::is_model_name("x.obj") && !desktop::ModelEditor::is_model_name("x.txt"));
+    CHECK(desktop::ModelEditor::is_model_name("a/b.TC3D") && desktop::ModelEditor::is_model_name("x.obj") && desktop::ModelEditor::is_model_name("x.stl") &&
+          desktop::ModelEditor::is_model_name("x.ply") && desktop::ModelEditor::is_model_name("x.gltf") && desktop::ModelEditor::is_model_name("x.glb") &&
+          desktop::ModelEditor::is_model_name("x.dae") && desktop::ModelEditor::is_model_name("x.x3d") && desktop::ModelEditor::is_model_name("x.3mf") &&
+          !desktop::ModelEditor::is_model_name("x.txt"));
     CHECK(editor.title().first(6).equals("Model ") && editor.title().find(StringView(" - 3D Editor")) != StringView::npos);
     CHECK(scene.object_count() == 1 && scene.selected_index() == 0 && scene.selected_object()->name.view().equals("Cube"));
     CHECK(editor.outliner().item_count() == 1 && editor.outliner().selected_item() == 0);
@@ -4378,6 +4381,17 @@ static void test_model_editor() {
     scene.select(0);
     CHECK(choose(w, editor.menu_bar(), "Edit", "Deselect"));
     CHECK(editor.open_file("/model.obj") && scene.object_count() == saved_count && scene.object(0)->mesh.vertex_count() == 8);
+    // The other open model formats round trip through the file system too.
+    const char* extra_formats[] = {"/model.stl", "/model.ply", "/model.gltf", "/model.glb", "/model.dae", "/model.x3d", "/model.3mf"};
+    for (const char* path : extra_formats) {
+      CHECK(editor.save_file(path));
+      CHECK(editor.path().equals(path) && !editor.modified());
+      CHECK(editor.open_file(path) && !editor.modified());
+      if (StringView(path).ends_with(".stl") || StringView(path).ends_with(".ply"))
+        CHECK(scene.object_count() == 1 && scene.object(0)->mesh.vertex_count() > 0);
+      else
+        CHECK(scene.object_count() == saved_count && scene.object(0)->name.view().equals("Cube"));
+    }
     // A damaged file is refused and leaves the scene as it was.
     make_file(fs, "/bad.tc3d", "<tc3d version=\"1\"><object name=\"x\"");
     CHECK(!editor.open_file("/bad.tc3d") && scene.object_count() == saved_count);

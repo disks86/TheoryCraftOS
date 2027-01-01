@@ -386,6 +386,253 @@ static void test_bad_input() {
   CHECK(a.live == 0);
 }
 
+
+struct TestResourceLoader final : ResourceLoader {
+  std::string bytes;
+  std::string expected_uri;
+  int calls = 0;
+  bool load(StringView uri, String* out) override {
+    ++calls;
+    if (uri.size() != expected_uri.size() || !uri.equals(StringView(expected_uri.data(), expected_uri.size()))) return false;
+    return out->assign(StringView(bytes.data(), bytes.size()));
+  }
+};
+
+static void push_f32(std::string* out, float v, bool big) {
+  uint8_t b[4];
+  for (int i = 0; i < 4; ++i) b[i] = reinterpret_cast<const uint8_t*>(&v)[i];
+  if (big)
+    for (int i = 3; i >= 0; --i) out->push_back(static_cast<char>(b[i]));
+  else
+    for (int i = 0; i < 4; ++i) out->push_back(static_cast<char>(b[i]));
+}
+static void push_u32(std::string* out, uint32_t v, bool big) {
+  uint8_t b[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24)};
+  if (big)
+    for (int i = 3; i >= 0; --i) out->push_back(static_cast<char>(b[i]));
+  else
+    for (int i = 0; i < 4; ++i) out->push_back(static_cast<char>(b[i]));
+}
+
+static void test_formats() {
+  TestAllocator a;
+  {
+    CHECK(Scene::is_model_name("a/b.TC3D") && Scene::is_model_name("x.obj") && Scene::is_model_name("m.stl") && Scene::is_model_name("m.PLY") &&
+          Scene::is_model_name("m.gltf") && Scene::is_model_name("m.glb") && Scene::is_model_name("m.dae") && Scene::is_model_name("m.x3d") &&
+          Scene::is_model_name("m.3mf") && !Scene::is_model_name("m.txt") && !Scene::is_model_name("m.fbx"));
+    ModelFormat kind = ModelFormat::Tc3d;
+    CHECK(Scene::format_of("a.glb", &kind) && kind == ModelFormat::Glb);
+    CHECK(Scene::format_of("a.3MF", &kind) && kind == ModelFormat::ThreeMf);
+    CHECK(!Scene::format_of("a.fbx", &kind));
+
+    Scene scene(a);
+    CHECK(scene.add_primitive(Primitive::Cube));
+    CHECK(scene.add_primitive(Primitive::Plane));
+    scene.select(0);
+    scene.selected_object()->position = {1.25f, -2.5f, 3.75f};
+    scene.selected_object()->rotation = {10, 20, 30};
+    scene.selected_object()->scale = {1.5f, 2, 0.5f};
+    scene.selected_object()->color = 0xFF336699u;
+    scene.select(1);
+    scene.selected_object()->position = {-4, 0.5f, 0};
+    scene.selected_object()->rotation = {0, 0, 45};
+    scene.selected_object()->color = 0xFFAA4422u;
+
+    // Formats that keep the objects: glTF, GLB, COLLADA, X3D and 3MF.
+    const char* structured[] = {"/m.gltf", "/m.glb", "/m.dae", "/m.x3d", "/m.3mf"};
+    for (const char* path : structured) {
+      String text(a);
+      String error(a);
+      CHECK(scene.export_model(StringView(path), &text));
+      CHECK(!text.empty());
+      Scene loaded(a);
+      CHECK(loaded.import_model(StringView(path), text.view(), &error));
+      CHECK(loaded.object_count() == 2);
+      if (loaded.object_count() == 2) {
+        CHECK(loaded.object(0)->name.view().equals("Cube"));
+        CHECK(loaded.object(1)->name.view().equals("Plane"));
+        const Object3D& o = *loaded.object(0);
+        CHECK(near(o.position.x, 1.25f, 0.02f) && near(o.position.y, -2.5f, 0.02f) && near(o.position.z, 3.75f, 0.02f));
+        CHECK(near(o.rotation.x, 10, 0.1f) && near(o.rotation.y, 20, 0.1f) && near(o.rotation.z, 30, 0.1f));
+        CHECK(near(o.scale.x, 1.5f, 0.02f) && near(o.scale.y, 2, 0.02f) && near(o.scale.z, 0.5f, 0.02f));
+        const bool triangulated = path[3] == 'g' || path[3] == '3';
+        if (triangulated) {
+          CHECK(loaded.object(0)->mesh.vertex_count() >= 8 && loaded.object(0)->mesh.face_count() == 12);
+          CHECK(loaded.object(1)->mesh.vertex_count() >= 4 && loaded.object(1)->mesh.face_count() == 2);
+        } else {
+          CHECK(loaded.object(0)->mesh.vertex_count() == scene.object(0)->mesh.vertex_count());
+          CHECK(loaded.object(0)->mesh.face_count() == scene.object(0)->mesh.face_count());
+          CHECK(loaded.object(1)->mesh.vertex_count() == 4 && loaded.object(1)->mesh.face_count() == 1);
+        }
+        const uint32_t c = loaded.object(0)->color;
+        CHECK(((c >> 16) & 0xFF) >= 0x2F && ((c >> 16) & 0xFF) <= 0x37);
+        CHECK(((c >> 8) & 0xFF) >= 0x63 && ((c >> 8) & 0xFF) <= 0x6B);
+        CHECK((c & 0xFF) >= 0x96 && (c & 0xFF) <= 0x9C);
+        const Vec3 want = scene.object(0)->to_world(scene.object(0)->mesh.vertices()[0]);
+        const Vec3 got = o.to_world(o.mesh.vertices()[0]);
+        CHECK(near(got.x, want.x, 0.05f) && near(got.y, want.y, 0.05f) && near(got.z, want.z, 0.05f));
+      }
+    }
+
+    // STL and PLY combine all objects into one mesh in world space.
+    const char* combined[] = {"/m.stl", "/m.ply"};
+    for (const char* path : combined) {
+      String text(a);
+      String error(a);
+      CHECK(scene.export_model(StringView(path), &text));
+      Scene loaded(a);
+      CHECK(loaded.import_model(StringView(path), text.view(), &error));
+      CHECK(loaded.object_count() == 1);
+      if (loaded.object_count() == 1) {
+        const Object3D& o = *loaded.object(0);
+        CHECK(near(o.position.x, 0) && near(o.scale.x, 1));
+        Vec3 lo, hi;
+        CHECK(o.mesh.bounds(&lo, &hi));
+        Vec3 want_lo, want_hi;
+        CHECK(scene.object(0)->mesh.bounds(&want_lo, &want_hi));
+        // The combined mesh has the cube's 8 vertices and the plane's 4 (plus any extra from the transforms).
+        CHECK(o.mesh.vertex_count() >= 12 && o.mesh.face_count() >= 7);
+        const Vec3 cube_corner = scene.object(0)->to_world(scene.object(0)->mesh.vertices()[0]);
+        bool found = false;
+        for (uint64_t v = 0; v < o.mesh.vertex_count(); ++v)
+          if (near(o.mesh.vertices()[v].x, cube_corner.x, 0.01f) && near(o.mesh.vertices()[v].y, cube_corner.y, 0.01f) &&
+              near(o.mesh.vertices()[v].z, cube_corner.z, 0.01f))
+            found = true;
+        CHECK(found);
+      }
+    }
+
+    // STL ASCII and binary import.
+    const char* ascii_stl = "solid tri\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n"
+                            " endfacet\nendsolid tri\n";
+    Scene stl_ascii(a);
+    String error(a);
+    CHECK(stl_ascii.import_stl(StringView(ascii_stl), &error));
+    CHECK(stl_ascii.object_count() == 1 && stl_ascii.object(0)->mesh.vertex_count() == 3 && stl_ascii.object(0)->mesh.face_count() == 1);
+    const char* bad_stl[] = {"solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nendloop\nendfacet\nendsolid x\n",
+                             "solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 nan\nendloop\nendfacet\nendsolid x\n",
+                             "solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n",
+                             "not an stl", ""};
+    for (const char* doc : bad_stl) {
+      Scene bad(a);
+      CHECK(bad.add_primitive(Primitive::Cube));
+      CHECK(!bad.import_stl(StringView(doc), &error) && bad.object_count() == 1);
+    }
+    // A binary STL cut at every byte is refused.
+    {
+      String binary(a);
+      CHECK(scene.export_stl(&binary));
+      const std::string valid(binary.data(), static_cast<size_t>(binary.size()));
+      for (size_t cut = 0; cut < valid.size(); cut += 17) {
+        Scene bad(a);
+        CHECK(bad.add_primitive(Primitive::Cube));
+        CHECK(!bad.import_stl(StringView(valid.data(), cut), &error) && bad.object_count() == 1);
+      }
+    }
+
+    // PLY ASCII, binary little-endian and binary big-endian import.
+    for (bool big : {false, true}) {
+      std::string ply = "ply\nformat ";
+      ply += big ? "binary_big_endian" : "binary_little_endian";
+      ply += " 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\n"
+             "property uchar blue\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n";
+      const float points[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+      for (int i = 0; i < 3; ++i) {
+        push_f32(&ply, points[i][0], big);
+        push_f32(&ply, points[i][1], big);
+        push_f32(&ply, points[i][2], big);
+        ply.push_back(static_cast<char>(0x10 + i));
+        ply.push_back(static_cast<char>(0x20 + i));
+        ply.push_back(static_cast<char>(0x30 + i));
+      }
+      ply.push_back(static_cast<char>(3));
+      push_u32(&ply, 0, big);
+      push_u32(&ply, 1, big);
+      push_u32(&ply, 2, big);
+      Scene loaded(a);
+      CHECK(loaded.import_ply(StringView(ply.data(), ply.size()), &error));
+      CHECK(loaded.object_count() == 1 && loaded.object(0)->mesh.vertex_count() == 3 && loaded.object(0)->mesh.face_count() == 1);
+      if (loaded.object_count() == 1) {
+        CHECK(loaded.object(0)->mesh.faces()[0].count == 3);
+        CHECK(loaded.object(0)->color == 0xFF102030u);
+      }
+      // A cut binary PLY is refused.
+      for (size_t cut = 0; cut < ply.size(); cut += 5) {
+        Scene bad(a);
+        CHECK(bad.add_primitive(Primitive::Cube));
+        String err(a);
+        CHECK(!bad.import_ply(StringView(ply.data(), cut), &err) && bad.object_count() == 1);
+      }
+    }
+    const char* bad_ply[] = {"", "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n",
+                             "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\n"
+                             "property list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 9\n",
+                             "ply\nformat vrml 1.0\nend_header\n"};
+    for (const char* doc : bad_ply) {
+      Scene bad(a);
+      CHECK(bad.add_primitive(Primitive::Cube));
+      String err(a);
+      CHECK(!bad.import_ply(StringView(doc), &err) && bad.object_count() == 1);
+    }
+
+    // glTF with an external buffer read through a ResourceLoader.
+    {
+      std::string bin;
+      const float pts[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+      for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k) push_f32(&bin, pts[i][k], false);
+      const char* gltf = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                         "\"nodes\":[{\"name\":\"Tri\",\"mesh\":0,\"translation\":[1,2,3]}],"
+                         "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+                         "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\","
+                         "\"min\":[0,0,0],\"max\":[1,1,0]}],"
+                         "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+                         "\"buffers\":[{\"byteLength\":36,\"uri\":\"mesh.bin\"}]}";
+      TestResourceLoader loader;
+      loader.bytes = bin;
+      loader.expected_uri = "mesh.bin";
+      Scene loaded(a);
+      CHECK(loaded.import_gltf(StringView(gltf), &error, &loader));
+      CHECK(loader.calls == 1 && loaded.object_count() == 1 && loaded.object(0)->name.view().equals("Tri"));
+      if (loaded.object_count() == 1) {
+        CHECK(loaded.object(0)->mesh.vertex_count() == 3 && loaded.object(0)->mesh.face_count() == 1);
+        CHECK(near(loaded.object(0)->position.x, 1) && near(loaded.object(0)->position.y, 2) && near(loaded.object(0)->position.z, 3));
+      }
+      Scene missing(a);
+      CHECK(missing.add_primitive(Primitive::Cube));
+      CHECK(!missing.import_gltf(StringView(gltf), &error, nullptr) && missing.object_count() == 1);
+      CHECK(!missing.import_gltf(StringView("{\"asset\":{\"version\":\"2.0\"}"), &error, &loader) && missing.object_count() == 1);
+      CHECK(!missing.import_gltf(StringView("garbage"), &error) && missing.object_count() == 1);
+    }
+
+    // Damaged files for every format are refused and leave the scene unchanged.
+    const char* all_paths[] = {"/m.gltf", "/m.glb", "/m.dae", "/m.x3d", "/m.3mf", "/m.stl", "/m.ply", "/m.obj", "/m.tc3d"};
+    for (const char* path : all_paths) {
+      String text(a);
+      CHECK(scene.export_model(StringView(path), &text));
+      const std::string valid(text.data(), static_cast<size_t>(text.size()));
+      const size_t step = valid.size() > 4000 ? valid.size() / 40 : (valid.size() / 23 + 1);
+      for (size_t cut = 0; cut < valid.size(); cut += step) {
+        Scene bad(a);
+        String err(a);
+        const bool ok = bad.import_model(StringView(path), StringView(valid.data(), cut), &err);
+        if (ok) {
+          CHECK(bad.object_count() >= 1);
+        } else {
+          CHECK(bad.object_count() == 0);
+        }
+      }
+      // A cut in the middle is definitely refused.
+      if (!valid.empty() && valid.size() > 2) {
+        Scene bad(a);
+        String err(a);
+        CHECK(!bad.import_model(StringView(path), StringView(valid.data(), valid.size() / 2), &err));
+      }
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_out_of_memory() {
   // Every allocation point failing in turn: the operations return false and leak nothing.
   for (uint64_t fail_at = 0; fail_at < 60; ++fail_at) {
@@ -414,6 +661,25 @@ static void test_out_of_memory() {
     }
     CHECK(a.live == 0);
   }
+  // The newer formats fail cleanly too when any allocation fails in turn.
+  const char* paths[] = {"/m.stl", "/m.ply", "/m.gltf", "/m.glb", "/m.dae", "/m.x3d", "/m.3mf"};
+  for (const char* path : paths) {
+    for (uint64_t fail_at = 0; fail_at < 80; ++fail_at) {
+      TestAllocator a;
+      a.fail_after = fail_at;
+      {
+        Scene scene(a);
+        (void)scene.add_primitive(Primitive::Cube);
+        String text(a);
+        if (scene.export_model(StringView(path), &text)) {
+          Scene other(a);
+          String error(a);
+          (void)other.import_model(StringView(path), text.view(), &error);
+        }
+      }
+      CHECK(a.live == 0);
+    }
+  }
 }
 
 int main() {
@@ -423,6 +689,7 @@ int main() {
   test_scene_edits_and_undo();
   test_project_round_trip();
   test_bad_input();
+  test_formats();
   test_out_of_memory();
   if (g_failed != 0) {
     printf("%d check(s) failed\n", g_failed);

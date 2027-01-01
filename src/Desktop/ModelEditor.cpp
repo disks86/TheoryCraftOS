@@ -55,7 +55,16 @@ bool normalize(StringView in, String* out) {
 }
 
 const FileDialog::Filter kModelFilters[] = {
-    {"3D Models", "tc3d;obj"}, {"3D Editor Projects", "tc3d"}, {"Wavefront OBJ", "obj"}, {"All Files", "*"}};
+    {"3D Models", "tc3d;obj;stl;ply;gltf;glb;dae;x3d;3mf"},
+    {"3D Editor Projects", "tc3d"},
+    {"Wavefront OBJ", "obj"},
+    {"STL Models", "stl"},
+    {"PLY Models", "ply"},
+    {"glTF Models", "gltf;glb"},
+    {"COLLADA Models", "dae"},
+    {"X3D Models", "x3d"},
+    {"3MF Models", "3mf"},
+    {"All Files", "*"}};
 constexpr uint32_t kModelFilterCount = sizeof kModelFilters / sizeof kModelFilters[0];
 
 void icon_select(Painter& p, const Rect2D& a, uint32_t ink) {   // an arrow pointer
@@ -118,6 +127,37 @@ bool append_short(String* out, float value, int decimals) {
   char digits[2] = {static_cast<char>('0' + (decimals == 2 ? frac / 10 : frac)), static_cast<char>('0' + (decimals == 2 ? frac % 10 : 0))};
   return out->append(StringView(digits, decimals == 2 ? 2 : 1));
 }
+
+// Loads external resources a model refers to (glTF buffer.uri) from the disk, beside the model file.
+class FsResourceLoader final : public model3d::ResourceLoader {
+ public:
+  FsResourceLoader(filesystem::IFileSystem& fs, StringView directory, allocators::IAllocator& allocator)
+      : fs_(fs), directory_(allocator), allocator_(allocator), ready_(directory_.assign(directory)) {}
+  bool ready() const { return ready_; }
+  bool load(StringView uri, String* out) override {
+    if (!ready_ || !out) return false;
+    String path(allocator_);
+    if (!path.assign(uri.starts_with('/') ? uri : directory_.view()) || (uri.starts_with('/') ? false : !path.append(uri))) return false;
+    UniquePointer<IFile> file;
+    if (fs_.open_file(path.view(), OpenMode::Read, &file) != Status::Ok) return false;
+    const uint64_t size = file->size();
+    if (size > ModelEditor::kMaxFileBytes) return false;
+    ArrayView<uint8_t> bytes = allocate_view<uint8_t>(allocator_, size ? size : 1);
+    uint64_t got = 0;
+    const Status status = bytes.empty() ? Status::OutOfMemory : size ? file->read(0, bytes.first(size), &got) : Status::Ok;
+    file.reset();
+    bool ok = status == Status::Ok && got == size && out->reserve(got);
+    if (ok && got) ok = out->append(StringView(reinterpret_cast<const char*>(bytes.data()), got));
+    release_view(allocator_, bytes);
+    return ok;
+  }
+
+ private:
+  filesystem::IFileSystem& fs_;
+  String directory_;
+  allocators::IAllocator& allocator_;
+  bool ready_ = false;
+};
 
 }  // namespace
 
@@ -528,11 +568,24 @@ bool ModelEditor::read_model(StringView requested) {
     notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(status == Status::Ok ? Status::OutOfMemory : status, false));
     return false;
   }
+  String directory(allocator());
+  {
+    const StringView full_path = path.view();
+    uint64_t slash = full_path.size();
+    while (slash > 0 && full_path[slash - 1] != '/') --slash;
+    if (!directory.assign(full_path.substr(0, slash == 0 ? 0 : slash))) [[unlikely]] {
+      notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(Status::OutOfMemory, false));
+      return false;
+    }
+    if (directory.empty()) (void)directory.assign("/");
+  }
+  FsResourceLoader loader(*fs_, directory.view(), allocator());
   String error(allocator());
-  const bool parsed = ends_with_ci(path.view(), ".obj") ? scene_.import_obj(text.view(), &error) : scene_.from_text(text.view(), &error);
+  const bool parsed = loader.ready() && scene_.import_model(path.view(), text.view(), &error, &loader);
   if (!parsed) {
     notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name,
-           error.empty() ? StringView("The file is not a model the editor can read.") : error.view());
+           !loader.ready() ? StringView("Not enough memory to open the model.")
+                           : error.empty() ? StringView("The file is not a model the editor can read.") : error.view());
     return false;
   }
   String saved(allocator());
@@ -565,7 +618,7 @@ bool ModelEditor::write_model(StringView requested) {
   }
   const StringView name = name_of(path.view());
   String text(allocator());
-  const bool encoded = ends_with_ci(path.view(), ".obj") ? scene_.export_obj(&text) : scene_.to_text(&text);
+  const bool encoded = scene_.export_model(path.view(), &text);
   if (!encoded) {
     save_abandoned();
     notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name, file_advice(Status::OutOfMemory, true));
@@ -687,8 +740,8 @@ void ModelEditor::on_frame_all(void* self, Control&) {
 void ModelEditor::on_about(void* self, Control&) {
   static_cast<ModelEditor*>(self)->show_about(
       "3D Editor builds simple 3D models from primitives - planes, cubes, spheres, cylinders, cones and tori. Add them from the Add menu, pick them in "
-      "the view, and move, rotate or scale them with the tools. Save models as 3D Editor projects (.tc3d) or Wavefront OBJ meshes (.obj) and open "
-      "them again later.");
+      "the view, and move, rotate or scale them with the tools. Save models as 3D Editor projects (.tc3d), Wavefront OBJ (.obj), STL (.stl), "
+      "PLY (.ply), glTF 2.0 (.gltf, .glb), COLLADA (.dae), X3D (.x3d) or 3MF (.3mf) and open them again later.");
 }
 
 void ModelEditor::on_menu_opening(void* self, Control&) { static_cast<ModelEditor*>(self)->update_menus(); }

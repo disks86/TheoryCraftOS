@@ -21,9 +21,9 @@
 // Tools: Select, Move, Rotate, Scale; Help: About 3D Editor), a strip of the four tools at the left, the Viewport3D in the middle, a side panel
 // with the object list and the selected object's position, rotation and scale, and a status bar. A new model starts with one cube, like Blender.
 // Objects are picked by clicking them in the view, moved, rotated and scaled by dragging with the tool in use, or changed from the menus;
-// undo and redo cover every change. Files are the editor's .tc3d projects and .obj meshes: Open and Save As choose the file in the shared
-// FileDialog, Save writes to the file the model came from (or asks like Save As when there is none); the format follows the extension (.obj
-// exported, .tc3d otherwise). Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+Z, Ctrl+Y, Ctrl+D, Del, Esc and Home do what their menu items do,
+// undo and redo cover every change. Files are the editor's .tc3d projects, .obj meshes, .stl, .ply, .gltf/.glb, .dae, .x3d and .3mf: Open and
+// Save As choose the file in the shared FileDialog, Save writes to the file the model came from (or asks like Save As when there is none); the
+// format follows the extension (.tc3d otherwise). Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+Z, Ctrl+Y, Ctrl+D, Del, Esc and Home do what their menu items do,
 // and G, R and S pick a tool while the view has the focus. A command that cannot work right now is disabled in its menu. Warnings, information
 // and errors appear in the shared NoticeDialog. The title is "Model name - 3D Editor" (a new model is "Model 1", "Model 2"...), and New, Open
 // and closing the window ask Save / Don't Save / Cancel first when there are unsaved changes (see DocumentFrame).

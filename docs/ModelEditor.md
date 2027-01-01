@@ -1,16 +1,19 @@
 # 3D Editor
 
 3D Editor is the kernel-mode application for making simple 3D models in the manner of Blender: primitives are added to a
-scene, picked in a shaded view, moved, rotated and scaled, and the result is saved as a 3D Editor project (`.tc3d`) or a
-Wavefront OBJ mesh (`.obj`). It is in the Start menu, opens `.tc3d` and `.obj` files from the file explorer, and saves
-models wherever the user saves them (by default in `/Desktop/Documents`).
+scene, picked in a shaded view, moved, rotated and scaled, and the result is saved as a 3D Editor project (`.tc3d`) or
+as one of the open model formats: Wavefront OBJ (`.obj`), STL (`.stl`), PLY (`.ply`), glTF 2.0 (`.gltf`, `.glb`),
+COLLADA (`.dae`), X3D (`.x3d`) or 3MF (`.3mf`). It is in the Start menu, opens all these files from the file explorer, and
+saves models wherever the user saves them (by default in `/Desktop/Documents`).
 
 ## Folders
 
 | Path | What is there |
 | --- | --- |
 | `src/Model3D/Mesh.hpp` | `Vec3`, `Face`, `Mesh`, the primitive shapes and their builders |
-| `src/Model3D/Scene.hpp` | `Object3D` (mesh, name, position, rotation, scale, colour), `Scene`: objects, selection, undo and redo, `.tc3d` and `.obj` |
+| `src/Model3D/Scene.hpp` | `Object3D` (mesh, name, position, rotation, scale, colour), `Scene`: objects, selection, undo and redo, file formats |
+| `src/Model3D/Formats.cpp` | Chooses the format from the file extension and dispatches reading and writing |
+| `src/Model3D/Stl.cpp`, `Ply.cpp`, `Gltf.cpp`, `Collada.cpp`, `X3d.cpp`, `ThreeMf.cpp` | The STL, PLY, glTF 2.0/GLB, COLLADA, X3D and 3MF readers and writers |
 | `src/Gui/Controls/Viewport3D.hpp` | The 3D view: software renderer with z-buffer, camera, picking and the four drag tools |
 | `src/Desktop/ModelEditor.hpp` | The application window: menus, tool strip, object list and selection panel, view, status bar and files |
 | `tests/Model3DTest.cpp` | Host test of the primitives, transforms, scene edits, undo, file round trips and damaged files |
@@ -45,8 +48,31 @@ negative), triangles, quads and larger polygons (fan-triangulated), and `o` grou
 after `/` and other OBJ records are ignored. Imported OBJ objects have identity transforms and a colour from the
 primitive palette.
 
-Both readers treat the file as untrusted: they check every number (finite, within +-99999, no trailing text), every face
-index against the mesh's vertices, every count against the limits, and that the XML document reaches its closing root;
+The other open formats are read and written as well:
+
+- STL (`.stl`): binary STL is written and both binary and ASCII STL are read; all objects are combined into one mesh in
+  world space.
+- PLY (`.ply`): ASCII PLY is written; ASCII, binary little-endian and binary big-endian PLY are read, with vertex
+  positions, `red`/`green`/`blue` vertex colours and face index lists (polygons with more than four corners are
+  fan-triangulated). All objects are combined into one mesh in world space, and a file with no faces is refused.
+- glTF 2.0 (`.gltf`, `.glb`): objects keep their names, transforms, meshes and colours (from
+  `pbrMetallicRoughness.baseColorFactor`). Read: JSON `.gltf` with embedded `data:` buffers or external buffers (loaded
+  beside the model file), `.glb` binary containers, node hierarchies (matrix or translation/rotation/scale), triangle
+  primitives (modes 4, 5 and 6), accessors (all component types, normalized integers, byte strides, sparse overrides)
+  and materials. Write: `.gltf` with an embedded base64 buffer and `.glb`; quads are triangulated.
+- COLLADA 1.4/1.5 (`.dae`): geometries (triangles, polylists, polygons, triangle strips and fans), nested nodes and
+  `instance_node`, translate/rotate/scale/matrix transforms, diffuse colours, `Z_UP`/`Y_UP` conversion and units.
+- X3D (`.x3d`): `IndexedFaceSet` with `Coordinate`, `Transform`/`Group` nesting, `rotation` (axis-angle), `DEF`/`USE`,
+  `Material` diffuse colour, and the primitive nodes Box, Sphere, Cylinder and Cone.
+- 3MF (`.3mf`): an Open Packaging ZIP with `3D/3dmodel.model`; meshes, build-item and component transforms, units and
+  `basematerials` colours. Quads are triangulated on export.
+
+Formats with proprietary or undocumented specifications (FBX, 3DS, MAX and the like) are not implemented because they
+cannot be implemented from a public specification. Textures and animations are not part of the editor's model and are
+not imported.
+
+All readers treat the file as untrusted: they check every number (finite, within +-99999, no trailing text), every face
+index against the mesh's vertices, every count against the limits, and that the structural document reaches its end;
 anything else is refused with a message and the scene stays as it was. Files are at most 64 MB.
 
 ## The view
@@ -80,6 +106,7 @@ presets and Frame All; a menu item that cannot work right now is disabled and sh
 The shortcuts are Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+Z (Ctrl+Shift+Z is Redo too), Ctrl+Y, Ctrl+D, Del, Esc and
 Home; G, R and S pick Move, Rotate and Scale while the view has the focus. The title is "Model name - 3D Editor"; New,
 Open, a file dropped on the window and closing ask Save / Don't Save / Cancel first when the model has unsaved changes.
-Open and Save As use the shared FileDialog with filters for 3D models, `.tc3d` and `.obj`; Save writes to the file the
-model came from, or asks like Save As when there is none. A name without an extension is saved as `.tc3d`. Warnings,
+Open and Save As use the shared FileDialog with filters for 3D models, `.tc3d`, `.obj`, `.stl`, `.ply`, `.gltf`/`.glb`,
+`.dae`, `.x3d` and `.3mf`; Save writes to the file the model came from, or asks like Save As when there is none. A name
+without an extension is saved as `.tc3d`. Warnings,
 information and errors go to the shared NoticeDialog.

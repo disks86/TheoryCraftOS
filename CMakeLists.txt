@@ -710,6 +710,13 @@ add_executable(BOOTX64
   src/AudioEditor/Document.cpp
   src/Model3D/Mesh.cpp
   src/Model3D/Scene.cpp
+  src/Model3D/Formats.cpp
+  src/Model3D/Stl.cpp
+  src/Model3D/Ply.cpp
+  src/Model3D/Gltf.cpp
+  src/Model3D/Collada.cpp
+  src/Model3D/X3d.cpp
+  src/Model3D/ThreeMf.cpp
   src/Document/Xps/XpsColor.cpp
   src/Document/Xps/XpsImage.cpp
   src/Document/Xps/XpsPackage.cpp
