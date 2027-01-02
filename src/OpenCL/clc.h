@@ -3,11 +3,16 @@
  *
  * A program is compiled into one Vulkan compute SPIR-V module per __kernel function.
  * The module uses the ABI of the runtime (src/OpenCL/opencl_core.c):
- *   set 0, binding n: one storage buffer per __global/__constant pointer argument,
- *                     a block { int data[]; } in byte-accessed i32 words
- *                     (NonWritable for __constant / const pointers)
- *   push constants:   the scalar and __local arguments and the system words, as u32
- *                     (ClcArg::push_offset is the byte offset of each)
+ *   set 0, binding n: one storage buffer per __global/__constant pointer argument and
+ *                     per image argument, a block { int data[]; } in byte-accessed
+ *                     i32 words (NonWritable for __constant / const pointers)
+ *   push constants:   the scalar, __local, sampler and image arguments and the system
+ *                     words, as u32 (ClcArg::push_offset is the byte offset of each)
+ *                     An image argument has six words: width, height, depth, format
+ *                     class flags, channel order, channel data type; texels are kept
+ *                     as four 32-bit RGBA words (16 bytes) by the runtime.
+ *                     A sampler argument has one word: addressing mode (bits 0-2),
+ *                     normalized coordinates (bit 3), linear filter (bit 4).
  *   Workgroup:        one 32 KiB pool (when the kernel uses private or __local memory)
  * Every kernel takes its work-group size from the LocalSize literal at
  * ClcKernel::local_size_word_offset, which the runtime patches per launch.
@@ -28,7 +33,7 @@ extern "C" {
 #define CLC_MAX_ARGS 32
 #define CLC_SHARED_BYTES 32768
 
-enum { CLC_ARG_SCALAR = 0, CLC_ARG_GLOBAL = 1, CLC_ARG_CONST = 2, CLC_ARG_LOCAL = 3 };
+enum { CLC_ARG_SCALAR = 0, CLC_ARG_GLOBAL = 1, CLC_ARG_CONST = 2, CLC_ARG_LOCAL = 3, CLC_ARG_IMAGE = 4, CLC_ARG_SAMPLER = 5 };
 
 enum {
   CLC_BASE_VOID = 0,
@@ -55,6 +60,7 @@ typedef struct ClcArg {
   uint16_t push_offset;/* byte offset of the push constant words of this argument */
   uint8_t is_const;    /* pointer to const: read-only binding */
   uint8_t is_unsigned; /* integer scalar is unsigned (base has it too) */
+  uint8_t image_dim;   /* image arguments: 1, 2 or 3 */
   char name[32];
 } ClcArg;
 

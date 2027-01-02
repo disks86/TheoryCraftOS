@@ -91,6 +91,15 @@ static const char *k_source =
     "  int s = 0, t = 0;\n"
     "  for (int i = 0; i < gs; ++i) { s += tmp[i]; t += fixed[i]; }\n"
     "  out[gid * 2] = s; out[gid * 2 + 1] = t;\n"
+    "}\n"
+    "__kernel void imgcopy(read_only image2d_t in, write_only image2d_t out, sampler_t s) {\n"
+    "  int2 p = (int2)(get_global_id(0), get_global_id(1));\n"
+    "  float4 v = read_imagef(in, s, p);\n"
+    "  write_imagef(out, p, v);\n"
+    "}\n"
+    "__kernel void imglin(read_only image2d_t in, __global float *out, sampler_t s) {\n"
+    "  out[0] = read_imagef(in, s, (float2)(0.5f, 0.5f)).x;\n"
+    "  out[1] = (float)get_image_width(in);\n"
     "}\n";
 
 static int streq(const char *a, const char *b) {
@@ -111,8 +120,9 @@ int start_c(void) {
   out("opencl-linux device: ");
   out(dname);
   out("\n");
-  cl_bool img = CL_TRUE;
-  check(clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof img, &img, 0) == CL_SUCCESS && img == CL_FALSE, "no image support reported");
+  cl_bool img = CL_FALSE;
+  check(clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof img, &img, 0) == CL_SUCCESS && img == CL_TRUE, "image support reported");
+  check(clGetSupportedImageFormats(0, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, 0, 0, 0) == CL_INVALID_CONTEXT, "formats need context");
   cl_int err = 0;
   cl_context ctx = clCreateContext(0, 1, &dev, 0, 0, &err);
   check(err == CL_SUCCESS && ctx, "context");
@@ -131,9 +141,9 @@ int start_c(void) {
   }
   check(err == CL_SUCCESS, "build");
   cl_uint nk = 0;
-  check(clGetProgramInfo(prog, CL_PROGRAM_NUM_KERNELS, sizeof nk, &nk, 0) == CL_SUCCESS && nk == 2, "program kernels");
-  char names[64];
-  check(clGetProgramInfo(prog, CL_PROGRAM_KERNEL_NAMES, sizeof names, names, 0) == CL_SUCCESS && streq(names, "add") && streq(names + 4, "localsum"), "kernel names");
+  check(clGetProgramInfo(prog, CL_PROGRAM_NUM_KERNELS, sizeof nk, &nk, 0) == CL_SUCCESS && nk == 4, "program kernels");
+  char names[96];
+  check(clGetProgramInfo(prog, CL_PROGRAM_KERNEL_NAMES, sizeof names, names, 0) == CL_SUCCESS && streq(names, "add") && streq(names + 4, "localsum") && streq(names + 13, "imgcopy"), "kernel names");
 
   cl_kernel kadd = clCreateKernel(prog, "add", &err);
   check(err == CL_SUCCESS && kadd, "kernel add");
@@ -203,6 +213,61 @@ int start_c(void) {
   check(clEnqueueUnmapMemObject(q, mo, mapped, 0, 0, 0) == CL_SUCCESS, "unmap buffer");
   clReleaseMemObject(mi); clReleaseMemObject(mo);
   clReleaseKernel(ksum);
+
+  /* images and samplers */
+  cl_uint nfmt = 0;
+  check(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, 0, 0, &nfmt) == CL_SUCCESS && nfmt == 72, "image formats");
+  cl_image_format rgba = {CL_RGBA, CL_UNORM_INT8};
+  cl_mem img_in = clCreateImage2D(ctx, CL_MEM_READ_WRITE, &rgba, 3, 2, 0, 0, &err);
+  check(err == CL_SUCCESS && img_in, "create image in");
+  cl_mem img_out = clCreateImage2D(ctx, CL_MEM_READ_WRITE, &rgba, 3, 2, 0, 0, &err);
+  check(err == CL_SUCCESS && img_out, "create image out");
+  unsigned char ipix[3 * 2 * 4], ird[3 * 2 * 4];
+  for (int i = 0; i < 24; ++i) ipix[i] = (unsigned char)(i * 9 + 3);
+  size_t iorg[3] = {0, 0, 0}, ireg[3] = {3, 2, 1};
+  check(clEnqueueWriteImage(q, img_in, CL_TRUE, iorg, ireg, 0, 0, ipix, 0, 0, 0) == CL_SUCCESS, "write image");
+  cl_sampler nearest = clCreateSampler(ctx, CL_FALSE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, &err);
+  check(err == CL_SUCCESS && nearest, "create sampler");
+  cl_addressing_mode am = CL_ADDRESS_NONE;
+  check(clGetSamplerInfo(nearest, CL_SAMPLER_ADDRESSING_MODE, sizeof am, &am, 0) == CL_SUCCESS && am == CL_ADDRESS_CLAMP_TO_EDGE, "sampler info");
+  cl_kernel kimg = clCreateKernel(prog, "imgcopy", &err);
+  check(err == CL_SUCCESS && kimg, "kernel imgcopy");
+  check(clSetKernelArg(kimg, 0, sizeof img_in, &img_in) == CL_SUCCESS, "img arg in");
+  check(clSetKernelArg(kimg, 1, sizeof img_out, &img_out) == CL_SUCCESS, "img arg out");
+  check(clSetKernelArg(kimg, 2, sizeof nearest, &nearest) == CL_SUCCESS, "img arg sampler");
+  size_t igs[2] = {3, 2};
+  err = clEnqueueNDRangeKernel(q, kimg, 2, 0, igs, 0, 0, 0, 0);
+  check(err == CL_SUCCESS, "enqueue imgcopy");
+  check(clEnqueueReadImage(q, img_out, CL_TRUE, iorg, ireg, 0, 0, ird, 0, 0, 0) == CL_SUCCESS, "read image");
+  int ibad = 0;
+  for (int i = 0; i < 24; ++i) if (ipix[i] != ird[i]) ibad++;
+  check(ibad == 0, "image copy results");
+  cl_image_format rf = {CL_R, CL_FLOAT};
+  cl_float fvals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  cl_mem fimg = clCreateImage2D(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &rf, 2, 2, 0, fvals, &err);
+  check(err == CL_SUCCESS && fimg, "create float image");
+  cl_sampler lin = clCreateSampler(ctx, CL_TRUE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_LINEAR, &err);
+  check(err == CL_SUCCESS && lin, "create linear sampler");
+  cl_mem lb = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, 2 * sizeof(cl_float), 0, &err);
+  cl_kernel klin = clCreateKernel(prog, "imglin", &err);
+  check(err == CL_SUCCESS && klin, "kernel imglin");
+  check(clSetKernelArg(klin, 0, sizeof fimg, &fimg) == CL_SUCCESS, "lin arg image");
+  check(clSetKernelArg(klin, 1, sizeof lb, &lb) == CL_SUCCESS, "lin arg out");
+  check(clSetKernelArg(klin, 2, sizeof lin, &lin) == CL_SUCCESS, "lin arg sampler");
+  size_t lgs[1] = {1};
+  check(clEnqueueNDRangeKernel(q, klin, 1, 0, lgs, 0, 0, 0, 0) == CL_SUCCESS, "enqueue imglin");
+  cl_float lout[2] = {0, 0};
+  check(clEnqueueReadBuffer(q, lb, CL_TRUE, 0, sizeof lout, lout, 0, 0, 0) == CL_SUCCESS, "read lin");
+  check(lout[0] > 2.49f && lout[0] < 2.51f && lout[1] == 2.0f, "linear filter");
+  cl_float fillv[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+  check(clEnqueueFillImage(q, img_out, fillv, iorg, ireg, 0, 0, 0) == CL_SUCCESS, "fill image");
+  check(clEnqueueCopyImage(q, img_out, img_in, iorg, iorg, ireg, 0, 0, 0) == CL_SUCCESS, "copy image");
+  size_t irp = 0, isp = 0;
+  void *imp = clEnqueueMapImage(q, img_in, CL_TRUE, CL_MAP_READ, iorg, ireg, &irp, &isp, 0, 0, 0, &err);
+  check(err == CL_SUCCESS && imp && irp == 12 && ((unsigned char *)imp)[0] == 255 && ((unsigned char *)imp)[1] == 0, "map image");
+  if (imp) check(clEnqueueUnmapMemObject(q, img_in, imp, 0, 0, 0) == CL_SUCCESS, "unmap image");
+  clReleaseMemObject(lb); clReleaseMemObject(fimg); clReleaseMemObject(img_in); clReleaseMemObject(img_out);
+  clReleaseKernel(klin); clReleaseKernel(kimg); clReleaseSampler(lin); clReleaseSampler(nearest);
   clReleaseProgram(prog);
   clReleaseCommandQueue(q);
   clReleaseContext(ctx);

@@ -29,7 +29,7 @@ enum {
 
 enum { SP_PRIVATE = 0, SP_LOCAL = 1, SP_GLOBAL = 2, SP_CONST = 3 };
 
-enum { TK_BASE = 1, TK_PTR, TK_ARRAY, TK_STRUCT };
+enum { TK_BASE = 1, TK_PTR, TK_ARRAY, TK_STRUCT, TK_IMAGE, TK_SAMPLER };
 
 typedef struct Type Type;
 typedef struct Field Field;
@@ -52,6 +52,7 @@ struct Type {
   uint32_t array_len;  /* TK_ARRAY */
   Field *fields;
   int field_count;
+  int image_dim;       /* TK_IMAGE: 1, 2 or 3 */
   char *tag;
 };
 

@@ -239,6 +239,23 @@ static Type *type_array(Arena *a, Type *elem, uint32_t len) {
   return t;
 }
 
+static Type *type_image(Arena *a, int dim) {
+  Type *t = type_new(a, TK_IMAGE);
+  if (!t) return 0;
+  t->image_dim = dim;
+  t->size = 4;
+  t->align = 4;
+  return t;
+}
+
+static Type *type_sampler(Arena *a) {
+  Type *t = type_new(a, TK_SAMPLER);
+  if (!t) return 0;
+  t->size = 4;
+  t->align = 4;
+  return t;
+}
+
 /* ---- lexer structures ---------------------------------------------------------------------------------------------------- */
 enum { TK_EOF = 0, TK_IDENT, TK_NUM, TK_FLOAT, TK_STR, TK_CHAR, TK_PUNCT };
 
@@ -719,6 +736,15 @@ static int preprocess(Parser *p, const char *src, size_t len, const char *option
   define_macro(p->prog, p->a, &p->macros, "CLK_LOCAL_MEM_FENCE", 19, "1", 1, 0, 0, 0);
   define_macro(p->prog, p->a, &p->macros, "CLK_GLOBAL_MEM_FENCE", 20, "2", 1, 0, 0, 0);
   define_macro(p->prog, p->a, &p->macros, "CLK_IMAGE_MEM_FENCE", 19, "4", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_ADDRESS_NONE", 16, "0", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_ADDRESS_CLAMP_TO_EDGE", 25, "1", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_ADDRESS_CLAMP", 17, "2", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_ADDRESS_REPEAT", 18, "3", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_ADDRESS_MIRRORED_REPEAT", 27, "4", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_NORMALIZED_COORDS_FALSE", 27, "0", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_NORMALIZED_COORDS_TRUE", 26, "8", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_FILTER_NEAREST", 18, "0", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "CLK_FILTER_LINEAR", 17, "16", 2, 0, 0, 0);
   if (options) {
     const char *o = options;
     while (*o) {
@@ -2271,6 +2297,10 @@ int clc_parse(Arena *ast_arena, ClcProgram *prog, const char *source, size_t len
   ast->long_t = p.long_t;
   ast->ulong_t = p.ulong_t;
   scope_push(&p);
+  add_typedef(&p, "image1d_t", 9, type_image(p.a, 1));
+  add_typedef(&p, "image2d_t", 9, type_image(p.a, 2));
+  add_typedef(&p, "image3d_t", 9, type_image(p.a, 3));
+  add_typedef(&p, "sampler_t", 9, type_sampler(p.a));
   Buf pre = {0};
   if (!preprocess(&p, source ? source : "", source ? length : 0, options, &pre)) {
     buf_free(prog, &pre);
