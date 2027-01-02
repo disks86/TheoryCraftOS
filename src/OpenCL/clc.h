@@ -8,9 +8,13 @@
  *                     i32 words (NonWritable for __constant / const pointers)
  *   push constants:   the scalar, __local, sampler and image arguments and the system
  *                     words, as u32 (ClcArg::push_offset is the byte offset of each)
- *                     An image argument has six words: width, height, depth, format
- *                     class flags, channel order, channel data type; texels are kept
- *                     as four 32-bit RGBA words (16 bytes) by the runtime.
+ *                     An image argument has six words: width, height, depth,
+ *                     format class flags with the array size in bits 8..31,
+ *                     channel order in bits 0..15 with num_mip_levels in bits 16..31,
+ *                     channel data type; the image data buffer starts with a 64-byte
+ *                     header holding one absolute byte offset per mip level (16 u32
+ *                     entries), followed by the mip texel blocks; texels are kept as
+ *                     four 32-bit RGBA words (16 bytes) by the runtime.
  *                     A sampler argument has one word: addressing mode (bits 0-2),
  *                     normalized coordinates (bit 3), linear filter (bit 4).
  *   Workgroup:        one 32 KiB pool (when the kernel uses private or __local memory)
@@ -61,6 +65,7 @@ typedef struct ClcArg {
   uint8_t is_const;    /* pointer to const: read-only binding */
   uint8_t is_unsigned; /* integer scalar is unsigned (base has it too) */
   uint8_t image_dim;   /* image arguments: 1, 2 or 3 */
+  uint8_t image_array; /* image arguments: 1 for image arrays */
   char name[32];
 } ClcArg;
 

@@ -551,6 +551,242 @@ static void test_images_samplers() {
   clReleaseProgram(p);
 }
 
+static void test_image_arrays_mips() {
+  char ext[256] = {0};
+  CHECK_EQ(clGetDeviceInfo(g_dev, CL_DEVICE_EXTENSIONS, sizeof ext, ext, NULL), CL_SUCCESS);
+  CHECK(strstr(ext, "cl_khr_mipmap_image") != NULL);
+  CHECK(strstr(ext, "cl_khr_mipmap_image_writes") != NULL);
+  size_t maxarr = 0;
+  CHECK_EQ(clGetDeviceInfo(g_dev, CL_DEVICE_IMAGE_MAX_ARRAY_SIZE, sizeof maxarr, &maxarr, NULL), CL_SUCCESS);
+  CHECK(maxarr >= 1);
+  cl_uint nfmt = 0;
+  CHECK_EQ(clGetSupportedImageFormats(g_ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE1D, 0, NULL, &nfmt), CL_SUCCESS);
+  CHECK(nfmt > 0);
+  CHECK_EQ(clGetSupportedImageFormats(g_ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE1D_ARRAY, 0, NULL, &nfmt), CL_SUCCESS);
+  CHECK_EQ(clGetSupportedImageFormats(g_ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D_ARRAY, 0, NULL, &nfmt), CL_SUCCESS);
+  CHECK_EQ(clGetSupportedImageFormats(g_ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE1D_BUFFER, 0, NULL, &nfmt), CL_INVALID_VALUE);
+  const char *src =
+      "__kernel void arrinfo(read_only image2d_array_t im, read_only image2d_t plain, __global int *out) {\n"
+      "  out[0] = get_image_array_size(im); out[1] = get_image_num_mip_levels(im);\n"
+      "  out[2] = get_image_width(im); out[3] = get_image_height(im); out[4] = get_image_depth(im);\n"
+      "  out[5] = get_image_array_size(plain); out[6] = get_image_num_mip_levels(plain);\n"
+      "  out[7] = get_image_height(plain); out[8] = get_image_depth(plain);\n"
+      "}\n"
+      "__kernel void arrread(read_only image2d_array_t im, sampler_t s, __global float *out) {\n"
+      "  float4 c0 = read_imagef(im, s, (float4)(0.5f, 0.5f, 1.0f, 0.0f));\n"
+      "  float4 c1 = read_imagef(im, s, (float4)(0.5f, 0.5f, 0.0f, 0.0f), 1.0f);\n"
+      "  float4 c2 = read_imagef(im, s, (float4)(0.5f, 0.5f, 1.0f, 0.0f), (float4)(0.5f, 0.0f, 0.0f, 0.0f), (float4)(0.0f, 0.5f, 0.0f, 0.0f));\n"
+      "  out[0] = c0.x; out[1] = c0.y; out[2] = c0.z; out[3] = c0.w;\n"
+      "  out[4] = c1.x; out[5] = c1.y; out[6] = c1.z; out[7] = c1.w;\n"
+      "  out[8] = c2.x; out[9] = c2.y; out[10] = c2.z; out[11] = c2.w;\n"
+      "}\n"
+      "__kernel void arrwrite(write_only image2d_array_t im) {\n"
+      "  int x = get_global_id(0), y = get_global_id(1);\n"
+      "  write_imagef(im, (int4)(x, y, 1, 0), 2, (float4)(x + 1.0f, y + 2.0f, 3.0f, 4.0f));\n"
+      "}\n"
+      "__kernel void arr1d(read_only image1d_array_t im, __global float *out) {\n"
+      "  float4 a = read_imagef(im, (int2)(1, 0));\n"
+      "  float4 b = read_imagef(im, (int2)(2, 1));\n"
+      "  out[0] = a.x; out[1] = a.w; out[2] = b.x; out[3] = b.w;\n"
+      "  out[4] = (float)get_image_array_size(im); out[5] = (float)get_image_height(im);\n"
+      "}\n"
+      "__kernel void mipui(read_only image2d_t im, sampler_t s, __global uint *out) {\n"
+      "  uint4 v = read_imageui(im, s, (int2)(0, 0), 1.0f);\n"
+      "  out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;\n"
+      "}\n";
+  cl_program p = build(src);
+  if (!p) return;
+  cl_int err = 0;
+  cl_image_format rgba_f = {CL_RGBA, CL_FLOAT};
+  cl_sampler norm = clCreateSampler(g_ctx, CL_TRUE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+
+  /* 2D image array with three mip levels */
+  cl_image_desc da;
+  memset(&da, 0, sizeof da);
+  da.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+  da.image_width = 4; da.image_height = 4; da.image_array_size = 2; da.num_mip_levels = 3;
+  cl_mem arr = clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &da, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  CHECK(arr != NULL);
+  if (!arr) return;
+  size_t iw = 0, ih = 0, idepth = 0, iarr = 0, irow = 0, islice = 0;
+  cl_uint imips = 0;
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_WIDTH, sizeof iw, &iw, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_HEIGHT, sizeof ih, &ih, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_DEPTH, sizeof idepth, &idepth, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_ARRAY_SIZE, sizeof iarr, &iarr, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_ROW_PITCH, sizeof irow, &irow, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_SLICE_PITCH, sizeof islice, &islice, NULL), CL_SUCCESS);
+  CHECK_EQ(clGetImageInfo(arr, CL_IMAGE_NUM_MIP_LEVELS, sizeof imips, &imips, NULL), CL_SUCCESS);
+  CHECK(iw == 4 && ih == 4 && idepth == 0 && iarr == 2 && irow == 64 && islice == 256 && imips == 3);
+  for (cl_uint m = 0; m < 3; ++m) {
+    size_t mw = 4u >> m, mh = 4u >> m;
+    float *buf = (float *)calloc(mw * mh * 2 * 4, sizeof(float));
+    for (size_t layer = 0; layer < 2; ++layer)
+      for (size_t y = 0; y < mh; ++y)
+        for (size_t x = 0; x < mw; ++x) {
+          size_t t = ((layer * mh + y) * mw + x) * 4;
+          float v = (float)(m * 1000 + layer * 100 + y * 10 + x);
+          buf[t] = v; buf[t + 1] = v + 0.25f; buf[t + 2] = v + 0.5f; buf[t + 3] = v + 0.75f;
+        }
+    size_t org[4] = {0, 0, 0, m}, reg[3] = {mw, mh, 2};
+    CHECK_EQ(clEnqueueWriteImage(g_q, arr, CL_TRUE, org, reg, 0, 0, buf, 0, NULL, NULL), CL_SUCCESS);
+    free(buf);
+  }
+  /* map mip level 1 of layer 1 */
+  size_t mo[4] = {0, 0, 1, 1}, mr[3] = {2, 2, 1}, rp = 0, sp = 0;
+  unsigned char *mp = (unsigned char *)clEnqueueMapImage(g_q, arr, CL_TRUE, CL_MAP_READ, mo, mr, &rp, &sp, 0, NULL, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  CHECK(mp != NULL && rp == 32 && sp == 64);
+  if (mp) {
+    float *f = (float *)mp;
+    CHECK(fabsf(f[0] - 1100.0f) < 1e-4f);
+    CHECK_EQ(clEnqueueUnmapMemObject(g_q, arr, mp, 0, NULL, NULL), CL_SUCCESS);
+  }
+  /* mip level out of range on host access */
+  float dummy[4] = {0};
+  size_t badorg[4] = {0, 0, 0, 3}, badreg[3] = {1, 1, 1};
+  CHECK_EQ(clEnqueueReadImage(g_q, arr, CL_TRUE, badorg, badreg, 0, 0, dummy, 0, NULL, NULL), CL_INVALID_MIP_LEVEL);
+
+  /* kernel queries and reads */
+  cl_image_desc d2;
+  memset(&d2, 0, sizeof d2);
+  d2.image_type = CL_MEM_OBJECT_IMAGE2D; d2.image_width = 4; d2.image_height = 4;
+  cl_mem plain = clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &d2, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  cl_int inf[9] = {0};
+  cl_mem ibuf = clCreateBuffer(g_ctx, CL_MEM_WRITE_ONLY, sizeof inf, NULL, &err);
+  cl_kernel kinfo = make_kernel(p, "arrinfo");
+  CHECK_EQ(clSetKernelArg(kinfo, 0, sizeof arr, &arr), CL_SUCCESS);
+  CHECK_EQ(clSetKernelArg(kinfo, 1, sizeof plain, &plain), CL_SUCCESS);
+  CHECK_EQ(clSetKernelArg(kinfo, 2, sizeof ibuf, &ibuf), CL_SUCCESS);
+  size_t gs1[1] = {1};
+  CHECK_EQ(clEnqueueNDRangeKernel(g_q, kinfo, 1, NULL, gs1, NULL, 0, NULL, NULL), CL_SUCCESS);
+  CHECK_EQ(clEnqueueReadBuffer(g_q, ibuf, CL_TRUE, 0, sizeof inf, inf, 0, NULL, NULL), CL_SUCCESS);
+  CHECK(inf[0] == 2 && inf[1] == 3 && inf[2] == 4 && inf[3] == 4 && inf[4] == 0);
+  CHECK(inf[5] == 0 && inf[6] == 0 && inf[7] == 4 && inf[8] == 0);
+  float vo[12] = {0};
+  cl_mem ob = clCreateBuffer(g_ctx, CL_MEM_WRITE_ONLY, sizeof vo, NULL, &err);
+  cl_kernel kread = make_kernel(p, "arrread");
+  CHECK_EQ(clSetKernelArg(kread, 0, sizeof arr, &arr), CL_SUCCESS);
+  CHECK_EQ(clSetKernelArg(kread, 1, sizeof norm, &norm), CL_SUCCESS);
+  CHECK_EQ(clSetKernelArg(kread, 2, sizeof ob, &ob), CL_SUCCESS);
+  CHECK_EQ(clEnqueueNDRangeKernel(g_q, kread, 1, NULL, gs1, NULL, 0, NULL, NULL), CL_SUCCESS);
+  CHECK_EQ(clEnqueueReadBuffer(g_q, ob, CL_TRUE, 0, sizeof vo, vo, 0, NULL, NULL), CL_SUCCESS);
+  CHECK(fabsf(vo[0] - 122.0f) < 1e-4f && fabsf(vo[3] - 122.75f) < 1e-4f);
+  CHECK(fabsf(vo[4] - 1011.0f) < 1e-4f && fabsf(vo[7] - 1011.75f) < 1e-4f);
+  CHECK(fabsf(vo[8] - 1111.0f) < 1e-4f && fabsf(vo[11] - 1111.75f) < 1e-4f);
+  /* kernel write to mip level 2 */
+  cl_kernel kwrite = make_kernel(p, "arrwrite");
+  CHECK_EQ(clSetKernelArg(kwrite, 0, sizeof arr, &arr), CL_SUCCESS);
+  size_t gs2[2] = {1, 1};
+  CHECK_EQ(clEnqueueNDRangeKernel(g_q, kwrite, 2, NULL, gs2, NULL, 0, NULL, NULL), CL_SUCCESS);
+  size_t wo[4] = {0, 0, 1, 2}, wr[3] = {1, 1, 1};
+  CHECK_EQ(clEnqueueReadImage(g_q, arr, CL_TRUE, wo, wr, 0, 0, dummy, 0, NULL, NULL), CL_SUCCESS);
+  CHECK(fabsf(dummy[0] - 1.0f) < 1e-4f && fabsf(dummy[1] - 2.0f) < 1e-4f && fabsf(dummy[2] - 3.0f) < 1e-4f && fabsf(dummy[3] - 4.0f) < 1e-4f);
+  wo[2] = 0;
+  CHECK_EQ(clEnqueueReadImage(g_q, arr, CL_TRUE, wo, wr, 0, 0, dummy, 0, NULL, NULL), CL_SUCCESS);
+  CHECK(fabsf(dummy[0] - 2000.0f) < 1e-4f && fabsf(dummy[3] - 2000.75f) < 1e-4f);
+  /* fill on mip level 2 */
+  float fc[4] = {9.0f, 8.0f, 7.0f, 6.0f};
+  CHECK_EQ(clEnqueueFillImage(g_q, arr, fc, wo, wr, 0, NULL, NULL), CL_SUCCESS);
+  CHECK_EQ(clEnqueueReadImage(g_q, arr, CL_TRUE, wo, wr, 0, 0, dummy, 0, NULL, NULL), CL_SUCCESS);
+  CHECK(fabsf(dummy[0] - 9.0f) < 1e-4f && fabsf(dummy[1] - 8.0f) < 1e-4f && fabsf(dummy[2] - 7.0f) < 1e-4f && fabsf(dummy[3] - 6.0f) < 1e-4f);
+
+  /* 1D image array */
+  cl_image_desc d1a;
+  memset(&d1a, 0, sizeof d1a);
+  d1a.image_type = CL_MEM_OBJECT_IMAGE1D_ARRAY; d1a.image_width = 4; d1a.image_array_size = 2;
+  cl_mem a1 = clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &d1a, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  CHECK(a1 != NULL);
+  if (a1) {
+    size_t w1 = 0, h1 = 0, d1 = 0, arr1 = 0, sp1 = 0;
+    CHECK_EQ(clGetImageInfo(a1, CL_IMAGE_WIDTH, sizeof w1, &w1, NULL), CL_SUCCESS);
+    CHECK_EQ(clGetImageInfo(a1, CL_IMAGE_HEIGHT, sizeof h1, &h1, NULL), CL_SUCCESS);
+    CHECK_EQ(clGetImageInfo(a1, CL_IMAGE_DEPTH, sizeof d1, &d1, NULL), CL_SUCCESS);
+    CHECK_EQ(clGetImageInfo(a1, CL_IMAGE_ARRAY_SIZE, sizeof arr1, &arr1, NULL), CL_SUCCESS);
+    CHECK_EQ(clGetImageInfo(a1, CL_IMAGE_SLICE_PITCH, sizeof sp1, &sp1, NULL), CL_SUCCESS);
+    CHECK(w1 == 4 && h1 == 0 && d1 == 0 && arr1 == 2 && sp1 == 64);
+    float a1buf[2 * 4 * 4];
+    for (size_t layer = 0; layer < 2; ++layer)
+      for (size_t x = 0; x < 4; ++x) {
+        size_t t = (layer * 4 + x) * 4;
+        a1buf[t] = (float)(10 + layer * 10 + x); a1buf[t + 1] = 0; a1buf[t + 2] = 0; a1buf[t + 3] = 1;
+      }
+    size_t o1[3] = {0, 0, 0}, r1[3] = {4, 2, 1};
+    CHECK_EQ(clEnqueueWriteImage(g_q, a1, CL_TRUE, o1, r1, 0, 0, a1buf, 0, NULL, NULL), CL_SUCCESS);
+    float o1out[6] = {0};
+    cl_mem ob1 = clCreateBuffer(g_ctx, CL_MEM_WRITE_ONLY, sizeof o1out, NULL, &err);
+    cl_kernel k1d = make_kernel(p, "arr1d");
+    CHECK_EQ(clSetKernelArg(k1d, 0, sizeof a1, &a1), CL_SUCCESS);
+    CHECK_EQ(clSetKernelArg(k1d, 1, sizeof ob1, &ob1), CL_SUCCESS);
+    CHECK_EQ(clEnqueueNDRangeKernel(g_q, k1d, 1, NULL, gs1, NULL, 0, NULL, NULL), CL_SUCCESS);
+    CHECK_EQ(clEnqueueReadBuffer(g_q, ob1, CL_TRUE, 0, sizeof o1out, o1out, 0, NULL, NULL), CL_SUCCESS);
+    CHECK(fabsf(o1out[0] - 11.0f) < 1e-4f && fabsf(o1out[1] - 1.0f) < 1e-4f);
+    CHECK(fabsf(o1out[2] - 22.0f) < 1e-4f && fabsf(o1out[3] - 1.0f) < 1e-4f);
+    CHECK(fabsf(o1out[4] - 2.0f) < 1e-4f && fabsf(o1out[5]) < 1e-4f);
+    clReleaseMemObject(ob1); clReleaseKernel(k1d); clReleaseMemObject(a1);
+  }
+
+  /* 1D mipmapped image host access uses origin[1] for the level */
+  cl_image_desc d1m;
+  memset(&d1m, 0, sizeof d1m);
+  d1m.image_type = CL_MEM_OBJECT_IMAGE1D; d1m.image_width = 4; d1m.num_mip_levels = 3;
+  cl_mem m1 = clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &d1m, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  if (m1) {
+    float v[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+    size_t o1m[3] = {0, 2, 0}, r1m[3] = {1, 1, 1};
+    CHECK_EQ(clEnqueueWriteImage(g_q, m1, CL_TRUE, o1m, r1m, 0, 0, v, 0, NULL, NULL), CL_SUCCESS);
+    CHECK_EQ(clEnqueueReadImage(g_q, m1, CL_TRUE, o1m, r1m, 0, 0, dummy, 0, NULL, NULL), CL_SUCCESS);
+    CHECK(fabsf(dummy[0] - 5.0f) < 1e-4f && fabsf(dummy[3] - 8.0f) < 1e-4f);
+    clReleaseMemObject(m1);
+  }
+
+  /* integer image mip read */
+  cl_image_format rgba_u32 = {CL_RGBA, CL_UNSIGNED_INT32};
+  cl_image_desc dm;
+  memset(&dm, 0, sizeof dm);
+  dm.image_type = CL_MEM_OBJECT_IMAGE2D; dm.image_width = 2; dm.image_height = 2; dm.num_mip_levels = 2;
+  cl_mem mi = clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_u32, &dm, NULL, &err);
+  CHECK_EQ(err, CL_SUCCESS);
+  if (mi) {
+    cl_uint iv[4] = {41, 42, 43, 44};
+    size_t oi[3] = {0, 0, 1}, ri[3] = {1, 1, 1};
+    CHECK_EQ(clEnqueueWriteImage(g_q, mi, CL_TRUE, oi, ri, 0, 0, iv, 0, NULL, NULL), CL_SUCCESS);
+    cl_uint uo[4] = {0};
+    cl_mem ub = clCreateBuffer(g_ctx, CL_MEM_WRITE_ONLY, sizeof uo, NULL, &err);
+    cl_kernel kui = make_kernel(p, "mipui");
+    CHECK_EQ(clSetKernelArg(kui, 0, sizeof mi, &mi), CL_SUCCESS);
+    CHECK_EQ(clSetKernelArg(kui, 1, sizeof norm, &norm), CL_SUCCESS);
+    CHECK_EQ(clSetKernelArg(kui, 2, sizeof ub, &ub), CL_SUCCESS);
+    CHECK_EQ(clEnqueueNDRangeKernel(g_q, kui, 1, NULL, gs1, NULL, 0, NULL, NULL), CL_SUCCESS);
+    CHECK_EQ(clEnqueueReadBuffer(g_q, ub, CL_TRUE, 0, sizeof uo, uo, 0, NULL, NULL), CL_SUCCESS);
+    CHECK(uo[0] == 41 && uo[1] == 42 && uo[2] == 43 && uo[3] == 44);
+    clReleaseMemObject(ub); clReleaseKernel(kui); clReleaseMemObject(mi);
+  }
+
+  /* creation errors */
+  cl_image_desc bad = da;
+  bad.num_mip_levels = 4;
+  CHECK(clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &bad, NULL, &err) == NULL);
+  CHECK_EQ(err, CL_INVALID_IMAGE_DESCRIPTOR);
+  bad = da; bad.num_mip_levels = 2;
+  CHECK(clCreateImage(g_ctx, CL_MEM_COPY_HOST_PTR, &rgba_f, &bad, (void *)dummy, &err) == NULL);
+  CHECK_EQ(err, CL_INVALID_HOST_PTR);
+  bad = da; bad.image_array_size = 0;
+  CHECK(clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &bad, NULL, &err) == NULL);
+  CHECK_EQ(err, CL_INVALID_IMAGE_DESCRIPTOR);
+  bad = d2; bad.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+  CHECK(clCreateImage(g_ctx, CL_MEM_READ_WRITE, &rgba_f, &bad, NULL, &err) == NULL);
+  CHECK_EQ(err, CL_INVALID_IMAGE_DESCRIPTOR);
+
+  clReleaseMemObject(ob); clReleaseMemObject(ibuf); clReleaseMemObject(plain); clReleaseMemObject(arr);
+  clReleaseKernel(kwrite); clReleaseKernel(kread); clReleaseKernel(kinfo); clReleaseSampler(norm); clReleaseProgram(p);
+}
+
 int main() {
   test_platform_device();
   if (g_failures == 0) {
@@ -561,6 +797,7 @@ int main() {
     test_helpers_math_vectors();
     test_global_offset();
     test_images_samplers();
+    test_image_arrays_mips();
   }
   if (g_q) clReleaseCommandQueue(g_q);
   if (g_ctx) clReleaseContext(g_ctx);

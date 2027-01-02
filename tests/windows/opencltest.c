@@ -110,6 +110,11 @@ int main(void) {
   printf("opencltest device: %s\n", dname);
   cl_bool img = CL_FALSE;
   check(p_clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof img, &img, 0) == CL_SUCCESS && img == CL_TRUE, "image support reported");
+  char dext[128] = {0};
+  check(p_clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof dext, dext, 0) == CL_SUCCESS && strstr(dext, "cl_khr_mipmap_image") &&
+            strstr(dext, "cl_khr_mipmap_image_writes"), "mipmap extensions reported");
+  size_t maxarr = 0;
+  check(p_clGetDeviceInfo(dev, CL_DEVICE_IMAGE_MAX_ARRAY_SIZE, sizeof maxarr, &maxarr, 0) == CL_SUCCESS && maxarr >= 1, "image array limit reported");
   cl_int err = 0;
   cl_context ctx = p_clCreateContext(0, 1, &dev, 0, 0, &err);
   check(err == CL_SUCCESS && ctx, "context");

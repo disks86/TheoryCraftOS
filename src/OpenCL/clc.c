@@ -239,10 +239,11 @@ static Type *type_array(Arena *a, Type *elem, uint32_t len) {
   return t;
 }
 
-static Type *type_image(Arena *a, int dim) {
+static Type *type_image(Arena *a, int dim, int array) {
   Type *t = type_new(a, TK_IMAGE);
   if (!t) return 0;
   t->image_dim = dim;
+  t->image_array = array;
   t->size = 4;
   t->align = 4;
   return t;
@@ -745,6 +746,8 @@ static int preprocess(Parser *p, const char *src, size_t len, const char *option
   define_macro(p->prog, p->a, &p->macros, "CLK_NORMALIZED_COORDS_TRUE", 26, "8", 1, 0, 0, 0);
   define_macro(p->prog, p->a, &p->macros, "CLK_FILTER_NEAREST", 18, "0", 1, 0, 0, 0);
   define_macro(p->prog, p->a, &p->macros, "CLK_FILTER_LINEAR", 17, "16", 2, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "cl_khr_mipmap_image", 19, "1", 1, 0, 0, 0);
+  define_macro(p->prog, p->a, &p->macros, "cl_khr_mipmap_image_writes", 26, "1", 1, 0, 0, 0);
   if (options) {
     const char *o = options;
     while (*o) {
@@ -2297,9 +2300,11 @@ int clc_parse(Arena *ast_arena, ClcProgram *prog, const char *source, size_t len
   ast->long_t = p.long_t;
   ast->ulong_t = p.ulong_t;
   scope_push(&p);
-  add_typedef(&p, "image1d_t", 9, type_image(p.a, 1));
-  add_typedef(&p, "image2d_t", 9, type_image(p.a, 2));
-  add_typedef(&p, "image3d_t", 9, type_image(p.a, 3));
+  add_typedef(&p, "image1d_t", 9, type_image(p.a, 1, 0));
+  add_typedef(&p, "image2d_t", 9, type_image(p.a, 2, 0));
+  add_typedef(&p, "image3d_t", 9, type_image(p.a, 3, 0));
+  add_typedef(&p, "image1d_array_t", 15, type_image(p.a, 1, 1));
+  add_typedef(&p, "image2d_array_t", 15, type_image(p.a, 2, 1));
   add_typedef(&p, "sampler_t", 9, type_sampler(p.a));
   Buf pre = {0};
   if (!preprocess(&p, source ? source : "", source ? length : 0, options, &pre)) {

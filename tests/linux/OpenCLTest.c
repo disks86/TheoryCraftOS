@@ -100,6 +100,18 @@ static const char *k_source =
     "__kernel void imglin(read_only image2d_t in, __global float *out, sampler_t s) {\n"
     "  out[0] = read_imagef(in, s, (float2)(0.5f, 0.5f)).x;\n"
     "  out[1] = (float)get_image_width(in);\n"
+    "}\n"
+    "__kernel void arrmip(read_only image2d_array_t im, write_only image2d_array_t out, sampler_t s, __global int *info) {\n"
+    "  float4 v0 = read_imagef(im, s, (float4)(0.5f, 0.5f, 1.0f, 0.0f));\n"
+    "  float4 v1 = read_imagef(im, s, (float4)(0.5f, 0.5f, 1.0f, 0.0f), 1.0f);\n"
+    "  write_imagef(out, (int4)(0, 0, 1, 0), 1, v1);\n"
+    "  info[0] = get_image_array_size(im); info[1] = get_image_num_mip_levels(im);\n"
+    "  info[2] = get_image_height(im); info[3] = get_image_depth(im);\n"
+    "  info[4] = (int)v0.x; info[5] = (int)v1.x;\n"
+    "}\n"
+    "__kernel void arr1d(read_only image1d_array_t im, __global float *out) {\n"
+    "  float4 a = read_imagef(im, (int2)(1, 1));\n"
+    "  out[0] = a.x; out[1] = (float)get_image_array_size(im);\n"
     "}\n";
 
 static int streq(const char *a, const char *b) {
@@ -122,6 +134,8 @@ int start_c(void) {
   out("\n");
   cl_bool img = CL_FALSE;
   check(clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof img, &img, 0) == CL_SUCCESS && img == CL_TRUE, "image support reported");
+  char dext[64] = {0};
+  check(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof dext, dext, 0) == CL_SUCCESS && streq(dext, "cl_khr_mipmap_image cl_khr_mipmap_image_writes"), "mipmap extensions reported");
   check(clGetSupportedImageFormats(0, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, 0, 0, 0) == CL_INVALID_CONTEXT, "formats need context");
   cl_int err = 0;
   cl_context ctx = clCreateContext(0, 1, &dev, 0, 0, &err);
@@ -141,8 +155,8 @@ int start_c(void) {
   }
   check(err == CL_SUCCESS, "build");
   cl_uint nk = 0;
-  check(clGetProgramInfo(prog, CL_PROGRAM_NUM_KERNELS, sizeof nk, &nk, 0) == CL_SUCCESS && nk == 4, "program kernels");
-  char names[96];
+  check(clGetProgramInfo(prog, CL_PROGRAM_NUM_KERNELS, sizeof nk, &nk, 0) == CL_SUCCESS && nk == 6, "program kernels");
+  char names[128];
   check(clGetProgramInfo(prog, CL_PROGRAM_KERNEL_NAMES, sizeof names, names, 0) == CL_SUCCESS && streq(names, "add") && streq(names + 4, "localsum") && streq(names + 13, "imgcopy"), "kernel names");
 
   cl_kernel kadd = clCreateKernel(prog, "add", &err);
@@ -267,6 +281,71 @@ int start_c(void) {
   check(err == CL_SUCCESS && imp && irp == 12 && ((unsigned char *)imp)[0] == 255 && ((unsigned char *)imp)[1] == 0, "map image");
   if (imp) check(clEnqueueUnmapMemObject(q, img_in, imp, 0, 0, 0) == CL_SUCCESS, "unmap image");
   clReleaseMemObject(lb); clReleaseMemObject(fimg); clReleaseMemObject(img_in); clReleaseMemObject(img_out);
+
+  /* image arrays and mip levels */
+  cl_image_desc da;
+  for (unsigned long i = 0; i < sizeof da; ++i) ((unsigned char *)&da)[i] = 0;
+  da.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY; da.image_width = 2; da.image_height = 2; da.image_array_size = 2; da.num_mip_levels = 2;
+  cl_image_format rfc = {CL_RGBA, CL_FLOAT};
+  cl_mem arr_in = clCreateImage(ctx, CL_MEM_READ_WRITE, &rfc, &da, 0, &err);
+  check(err == CL_SUCCESS && arr_in, "create array mip image");
+  cl_mem arr_out = clCreateImage(ctx, CL_MEM_READ_WRITE, &rfc, &da, 0, &err);
+  check(err == CL_SUCCESS && arr_out, "create array mip output");
+  cl_float m0[2 * 2 * 2 * 4] = {0}, m1[2 * 1 * 1 * 4] = {0};
+  for (int i = 0; i < 2 * 2 * 2 * 4; ++i) m0[i] = 0;
+  m0[((1 * 2 + 1) * 2 + 1) * 4] = 7.0f;
+  for (int layer = 0; layer < 2; ++layer) m1[layer * 4] = layer ? 3.0f : 1.0f;
+  size_t mo0[4] = {0, 0, 0, 0}, mr0[3] = {2, 2, 2}, mo1[4] = {0, 0, 0, 1}, mr1[3] = {1, 1, 2};
+  check(clEnqueueWriteImage(q, arr_in, CL_TRUE, mo0, mr0, 0, 0, m0, 0, 0, 0) == CL_SUCCESS, "write mip 0");
+  check(clEnqueueWriteImage(q, arr_in, CL_TRUE, mo1, mr1, 0, 0, m1, 0, 0, 0) == CL_SUCCESS, "write mip 1");
+  size_t iw = 0, ih = 0, isz = 0, isl = 0;
+  cl_uint iml = 0;
+  check(clGetImageInfo(arr_in, CL_IMAGE_WIDTH, sizeof iw, &iw, 0) == CL_SUCCESS && iw == 2, "array width info");
+  check(clGetImageInfo(arr_in, CL_IMAGE_HEIGHT, sizeof ih, &ih, 0) == CL_SUCCESS && ih == 2, "array height info");
+  check(clGetImageInfo(arr_in, CL_IMAGE_ARRAY_SIZE, sizeof isz, &isz, 0) == CL_SUCCESS && isz == 2, "array size info");
+  check(clGetImageInfo(arr_in, CL_IMAGE_NUM_MIP_LEVELS, sizeof iml, &iml, 0) == CL_SUCCESS && iml == 2, "mip levels info");
+  clGetImageInfo(arr_in, CL_IMAGE_SLICE_PITCH, sizeof isl, &isl, 0);
+  check(isl == 64, "array slice pitch info");
+  cl_sampler normsmp = clCreateSampler(ctx, CL_TRUE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, &err);
+  check(err == CL_SUCCESS && normsmp, "create normalized sampler");
+  cl_int ainfo[6] = {0};
+  cl_mem abuf = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, sizeof ainfo, 0, &err);
+  cl_kernel karr = clCreateKernel(prog, "arrmip", &err);
+  check(err == CL_SUCCESS && karr, "kernel arrmip");
+  check(clSetKernelArg(karr, 0, sizeof arr_in, &arr_in) == CL_SUCCESS, "arr arg in");
+  check(clSetKernelArg(karr, 1, sizeof arr_out, &arr_out) == CL_SUCCESS, "arr arg out");
+  check(clSetKernelArg(karr, 2, sizeof normsmp, &normsmp) == CL_SUCCESS, "arr arg sampler");
+  check(clSetKernelArg(karr, 3, sizeof abuf, &abuf) == CL_SUCCESS, "arr arg info");
+  check(clEnqueueNDRangeKernel(q, karr, 1, 0, lgs, 0, 0, 0, 0) == CL_SUCCESS, "enqueue arrmip");
+  check(clEnqueueReadBuffer(q, abuf, CL_TRUE, 0, sizeof ainfo, ainfo, 0, 0, 0) == CL_SUCCESS, "read arr info");
+  check(ainfo[0] == 2 && ainfo[1] == 2 && ainfo[2] == 2 && ainfo[3] == 0 && ainfo[4] == 7 && ainfo[5] == 3, "array mip reads");
+  cl_float aout[4] = {0};
+  size_t oo[4] = {0, 0, 1, 1}, orr[3] = {1, 1, 1};
+  check(clEnqueueReadImage(q, arr_out, CL_TRUE, oo, orr, 0, 0, aout, 0, 0, 0) == CL_SUCCESS, "read array mip write");
+  check(aout[0] > 2.99f && aout[0] < 3.01f, "array mip write result");
+  size_t badm[4] = {0, 0, 0, 2};
+  check(clEnqueueReadImage(q, arr_in, CL_TRUE, badm, orr, 0, 0, aout, 0, 0, 0) == CL_INVALID_MIP_LEVEL, "invalid mip level error");
+
+  cl_image_desc d1a;
+  for (unsigned long i = 0; i < sizeof d1a; ++i) ((unsigned char *)&d1a)[i] = 0;
+  d1a.image_type = CL_MEM_OBJECT_IMAGE1D_ARRAY; d1a.image_width = 4; d1a.image_array_size = 2;
+  cl_mem a1 = clCreateImage(ctx, CL_MEM_READ_WRITE, &rfc, &d1a, 0, &err);
+  check(err == CL_SUCCESS && a1, "create 1D array image");
+  cl_float a1vals[2 * 4 * 4] = {0};
+  for (int layer = 0; layer < 2; ++layer) for (int x = 0; x < 4; ++x) a1vals[(layer * 4 + x) * 4] = (cl_float)(layer * 10 + x);
+  size_t o1[3] = {0, 0, 0}, r1[3] = {4, 2, 1};
+  check(clEnqueueWriteImage(q, a1, CL_TRUE, o1, r1, 0, 0, a1vals, 0, 0, 0) == CL_SUCCESS, "write 1D array");
+  cl_float a1out[2] = {0};
+  cl_mem a1buf = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, sizeof a1out, 0, &err);
+  cl_kernel k1d = clCreateKernel(prog, "arr1d", &err);
+  check(err == CL_SUCCESS && k1d, "kernel arr1d");
+  check(clSetKernelArg(k1d, 0, sizeof a1, &a1) == CL_SUCCESS, "1d arg in");
+  check(clSetKernelArg(k1d, 1, sizeof a1buf, &a1buf) == CL_SUCCESS, "1d arg out");
+  check(clEnqueueNDRangeKernel(q, k1d, 1, 0, lgs, 0, 0, 0, 0) == CL_SUCCESS, "enqueue arr1d");
+  check(clEnqueueReadBuffer(q, a1buf, CL_TRUE, 0, sizeof a1out, a1out, 0, 0, 0) == CL_SUCCESS, "read arr1d");
+  check(a1out[0] > 10.99f && a1out[0] < 11.01f && a1out[1] > 1.99f && a1out[1] < 2.01f, "1D array result");
+  clReleaseMemObject(a1buf); clReleaseMemObject(a1); clReleaseKernel(k1d);
+  clReleaseMemObject(abuf); clReleaseMemObject(arr_out); clReleaseMemObject(arr_in); clReleaseKernel(karr); clReleaseSampler(normsmp);
   clReleaseKernel(klin); clReleaseKernel(kimg); clReleaseSampler(lin); clReleaseSampler(nearest);
   clReleaseProgram(prog);
   clReleaseCommandQueue(q);

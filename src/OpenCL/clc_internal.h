@@ -53,6 +53,7 @@ struct Type {
   Field *fields;
   int field_count;
   int image_dim;       /* TK_IMAGE: 1, 2 or 3 */
+  int image_array;     /* TK_IMAGE: 1 for image arrays */
   char *tag;
 };
 

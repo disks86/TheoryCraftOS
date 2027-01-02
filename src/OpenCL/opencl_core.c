@@ -261,11 +261,16 @@ typedef struct ClMemDestructor {
 } ClMemDestructor;
 
 #define CL_IMG_MAPS 8
+#define CL_IMG_HDR_BYTES 64
+#define CL_IMG_MAX_MIPS 16
+#define CL_IMG_MAX_ARRAY_SIZE 2048
 typedef struct ClImgMap {
   unsigned char *ptr;
   size_t size;
-  size_t origin[3];
-  size_t region[3];
+  cl_uint mip;
+  size_t x, y, z, layer;
+  size_t w, h, slices;
+  size_t row_pitch, slice_pitch;
   cl_map_flags flags;
 } ClImgMap;
 
@@ -285,6 +290,10 @@ struct _cl_mem {
   /* image objects: canonical RGBA 32-bit texels in `host`, the host layout for maps/copies */
   cl_image_format fmt;
   size_t img_w, img_h, img_d;
+  size_t img_array_size; /* 0 for non-array images, number of layers for image arrays */
+  size_t img_layers;     /* 1 for non-array images, array size for image arrays */
+  cl_uint img_mip_levels; /* as specified at creation (0 for non-mipmapped images) */
+  cl_uint img_nmips;      /* max(1, img_mip_levels) */
   size_t img_row_pitch, img_slice_pitch;
   ClImgMap img_maps[CL_IMG_MAPS];
   int img_nmaps;
@@ -463,9 +472,9 @@ CL_API_ENTRY cl_int CL_API_CALL clGetDeviceInfo(cl_device_id device, cl_device_i
     case CL_DEVICE_MAX_MEM_ALLOC_SIZE: OUT_U64(128ull << 20);
     case CL_DEVICE_IMAGE2D_MAX_WIDTH: OUT_SZ(g_vk.max_image_dim[1] ? g_vk.max_image_dim[1] : 4096);
     case CL_DEVICE_IMAGE2D_MAX_HEIGHT: OUT_SZ(g_vk.max_image_dim[1] ? g_vk.max_image_dim[1] : 4096);
-    case CL_DEVICE_IMAGE3D_MAX_WIDTH: OUT_SZ(g_vk.max_image_dim[1] ? g_vk.max_image_dim[1] : 4096);
-    case CL_DEVICE_IMAGE3D_MAX_HEIGHT: OUT_SZ(g_vk.max_image_dim[1] ? g_vk.max_image_dim[1] : 4096);
-    case CL_DEVICE_IMAGE3D_MAX_DEPTH: OUT_SZ(g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 1024);
+    case CL_DEVICE_IMAGE3D_MAX_WIDTH: OUT_SZ(g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 2048);
+    case CL_DEVICE_IMAGE3D_MAX_HEIGHT: OUT_SZ(g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 2048);
+    case CL_DEVICE_IMAGE3D_MAX_DEPTH: OUT_SZ(g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 2048);
     case CL_DEVICE_IMAGE_SUPPORT: OUT_BOOL(1);
     case CL_DEVICE_MAX_PARAMETER_SIZE: OUT_SZ(1024);
     case CL_DEVICE_MAX_SAMPLERS: OUT_U32(16);
@@ -492,7 +501,7 @@ CL_API_ENTRY cl_int CL_API_CALL clGetDeviceInfo(cl_device_id device, cl_device_i
     case CL_DRIVER_VERSION: return cl_out_str(param_value, param_value_size, "1.0", param_value_size_ret);
     case CL_DEVICE_PROFILE: return cl_out_str(param_value, param_value_size, "FULL_PROFILE", param_value_size_ret);
     case CL_DEVICE_VERSION: return cl_out_str(param_value, param_value_size, "OpenCL 1.2 TheoryCraftOS", param_value_size_ret);
-    case CL_DEVICE_EXTENSIONS: return cl_out_str(param_value, param_value_size, "", param_value_size_ret);
+    case CL_DEVICE_EXTENSIONS: return cl_out_str(param_value, param_value_size, "cl_khr_mipmap_image cl_khr_mipmap_image_writes", param_value_size_ret);
     case CL_DEVICE_PLATFORM: OUT_PTR(g_platform);
     case CL_DEVICE_DOUBLE_FP_CONFIG: OUT_BITS(0);
     case CL_DEVICE_HALF_FP_CONFIG: OUT_BITS(0);
@@ -501,7 +510,7 @@ CL_API_ENTRY cl_int CL_API_CALL clGetDeviceInfo(cl_device_id device, cl_device_i
     case CL_DEVICE_OPENCL_C_VERSION: return cl_out_str(param_value, param_value_size, "OpenCL C 1.2", param_value_size_ret);
     case CL_DEVICE_BUILT_IN_KERNELS: return cl_out_str(param_value, param_value_size, "", param_value_size_ret);
     case CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: OUT_SZ(0);
-    case CL_DEVICE_IMAGE_MAX_ARRAY_SIZE: OUT_SZ(0);
+    case CL_DEVICE_IMAGE_MAX_ARRAY_SIZE: OUT_SZ(CL_IMG_MAX_ARRAY_SIZE);
     case CL_DEVICE_PARENT_DEVICE: OUT_PTR(NULL);
     case CL_DEVICE_PARTITION_MAX_SUB_DEVICES: OUT_U32(0);
     case CL_DEVICE_PARTITION_PROPERTIES: {
@@ -855,41 +864,141 @@ static size_t img_bpp(const cl_mem m) {
   return (size_t)cb * (size_t)nc;
 }
 static int img_is_image(const cl_mem m) {
-  return m && (m->type == CL_MEM_OBJECT_IMAGE2D || m->type == CL_MEM_OBJECT_IMAGE3D);
+  return m && (m->type == CL_MEM_OBJECT_IMAGE1D || m->type == CL_MEM_OBJECT_IMAGE1D_ARRAY || m->type == CL_MEM_OBJECT_IMAGE2D ||
+               m->type == CL_MEM_OBJECT_IMAGE2D_ARRAY || m->type == CL_MEM_OBJECT_IMAGE3D);
 }
-static void img_canon_put(cl_mem m, size_t x, size_t y, size_t z, const cl_uint px[4]) {
-  size_t off = (((z * m->img_h) + y) * m->img_w + x) * 16;
+static int img_type_supported(cl_mem_object_type t) {
+  return t == CL_MEM_OBJECT_IMAGE1D || t == CL_MEM_OBJECT_IMAGE1D_ARRAY || t == CL_MEM_OBJECT_IMAGE2D ||
+         t == CL_MEM_OBJECT_IMAGE2D_ARRAY || t == CL_MEM_OBJECT_IMAGE3D;
+}
+static int img_is_array(const cl_mem m) { return m && (m->type == CL_MEM_OBJECT_IMAGE1D_ARRAY || m->type == CL_MEM_OBJECT_IMAGE2D_ARRAY); }
+typedef struct ClImgView {
+  cl_mem img;
+  cl_uint mip;
+  size_t x, y, z, layer;
+  size_t w, h, slices;
+} ClImgView;
+static void img_mip_dims(const cl_mem m, cl_uint mip, size_t *w, size_t *h, size_t *d) {
+  size_t mw = m->img_w, mh = m->img_h, md = m->img_d;
+  for (cl_uint i = 0; i < mip; ++i) {
+    if (mw > 1) mw >>= 1;
+    if (mh > 1) mh >>= 1;
+    if (md > 1) md >>= 1;
+  }
+  if (w) *w = mw;
+  if (h) *h = mh;
+  if (d) *d = md;
+}
+static cl_uint img_mip_offset_word(const cl_mem m, cl_uint mip) {
+  if (!m->host || mip >= m->img_nmips || mip >= CL_IMG_MAX_MIPS) return 0;
+  return img_rd_le(m->host + (size_t)mip * 4, 4);
+}
+static void img_canon_put(cl_mem m, cl_uint mip, size_t layer, size_t x, size_t y, size_t z, const cl_uint px[4]) {
+  size_t mw, mh, md;
+  img_mip_dims(m, mip, &mw, &mh, &md);
+  size_t off = (size_t)img_mip_offset_word(m, mip) + ((((layer * md) + z) * mh + y) * mw + x) * 16;
   cl_copy(m->host + off, px, 16);
 }
-static void img_canon_get(cl_mem m, size_t x, size_t y, size_t z, cl_uint px[4]) { cl_copy(px, m->host + (((z * m->img_h) + y) * m->img_w + x) * 16, 16); }
-
-static int img_region_valid(cl_mem m, const size_t origin[3], const size_t region[3]) {
-  if (!img_is_image(m) || !origin || !region) return 0;
-  for (int d = 0; d < 3; ++d) if (region[d] == 0) return 0;
-  if (origin[0] > m->img_w || region[0] > m->img_w - origin[0]) return 0;
-  if (origin[1] > m->img_h || region[1] > m->img_h - origin[1]) return 0;
-  if (origin[2] > m->img_d || region[2] > m->img_d - origin[2]) return 0;
+static void img_canon_get(cl_mem m, cl_uint mip, size_t layer, size_t x, size_t y, size_t z, cl_uint px[4]) {
+  size_t mw, mh, md;
+  img_mip_dims(m, mip, &mw, &mh, &md);
+  size_t off = (size_t)img_mip_offset_word(m, mip) + ((((layer * md) + z) * mh + y) * mw + x) * 16;
+  cl_copy(px, m->host + off, 16);
+}
+static cl_int img_view_parse(cl_mem m, const size_t *origin, const size_t *region, ClImgView *v) {
+  if (!img_is_image(m) || !origin || !region || !v) return CL_INVALID_VALUE;
+  int is_array = img_is_array(m);
+  int is_mip = m->img_nmips > 1;
+  cl_uint mip = 0;
+  size_t x = 0, y = 0, z = 0, layer = 0, w = 0, h = 1, slices = 1;
+  switch (m->type) {
+    case CL_MEM_OBJECT_IMAGE1D:
+      if (is_mip) {
+        mip = (cl_uint)origin[1];
+        if (origin[1] > 0xffffffffu || origin[2] != 0) return CL_INVALID_VALUE;
+      } else if (origin[1] != 0 || origin[2] != 0) return CL_INVALID_VALUE;
+      if (region[1] != 1 || region[2] != 1) return CL_INVALID_VALUE;
+      x = origin[0]; w = region[0]; y = 0; h = 1; z = 0; slices = 1;
+      break;
+    case CL_MEM_OBJECT_IMAGE1D_ARRAY:
+      if (is_mip) {
+        mip = (cl_uint)origin[2];
+        if (origin[2] > 0xffffffffu) return CL_INVALID_VALUE;
+      } else if (origin[2] != 0) return CL_INVALID_VALUE;
+      if (region[2] != 1) return CL_INVALID_VALUE;
+      x = origin[0]; layer = origin[1]; w = region[0]; h = 1; z = 0; slices = region[1];
+      break;
+    case CL_MEM_OBJECT_IMAGE2D:
+      if (is_mip) {
+        mip = (cl_uint)origin[2];
+        if (origin[2] > 0xffffffffu) return CL_INVALID_VALUE;
+      } else if (origin[2] != 0) return CL_INVALID_VALUE;
+      if (region[2] != 1) return CL_INVALID_VALUE;
+      x = origin[0]; y = origin[1]; w = region[0]; h = region[1]; z = 0; slices = 1;
+      break;
+    case CL_MEM_OBJECT_IMAGE2D_ARRAY:
+      if (is_mip) {
+        if (origin[3] > 0xffffffffu) return CL_INVALID_VALUE;
+        mip = (cl_uint)origin[3];
+      }
+      x = origin[0]; y = origin[1]; layer = origin[2]; w = region[0]; h = region[1]; z = 0; slices = region[2];
+      break;
+    case CL_MEM_OBJECT_IMAGE3D:
+      if (is_mip) {
+        if (origin[3] > 0xffffffffu) return CL_INVALID_VALUE;
+        mip = (cl_uint)origin[3];
+      }
+      x = origin[0]; y = origin[1]; z = origin[2]; w = region[0]; h = region[1]; slices = region[2];
+      break;
+    default: return CL_INVALID_MEM_OBJECT;
+  }
+  if (w == 0 || h == 0 || slices == 0 || region[0] == 0 || region[1] == 0 || region[2] == 0) return CL_INVALID_VALUE;
+  if (mip >= m->img_nmips) return CL_INVALID_MIP_LEVEL;
+  size_t mw, mh, md;
+  img_mip_dims(m, mip, &mw, &mh, &md);
+  if (x > mw || w > mw - x) return CL_INVALID_VALUE;
+  if (y > mh || h > mh - y) return CL_INVALID_VALUE;
+  if (is_array) {
+    if (layer > m->img_layers || slices > m->img_layers - layer) return CL_INVALID_VALUE;
+  } else {
+    if (z > md || slices > md - z) return CL_INVALID_VALUE;
+  }
+  v->img = m;
+  v->mip = mip;
+  v->x = x; v->y = y; v->z = z; v->layer = layer;
+  v->w = w; v->h = h; v->slices = slices;
+  return CL_SUCCESS;
+}
+static int img_views_overlap(const ClImgView *a, const ClImgView *b) {
+  if (a->img != b->img || a->mip != b->mip) return 0;
+  int arr = img_is_array(a->img);
+  size_t sa = arr ? a->layer : a->z, sb = arr ? b->layer : b->z;
+  if (sa >= sb + b->slices || sb >= sa + a->slices) return 0;
+  if (a->x >= b->x + b->w || b->x >= a->x + a->w) return 0;
+  if (a->y >= b->y + b->h || b->y >= a->y + a->h) return 0;
   return 1;
 }
 /* Copy host pixels (in the image's format layout) to canonical texels. */
-static void img_host_to_canon(cl_mem m, const size_t origin[3], const size_t region[3], const unsigned char *src, size_t row_pitch, size_t slice_pitch) {
+static void img_host_to_canon(cl_mem m, const ClImgView *v, const unsigned char *src, size_t row_pitch, size_t slice_pitch) {
   size_t bpp = img_bpp(m);
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) {
+  int arr = img_is_array(m), is3d = m->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < v->slices; ++s)
+    for (size_t y = 0; y < v->h; ++y)
+      for (size_t x = 0; x < v->w; ++x) {
         cl_uint px[4];
-        img_decode_pixel(m, src + z * slice_pitch + y * row_pitch + x * bpp, px);
-        img_canon_put(m, origin[0] + x, origin[1] + y, origin[2] + z, px);
+        img_decode_pixel(m, src + s * slice_pitch + y * row_pitch + x * bpp, px);
+        img_canon_put(m, v->mip, arr ? v->layer + s : 0, v->x + x, v->y + y, is3d ? v->z + s : 0, px);
       }
 }
-static void img_canon_to_host(cl_mem m, const size_t origin[3], const size_t region[3], unsigned char *dst, size_t row_pitch, size_t slice_pitch) {
+static void img_canon_to_host(cl_mem m, const ClImgView *v, unsigned char *dst, size_t row_pitch, size_t slice_pitch) {
   size_t bpp = img_bpp(m);
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) {
+  int arr = img_is_array(m), is3d = m->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < v->slices; ++s)
+    for (size_t y = 0; y < v->h; ++y)
+      for (size_t x = 0; x < v->w; ++x) {
         cl_uint px[4];
-        img_canon_get(m, origin[0] + x, origin[1] + y, origin[2] + z, px);
-        img_encode_pixel(m, px, dst + z * slice_pitch + y * row_pitch + x * bpp);
+        img_canon_get(m, v->mip, arr ? v->layer + s : 0, v->x + x, v->y + y, is3d ? v->z + s : 0, px);
+        img_encode_pixel(m, px, dst + s * slice_pitch + y * row_pitch + x * bpp);
       }
 }
 
@@ -1062,7 +1171,7 @@ CL_API_ENTRY cl_int CL_API_CALL clGetSupportedImageFormats(cl_context context, c
   if (!context) return CL_INVALID_CONTEXT;
   if (flags & ~(cl_mem_flags)(CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY | CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR | CL_MEM_USE_HOST_PTR |
                               CL_MEM_COPY_HOST_PTR | CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS)) return CL_INVALID_VALUE;
-  if (image_type != CL_MEM_OBJECT_IMAGE2D && image_type != CL_MEM_OBJECT_IMAGE3D) {
+  if (!img_type_supported(image_type)) {
     if (num_image_formats) *num_image_formats = 0;
     return CL_INVALID_VALUE;
   }
@@ -1107,13 +1216,14 @@ CL_API_ENTRY cl_int CL_API_CALL clGetImageInfo(cl_mem image, cl_image_info param
     case CL_IMAGE_FORMAT: return cl_out(param_value, param_value_size, &image->fmt, sizeof image->fmt, param_value_size_ret);
     case CL_IMAGE_ELEMENT_SIZE: OUT_SZ(img_bpp(image));
     case CL_IMAGE_ROW_PITCH: OUT_SZ(image->img_row_pitch);
-    case CL_IMAGE_SLICE_PITCH: OUT_SZ(image->type == CL_MEM_OBJECT_IMAGE3D ? image->img_slice_pitch : 0);
+    case CL_IMAGE_SLICE_PITCH:
+      OUT_SZ((image->type == CL_MEM_OBJECT_IMAGE3D || image->type == CL_MEM_OBJECT_IMAGE2D_ARRAY || image->type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ? image->img_slice_pitch : 0);
     case CL_IMAGE_WIDTH: OUT_SZ(image->img_w);
-    case CL_IMAGE_HEIGHT: OUT_SZ(image->img_h);
+    case CL_IMAGE_HEIGHT: OUT_SZ((image->type == CL_MEM_OBJECT_IMAGE1D || image->type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ? 0 : image->img_h);
     case CL_IMAGE_DEPTH: OUT_SZ(image->type == CL_MEM_OBJECT_IMAGE3D ? image->img_d : 0);
-    case CL_IMAGE_ARRAY_SIZE: OUT_SZ(0);
+    case CL_IMAGE_ARRAY_SIZE: OUT_SZ(image->img_array_size);
     case CL_IMAGE_BUFFER: OUT_PTR(NULL);
-    case CL_IMAGE_NUM_MIP_LEVELS: OUT_U32(0);
+    case CL_IMAGE_NUM_MIP_LEVELS: OUT_U32(image->img_mip_levels);
     case CL_IMAGE_NUM_SAMPLES: OUT_U32(0);
     default: return CL_INVALID_VALUE;
   }
@@ -1668,7 +1778,9 @@ CL_API_ENTRY cl_int CL_API_CALL clGetKernelArgInfo(cl_kernel k, cl_uint arg_inde
       size_t at = 0;
       tname[0] = 0;
       if (a->kind == CLC_ARG_IMAGE) {
-        append_str(tname, sizeof tname, &at, a->image_dim == 3 ? "image3d_t" : a->image_dim == 1 ? "image1d_t" : "image2d_t");
+        const char *tn = a->image_dim == 3 ? "image3d_t" : a->image_dim == 1 ? (a->image_array ? "image1d_array_t" : "image1d_t")
+                                                                    : (a->image_array ? "image2d_array_t" : "image2d_t");
+        append_str(tname, sizeof tname, &at, tn);
         return cl_out_str(param_value, param_value_size, tname, param_value_size_ret);
       }
       if (a->kind == CLC_ARG_SAMPLER) return cl_out_str(param_value, param_value_size, "sampler_t", param_value_size_ret);
@@ -2006,8 +2118,8 @@ static cl_int dispatch_kernel(cl_command_queue q, cl_kernel k, cl_uint work_dim,
         wr_le(push + po, 4, (uint32_t)m->img_w);
         wr_le(push + po + 4, 4, (uint32_t)m->img_h);
         wr_le(push + po + 8, 4, (uint32_t)m->img_d);
-        wr_le(push + po + 12, 4, isf ? 1u : 2u);
-        wr_le(push + po + 16, 4, m->fmt.image_channel_order);
+        wr_le(push + po + 12, 4, (isf ? 1u : 2u) | ((uint32_t)m->img_array_size << 8));
+        wr_le(push + po + 16, 4, (uint32_t)(m->fmt.image_channel_order & 0xffffu) | ((uint32_t)m->img_mip_levels << 16));
         wr_le(push + po + 20, 4, m->fmt.image_channel_data_type);
       }
       continue;
@@ -2415,11 +2527,12 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueUnmapMemObject(cl_command_queue q, cl_m
       if (memobj->img_maps[i].ptr == (unsigned char *)mapped_ptr) { found = i; break; }
     if (found < 0) return CL_INVALID_VALUE;
     ClImgMap *mp = &memobj->img_maps[found];
-    size_t bpp = img_bpp(memobj);
-    size_t row = mp->region[0] * bpp;
-    size_t slice = row * mp->region[1];
-    if (mp->flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION))
-      img_host_to_canon(memobj, mp->origin, mp->region, mp->ptr, row, slice);
+    if (mp->flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) {
+      ClImgView v;
+      v.img = memobj; v.mip = mp->mip; v.x = mp->x; v.y = mp->y; v.z = mp->z; v.layer = mp->layer;
+      v.w = mp->w; v.h = mp->h; v.slices = mp->slices;
+      img_host_to_canon(memobj, &v, mp->ptr, mp->row_pitch, mp->slice_pitch);
+    }
     tcos_cl_free(mp->ptr);
     for (int i = found; i + 1 < memobj->img_nmaps; ++i) memobj->img_maps[i] = memobj->img_maps[i + 1];
     memobj->img_nmaps--;
@@ -2487,40 +2600,118 @@ CL_API_ENTRY cl_mem CL_API_CALL clCreateImage(cl_context context, cl_mem_flags f
     if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_FORMAT_DESCRIPTOR;
     return NULL;
   }
-  if (image_desc->image_type != CL_MEM_OBJECT_IMAGE2D && image_desc->image_type != CL_MEM_OBJECT_IMAGE3D) {
-    if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR;
-    return NULL;
+  if (!img_type_supported(image_desc->image_type)) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  if (image_desc->buffer || image_desc->num_samples != 0) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  int is_array = image_desc->image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY;
+  int is_3d = image_desc->image_type == CL_MEM_OBJECT_IMAGE3D;
+  size_t w = image_desc->image_width, h = image_desc->image_height, d = image_desc->image_depth;
+  size_t array_size = image_desc->image_array_size;
+  if (w == 0) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  switch (image_desc->image_type) {
+    case CL_MEM_OBJECT_IMAGE1D:
+      if (h > 1 || d > 1 || array_size > 1) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+      h = 1; d = 1; array_size = 0;
+      break;
+    case CL_MEM_OBJECT_IMAGE1D_ARRAY:
+      if (h > 1 || d > 1 || array_size == 0 || array_size > CL_IMG_MAX_ARRAY_SIZE) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+      h = 1; d = 1;
+      break;
+    case CL_MEM_OBJECT_IMAGE2D:
+      if (h == 0 || d > 1 || array_size > 1) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+      d = 1; array_size = 0;
+      break;
+    case CL_MEM_OBJECT_IMAGE2D_ARRAY:
+      if (h == 0 || d > 1 || array_size == 0 || array_size > CL_IMG_MAX_ARRAY_SIZE) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+      d = 1;
+      break;
+    case CL_MEM_OBJECT_IMAGE3D:
+      if (h == 0 || d == 0 || array_size > 1) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+      array_size = 0;
+      break;
+    default:
+      if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR;
+      return NULL;
   }
-  if (image_desc->buffer || image_desc->num_mip_levels > 1 || image_desc->num_samples > 1 || image_desc->image_array_size > 1) {
-    if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR;
-    return NULL;
-  }
-  size_t w = image_desc->image_width, h = image_desc->image_height;
-  size_t d = image_desc->image_type == CL_MEM_OBJECT_IMAGE3D ? image_desc->image_depth : 1;
-  if (w == 0 || h == 0 || d == 0) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
   size_t max2 = g_vk.max_image_dim[1] ? g_vk.max_image_dim[1] : 4096;
-  size_t max3 = g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 1024;
-  if (w > max2 || h > max2 || d > max3) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
-  if (w > (size_t)1 << 30 || h > (size_t)1 << 30 || d > (size_t)1 << 30) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
-  size_t pixels = w * h;
-  if (pixels / w != h || d > ((size_t)8 * 1024 * 1024) / pixels) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
-  pixels *= d;
+  size_t max3 = g_vk.max_image_dim[2] ? g_vk.max_image_dim[2] : 2048;
+  if (is_3d) {
+    if (w > max3 || h > max3 || d > max3) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+  } else if (w > max2 || h > max2) {
+    if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE;
+    return NULL;
+  }
+  size_t max_dim = w > h ? w : h;
+  if (d > max_dim) max_dim = d;
+  cl_uint max_levels = 1;
+  for (size_t md = max_dim; md > 1; md >>= 1) ++max_levels;
+  if (image_desc->num_mip_levels > max_levels || image_desc->num_mip_levels > CL_IMG_MAX_MIPS) {
+    if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR;
+    return NULL;
+  }
+  cl_uint nmips = image_desc->num_mip_levels ? image_desc->num_mip_levels : 1;
+  if (nmips > 1 && host_ptr) { if (errcode_ret) *errcode_ret = CL_INVALID_HOST_PTR; return NULL; }
+  size_t layers = is_array ? array_size : 1;
+  size_t total_texels = 0;
+  for (cl_uint l = 0; l < nmips; ++l) {
+    size_t mw = w, mh = h, md = d;
+    for (cl_uint i = 0; i < l; ++i) {
+      if (mw > 1) mw >>= 1;
+      if (mh > 1) mh >>= 1;
+      if (md > 1) md >>= 1;
+    }
+    size_t t = mw;
+    if (mh && t > (size_t)-1 / mh) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+    t *= mh;
+    if (md && t > (size_t)-1 / md) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+    t *= md;
+    if (is_array) {
+      if (layers && t > (size_t)-1 / layers) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+      t *= layers;
+    }
+    if (total_texels > (size_t)-1 - t) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+    total_texels += t;
+  }
+  if (total_texels > (size_t)8 * 1024 * 1024) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE; return NULL; }
+  size_t total_bytes = CL_IMG_HDR_BYTES + total_texels * 16;
   size_t bpp = 0;
   { int cb = 0, nc = 0; img_format_params(image_format->image_channel_order, image_format->image_channel_data_type, &cb, 0, 0, &nc); bpp = (size_t)cb * (size_t)nc; }
   size_t row = image_desc->image_row_pitch ? image_desc->image_row_pitch : w * bpp;
-  size_t slice = image_desc->image_slice_pitch ? image_desc->image_slice_pitch : row * h;
-  if (row < w * bpp || slice < row * h) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  if (row < w * bpp || row % bpp) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  size_t slice_rows = (image_desc->image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ? 1 : h;
+  if (slice_rows && row > (size_t)-1 / slice_rows) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  size_t slice_min = row * slice_rows;
+  size_t slice = image_desc->image_slice_pitch ? image_desc->image_slice_pitch : slice_min;
+  if (image_desc->image_type == CL_MEM_OBJECT_IMAGE1D || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D) {
+    if (image_desc->image_slice_pitch != 0) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
+  }
+  if (slice < slice_min || slice % row) { if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR; return NULL; }
   cl_mem_flags base_flags = flags & ~(cl_mem_flags)(CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR);
-  cl_mem m = mem_create(context, base_flags, pixels * 16, NULL, errcode_ret, NULL, 0);
+  cl_mem m = mem_create(context, base_flags, total_bytes, NULL, errcode_ret, NULL, 0);
   if (!m) return NULL;
   m->flags = flags;
   m->type = image_desc->image_type;
   m->fmt = *image_format;
   m->img_w = w; m->img_h = h; m->img_d = d;
+  m->img_array_size = image_desc->image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY ? array_size : 0;
+  m->img_layers = layers;
+  m->img_mip_levels = image_desc->num_mip_levels;
+  m->img_nmips = nmips;
   m->img_row_pitch = row; m->img_slice_pitch = slice;
-  if ((flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) && host_ptr) {
-    size_t origin[3] = {0, 0, 0}, region[3] = {w, h, d};
-    img_host_to_canon(m, origin, region, (const unsigned char *)host_ptr, row, slice);
+  cl_zero(m->host, total_bytes);
+  size_t off = CL_IMG_HDR_BYTES;
+  for (cl_uint l = 0; l < nmips; ++l) {
+    img_wr_le(m->host + (size_t)l * 4, 4, (cl_uint)off);
+    size_t mw, mh, md;
+    img_mip_dims(m, l, &mw, &mh, &md);
+    off += mw * mh * md * layers * 16;
+  }
+  if (host_ptr) {
+    ClImgView v;
+    v.img = m; v.mip = 0; v.x = 0; v.y = 0; v.z = 0; v.layer = 0;
+    v.w = w;
+    v.h = is_3d || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY ? h : 1;
+    v.slices = is_3d ? d : (is_array ? array_size : 1);
+    img_host_to_canon(m, &v, (const unsigned char *)host_ptr, row, slice);
   }
   if (errcode_ret) *errcode_ret = CL_SUCCESS;
   return m;
@@ -2547,6 +2738,21 @@ CL_API_ENTRY cl_mem CL_API_CALL clCreateImage3D(cl_context context, cl_mem_flags
   desc.image_slice_pitch = image_slice_pitch;
   return clCreateImage(context, flags, image_format, &desc, host_ptr, errcode_ret);
 }
+static cl_int img_pitch_check(cl_mem m, const ClImgView *v, size_t row_pitch, size_t slice_pitch, size_t *row_out, size_t *slice_out) {
+  size_t bpp = img_bpp(m);
+  size_t min_row = v->w * bpp;
+  size_t row = row_pitch ? row_pitch : min_row;
+  if (row < min_row || row % bpp) return CL_INVALID_VALUE;
+  size_t min_slice = row * v->h;
+  if (m->type == CL_MEM_OBJECT_IMAGE1D || m->type == CL_MEM_OBJECT_IMAGE2D) {
+    if (slice_pitch != 0) return CL_INVALID_VALUE;
+  }
+  size_t slice = slice_pitch ? slice_pitch : min_slice;
+  if (slice < min_slice || slice % row) return CL_INVALID_VALUE;
+  if (row_out) *row_out = row;
+  if (slice_out) *slice_out = slice;
+  return CL_SUCCESS;
+}
 CL_API_ENTRY void *CL_API_CALL clEnqueueMapImage(cl_command_queue q, cl_mem image, cl_bool blocking_map, cl_map_flags map_flags, const size_t *origin, const size_t *region,
                                                  size_t *image_row_pitch, size_t *image_slice_pitch, cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
                                                  cl_event *event, cl_int *errcode_ret) {
@@ -2561,23 +2767,27 @@ CL_API_ENTRY void *CL_API_CALL clEnqueueMapImage(cl_command_queue q, cl_mem imag
   if ((map_flags & CL_MAP_READ) && (image->flags & CL_MEM_HOST_WRITE_ONLY)) { if (errcode_ret) *errcode_ret = CL_INVALID_OPERATION; return NULL; }
   if ((map_flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) && (image->flags & CL_MEM_HOST_READ_ONLY)) { if (errcode_ret) *errcode_ret = CL_INVALID_OPERATION; return NULL; }
   if (image->flags & CL_MEM_HOST_NO_ACCESS) { if (errcode_ret) *errcode_ret = CL_INVALID_OPERATION; return NULL; }
-  if (!img_region_valid(image, origin, region)) { if (errcode_ret) *errcode_ret = CL_INVALID_VALUE; return NULL; }
+  ClImgView v;
+  rc = img_view_parse(image, origin, region, &v);
+  if (rc != CL_SUCCESS) { if (errcode_ret) *errcode_ret = rc; return NULL; }
   if (image->img_nmaps >= CL_IMG_MAPS) { if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES; return NULL; }
   size_t bpp = img_bpp(image);
-  size_t row = region[0] * bpp;
-  size_t slice = row * region[1];
-  size_t total = slice * region[2];
+  size_t row = v.w * bpp;
+  size_t slice = row * v.h;
+  size_t total = slice * v.slices;
   unsigned char *tmp = (unsigned char *)tcos_cl_alloc(total ? total : 1);
   if (!tmp) { if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY; return NULL; }
-  if (!(map_flags & CL_MAP_WRITE_INVALIDATE_REGION)) img_canon_to_host(image, origin, region, tmp, row, slice);
+  if (!(map_flags & CL_MAP_WRITE_INVALIDATE_REGION)) img_canon_to_host(image, &v, tmp, row, slice);
   ClImgMap *mp = &image->img_maps[image->img_nmaps++];
   mp->ptr = tmp; mp->size = total; mp->flags = map_flags;
-  for (int i = 0; i < 3; ++i) { mp->origin[i] = origin[i]; mp->region[i] = region[i]; }
+  mp->mip = v.mip; mp->x = v.x; mp->y = v.y; mp->z = v.z; mp->layer = v.layer;
+  mp->w = v.w; mp->h = v.h; mp->slices = v.slices;
+  mp->row_pitch = row; mp->slice_pitch = slice;
   image->map_count++;
   rc = finish_enqueue(q, CL_SUCCESS, CL_COMMAND_MAP_IMAGE, event);
   if (rc != CL_SUCCESS) { image->map_count--; image->img_nmaps--; tcos_cl_free(tmp); if (errcode_ret) *errcode_ret = rc; return NULL; }
   if (image_row_pitch) *image_row_pitch = row;
-  if (image_slice_pitch) *image_slice_pitch = image->type == CL_MEM_OBJECT_IMAGE3D ? slice : 0;
+  if (image_slice_pitch) *image_slice_pitch = (image->type == CL_MEM_OBJECT_IMAGE3D || image->type == CL_MEM_OBJECT_IMAGE2D_ARRAY || image->type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ? slice : 0;
   if (errcode_ret) *errcode_ret = CL_SUCCESS;
   return tmp;
 }
@@ -2591,12 +2801,11 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueReadImage(cl_command_queue q, cl_mem im
   if (!img_is_image(image)) return CL_INVALID_MEM_OBJECT;
   if (!ptr) return CL_INVALID_VALUE;
   if (image->flags & (CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_NO_ACCESS)) return CL_INVALID_OPERATION;
-  if (!img_region_valid(image, origin, region)) return CL_INVALID_VALUE;
-  size_t bpp = img_bpp(image);
-  size_t row = row_pitch ? row_pitch : region[0] * bpp;
-  size_t slice = slice_pitch ? slice_pitch : row * region[1];
-  if (row < region[0] * bpp || slice < row * region[1]) return CL_INVALID_VALUE;
-  img_canon_to_host(image, origin, region, (unsigned char *)ptr, row, slice);
+  ClImgView v;
+  if ((rc = img_view_parse(image, origin, region, &v)) != CL_SUCCESS) return rc;
+  size_t row, slice;
+  if ((rc = img_pitch_check(image, &v, row_pitch, slice_pitch, &row, &slice)) != CL_SUCCESS) return rc;
+  img_canon_to_host(image, &v, (unsigned char *)ptr, row, slice);
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_READ_IMAGE, event);
 }
 CL_API_ENTRY cl_int CL_API_CALL clEnqueueWriteImage(cl_command_queue q, cl_mem image, cl_bool blocking_write, const size_t *origin, const size_t *region,
@@ -2610,12 +2819,11 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueWriteImage(cl_command_queue q, cl_mem i
   if (!img_is_image(image)) return CL_INVALID_MEM_OBJECT;
   if (!ptr) return CL_INVALID_VALUE;
   if (image->flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS)) return CL_INVALID_OPERATION;
-  if (!img_region_valid(image, origin, region)) return CL_INVALID_VALUE;
-  size_t bpp = img_bpp(image);
-  size_t row = row_pitch ? row_pitch : region[0] * bpp;
-  size_t slice = slice_pitch ? slice_pitch : row * region[1];
-  if (row < region[0] * bpp || slice < row * region[1]) return CL_INVALID_VALUE;
-  img_host_to_canon(image, origin, region, (const unsigned char *)ptr, row, slice);
+  ClImgView v;
+  if ((rc = img_view_parse(image, origin, region, &v)) != CL_SUCCESS) return rc;
+  size_t row, slice;
+  if ((rc = img_pitch_check(image, &v, row_pitch, slice_pitch, &row, &slice)) != CL_SUCCESS) return rc;
+  img_host_to_canon(image, &v, (const unsigned char *)ptr, row, slice);
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_WRITE_IMAGE, event);
 }
 CL_API_ENTRY cl_int CL_API_CALL clEnqueueCopyImage(cl_command_queue q, cl_mem src, cl_mem dst, const size_t *src_origin, const size_t *dst_origin, const size_t *region,
@@ -2626,17 +2834,19 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueCopyImage(cl_command_queue q, cl_mem sr
   if (rc != CL_SUCCESS) return rc;
   if (!img_is_image(src) || !img_is_image(dst)) return CL_INVALID_MEM_OBJECT;
   if (src->fmt.image_channel_order != dst->fmt.image_channel_order || src->fmt.image_channel_data_type != dst->fmt.image_channel_data_type) return CL_IMAGE_FORMAT_MISMATCH;
-  if (!img_region_valid(src, src_origin, region) || !img_region_valid(dst, dst_origin, region)) return CL_INVALID_VALUE;
-  if (src == dst) {
-    for (int d = 0; d < 3; ++d)
-      if (src_origin[d] < dst_origin[d] + region[d] && dst_origin[d] < src_origin[d] + region[d]) return CL_MEM_COPY_OVERLAP;
-  }
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) {
+  ClImgView sv, dv;
+  if ((rc = img_view_parse(src, src_origin, region, &sv)) != CL_SUCCESS) return rc;
+  if ((rc = img_view_parse(dst, dst_origin, region, &dv)) != CL_SUCCESS) return rc;
+  if (sv.w != dv.w || sv.h != dv.h || sv.slices != dv.slices) return CL_INVALID_VALUE;
+  if (img_views_overlap(&sv, &dv)) return CL_MEM_COPY_OVERLAP;
+  int sarr = img_is_array(src), darr = img_is_array(dst);
+  int s3d = src->type == CL_MEM_OBJECT_IMAGE3D, d3d = dst->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < sv.slices; ++s)
+    for (size_t y = 0; y < sv.h; ++y)
+      for (size_t x = 0; x < sv.w; ++x) {
         cl_uint px[4];
-        img_canon_get(src, src_origin[0] + x, src_origin[1] + y, src_origin[2] + z, px);
-        img_canon_put(dst, dst_origin[0] + x, dst_origin[1] + y, dst_origin[2] + z, px);
+        img_canon_get(src, sv.mip, sarr ? sv.layer + s : 0, sv.x + x, sv.y + y, s3d ? sv.z + s : 0, px);
+        img_canon_put(dst, dv.mip, darr ? dv.layer + s : 0, dv.x + x, dv.y + y, d3d ? dv.z + s : 0, px);
       }
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_COPY_IMAGE, event);
 }
@@ -2648,12 +2858,15 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueFillImage(cl_command_queue q, cl_mem im
   if (rc != CL_SUCCESS) return rc;
   if (!img_is_image(image)) return CL_INVALID_MEM_OBJECT;
   if (!fill_color) return CL_INVALID_VALUE;
-  if (!img_region_valid(image, origin, region)) return CL_INVALID_VALUE;
+  ClImgView v;
+  if ((rc = img_view_parse(image, origin, region, &v)) != CL_SUCCESS) return rc;
   cl_uint px[4];
   cl_copy(px, fill_color, 16);
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) img_canon_put(image, origin[0] + x, origin[1] + y, origin[2] + z, px);
+  int arr = img_is_array(image), is3d = image->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < v.slices; ++s)
+    for (size_t y = 0; y < v.h; ++y)
+      for (size_t x = 0; x < v.w; ++x)
+        img_canon_put(image, v.mip, arr ? v.layer + s : 0, v.x + x, v.y + y, is3d ? v.z + s : 0, px);
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_FILL_IMAGE, event);
 }
 CL_API_ENTRY cl_int CL_API_CALL clEnqueueCopyImageToBuffer(cl_command_queue q, cl_mem src_image, cl_mem dst_buffer, const size_t *src_origin, const size_t *region,
@@ -2663,18 +2876,20 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueCopyImageToBuffer(cl_command_queue q, c
   cl_int rc = check_wait_events(num_events_in_wait_list, event_wait_list);
   if (rc != CL_SUCCESS) return rc;
   if (!img_is_image(src_image) || check_buffer(dst_buffer) != CL_SUCCESS) return CL_INVALID_MEM_OBJECT;
-  if (!img_region_valid(src_image, src_origin, region)) return CL_INVALID_VALUE;
+  ClImgView v;
+  if ((rc = img_view_parse(src_image, src_origin, region, &v)) != CL_SUCCESS) return rc;
   size_t bpp = img_bpp(src_image);
-  size_t row = region[0] * bpp;
-  size_t slice = row * region[1];
-  size_t total = slice * region[2];
+  size_t row = v.w * bpp;
+  size_t slice = row * v.h;
+  size_t total = slice * v.slices;
   if (dst_offset > dst_buffer->size || total > dst_buffer->size - dst_offset) return CL_INVALID_VALUE;
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) {
+  int arr = img_is_array(src_image), is3d = src_image->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < v.slices; ++s)
+    for (size_t y = 0; y < v.h; ++y)
+      for (size_t x = 0; x < v.w; ++x) {
         cl_uint px[4];
-        img_canon_get(src_image, src_origin[0] + x, src_origin[1] + y, src_origin[2] + z, px);
-        img_encode_pixel(src_image, px, dst_buffer->host + dst_offset + z * slice + y * row + x * bpp);
+        img_canon_get(src_image, v.mip, arr ? v.layer + s : 0, v.x + x, v.y + y, is3d ? v.z + s : 0, px);
+        img_encode_pixel(src_image, px, dst_buffer->host + dst_offset + s * slice + y * row + x * bpp);
       }
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_COPY_IMAGE_TO_BUFFER, event);
 }
@@ -2685,18 +2900,20 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueCopyBufferToImage(cl_command_queue q, c
   cl_int rc = check_wait_events(num_events_in_wait_list, event_wait_list);
   if (rc != CL_SUCCESS) return rc;
   if (check_buffer(src_buffer) != CL_SUCCESS || !img_is_image(dst_image)) return CL_INVALID_MEM_OBJECT;
-  if (!img_region_valid(dst_image, dst_origin, region)) return CL_INVALID_VALUE;
+  ClImgView v;
+  if ((rc = img_view_parse(dst_image, dst_origin, region, &v)) != CL_SUCCESS) return rc;
   size_t bpp = img_bpp(dst_image);
-  size_t row = region[0] * bpp;
-  size_t slice = row * region[1];
-  size_t total = slice * region[2];
+  size_t row = v.w * bpp;
+  size_t slice = row * v.h;
+  size_t total = slice * v.slices;
   if (src_offset > src_buffer->size || total > src_buffer->size - src_offset) return CL_INVALID_VALUE;
-  for (size_t z = 0; z < region[2]; ++z)
-    for (size_t y = 0; y < region[1]; ++y)
-      for (size_t x = 0; x < region[0]; ++x) {
+  int arr = img_is_array(dst_image), is3d = dst_image->type == CL_MEM_OBJECT_IMAGE3D;
+  for (size_t s = 0; s < v.slices; ++s)
+    for (size_t y = 0; y < v.h; ++y)
+      for (size_t x = 0; x < v.w; ++x) {
         cl_uint px[4];
-        img_decode_pixel(dst_image, src_buffer->host + src_offset + z * slice + y * row + x * bpp, px);
-        img_canon_put(dst_image, dst_origin[0] + x, dst_origin[1] + y, dst_origin[2] + z, px);
+        img_decode_pixel(dst_image, src_buffer->host + src_offset + s * slice + y * row + x * bpp, px);
+        img_canon_put(dst_image, v.mip, arr ? v.layer + s : 0, v.x + x, v.y + y, is3d ? v.z + s : 0, px);
       }
   return finish_enqueue(q, CL_SUCCESS, CL_COMMAND_COPY_BUFFER_TO_IMAGE, event);
 }

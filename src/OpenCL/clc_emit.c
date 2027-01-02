@@ -82,7 +82,8 @@ typedef struct VarInfo {
   int is_image;
   int image_binding;
   int image_dim;
-  uint32_t image_meta; /* push word index of width, height, depth, flags, order, type */
+  int image_array;
+  uint32_t image_meta; /* push word index of width, height, depth, flags/array, order/mips, type */
   int is_sampler;
   uint32_t sampler_meta; /* push word index, or 0xffffffff when the sampler is in the private slot at offset */
 } VarInfo;
@@ -2073,8 +2074,9 @@ static Val emit_convert_builtin(KE *k, Expr *e, const char *name, int is_bitcast
 /* ---- images and samplers ------------------------------------------------------------------------------------------------ */
 typedef struct ImageRef {
   int binding;
-  uint32_t meta; /* push word index: width, height, depth, flags, channel order, channel type */
+  uint32_t meta; /* push word index: width, height, depth, flags|array, order|mips, channel type */
   int dim;
+  int array;
 } ImageRef;
 
 static int get_image_ref(KE *k, Expr *e, ImageRef *out) {
@@ -2084,6 +2086,7 @@ static int get_image_ref(KE *k, Expr *e, ImageRef *out) {
   out->binding = v->image_binding;
   out->meta = v->image_meta;
   out->dim = v->image_dim;
+  out->array = v->image_array;
   return 1;
 }
 
@@ -2133,16 +2136,77 @@ static Val sel_f(KE *k, Val cond, Val a, Val b) {
   eop(k, OpSelect, 5, t_float(k), id, cond.id, a.id, b.id);
   return mkval(et_scalar(K_F, 0), id);
 }
+static Val coord_component(KE *k, Val c, int idx);
+static Val btrue(KE *k) { return mkval(et_scalar(K_B, 0), const_bool(k, 1)); }
 static Val image_push(KE *k, ImageRef *r, uint32_t off) {
   return mkval(et_scalar(K_I, 0), push_word(k, r->meta + off));
 }
+static Val i_shr_logical(KE *k, Val a, Val b) {
+  a = convert_val(k, a, et_scalar(K_I, 0));
+  b = convert_val(k, b, et_scalar(K_I, 0));
+  uint32_t id = new_id(k);
+  eop(k, OpShiftRightLogical, 4, t_int(k), id, a.id, b.id);
+  return mkval(et_scalar(K_I, 0), id);
+}
+static Val image_array_size(KE *k, ImageRef *r) {
+  Val w = image_push(k, r, 3);
+  return i_shr_logical(k, w, ik(k, 8));
+}
+static Val image_num_mips_raw(KE *k, ImageRef *r) {
+  Val w = image_push(k, r, 4);
+  return i_shr_logical(k, w, ik(k, 16));
+}
+static Val image_nmips(KE *k, ImageRef *r) {
+  Val raw = image_num_mips_raw(k, r);
+  Val lt = apply_binop(k, OP_LT, raw, ik(k, 1));
+  return sel_i(k, lt, ik(k, 1), raw);
+}
+static Val image_mip_dim(KE *k, ImageRef *r, int axis, Val mip) {
+  Val base = image_push(k, r, (uint32_t)axis);
+  Val sh = i_shr_logical(k, base, mip);
+  Val lt = apply_binop(k, OP_LT, sh, ik(k, 1));
+  return sel_i(k, lt, ik(k, 1), sh);
+}
+static Val clamp_mip_from_lod(KE *k, ImageRef *r, Val lod) {
+  Val nm = image_nmips(k, r);
+  Val maxl = apply_binop(k, OP_SUB, nm, ik(k, 1));
+  Val maxf = convert_val(k, maxl, et_scalar(K_F, 0));
+  Val lo = sel_f(k, apply_binop(k, OP_LT, lod, fk(k, 0.0f)), fk(k, 0.0f), lod);
+  Val cl = sel_f(k, apply_binop(k, OP_GT, lo, maxf), maxf, lo);
+  Val mi = convert_val(k, cl, et_scalar(K_I, 0));
+  Val m0 = sel_i(k, apply_binop(k, OP_LT, mi, ik(k, 0)), ik(k, 0), mi);
+  return sel_i(k, apply_binop(k, OP_GT, m0, maxl), maxl, m0);
+}
+static Val gradient_length(KE *k, ImageRef *r, Val g) {
+  Val s2 = fk(k, 0.0f);
+  for (int d = 0; d < r->dim; ++d) {
+    Val gd = convert_val(k, coord_component(k, g, d), et_scalar(K_F, 0));
+    Val dimf = convert_val(k, image_push(k, r, (uint32_t)d), et_scalar(K_F, 0));
+    Val t = apply_binop(k, OP_MUL, gd, dimf);
+    s2 = apply_binop(k, OP_ADD, s2, apply_binop(k, OP_MUL, t, t));
+  }
+  return ext1(k, 31, s2);
+}
+static Val gradient_mip(KE *k, ImageRef *r, Val gx, Val gy) {
+  Val lx = gradient_length(k, r, gx), ly = gradient_length(k, r, gy);
+  Val rho = sel_f(k, apply_binop(k, OP_LT, lx, ly), ly, lx);
+  Val pos = apply_binop(k, OP_GT, rho, fk(k, 0.0f));
+  Val safe = sel_f(k, pos, rho, fk(k, 1.0f));
+  Val lod = ext1(k, 30, safe);
+  return clamp_mip_from_lod(k, r, lod);
+}
 
-static Val read_texel_words(KE *k, ImageRef *ref, Val x, Val y, Val z, Val extra_valid) {
-  Val width = image_push(k, ref, 0), height = image_push(k, ref, 1), depth = image_push(k, ref, 2);
+static Val read_texel_words(KE *k, ImageRef *ref, Val mip, Val layer, Val x, Val y, Val z, Val extra_valid) {
+  Val mw = image_mip_dim(k, ref, 0, mip), mh = image_mip_dim(k, ref, 1, mip), md = image_mip_dim(k, ref, 2, mip);
   Val zero = ik(k, 0);
-  Val inb = bool_and(k, bool_and(k, apply_binop(k, OP_GE, x, zero), apply_binop(k, OP_LT, x, width)),
-                     bool_and(k, bool_and(k, apply_binop(k, OP_GE, y, zero), apply_binop(k, OP_LT, y, height)),
-                              bool_and(k, apply_binop(k, OP_GE, z, zero), apply_binop(k, OP_LT, z, depth))));
+  Val inb = bool_and(k, bool_and(k, apply_binop(k, OP_GE, x, zero), apply_binop(k, OP_LT, x, mw)),
+                     bool_and(k, bool_and(k, apply_binop(k, OP_GE, y, zero), apply_binop(k, OP_LT, y, mh)),
+                              bool_and(k, apply_binop(k, OP_GE, z, zero), apply_binop(k, OP_LT, z, md))));
+  if (ref->array) {
+    Val sz = image_array_size(k, ref);
+    Val lv = bool_and(k, apply_binop(k, OP_GE, layer, zero), apply_binop(k, OP_LT, layer, sz));
+    inb = bool_and(k, inb, lv);
+  }
   if (extra_valid.id) inb = bool_and(k, inb, extra_valid);
   uint32_t slot = alloc_private(k, 16, 4);
   for (int c = 0; c < 4; ++c) store_word_at(k, mkptr(SPACE_POOL, 0, priv_addr(k, slot + (uint32_t)c * 4), k->ast->int_t), const_i(k, 0));
@@ -2151,10 +2215,15 @@ static Val read_texel_words(KE *k, ImageRef *ref, Val x, Val y, Val z, Val extra
   eop(k, OpBranchConditional, 3, inb.id, load_l, done_l);
   k->cur_open = 0;
   open_label(k, load_l);
-  Val yz = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, z, height), y);
-  Val pix = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, yz, width), x);
+  Val mip_byte = apply_binop(k, OP_MUL, mip, ik(k, 4));
+  uint32_t base = load_word_at(k, mkptr(SPACE_BUF, ref->binding, mip_byte.id, k->ast->int_t));
+  Val lz = ref->array ? apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, layer, md), z) : z;
+  Val yz = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, lz, mh), y);
+  Val pix = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, yz, mw), x);
+  uint32_t pixsh = new_id(k);
+  eop(k, OpShiftLeftLogical, 4, t_int(k), pixsh, pix.id, const_i(k, 4));
   uint32_t addr = new_id(k);
-  eop(k, OpShiftLeftLogical, 4, t_int(k), addr, pix.id, const_i(k, 4));
+  eop(k, OpIAdd, 4, t_int(k), addr, base, pixsh);
   for (int c = 0; c < 4; ++c) {
     uint32_t wa = addr;
     if (c) {
@@ -2199,8 +2268,8 @@ static Val raw_from_float4(KE *k, Val v) {
   }
   return construct_vec(k, (EType){K_I, 4, 0, 4}, parts, 4);
 }
-static Val fetch_float4(KE *k, ImageRef *ref, Val x, Val y, Val z, Val valid) {
-  Val raw = read_texel_words(k, ref, x, y, z, valid);
+static Val fetch_float4(KE *k, ImageRef *ref, Val mip, Val layer, Val x, Val y, Val z, Val valid) {
+  Val raw = read_texel_words(k, ref, mip, layer, x, y, z, valid);
   return raw_to_float4(k, raw);
 }
 static Val mix_vec(KE *k, Val a, Val b, Val w) {
@@ -2262,9 +2331,9 @@ static Val coord_component(KE *k, Val c, int idx) {
   return extract_comp(k, c, idx);
 }
 
-static Val nearest_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int has_sampler) {
-  Val width = image_push(k, ref, 0), height = image_push(k, ref, 1), depth = image_push(k, ref, 2);
-  Val zero = ik(k, 0), one = ik(k, 1);
+static Val nearest_texel_raw(KE *k, ImageRef *ref, Val mip, Val coord, Val sampler, int has_sampler) {
+  Val sizes[3] = {image_mip_dim(k, ref, 0, mip), image_mip_dim(k, ref, 1, mip), image_mip_dim(k, ref, 2, mip)};
+  Val zero = ik(k, 0);
   Val has_norm = mkval(et_scalar(K_B, 0), const_bool(k, 0));
   Val addr = ik(k, 0);
   if (has_sampler) {
@@ -2274,11 +2343,10 @@ static Val nearest_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int h
     has_norm = apply_binop(k, OP_NE, normword, zero);
   }
   Val idx[3], valid[3];
-  Val sizes[3] = {width, height, depth};
   for (int d = 0; d < 3; ++d) {
     if (d >= ref->dim) {
       idx[d] = zero;
-      valid[d] = mkval(et_scalar(K_B, 0), const_bool(k, 1));
+      valid[d] = btrue(k);
       continue;
     }
     Val comp = coord_component(k, coord, d);
@@ -2292,18 +2360,19 @@ static Val nearest_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int h
     idx[d] = ar.idx;
     valid[d] = ar.valid;
   }
-  if (!has_sampler) {
-    /* without a sampler: out-of-range reads as zero, in-bounds integer fetches */
-    return read_texel_words(k, ref, idx[0], idx[1], idx[2], mkval(et_scalar(K_B, 0), 0));
+  Val layer = zero, lvalid = btrue(k);
+  if (ref->array) {
+    layer = convert_val(k, coord_component(k, coord, ref->dim), et_scalar(K_I, 0));
+    Val sz = image_array_size(k, ref);
+    lvalid = bool_and(k, apply_binop(k, OP_GE, layer, zero), apply_binop(k, OP_LT, layer, sz));
   }
   Val v = bool_and(k, bool_and(k, valid[0], valid[1]), valid[2]);
-  (void)one;
-  return read_texel_words(k, ref, idx[0], idx[1], idx[2], v);
+  if (ref->array) v = bool_and(k, v, lvalid);
+  return read_texel_words(k, ref, mip, layer, idx[0], idx[1], idx[2], v);
 }
 
-static Val linear_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int has_sampler) {
-  Val width = image_push(k, ref, 0), height = image_push(k, ref, 1), depth = image_push(k, ref, 2);
-  Val sizes[3] = {width, height, depth};
+static Val linear_texel_raw(KE *k, ImageRef *ref, Val mip, Val coord, Val sampler, int has_sampler) {
+  Val sizes[3] = {image_mip_dim(k, ref, 0, mip), image_mip_dim(k, ref, 1, mip), image_mip_dim(k, ref, 2, mip)};
   Val zero = ik(k, 0), one = ik(k, 1);
   Val addr = ik(k, 0);
   Val has_norm = mkval(et_scalar(K_B, 0), const_bool(k, 1));
@@ -2313,6 +2382,12 @@ static Val linear_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int ha
     Val normword = apply_binop(k, OP_BAND, bits, ik(k, 8));
     has_norm = apply_binop(k, OP_NE, normword, zero);
   }
+  Val layer = zero, lvalid = btrue(k);
+  if (ref->array) {
+    layer = convert_val(k, coord_component(k, coord, ref->dim), et_scalar(K_I, 0));
+    Val sz = image_array_size(k, ref);
+    lvalid = bool_and(k, apply_binop(k, OP_GE, layer, zero), apply_binop(k, OP_LT, layer, sz));
+  }
   Val i0[3], i1[3], wt[3];
   AddrResult r0[3], r1[3];
   for (int d = 0; d < 3; ++d) {
@@ -2320,7 +2395,7 @@ static Val linear_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int ha
       i0[d] = i1[d] = zero;
       wt[d] = fk(k, 0.0f);
       r0[d].idx = r1[d].idx = zero;
-      r0[d].valid = r1[d].valid = mkval(et_scalar(K_B, 0), const_bool(k, 1));
+      r0[d].valid = r1[d].valid = btrue(k);
       continue;
     }
     Val comp = coord_component(k, coord, d);
@@ -2339,18 +2414,18 @@ static Val linear_texel_raw(KE *k, ImageRef *ref, Val coord, Val sampler, int ha
     i1[d] = r1[d].idx;
   }
   Val z0v = r0[2].valid, z1v = r1[2].valid;
-  Val c00 = fetch_float4(k, ref, i0[0], i0[1], i0[2], bool_and(k, bool_and(k, r0[0].valid, r0[1].valid), z0v));
-  Val c10 = fetch_float4(k, ref, i1[0], i0[1], i0[2], bool_and(k, bool_and(k, r1[0].valid, r0[1].valid), z0v));
-  Val c01 = fetch_float4(k, ref, i0[0], i1[1], i0[2], bool_and(k, bool_and(k, r0[0].valid, r1[1].valid), z0v));
-  Val c11 = fetch_float4(k, ref, i1[0], i1[1], i0[2], bool_and(k, bool_and(k, r1[0].valid, r1[1].valid), z0v));
+  Val c00 = fetch_float4(k, ref, mip, layer, i0[0], i0[1], i0[2], bool_and(k, bool_and(k, bool_and(k, r0[0].valid, r0[1].valid), z0v), lvalid));
+  Val c10 = fetch_float4(k, ref, mip, layer, i1[0], i0[1], i0[2], bool_and(k, bool_and(k, bool_and(k, r1[0].valid, r0[1].valid), z0v), lvalid));
+  Val c01 = fetch_float4(k, ref, mip, layer, i0[0], i1[1], i0[2], bool_and(k, bool_and(k, bool_and(k, r0[0].valid, r1[1].valid), z0v), lvalid));
+  Val c11 = fetch_float4(k, ref, mip, layer, i1[0], i1[1], i0[2], bool_and(k, bool_and(k, bool_and(k, r1[0].valid, r1[1].valid), z0v), lvalid));
   Val top = mix_vec(k, c00, c10, wt[0]);
   Val bot = mix_vec(k, c01, c11, wt[0]);
   Val res = mix_vec(k, top, bot, wt[1]);
   if (ref->dim == 3) {
-    Val d00 = fetch_float4(k, ref, i0[0], i0[1], i1[2], bool_and(k, bool_and(k, r0[0].valid, r0[1].valid), z1v));
-    Val d10 = fetch_float4(k, ref, i1[0], i0[1], i1[2], bool_and(k, bool_and(k, r1[0].valid, r0[1].valid), z1v));
-    Val d01 = fetch_float4(k, ref, i0[0], i1[1], i1[2], bool_and(k, bool_and(k, r0[0].valid, r1[1].valid), z1v));
-    Val d11 = fetch_float4(k, ref, i1[0], i1[1], i1[2], bool_and(k, bool_and(k, r1[0].valid, r1[1].valid), z1v));
+    Val d00 = fetch_float4(k, ref, mip, layer, i0[0], i0[1], i1[2], bool_and(k, bool_and(k, bool_and(k, r0[0].valid, r0[1].valid), z1v), lvalid));
+    Val d10 = fetch_float4(k, ref, mip, layer, i1[0], i0[1], i1[2], bool_and(k, bool_and(k, bool_and(k, r1[0].valid, r0[1].valid), z1v), lvalid));
+    Val d01 = fetch_float4(k, ref, mip, layer, i0[0], i1[1], i1[2], bool_and(k, bool_and(k, bool_and(k, r0[0].valid, r1[1].valid), z1v), lvalid));
+    Val d11 = fetch_float4(k, ref, mip, layer, i1[0], i1[1], i1[2], bool_and(k, bool_and(k, bool_and(k, r1[0].valid, r1[1].valid), z1v), lvalid));
     Val top2 = mix_vec(k, d00, d10, wt[0]);
     Val bot2 = mix_vec(k, d01, d11, wt[0]);
     Val res2 = mix_vec(k, top2, bot2, wt[1]);
@@ -2365,22 +2440,35 @@ static Val emit_image_read(KE *k, Expr *e, int kind) {
   ImageRef ref;
   Expr *coord_e = 0, *sampler_e = 0;
   int has_sampler = 0;
-  if (na >= 3) {
-    if (!get_image_ref(k, e->u.call.args[0], &ref)) return undef_val(k);
+  if (na < 2 || na > 5) { eerr(k, "invalid number of arguments to read_image builtin"); return undef_val(k); }
+  if (!get_image_ref(k, e->u.call.args[0], &ref)) return undef_val(k);
+  if (na == 2) {
+    coord_e = e->u.call.args[1];
+  } else {
     sampler_e = e->u.call.args[1];
     coord_e = e->u.call.args[2];
     has_sampler = 1;
-  } else if (na == 2) {
-    if (!get_image_ref(k, e->u.call.args[0], &ref)) return undef_val(k);
-    coord_e = e->u.call.args[1];
-  } else {
-    eerr(k, "read_image builtin has too few arguments");
-    return undef_val(k);
   }
   Val coord = emit_expr(k, coord_e);
   if (!val_ok(k, coord)) return undef_val(k);
   Val sampler = ik(k, 0);
   if (has_sampler) sampler = get_sampler_value(k, sampler_e);
+  Val mip = ik(k, 0);
+  if (na == 4) {
+    Val lod = emit_expr(k, e->u.call.args[3]);
+    if (!val_ok(k, lod)) return undef_val(k);
+    lod = convert_val(k, lod, et_scalar(K_F, 0));
+    mip = clamp_mip_from_lod(k, &ref, lod);
+  } else if (na == 5) {
+    Val gx = emit_expr(k, e->u.call.args[3]);
+    Val gy = emit_expr(k, e->u.call.args[4]);
+    if (!val_ok(k, gx) || !val_ok(k, gy)) return undef_val(k);
+    EType ft = {K_F, gx.t.ncomp > 0 ? gx.t.ncomp : 1, 0, 4};
+    gx = convert_val(k, gx, ft);
+    EType ft2 = {K_F, gy.t.ncomp > 0 ? gy.t.ncomp : 1, 0, 4};
+    gy = convert_val(k, gy, ft2);
+    mip = gradient_mip(k, &ref, gx, gy);
+  }
   uint32_t slot = alloc_private(k, 16, 4);
   for (int c = 0; c < 4; ++c) store_word_at(k, mkptr(SPACE_POOL, 0, priv_addr(k, slot + (uint32_t)c * 4), k->ast->int_t), const_i(k, 0));
   if (has_sampler && kind == 0) {
@@ -2392,14 +2480,14 @@ static Val emit_image_read(KE *k, Expr *e, int kind) {
     eop(k, OpBranchConditional, 3, islin.id, lin_l, near_l);
     k->cur_open = 0;
     open_label(k, lin_l);
-    Val lraw = linear_texel_raw(k, &ref, coord, sampler, 1);
+    Val lraw = linear_texel_raw(k, &ref, mip, coord, sampler, 1);
     for (int c = 0; c < 4; ++c) {
       Val comp = extract_comp(k, lraw, c);
       store_word_at(k, mkptr(SPACE_POOL, 0, priv_addr(k, slot + (uint32_t)c * 4), k->ast->int_t), comp.id);
     }
     branch(k, done_l);
     open_label(k, near_l);
-    Val nraw = nearest_texel_raw(k, &ref, coord, sampler, 1);
+    Val nraw = nearest_texel_raw(k, &ref, mip, coord, sampler, 1);
     for (int c = 0; c < 4; ++c) {
       Val comp = extract_comp(k, nraw, c);
       store_word_at(k, mkptr(SPACE_POOL, 0, priv_addr(k, slot + (uint32_t)c * 4), k->ast->int_t), comp.id);
@@ -2407,7 +2495,7 @@ static Val emit_image_read(KE *k, Expr *e, int kind) {
     branch(k, done_l);
     open_label(k, done_l);
   } else {
-    Val nraw = nearest_texel_raw(k, &ref, coord, sampler, has_sampler);
+    Val nraw = nearest_texel_raw(k, &ref, mip, coord, sampler, has_sampler);
     for (int c = 0; c < 4; ++c) {
       Val comp = extract_comp(k, nraw, c);
       store_word_at(k, mkptr(SPACE_POOL, 0, priv_addr(k, slot + (uint32_t)c * 4), k->ast->int_t), comp.id);
@@ -2419,33 +2507,58 @@ static Val emit_image_read(KE *k, Expr *e, int kind) {
 }
 
 static Val emit_image_write(KE *k, Expr *e, int kind) {
-  if (e->u.call.nargs < 3) { eerr(k, "write_image builtin has too few arguments"); return undef_val(k); }
+  int na = e->u.call.nargs;
+  if (na != 3 && na != 4) { eerr(k, "invalid number of arguments to write_image builtin"); return undef_val(k); }
   ImageRef ref;
   if (!get_image_ref(k, e->u.call.args[0], &ref)) return undef_val(k);
   Val coord = emit_expr(k, e->u.call.args[1]);
-  Val color = emit_expr(k, e->u.call.args[2]);
-  if (!val_ok(k, coord) || !val_ok(k, color)) return undef_val(k);
+  if (!val_ok(k, coord)) return undef_val(k);
+  Val lod = ik(k, 0);
+  Expr *color_e = e->u.call.args[2];
+  if (na == 4) {
+    Val lv = emit_expr(k, e->u.call.args[2]);
+    if (!val_ok(k, lv)) return undef_val(k);
+    lod = convert_val(k, lv, et_scalar(K_I, 0));
+    color_e = e->u.call.args[3];
+  }
+  Val color = emit_expr(k, color_e);
+  if (!val_ok(k, color)) return undef_val(k);
   EType target;
   if (kind == 0) target = (EType){K_F, 4, 0, 4};
   else target = (EType){K_I, 4, kind == 2 ? 1 : 0, 4};
   color = convert_val(k, color, target);
   Val x = convert_val(k, coord_component(k, coord, 0), et_scalar(K_I, 0));
-  Val y = convert_val(k, coord_component(k, coord, 1), et_scalar(K_I, 0));
+  Val y = ref.dim >= 2 ? convert_val(k, coord_component(k, coord, 1), et_scalar(K_I, 0)) : ik(k, 0);
   Val z = ref.dim == 3 ? convert_val(k, coord_component(k, coord, 2), et_scalar(K_I, 0)) : ik(k, 0);
-  Val width = image_push(k, &ref, 0), height = image_push(k, &ref, 1), depth = image_push(k, &ref, 2);
+  Val layer = ik(k, 0), lvalid = btrue(k);
+  if (ref.array) {
+    layer = convert_val(k, coord_component(k, coord, ref.dim), et_scalar(K_I, 0));
+    Val sz = image_array_size(k, &ref);
+    lvalid = bool_and(k, apply_binop(k, OP_GE, layer, ik(k, 0)), apply_binop(k, OP_LT, layer, sz));
+  }
+  Val mw = image_mip_dim(k, &ref, 0, lod), mh = image_mip_dim(k, &ref, 1, lod), md = image_mip_dim(k, &ref, 2, lod);
   Val zero = ik(k, 0);
-  Val valid = bool_and(k, bool_and(k, apply_binop(k, OP_GE, x, zero), apply_binop(k, OP_LT, x, width)),
-                       bool_and(k, bool_and(k, apply_binop(k, OP_GE, y, zero), apply_binop(k, OP_LT, y, height)),
-                                bool_and(k, apply_binop(k, OP_GE, z, zero), apply_binop(k, OP_LT, z, depth))));
+  Val valid = bool_and(k, bool_and(k, apply_binop(k, OP_GE, x, zero), apply_binop(k, OP_LT, x, mw)),
+                       bool_and(k, bool_and(k, apply_binop(k, OP_GE, y, zero), apply_binop(k, OP_LT, y, mh)),
+                                bool_and(k, apply_binop(k, OP_GE, z, zero), apply_binop(k, OP_LT, z, md))));
+  if (ref.array) valid = bool_and(k, valid, lvalid);
+  Val nm = image_nmips(k, &ref);
+  Val mip_ok = bool_and(k, apply_binop(k, OP_GE, lod, zero), apply_binop(k, OP_LT, lod, nm));
+  valid = bool_and(k, valid, mip_ok);
   uint32_t store_l = new_id(k), done_l = new_id(k);
   eop(k, OpSelectionMerge, 2, done_l, 0);
   eop(k, OpBranchConditional, 3, valid.id, store_l, done_l);
   k->cur_open = 0;
   open_label(k, store_l);
-  Val yz = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, z, height), y);
-  Val pix = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, yz, width), x);
+  Val mip_byte = apply_binop(k, OP_MUL, lod, ik(k, 4));
+  uint32_t base = load_word_at(k, mkptr(SPACE_BUF, ref.binding, mip_byte.id, k->ast->int_t));
+  Val lz = ref.array ? apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, layer, md), z) : z;
+  Val yz = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, lz, mh), y);
+  Val pix = apply_binop(k, OP_ADD, apply_binop(k, OP_MUL, yz, mw), x);
+  uint32_t pixsh = new_id(k);
+  eop(k, OpShiftLeftLogical, 4, t_int(k), pixsh, pix.id, const_i(k, 4));
   uint32_t addr = new_id(k);
-  eop(k, OpShiftLeftLogical, 4, t_int(k), addr, pix.id, const_i(k, 4));
+  eop(k, OpIAdd, 4, t_int(k), addr, base, pixsh);
   for (int c = 0; c < 4; ++c) {
     Val comp = extract_comp(k, color, c);
     uint32_t w;
@@ -2471,13 +2584,32 @@ static Val emit_image_query(KE *k, Expr *e, const char *nm) {
   ImageRef ref;
   if (!get_image_ref(k, e->u.call.args[0], &ref)) return undef_val(k);
   if (str_eq(nm, "get_image_width")) return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 0));
-  if (str_eq(nm, "get_image_height")) return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 1));
-  if (str_eq(nm, "get_image_depth")) return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 2));
-  if (str_eq(nm, "get_image_channel_order")) return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 4));
+  if (str_eq(nm, "get_image_height")) {
+    if (ref.dim == 1) return mkval(et_scalar(K_I, 1), const_i(k, 0));
+    return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 1));
+  }
+  if (str_eq(nm, "get_image_depth")) {
+    if (ref.dim != 3) return mkval(et_scalar(K_I, 1), const_i(k, 0));
+    return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 2));
+  }
+  if (str_eq(nm, "get_image_array_size")) {
+    if (!ref.array) return mkval(et_scalar(K_I, 1), const_i(k, 0));
+    Val sz = image_array_size(k, &ref);
+    return mkval(et_scalar(K_I, 1), sz.id);
+  }
+  if (str_eq(nm, "get_image_num_mip_levels")) {
+    Val raw = image_num_mips_raw(k, &ref);
+    return mkval(et_scalar(K_I, 1), raw.id);
+  }
+  if (str_eq(nm, "get_image_channel_order")) {
+    Val w = image_push(k, &ref, 4);
+    Val c = apply_binop(k, OP_BAND, w, ik(k, 0xffff));
+    return mkval(et_scalar(K_I, 1), c.id);
+  }
   if (str_eq(nm, "get_image_channel_data_type")) return mkval(et_scalar(K_I, 1), push_word(k, ref.meta + 5));
   if (str_eq(nm, "get_image_dim")) {
     Val w = mkval(et_scalar(K_I, 0), push_word(k, ref.meta + 0));
-    Val h = mkval(et_scalar(K_I, 0), push_word(k, ref.meta + 1));
+    Val h = mkval(et_scalar(K_I, 0), ref.dim == 1 ? const_i(k, 0) : push_word(k, ref.meta + 1));
     Val d = mkval(et_scalar(K_I, 0), push_word(k, ref.meta + 2));
     if (ref.dim == 3) {
       Val parts[4] = {w, h, d, ik(k, 0)};
@@ -2516,6 +2648,7 @@ static Val inline_call(KE *k, Function *f, Expr *call) {
     int is_image;
     int image_binding;
     int image_dim;
+    int image_array;
     uint32_t image_meta;
     int is_sampler;
   } av[32];
@@ -2530,6 +2663,7 @@ static Val inline_call(KE *k, Function *f, Expr *call) {
       av[i].is_image = 1;
       av[i].image_binding = ir.binding;
       av[i].image_dim = ir.dim;
+      av[i].image_array = ir.array;
       av[i].image_meta = ir.meta;
     } else if (pm->type->kind == TK_SAMPLER) {
       Val sv = get_sampler_value(k, arg);
@@ -2579,6 +2713,7 @@ static Val inline_call(KE *k, Function *f, Expr *call) {
       vi->is_image = 1;
       vi->image_binding = av[i].image_binding;
       vi->image_dim = av[i].image_dim;
+      vi->image_array = av[i].image_array;
       vi->image_meta = av[i].image_meta;
       continue;
     }
@@ -2772,7 +2907,8 @@ static Val emit_call(KE *k, Expr *e) {
   if (str_eq(nm, "write_imagei")) return emit_image_write(k, e, 1);
   if (str_eq(nm, "write_imageui")) return emit_image_write(k, e, 2);
   if (str_eq(nm, "get_image_width") || str_eq(nm, "get_image_height") || str_eq(nm, "get_image_depth") ||
-      str_eq(nm, "get_image_dim") || str_eq(nm, "get_image_channel_order") || str_eq(nm, "get_image_channel_data_type"))
+      str_eq(nm, "get_image_dim") || str_eq(nm, "get_image_channel_order") || str_eq(nm, "get_image_channel_data_type") ||
+      str_eq(nm, "get_image_array_size") || str_eq(nm, "get_image_num_mip_levels"))
     return emit_image_query(k, e, nm);
   /* barriers */
   if (str_eq(nm, "barrier") || str_eq(nm, "work_group_barrier")) {
@@ -3314,6 +3450,7 @@ static int emit_kernel(KE *k, Function *fn) {
       a->base = CLC_BASE_UINT;
       a->vec = 1;
       a->image_dim = (uint8_t)pt->image_dim;
+      a->image_array = (uint8_t)(pt->image_array ? 1 : 0);
       a->binding = (uint8_t)bindings;
       bindings++;
       if (++rw > 4) { eerr(k, "too many read-write buffer/image arguments (Vulkan compute backend supports 4)"); return 0; }
@@ -3495,6 +3632,7 @@ static int emit_kernel(KE *k, Function *fn) {
       vi->is_image = 1;
       vi->image_binding = a->binding;
       vi->image_dim = pt->image_dim;
+      vi->image_array = pt->image_array;
       vi->image_meta = a->push_offset / 4;
     } else if (pt->kind == TK_SAMPLER) {
       VarInfo *vi = add_var(k, pm->name, pt);
