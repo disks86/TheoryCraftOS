@@ -133,11 +133,25 @@ struct GdiGlyph {
   int32_t width = 0, height = 0;
   ConstByteView coverage;              // width * height bytes of 8-bit coverage, valid until the next call
 };
+// GetGlyphOutline's outline formats (GGO_NATIVE, GGO_BEZIER): a glyph's outline, contour after contour. Points are in the device pixels of the selected font, x right
+// and y up from the pen on the baseline, as TrueType has them: on-curve points and quadratic control points; between two successive off-curve points an on-curve
+// point lies halfway. A contour is closed back to its first point.
+class IGdiOutlineSink {
+ public:
+  virtual bool point(int32_t x, int32_t y, bool on_curve) = 0;
+  virtual bool contour_end() = 0;
+
+ protected:
+  ~IGdiOutlineSink() = default;
+};
+
 class IGdiFontProvider {
  public:
   virtual bool match(const GdiFontRequest& request, uint32_t* face) = 0;
   virtual bool metrics(uint32_t face, int32_t pixel_height, GdiFontMetrics* out) = 0;
   virtual bool glyph(uint32_t face, int32_t pixel_height, char32_t character, GdiGlyph* out) = 0;
+  // The outline of a character's glyph for GetGlyphOutline's GGO_NATIVE and GGO_BEZIER; false if this font has no outline for the character (a bitmap font).
+  virtual bool outline(uint32_t /*face*/, int32_t /*pixel_height*/, char32_t /*character*/, IGdiOutlineSink* /*sink*/) { return false; }
   // GetFontData: copies the bytes of an sfnt table (table 0: the whole file) into `out`; returns how many, or -1 if there is no such table.
   virtual int64_t font_data(uint32_t /*face*/, uint32_t /*table*/, uint32_t /*offset*/, ByteView /*out*/) { return -1; }
 

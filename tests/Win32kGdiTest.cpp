@@ -1022,6 +1022,57 @@ static void test_glyph_outline() {
           f.prog.memory.get16(kGm + 16) == 6);
     CHECK(f.u(N(GetGlyphOutline), dc, 'B', 5, kGm, 4096, kBig, kMat, 0) == 16 && f.prog.memory.get8(kBig) == 16 && f.prog.memory.get8(kBig + 15) == 16);      // GRAY4: 0..16
     CHECK(f.u(N(GetGlyphOutline), dc, 'B', 1, kGm, 4096, kBig, kMat, 0) == 16 && f.prog.memory.get8(kBig) == 0xF0 && f.prog.memory.get8(kBig + 1) == 0);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'B', 2, kGm, 0, 0, kMat, 0) == kGdiError && f.u(N(GetGlyphOutline), dc, 'B', 3, kGm, 0, 0, kMat, 0) == kGdiError);      // (no outline from this provider)
+  }
+  {
+    // a provider's outline: GGO_NATIVE gives quadratic TTPOLYGONHEADER / TTPOLYCURVE records and GGO_BEZIER cubic ones; the MAT2 transforms them
+    struct OutlineProvider final : gdi::IGdiFontProvider {
+      struct Sink : gdi::IGdiOutlineSink {
+        int32_t x[8], y[8];
+        bool on[8];
+        int n = 0, ends = 0;
+        bool point(int32_t px, int32_t py, bool oc) override { if (n >= 8) return false; x[n] = px; y[n] = py; on[n] = oc; ++n; return true; }
+        bool contour_end() override { ++ends; return true; }
+      };
+      bool match(const gdi::GdiFontRequest& r, uint32_t* face) override { *face = 3; return r.height > 0; }
+      bool metrics(uint32_t, int32_t h, gdi::GdiFontMetrics* m) override { m->ascent = h * 3 / 4; m->descent = h - m->ascent; m->ave_width = 6; m->max_width = 6; m->fixed_pitch = true; return true; }
+      bool glyph(uint32_t, int32_t, char32_t, gdi::GdiGlyph* g) override { g->advance = 6; g->width = 0; g->height = 0; g->left = 0; g->top = 0; return true; }
+      bool outline(uint32_t, int32_t, char32_t c, gdi::IGdiOutlineSink* s) override {
+        if (c == ' ') return true;      // (no contours)
+        // a square from (0,0) to (10,8) with its top side a quadratic curve through the off-curve point (5,12)
+        if (!s->point(0, 0, true) || !s->point(10, 0, true) || !s->point(10, 8, true) || !s->point(5, 12, false) || !s->point(0, 8, true)) return false;
+        return s->contour_end();
+      }
+    };
+    Fixture f(36);
+    OutlineProvider provider;
+    gdi::set_font_provider(&provider);
+    const uint32_t dc = make_dc(f, 64, 32);
+    const uint8_t m[16] = {0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
+    for (int i = 0; i < 16; ++i) f.prog.memory.put8(kMat + i, m[i]);
+    const uint32_t need = uint32_t(f.u(N(GetGlyphOutline), dc, 'O', 2, kGm, 0, 0, kMat, 0));
+    CHECK(need != kGdiError && need > 16);
+    CHECK(f.prog.memory.get32(kGm) == 10 && f.prog.memory.get32(kGm + 4) == 12 && f.prog.memory.get16(kGm + 16) == 6);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'O', 2, kGm, need - 1, kBig, kMat, 0) == kGdiError);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'O', 2, kGm, need, kBig, kMat, 0) == need);
+    // the contour header: cb, dwType 24, pfxStart (0,0); then two lines, the quadratic curve and the closing line
+    CHECK(f.prog.memory.get32(kBig) == need && f.prog.memory.get32(kBig + 4) == 24);
+    CHECK(f.prog.memory.get16(kBig + 16) == 1 && f.prog.memory.get16(kBig + 18) == 1 && int16_t(f.prog.memory.get16(kBig + 22)) == 10);
+    CHECK(f.prog.memory.get16(kBig + 40) == 2 && f.prog.memory.get16(kBig + 42) == 2);
+    CHECK(int16_t(f.prog.memory.get16(kBig + 46)) == 5 && int16_t(f.prog.memory.get16(kBig + 50)) == 12);      // (the control point)
+    CHECK(int16_t(f.prog.memory.get16(kBig + 54)) == 0 && int16_t(f.prog.memory.get16(kBig + 58)) == 8);      // (where the curve ends)
+    // GGO_BEZIER: the quadratic becomes a cubic (TT_PRIM_CSPLINE with three points)
+    const uint32_t cb = uint32_t(f.u(N(GetGlyphOutline), dc, 'O', 3, kGm, 0, 0, kMat, 0));
+    CHECK(cb == need + 8 && f.u(N(GetGlyphOutline), dc, 'O', 3, kGm, 4096, kBig, kMat, 0) == cb);
+    CHECK(f.prog.memory.get16(kBig + 40) == 3 && f.prog.memory.get16(kBig + 42) == 3);
+    // a blank glyph has no records
+    CHECK(f.u(N(GetGlyphOutline), dc, ' ', 2, kGm, 4096, kBig, kMat, 0) == 0 && f.prog.memory.get32(kGm) == 1 && f.prog.memory.get32(kGm + 8) == 0);
+    // a MAT2 that scales x by 2 doubles the black box and the outline points; it is still refused for a bitmap
+    f.prog.memory.put16(kMat, 0); f.prog.memory.put16(kMat + 2, 2);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'O', 2, kGm, 4096, kBig, kMat, 0) == need && f.prog.memory.get32(kGm) == 20 && f.prog.memory.get32(kGm + 4) == 12);
+    CHECK(int16_t(f.prog.memory.get16(kBig + 46)) == 10);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'O', 1, kGm, 4096, kBig, kMat, 0) == kGdiError);
+    CHECK(f.u(N(GetGlyphOutline), dc, 'O', 2, kGm, 4096, 0x10, kMat, 0) == kGdiError);
   }
 }
 

@@ -130,6 +130,27 @@ typedef struct Surface Surface;
 typedef struct SwapChain SwapChain;
 typedef struct Direct3D Direct3D;
 
+/* IDirect3DDevice9On12 (d3d9on12.h; mingw has no header for it). */
+struct IDirect3DDevice9On12;
+typedef struct IDirect3DDevice9On12Vtbl {
+  HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct IDirect3DDevice9On12 *This, REFIID riid, void **out);
+  ULONG (STDMETHODCALLTYPE *AddRef)(struct IDirect3DDevice9On12 *This);
+  ULONG (STDMETHODCALLTYPE *Release)(struct IDirect3DDevice9On12 *This);
+  HRESULT (STDMETHODCALLTYPE *GetD3D12Device)(struct IDirect3DDevice9On12 *This, REFIID riid, void **out);
+  HRESULT (STDMETHODCALLTYPE *UnwrapUnderlyingResource)(struct IDirect3DDevice9On12 *This, IDirect3DResource9 *resource, ID3D12CommandQueue *queue, REFIID riid, void **out);
+  HRESULT (STDMETHODCALLTYPE *ReturnUnderlyingResource)(struct IDirect3DDevice9On12 *This, IDirect3DResource9 *resource, UINT fence_count, UINT64 *signal_values, ID3D12Fence **fences);
+} IDirect3DDevice9On12Vtbl;
+struct IDirect3DDevice9On12 { const IDirect3DDevice9On12Vtbl *lpVtbl; };
+static const GUID IID_IDirect3DDevice9On12 = {0xe7fda234, 0xb589, 0x4049, {0x94, 0x0d, 0x88, 0x78, 0x97, 0x75, 0x31, 0xc8}};
+
+/* The device's IDirect3DDevice9On12: one interface object of the device, with its own references (a QI of the device for it gives it one; it holds the device
+ * while it has any). It exists only for a device of a factory made by Direct3DCreate9On12(Ex) with 9On12 enabled. */
+typedef struct On12 {
+  const IDirect3DDevice9On12Vtbl *lpVtbl;
+  LONG ref;
+  Dev *dev;
+} On12;
+
 /* ---- the objects ----------------------------------------------------------------------------------------------------------------------------------- */
 
 /* Every object of a device: the head, the device and a number no other object of the process has. The references are Direct3D 9's:
@@ -358,6 +379,7 @@ typedef struct PendingClear { Tex *depth; UINT flags; FLOAT z; UINT8 stencil; } 
 struct Direct3D {
   DxObj o;
   int ex;                        /* made by Direct3DCreate9Ex */
+  int on12;                      /* made by Direct3DCreate9On12(Ex) with Enable9On12: its devices answer IDirect3DDevice9On12 */
 };
 
 /* A swap chain: its back buffers and the front buffer (what was shown last), the queue's (ITcosPresenter); the device's first (implicit) one begins at
@@ -388,6 +410,8 @@ struct Dev {
   DxObj o;
   Direct3D *parent;
   int ex;                        /* an IDirect3DDevice9Ex */
+  int on12;                      /* the factory had Enable9On12: QueryInterface answers IDirect3DDevice9On12 */
+  On12 on12_iface;
   CRITICAL_SECTION lock;
   D3DDEVICE_CREATION_PARAMETERS creation;
   ID3D12Device *d12;
@@ -563,6 +587,7 @@ extern const IDirect3DStateBlock9Vtbl sb_vtbl;
 extern const IDirect3DVertexShader9Vtbl vs_vtbl;
 extern const IDirect3DPixelShader9Vtbl ps_vtbl;
 extern const IDirect3DQuery9Vtbl query_vtbl;
+extern const IDirect3DDevice9On12Vtbl on12_vtbl;
 
 static const GUID *const g_d3d_iids[] = {&IID_IDirect3D9, NULL};
 static const GUID *const g_d3d_ex_iids[] = {&IID_IDirect3D9, &IID_IDirect3D9Ex, NULL};

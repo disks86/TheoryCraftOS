@@ -708,6 +708,10 @@ static HRESULT device_create(Direct3D *o, UINT adapter, D3DDEVTYPE type, HWND fo
   dx_AddRef(OBJ(o));
   d->parent = o;
   d->ex = ex;
+  d->on12 = o->on12;
+  d->on12_iface.lpVtbl = &on12_vtbl;
+  d->on12_iface.ref = 0;
+  d->on12_iface.dev = d;
   d->creation.AdapterOrdinal = adapter;
   d->creation.DeviceType = type;
   d->creation.hFocusWindow = focus;
@@ -780,21 +784,68 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   return TRUE;
 }
 
-static Direct3D *direct3d_make(int ex) {
+/* ---- IDirect3DDevice9On12 ----------------------------------------------------------------------------------------------------------------------------- */
+
+static ULONG STDMETHODCALLTYPE on12_AddRef(On12 *self) {
+  const LONG n = InterlockedIncrement(&self->ref);
+  if (n == 1) dx_AddRef(OBJ(self->dev));
+  return (ULONG)n;
+}
+static ULONG STDMETHODCALLTYPE on12_Release(On12 *self) {
+  if (self->ref <= 0) return 0;
+  const LONG n = InterlockedDecrement(&self->ref);
+  if (n == 0) dx_Release(OBJ(self->dev));
+  return (ULONG)n;
+}
+static HRESULT STDMETHODCALLTYPE on12_QueryInterface(On12 *self, REFIID riid, void **out) {
+  if (!out) return E_POINTER;
+  *out = NULL;
+  if (!guid_eq(riid, &IID_IUnknown) && !guid_eq(riid, &IID_IDirect3DDevice9On12) && !guid_eq(riid, &IID_ITcosObject)) return E_NOINTERFACE;
+  on12_AddRef(self);
+  *out = self;
+  return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE on12_GetD3D12Device(On12 *self, REFIID riid, void **out) {
+  if (!out) return E_INVALIDARG;
+  *out = NULL;
+  if (!self->dev->d12) return E_NOINTERFACE;
+  return ID3D12Device_QueryInterface(self->dev->d12, riid, out);
+}
+static HRESULT STDMETHODCALLTYPE on12_UnwrapUnderlyingResource(On12 *self, IDirect3DResource9 *resource, ID3D12CommandQueue *queue, REFIID riid, void **out) {
+  (void)self; (void)resource; (void)queue; (void)riid;
+  if (out) *out = NULL;
+  return E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE on12_ReturnUnderlyingResource(On12 *self, IDirect3DResource9 *resource, UINT fence_count, UINT64 *signal_values, ID3D12Fence **fences) {
+  (void)self; (void)resource; (void)fence_count; (void)signal_values; (void)fences;
+  return E_NOTIMPL;
+}
+const IDirect3DDevice9On12Vtbl on12_vtbl = {
+  on12_QueryInterface, on12_AddRef, on12_Release, on12_GetD3D12Device, on12_UnwrapUnderlyingResource, on12_ReturnUnderlyingResource,
+};
+static HRESULT STDMETHODCALLTYPE dev_QueryInterface(Dev *d, REFIID riid, void **out) {
+  if (!out) return E_POINTER;
+  *out = NULL;
+  if (guid_eq(riid, &IID_IDirect3DDevice9On12)) return d->on12 ? on12_QueryInterface(&d->on12_iface, riid, out) : E_NOINTERFACE;
+  return dx_QueryInterface(&d->o, riid, out);
+}
+
+static Direct3D *direct3d_make(int ex, int on12) {
   Direct3D *o = mem_alloc(sizeof *o);
   if (!o) return NULL;
   dx_init(&o->o, &d3d_vtbl, ex ? g_d3d_ex_iids : g_d3d_iids, NULL);
   o->ex = ex;
+  o->on12 = on12;
   return o;
 }
 EXPORT IDirect3D9 *WINAPI Direct3DCreate9(UINT sdk_version) {
   (void)sdk_version;
-  return (IDirect3D9 *)direct3d_make(0);
+  return (IDirect3D9 *)direct3d_make(0, 0);
 }
 EXPORT HRESULT WINAPI Direct3DCreate9Ex(UINT sdk_version, IDirect3D9Ex **out) {
   (void)sdk_version;
   if (!out) return D3DERR_INVALIDCALL;
-  *out = (IDirect3D9Ex *)direct3d_make(1);
+  *out = (IDirect3D9Ex *)direct3d_make(1, 0);
   return *out ? D3D_OK : E_OUTOFMEMORY;
 }
 
@@ -809,19 +860,23 @@ typedef struct TcosD3D9On12Args {
   UINT NodeMask;
 } TcosD3D9On12Args;
 
-/* Direct3D 9 already runs on Direct3D 12 here (docs/Direct3D9.md): the device Direct3D 9 makes is this system's Direct3D 12 device, so 9On12 is how this d3d9.dll
- * always works. The arguments (a program's own Direct3D 12 device and queues) are not used, as Wine ignores them too: a device this library did not make could
- * not drive its allocations through d3d12.dll's private calls. The factory returned is an Ex one (Direct3DCreate9On12Ex's), as Wine's is; a program asks a
- * device for IDirect3DDevice9On12 and gets E_NOINTERFACE, as Wine's test_d3d9on12 expects. */
+/* Direct3D 9 already runs on Direct3D 12 here (docs/Direct3D9.md): the device Direct3D 9 makes is this system's Direct3D 12 device. The Direct3DCreate9On12
+ * arguments a program gives (its own Direct3D 12 device and queues) are not used: a device this library did not make could not drive its allocations through
+ * d3d12.dll's private calls. As on Windows and Wine, 9On12 is on only when args is not NULL, count is not 0 and args[0].Enable9On12 is true (count and
+ * NodeMask are not used). The factory returned is an Ex one (Direct3DCreate9On12Ex's), as Wine's is; a device of a factory with 9On12 answers
+ * IDirect3DDevice9On12, one of a factory without it (and one of Direct3DCreate9(Ex)) gets E_NOINTERFACE. */
+static int on12_requested(const TcosD3D9On12Args *args, UINT count) {
+  return args && count && args[0].Enable9On12;
+}
 EXPORT IDirect3D9 *WINAPI Direct3DCreate9On12(UINT sdk_version, TcosD3D9On12Args *args, UINT count) {
-  (void)sdk_version; (void)args; (void)count;
-  return (IDirect3D9 *)direct3d_make(1);
+  (void)sdk_version;
+  return (IDirect3D9 *)direct3d_make(1, on12_requested(args, count));
 }
 EXPORT HRESULT WINAPI Direct3DCreate9On12Ex(UINT sdk_version, TcosD3D9On12Args *args, UINT count, IDirect3D9Ex **out) {
-  (void)sdk_version; (void)args; (void)count;
+  (void)sdk_version;
   if (!out) return D3DERR_INVALIDCALL;
   *out = NULL;
-  *out = (IDirect3D9Ex *)direct3d_make(1);
+  *out = (IDirect3D9Ex *)direct3d_make(1, on12_requested(args, count));
   return *out ? D3D_OK : E_OUTOFMEMORY;
 }
 

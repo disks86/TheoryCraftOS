@@ -519,12 +519,196 @@ uint64_t NtGdiGetOutlineTextMetricsInternalW(Call& c) { return dc_arg(c, c.arg32
 
 // --- GetGlyphOutline -----------------------------------------------------------------------------------------------------------------------------
 // The metrics of one glyph and its picture as a bitmap (GGO_BITMAP, 1 bit a pixel) or in shades (GGO_GRAY2/4/8_BITMAP: 0..4, 0..16, 0..64 a byte), rows
-// from the top, each a multiple of four bytes, as Windows gives them. The glyph is a character, or with GGO_GLYPH_INDEX one of this module's glyph indices
-// (the character itself: NtGdiGetGlyphIndicesW). Not done: the outlines (GGO_NATIVE, GGO_BEZIER) and a transformation other than the identity; those
-// answer GDI_ERROR, after which a program measures its text with the extent functions instead. Qt 4 sizes every glyph it draws with this function:
-// an answer of 0 with no metrics made it draw no text at all.
+// from the top, each a multiple of four bytes, as Windows gives them; or its outline (GGO_NATIVE: TTPOLYGONHEADER / TTPOLYCURVE records of quadratic curves,
+// GGO_BEZIER: the same as cubic curves) from the font provider, transformed by the MAT2 given (the identity for the bitmaps: other transformations answer
+// GDI_ERROR there). The glyph is a character, or with GGO_GLYPH_INDEX one of this module's glyph indices (the character itself: NtGdiGetGlyphIndicesW).
+// A glyph with no outline (a font without a provider, whose built-in font is a bitmap one) answers GDI_ERROR for the outline formats, after which a program
+// measures its text with the extent functions instead. Qt 4 sizes every glyph it draws with this function: an answer of 0 with no metrics made it draw no
+// text at all.
 constexpr uint64_t kGdiError = 0xFFFFFFFFu;
 enum : uint32_t { kGgoMetrics = 0, kGgoBitmap = 1, kGgoNative = 2, kGgoBezier = 3, kGgoGray2 = 4, kGgoGray4 = 5, kGgoGray8 = 6, kGgoGlyphIndex = 0x80, kGgoUnhinted = 0x100 };
+constexpr uint32_t kTtPolygonType = 24;
+constexpr uint16_t kTtPrimLine = 1, kTtPrimQspline = 2, kTtPrimCspline = 3;
+
+// A MAT2 as four 16.16 fixed-point numbers (the order GDI keeps them: eM11, eM12, eM21, eM22).
+struct OutlineMatrix {
+  double m11 = 1, m12 = 0, m21 = 0, m22 = 1;
+  bool identity = true;
+  double x(double x, double y) const { return m11 * x + m21 * y; }
+  double y(double x, double y) const { return m12 * x + m22 * y; }
+};
+
+// What an outline is written into: the TTPOLYGONHEADER / TTPOLYCURVE records of GetGlyphOutline and the bounds in device pixels for the metrics. All numbers
+// are checked before they are read or written; a glyph's provider is trusted for its own coordinates only through this conversion.
+struct OutlineWriter final : IGdiOutlineSink {
+  explicit OutlineWriter(allocators::IAllocator& allocator) : a_(&allocator), bytes(allocator), px(allocator), py(allocator), on_curve(allocator) {}
+  List<uint8_t> bytes;
+  OutlineMatrix matrix;
+  bool cubic = false;
+  bool failed = false;
+  double xmin = 0, ymin = 0, xmax = 0, ymax = 0;
+  bool any = false;
+
+  bool point(int32_t x, int32_t y, bool on) override {
+    if (failed) return false;
+    if (!px.push_back(x) || !py.push_back(y) || !on_curve.push_back(on ? 1 : 0)) {
+      failed = true;
+      return false;
+    }
+    return true;
+  }
+  bool contour_end() override {
+    if (failed) return true;
+    const bool ok = flush_contour();
+    px.clear();
+    py.clear();
+    on_curve.clear();
+    if (!ok) failed = true;
+    return ok;
+  }
+
+ private:
+  struct Pt {
+    double x = 0, y = 0;
+  };
+  struct Segment {
+    bool quad = false;
+    Pt control;
+    Pt end;
+  };
+  allocators::IAllocator* a_;
+  List<int32_t> px, py;
+  List<uint8_t> on_curve;
+
+  Pt project(double x, double y) const { return {matrix.x(x, y), matrix.y(x, y)}; }
+  void grow(const Pt& p) {
+    if (!any) { xmin = xmax = p.x; ymin = ymax = p.y; any = true; return; }
+    if (p.x < xmin) xmin = p.x;
+    if (p.x > xmax) xmax = p.x;
+    if (p.y < ymin) ymin = p.y;
+    if (p.y > ymax) ymax = p.y;
+  }
+  static void put_fixed(uint8_t* at, double v) {
+    // (a 16.16 FIXED: 16-bit fraction, int16 value; clamped to the range a POINTFX has)
+    if (!(v > -32768.0)) v = -32768.0;
+    if (v > 32767.9999) v = 32767.9999;
+    int64_t whole = int64_t(v);
+    double frac = v - double(whole);
+    if (frac < 0) { frac += 1.0; --whole; }
+    int64_t f = int64_t(frac * 65536.0 + 0.5);
+    if (f >= 65536) { f = 0; ++whole; }
+    put16(at, uint32_t(uint16_t(f)));
+    put16(at + 2, uint32_t(int16_t(whole) & 0xFFFF));
+  }
+  static bool record(List<uint8_t>& out, uint16_t type, const Pt* points, uint16_t count) {
+    uint8_t hdr[4];
+    put16(hdr, type);
+    put16(hdr + 2, count);
+    if (!out.append(ConstByteView(hdr, 4))) return false;
+    for (uint16_t i = 0; i < count; ++i) {
+      uint8_t at[8];
+      put_fixed(at, points[i].x);
+      put_fixed(at + 4, points[i].y);
+      if (!out.append(ConstByteView(at, 8))) return false;
+    }
+    return true;
+  }
+  bool emit(const Pt& start, const List<Segment>& segs) {
+    List<uint8_t> tmp(*a_);
+    Pt prev = start;
+    for (uint64_t i = 0; i < segs.count(); ++i) {
+      const Segment& g = segs[i];
+      if (!g.quad) {
+        if (!record(tmp, kTtPrimLine, &g.end, 1)) return false;
+      } else if (cubic) {
+        // (a quadratic curve as the cubic with the same shape: the controls 2/3 of the way to the quadratic one)
+        const Pt c1{prev.x + 2.0 / 3.0 * (g.control.x - prev.x), prev.y + 2.0 / 3.0 * (g.control.y - prev.y)};
+        const Pt c2{g.end.x + 2.0 / 3.0 * (g.control.x - g.end.x), g.end.y + 2.0 / 3.0 * (g.control.y - g.end.y)};
+        const Pt pts[3] = {c1, c2, g.end};
+        if (!record(tmp, kTtPrimCspline, pts, 3)) return false;
+      } else {
+        const Pt pts[2] = {g.control, g.end};
+        if (!record(tmp, kTtPrimQspline, pts, 2)) return false;
+      }
+      prev = g.end;
+    }
+    const uint64_t contour_bytes = 16 + tmp.count();
+    if (contour_bytes > 0xFFFFFFFFull) return false;
+    uint8_t hdr[16] = {};
+    put32(hdr, uint32_t(contour_bytes));
+    put32(hdr + 4, kTtPolygonType);
+    put_fixed(hdr + 8, start.x);
+    put_fixed(hdr + 12, start.y);
+    if (!bytes.append(ConstByteView(hdr, 16))) return false;
+    return bytes.append(ConstByteView(tmp.view()));
+  }
+  bool flush_contour() {
+    const uint64_t n = px.count();
+    if (n == 0) return true;
+    List<Segment> segs(*a_);
+    const auto pt = [&](uint64_t i) { return project(px[i], py[i]); };
+    uint64_t first_on = n;
+    for (uint64_t i = 0; i < n; ++i)
+      if (on_curve[i]) { first_on = i; break; }
+    Pt start;
+    if (first_on < n) {
+      start = pt(first_on);
+      grow(start);
+      bool pending = false;
+      Pt control;
+      for (uint64_t k = 1; k < n; ++k) {
+        const uint64_t idx = (first_on + k) % n;
+        const Pt q = pt(idx);
+        grow(q);
+        if (on_curve[idx]) {
+          if (pending) {
+            if (!segs.push_back(Segment{true, control, q})) return false;
+            pending = false;
+          } else {
+            if (!segs.push_back(Segment{false, Pt{}, q})) return false;
+          }
+        } else if (!pending) {
+          pending = true;
+          control = q;
+        } else {
+          const Pt mid{(control.x + q.x) * 0.5, (control.y + q.y) * 0.5};
+          grow(mid);
+          if (!segs.push_back(Segment{true, control, mid})) return false;
+          control = q;
+        }
+      }
+      if (pending) {
+        if (!segs.push_back(Segment{true, control, start})) return false;
+      } else if (!segs.push_back(Segment{false, Pt{}, start})) {
+        return false;
+      }
+    } else {
+      // (every point off the curve: start at the midpoint of the last and the first, then walk all the points)
+      const Pt p0 = pt(0), plast = pt(n - 1);
+      grow(p0);
+      grow(plast);
+      start = {(p0.x + plast.x) * 0.5, (p0.y + plast.y) * 0.5};
+      grow(start);
+      bool pending = false;
+      Pt control;
+      for (uint64_t k = 0; k < n; ++k) {
+        const Pt q = pt(k);
+        grow(q);
+        if (!pending) {
+          pending = true;
+          control = q;
+        } else {
+          const Pt mid{(control.x + q.x) * 0.5, (control.y + q.y) * 0.5};
+          grow(mid);
+          if (!segs.push_back(Segment{true, control, mid})) return false;
+          control = q;
+        }
+      }
+      if (pending && !segs.push_back(Segment{true, control, start})) return false;
+    }
+    return emit(start, segs);
+  }
+};
 
 // A glyph as coverage (0..255 a pixel, `width` * `height`) and where it sits: `left` from the pen, `top` above the baseline. Empty: no ink.
 struct GlyphPicture {
@@ -568,17 +752,55 @@ uint64_t NtGdiGetGlyphOutline(Call& c) {
   const uint64_t gm_at = c.arg(3), buffer_at = c.arg(5), mat_at = c.arg(6);
   const uint32_t size = c.arg32(4);
   if (!dc || gm_at == 0 || mat_at == 0) return kGdiError;
-  uint8_t mat[16];      // MAT2: four FIXED (16-bit fraction, then 16-bit value): only the identity
+  uint8_t mat[16];      // MAT2: four FIXED (16-byte array: 16-bit fraction, then 16-bit value)
   if (!c.read(mat_at, ByteView(mat, 16))) return kGdiError;
-  static const uint8_t kIdentity[16] = {0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
-  for (int i = 0; i < 16; ++i) if (mat[i] != kIdentity[i]) return kGdiError;
+  const auto fixed_at = [&](int at) {
+    const uint32_t frac = uint32_t(mat[at]) | uint32_t(mat[at + 1]) << 8;
+    const int16_t value = int16_t(uint16_t(mat[at + 2]) | uint16_t(mat[at + 3]) << 8);
+    return double(value) + double(frac) / 65536.0;
+  };
+  OutlineMatrix om;
+  om.m11 = fixed_at(0); om.m12 = fixed_at(4); om.m21 = fixed_at(8); om.m22 = fixed_at(12);
+  om.identity = om.m11 == 1.0 && om.m12 == 0.0 && om.m21 == 0.0 && om.m22 == 1.0;
   const uint32_t kind = format & ~uint32_t(kGgoGlyphIndex | kGgoUnhinted);
-  if (kind != kGgoMetrics && kind != kGgoBitmap && kind != kGgoGray2 && kind != kGgoGray4 && kind != kGgoGray8) return kGdiError;      // (no outlines)
+  const bool outline = kind == kGgoNative || kind == kGgoBezier;
+  if (!outline) {
+    // (a bitmap is given only in device space: a transformation answers GDI_ERROR)
+    if (!om.identity) return kGdiError;
+    if (kind != kGgoMetrics && kind != kGgoBitmap && kind != kGgoGray2 && kind != kGgoGray4 && kind != kGgoGray8) return kGdiError;
+  }
   char32_t ch = c.arg32(1);
   if ((format & kGgoGlyphIndex) && ch == 0x1F) ch = u'?';      // (the index of a character this font does not have)
   if (ch > 0x10FFFF) return kGdiError;
   FontSpec fs;
   resolve_font(*dc, &fs);
+  if (outline) {
+    if (!fs.provider || !g_provider) return kGdiError;      // (the built-in font is a bitmap font: no outlines)
+    OutlineWriter writer(*alloc());
+    writer.matrix = om;
+    writer.cubic = kind == kGgoBezier;
+    if (!g_provider->outline(fs.face_id, fs.cell_h, ch, &writer) || writer.failed) return kGdiError;
+    const int32_t advance = advance_of(fs, ch) + dc->s.char_extra;
+    uint8_t gm[20] = {};
+    if (!writer.any) {
+      put32(gm, 1); put32(gm + 4, 1); put32(gm + 8, 0); put32(gm + 12, 0);
+      put16(gm + 16, uint32_t(advance & 0xFFFF)); put16(gm + 18, 0);
+      if (!c.write(gm_at, ConstByteView(gm, 20))) return kGdiError;
+      return 0;      // (no outline to give, as for a blank)
+    }
+    const auto floor_i = [](double v) { int32_t i = int32_t(v); return double(i) > v ? i - 1 : i; };
+    const auto ceil_i = [](double v) { int32_t i = int32_t(v); return double(i) < v ? i + 1 : i; };
+    const int32_t x0 = floor_i(writer.xmin), x1 = ceil_i(writer.xmax), y0 = floor_i(writer.ymin), y1 = ceil_i(writer.ymax);
+    if (x1 - x0 < 0 || y1 - y0 < 0) return kGdiError;
+    put32(gm, uint32_t(x1 > x0 ? x1 - x0 : 1)); put32(gm + 4, uint32_t(y1 > y0 ? y1 - y0 : 1));
+    put32(gm + 8, uint32_t(x0)); put32(gm + 12, uint32_t(y1));
+    put16(gm + 16, uint32_t(advance & 0xFFFF)); put16(gm + 18, 0);
+    if (!c.write(gm_at, ConstByteView(gm, 20))) return kGdiError;
+    const uint64_t needed = writer.bytes.count();
+    if (buffer_at == 0 || size == 0) return needed;
+    if (size < needed) return kGdiError;
+    return c.write(buffer_at, ConstByteView(writer.bytes.view())) ? needed : kGdiError;
+  }
   GlyphPicture glyph(*alloc());
   if (!glyph_picture(fs, ch, &glyph)) return kGdiError;
   // GLYPHMETRICS: black box width and height, the origin of the black box (x right, y up from the baseline), the advance. A blank is 1 x 1, as on Windows.

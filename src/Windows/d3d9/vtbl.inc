@@ -162,7 +162,7 @@ static HRESULT STDMETHODCALLTYPE dev_vtbl_checked_CreateDepthStencilSurfaceEx(ID
 static HRESULT STDMETHODCALLTYPE dev_vtbl_checked_ResetEx(IDirect3DDevice9Ex *This, D3DPRESENT_PARAMETERS *parameters, D3DDISPLAYMODEEX *mode) { const HRESULT hr = dev_ResetEx((void *)This, parameters, mode); if (FAILED(hr)) { static volatile LONG said; dx_failed(&said, "IDirect3DDevice9Ex::ResetEx", hr); } return hr; }
 static HRESULT STDMETHODCALLTYPE dev_vtbl_checked_GetDisplayModeEx(IDirect3DDevice9Ex *This, UINT swapchain_idx, D3DDISPLAYMODEEX *mode, D3DDISPLAYROTATION *rotation) { const HRESULT hr = dev_GetDisplayModeEx((void *)This, swapchain_idx, mode, rotation); if (FAILED(hr)) { static volatile LONG said; dx_failed(&said, "IDirect3DDevice9Ex::GetDisplayModeEx", hr); } return hr; }
 const IDirect3DDevice9ExVtbl dev_vtbl = {
-    .QueryInterface = (__typeof__(((IDirect3DDevice9ExVtbl *)0)->QueryInterface))obj_QueryInterface,
+    .QueryInterface = (__typeof__(((IDirect3DDevice9ExVtbl *)0)->QueryInterface))dev_QueryInterface,
     .AddRef = (__typeof__(((IDirect3DDevice9ExVtbl *)0)->AddRef))obj_AddRef,
     .Release = (__typeof__(((IDirect3DDevice9ExVtbl *)0)->Release))obj_Release,
     .TestCooperativeLevel = (__typeof__(((IDirect3DDevice9ExVtbl *)0)->TestCooperativeLevel))dev_vtbl_checked_TestCooperativeLevel,

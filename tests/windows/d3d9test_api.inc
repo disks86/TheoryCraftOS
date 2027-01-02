@@ -1267,6 +1267,135 @@ static void test_bump_and_depth_locks(void) {
   if (d16) IDirect3DSurface9_Release(d16);
 }
 
+/* Direct3D 9 On12: the arguments, the factory and device interfaces, and IDirect3DDevice9On12. */
+typedef struct TestD3D9On12Args {
+  BOOL Enable9On12;
+  IUnknown *pD3D12Device;
+  IUnknown *pD3D12Queues[2];
+  UINT NumQueues;
+  UINT NodeMask;
+} TestD3D9On12Args;
+typedef struct TestOn12 TestOn12;
+typedef struct TestOn12Vtbl {
+  HRESULT (STDMETHODCALLTYPE *QueryInterface)(TestOn12 *, REFIID, void **);
+  ULONG (STDMETHODCALLTYPE *AddRef)(TestOn12 *);
+  ULONG (STDMETHODCALLTYPE *Release)(TestOn12 *);
+  HRESULT (STDMETHODCALLTYPE *GetD3D12Device)(TestOn12 *, REFIID, void **);
+  HRESULT (STDMETHODCALLTYPE *UnwrapUnderlyingResource)(TestOn12 *, IDirect3DResource9 *, ID3D12CommandQueue *, REFIID, void **);
+  HRESULT (STDMETHODCALLTYPE *ReturnUnderlyingResource)(TestOn12 *, IDirect3DResource9 *, UINT, UINT64 *, ID3D12Fence **);
+} TestOn12Vtbl;
+struct TestOn12 { const TestOn12Vtbl *lpVtbl; };
+static const GUID IID_TestDirect3DDevice9On12 = {0xe7fda234, 0xb589, 0x4049, {0x94, 0x0d, 0x88, 0x78, 0x97, 0x75, 0x31, 0xc8}};
+typedef IDirect3D9 *(WINAPI *Create9On12Fn)(UINT, TestD3D9On12Args *, UINT);
+typedef HRESULT (WINAPI *Create9On12ExFn)(UINT, TestD3D9On12Args *, UINT, IDirect3D9Ex **);
+static IDirect3DDevice9 *on12_test_device(IDirect3D9 *d3d) {
+  D3DPRESENT_PARAMETERS pp;
+  IDirect3DDevice9 *device = NULL;
+  memset(&pp, 0, sizeof pp);
+  pp.BackBufferWidth = pp.BackBufferHeight = 32;
+  pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+  pp.SwapEffect = D3DSWAPEFFECT_COPY;
+  pp.hDeviceWindow = g_window;
+  pp.Windowed = TRUE;
+  if (FAILED(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, g_window, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device))) return NULL;
+  return device;
+}
+static void test_d3d9on12(void) {
+  HMODULE module = GetModuleHandleA("d3d9.dll");
+  Create9On12Fn create = (Create9On12Fn)(void *)GetProcAddress(module, "Direct3DCreate9On12");
+  Create9On12ExFn create_ex = (Create9On12ExFn)(void *)GetProcAddress(module, "Direct3DCreate9On12Ex");
+  check(create && create_ex, "Direct3DCreate9On12 and Direct3DCreate9On12Ex are exported");
+  if (!create || !create_ex) return;
+  TestD3D9On12Args args;
+  IDirect3D9 *d3d = NULL;
+  IDirect3DDevice9 *device = NULL;
+  TestOn12 *on12 = NULL, *on12_2 = NULL;
+  HRESULT hr;
+  d3d = create(D3D_SDK_VERSION, NULL, 0);
+  check(d3d != NULL, "Direct3DCreate9On12 with no arguments");
+  if (d3d) IDirect3D9_Release(d3d);
+  memset(&args, 0, sizeof args);
+  d3d = create(D3D_SDK_VERSION, &args, 0);
+  check(d3d != NULL, "... with Enable9On12 and count 0");
+  if (!d3d) return;
+  on12 = (TestOn12 *)(void *)0xdeadbeef;
+  check(IDirect3D9_QueryInterface(d3d, &IID_TestDirect3DDevice9On12, (void **)&on12) == E_NOINTERFACE && on12 == NULL, "the factory does not answer IDirect3DDevice9On12");
+  device = on12_test_device(d3d);
+  check(device != NULL, "... and makes a device");
+  if (device) {
+    on12 = (TestOn12 *)(void *)0xdeadbeef;
+    check(IDirect3DDevice9_QueryInterface(device, &IID_TestDirect3DDevice9On12, (void **)&on12) == E_NOINTERFACE && on12 == NULL &&
+          IDirect3DDevice9_Release(device) == 0, "count 0 leaves 9On12 off: no IDirect3DDevice9On12");
+  }
+  IDirect3D9_Release(d3d);
+  args.Enable9On12 = FALSE;
+  d3d = create(D3D_SDK_VERSION, &args, 1);
+  device = d3d ? on12_test_device(d3d) : NULL;
+  check(device != NULL, "Direct3DCreate9On12 with Enable9On12 FALSE and count 1");
+  if (device) {
+    on12 = (TestOn12 *)(void *)0xdeadbeef;
+    check(IDirect3DDevice9_QueryInterface(device, &IID_TestDirect3DDevice9On12, (void **)&on12) == E_NOINTERFACE && on12 == NULL &&
+          IDirect3DDevice9_Release(device) == 0, "Enable9On12 FALSE leaves 9On12 off");
+  }
+  if (d3d) IDirect3D9_Release(d3d);
+  memset(&args, 0, sizeof args);
+  args.Enable9On12 = TRUE;
+  args.NodeMask = 0xdeadbeef;
+  d3d = create(D3D_SDK_VERSION, &args, 1);
+  device = d3d ? on12_test_device(d3d) : NULL;
+  check(device != NULL, "Direct3DCreate9On12 with Enable9On12 TRUE, count 1 and a NodeMask");
+  if (device) {
+    on12 = NULL;
+    hr = IDirect3DDevice9_QueryInterface(device, &IID_TestDirect3DDevice9On12, (void **)&on12);
+    check(hr == S_OK && on12 != NULL, "... the device answers IDirect3DDevice9On12");
+    if (on12) {
+      on12_2 = NULL;
+      check(on12->lpVtbl->QueryInterface(on12, &IID_TestDirect3DDevice9On12, (void **)&on12_2) == S_OK && on12_2 != NULL, "... IDirect3DDevice9On12::QueryInterface");
+      if (on12_2) check(on12_2->lpVtbl->Release(on12_2) == 1, "... its references count with the device");
+      check(on12->lpVtbl->GetD3D12Device(on12, NULL, NULL) == E_INVALIDARG && on12->lpVtbl->GetD3D12Device(on12, &IID_ID3D12Device, NULL) == E_INVALIDARG,
+            "GetD3D12Device with no output");
+      void *out = (void *)(ULONG_PTR)0xdeadbeef;
+      check(on12->lpVtbl->GetD3D12Device(on12, &IID_TestDirect3DDevice9On12, &out) == E_NOINTERFACE && out == NULL, "GetD3D12Device with an invalid IID");
+      out = (void *)(ULONG_PTR)0xdeadbeef;
+      hr = on12->lpVtbl->GetD3D12Device(on12, &IID_ID3D12Device, &out);
+      check(hr == S_OK && out != NULL, "GetD3D12Device gives the Direct3D 12 device");
+      if (SUCCEEDED(hr) && out) ID3D12Device_Release((ID3D12Device *)out);
+      out = (void *)(ULONG_PTR)0xdeadbeef;
+      check(on12->lpVtbl->UnwrapUnderlyingResource(on12, NULL, NULL, &IID_IUnknown, &out) == E_NOTIMPL && out == NULL,
+            "UnwrapUnderlyingResource is not implemented");
+      check(on12->lpVtbl->ReturnUnderlyingResource(on12, NULL, 0, NULL, NULL) == E_NOTIMPL, "ReturnUnderlyingResource is not implemented");
+      check(on12->lpVtbl->Release(on12) == 0 && IDirect3DDevice9_Release(device) == 0, "... and releasing both leaves no references");
+      on12 = NULL;
+      device = NULL;
+    }
+  }
+  if (device) IDirect3DDevice9_Release(device);
+  if (d3d) IDirect3D9_Release(d3d);
+  /* a device of Direct3DCreate9(Ex) does not answer it either */
+  on12 = (TestOn12 *)(void *)0xdeadbeef;
+  check(IDirect3DDevice9_QueryInterface(g_device, &IID_TestDirect3DDevice9On12, (void **)&on12) == E_NOINTERFACE && on12 == NULL,
+        "a device of Direct3DCreate9 has no IDirect3DDevice9On12");
+  /* the Ex factory: NULL output, then a device that answers it */
+  check(create_ex(D3D_SDK_VERSION, &args, 1, NULL) == D3DERR_INVALIDCALL, "Direct3DCreate9On12Ex with no output");
+  IDirect3D9Ex *ex = NULL;
+  memset(&args, 0, sizeof args);
+  args.Enable9On12 = TRUE;
+  args.NodeMask = 0xdeadbeef;
+  check(create_ex(D3D_SDK_VERSION, &args, 0xdeadbeef, &ex) == D3D_OK && ex != NULL, "Direct3DCreate9On12Ex with a large count");
+  if (ex) {
+    IDirect3D9 *plain = NULL;
+    IDirect3D9Ex_QueryInterface(ex, &IID_IDirect3D9, (void **)&plain);
+    device = plain ? on12_test_device(plain) : NULL;
+    if (plain) IDirect3D9_Release(plain);
+    on12 = NULL;
+    check(device && IDirect3DDevice9_QueryInterface(device, &IID_TestDirect3DDevice9On12, (void **)&on12) == S_OK && on12 != NULL,
+          "... its device answers IDirect3DDevice9On12");
+    if (on12) on12->lpVtbl->Release(on12);
+    if (device) IDirect3DDevice9_Release(device);
+    IDirect3D9Ex_Release(ex);
+  }
+}
+
 /* Each part leaves the device's references as they were: what it made is gone with its last reference. */
 static void api_part(void (*part)(void), const char *name) {
   const ULONG before = refs(g_device);
@@ -1293,4 +1422,5 @@ static void test_api(void) {
   api_part(test_level_targets, "levels and cube faces as targets");
   api_part(test_process_vertices, "ProcessVertices, draws with what is not set, a smaller target than the depth buffer");
   api_part(test_ex, "Direct3D 9Ex");
+  api_part(test_d3d9on12, "Direct3D 9 On12");
 }

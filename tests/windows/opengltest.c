@@ -258,6 +258,57 @@ int main(void) {
   glGetFloatv(GL_CURRENT_RASTER_POSITION, raster);
   CHECK(raster[0] > 60);      /* the glyph advances moved it */
 
+  /* outline lists: the system font has TrueType outlines; arguments are checked first, and count 0 does nothing */
+  CHECK(!wglUseFontOutlinesA(dc, 32, 1, 2000, 0.0f, 0.0f, 7, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+  CHECK(!wglUseFontOutlinesA(dc, 32, 1, 2000, -1.0f, 0.0f, WGL_FONT_LINES, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+  CHECK(!wglUseFontOutlinesA(dc, 32, 1, 2000, 0.0f, -1.0f, WGL_FONT_LINES, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+  CHECK(wglUseFontOutlinesA(dc, 0, 0, 2000, 0.0f, 0.0f, WGL_FONT_LINES, NULL));
+  CHECK(wglUseFontOutlinesW(dc, 'A', 1, 2000, 0.0f, 0.0f, WGL_FONT_LINES, NULL));
+  CHECK(glIsList(2000));
+  GLYPHMETRICSFLOAT outline_gm;
+  memset(&outline_gm, 0, sizeof outline_gm);
+  CHECK(wglUseFontOutlinesW(dc, 'A', 1, 2001, 0.0f, 0.1f, WGL_FONT_POLYGONS, &outline_gm));
+  CHECK(glIsList(2001) && outline_gm.gmfBlackBoxX > 0.0f && outline_gm.gmfBlackBoxY > 0.0f && outline_gm.gmfCellIncX > 0.0f);
+
+  /* wglCopyContext: state groups of the source into a context that is not current; invalid handles are refused */
+  {
+    HGLRC rc3 = wglCreateContext(dc);
+    CHECK(rc3 != NULL);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glListBase(123);
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glScalef(2.0f, 3.0f, 4.0f);
+    glMatrixMode(GL_MODELVIEW);
+    CHECK(wglCopyContext(rc, rc3, GL_ENABLE_BIT));
+    CHECK(wglMakeCurrent(dc, rc3));
+    CHECK(glIsEnabled(GL_DEPTH_TEST) == 1);
+    GLint dfunc = 0;
+    glGetIntegerv(GL_DEPTH_FUNC, &dfunc);
+    CHECK(dfunc == GL_LESS);      /* (not in GL_ENABLE_BIT) */
+    CHECK(!wglCopyContext(rc, rc3, GL_ALL_ATTRIB_BITS) && GetLastError() == ERROR_INVALID_HANDLE);      /* (the destination is current) */
+    CHECK(wglMakeCurrent(dc, rc));
+    CHECK(wglCopyContext(rc, rc3, GL_ALL_ATTRIB_BITS));
+    CHECK(wglCopyContext(rc, rc3, 0) == TRUE);
+    CHECK(!wglCopyContext(rc, NULL, GL_ALL_ATTRIB_BITS) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!wglCopyContext(rc, (HGLRC)(ULONG_PTR)0x1234, GL_ENABLE_BIT) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(wglMakeCurrent(dc, rc3));
+    dfunc = 0;
+    glGetIntegerv(GL_DEPTH_FUNC, &dfunc);
+    CHECK(dfunc == GL_GREATER);
+    GLint list_base = 0;
+    glGetIntegerv(GL_LIST_BASE, &list_base);
+    CHECK(list_base == 123);
+    GLfloat texture_matrix[16] = {0};
+    glMatrixMode(GL_TEXTURE);
+    glGetFloatv(GL_TEXTURE_MATRIX, texture_matrix);
+    glMatrixMode(GL_MODELVIEW);
+    CHECK(texture_matrix[0] == 2.0f && texture_matrix[5] == 3.0f && texture_matrix[10] == 4.0f);
+    CHECK(wglMakeCurrent(dc, rc));
+    CHECK(wglDeleteContext(rc3));
+  }
+
   /* a second context sharing objects */
   HGLRC rc2 = wglCreateContext(dc);
   CHECK(rc2 != NULL);

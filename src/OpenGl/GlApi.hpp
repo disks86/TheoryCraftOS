@@ -220,10 +220,12 @@ class GlApi {
   uint32_t other_enables_ = 0;
   bool is_light_cap(uint32_t cap) const { return cap >= 0x4000 && cap < 0x4000 + kMaxLights; }
 
+  struct EvalStore;
   struct AttribFrame;
   List<UniquePointer<AttribFrame>> attrib_stack_;
   void capture_attrib(AttribFrame* frame) const;
   void apply_attrib_frame(const AttribFrame& frame, uint32_t mask);
+  static bool copy_eval_store(const EvalStore& src, EvalStore* dst);
   struct ClientFrame;
   List<UniquePointer<ClientFrame>> client_stack_;
 

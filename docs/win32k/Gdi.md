@@ -20,6 +20,7 @@ font-provider and DIB-memory hooks; `Win32kGdiInternal.hpp` is private to the mo
 | `Win32kGdiBlt.cpp` | BitBlt, StretchBlt, PatBlt, MaskBlt, PlgBlt, TransparentBlt, AlphaBlend, GradientFill |
 | `Win32kGdiDib.cpp` | BITMAPINFO parsing (core/V3/V4/V5, bit fields, RLE), DIB sections, GetDIBits, SetDIBitsToDevice, StretchDIBits, DIB brushes |
 | `Win32kGdiText.cpp` | text output and metrics with the built-in font and the font-provider hook |
+| `Win32kGdiTrueType.cpp` | the production TrueType font provider over `src/Font` (`IFontService`): face matching, metrics, coverage glyphs, outlines and `GetFontData` |
 | `Win32kGdiMisc.cpp` | gamma ramp, colour adjustment, pixel formats, escapes, metafile DC, engine bitmap/palette services |
 
 ## Objects and handles
@@ -84,13 +85,21 @@ height): a cell pixel is set if any glyph pixel it covers is, so a cell smaller 
 
 `GetGlyphOutline` gives a glyph's metrics (`GGO_METRICS`: its ink box, the box's origin, the advance; a blank is 1 x 1) and its bitmap (`GGO_BITMAP`, and
 `GGO_GRAY2/4/8_BITMAP` with 0..4, 0..16 and 0..64 a byte; rows padded to four bytes, top row first), by character or by glyph index (`GGO_GLYPH_INDEX`: the
-indices are the characters, as `GetGlyphIndicesW` gives them). It works for the built-in font and for a provider's glyphs. The outlines (`GGO_NATIVE`,
-`GGO_BEZIER`) and any transformation other than the identity answer `GDI_ERROR`, which tells a program to measure with the extent functions. Qt 4 needs this: it
-sizes each glyph image from `GGO_METRICS`, and when the service was missing (an answer of 0, no metrics) it drew no text at all (Unigine Heaven's launcher).
+indices are the characters, as `GetGlyphIndicesW` gives them). It works for the built-in font and for a provider's glyphs. The outlines (`GGO_NATIVE`:
+`TTPOLYGONHEADER` / `TTPOLYCURVE` records of lines and quadratic curves with the first on-curve point, `GGO_BEZIER`: cubic curves as `TT_PRIM_CSPLINE`) come from the
+provider's `outline` too, transformed by the `MAT2` given (a bitmap or a font without an outline answers `GDI_ERROR`, as for a raster font). A blank glyph returns 0
+bytes with 1 x 1 metrics. Without an outline provider the outline formats answer `GDI_ERROR`, which tells a program to measure with the extent functions. Qt 4
+needs this: it sizes each glyph image from `GGO_METRICS`, and when the service was missing (an answer of 0, no metrics) it drew no text at all (Unigine Heaven's
+launcher).
 
 `IGdiFontProvider` (in `Win32kGdi.hpp`, `set_font_provider`) lets the kernel supply real fonts: `match` a request to a face, give `metrics` for a pixel height and 8-bit
-coverage `glyph`s (and optionally `font_data` for GetFontData). When a provider is set, GDI asks it first for every selected font and anti-aliases its glyphs; the built-in
-font is the fallback. A provider backed by `src/Font` (TrueType) is not written yet.
+coverage `glyph`s, optionally `outline` (TrueType points handed to an `IGdiOutlineSink`, contour by contour) for `GetGlyphOutline`'s outline formats and `font_data` for
+GetFontData. When a provider is set, GDI asks it first for every selected font and anti-aliases its glyphs; the built-in font is the fallback.
+
+Production (`install_gdi`) installs `TrueTypeFontProvider` (`Win32kGdiTrueType.cpp`), backed by `src/Font` through `process::windowsabi::font_service()`. It maps
+Windows face names to the bundled TrueType families, picks the closest weight, italic and fixed-pitch face, scales the font units to the requested cell height,
+returns coverage glyphs and `GGO_NATIVE`/`GGO_BEZIER` outlines scaled to device pixels, and answers `GetFontData` with the sfnt table or the whole file. It has no
+service when the host test does not set one; the built-in bitmap font then remains the fallback and the outline formats answer `GDI_ERROR`.
 
 ## Limits and hardening
 
@@ -112,8 +121,8 @@ font is the fallback. A provider backed by `src/Font` (TrueType) is not written 
   the print service (`src/SystemPrintService.cpp`); a state machine that only answered "ok" would make programs believe they printed. `ExtEscape` answers "not supported" like a display driver.
 * **Font management**: `AddFontResourceW`, `RemoveFontResourceW`, `AddFontMemResourceEx`, `RemoveFontMemResourceEx`, `AddRemoteFontToDC`, `AddEmbFontToDC`, `GetEmbedFonts`, `MakeFontDir`,
   `GetFontFileData`, `GetFontFileInfo`, `GetFontResourceInfoInternalW`, `GetUFI*`, `SetLinkedUFIs`, `GetLinkedUFIs`, `UnmapMemFont`, `QueryFonts`, `QueryFontAssocInfo`, `GetETM`, `GetWidthTable`,
-  `GetGlyphOutline`'s outlines, `GetCharacterPlacementW`, `GetStringBitmapW`, `SetFontXform`, `ForceUFIMapping`, `ChangeGhostFont`, `WaitForTextReady`, ...: they need a font file loader and a real
-  font provider behind `IGdiFontProvider`.
+  `GetCharacterPlacementW`, `GetStringBitmapW`, `SetFontXform`, `ForceUFIMapping`, `ChangeGhostFont`, `WaitForTextReady`, ...: they need a font file loader for
+  external font resources; the installed `TrueTypeFontProvider` reads the bundled fonts only.
 * **Monitor protection and DDC/CI** (`*OPM*`, `DDCCI*`, `GetCertificate*`, `*PhysicalMonitor*`, `GetMonitorID`, `GetCOPPCompatibleOPMInformation`): belong with the display/monitor
   stack, not with the pixel engine.
 * **Colour management objects** (`CreateColorTransform`, `DeleteColorTransform`, `CheckBitmapBits`, `ColorCorrectPalette`, `IcmBrushInfo`, `SetIcmMode`, `GetColorSpaceforBitmap`) and

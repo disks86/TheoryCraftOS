@@ -3582,6 +3582,76 @@ static void test_service() {
   CHECK(service.context_count(1) == 0);
 }
 
+// wglCopyContext: the state groups of glPushAttrib (enables, depth function, clear colour, ...) from one context to another; sources stay as they were.
+static void test_copy_context_state() {
+  ShareGroup group(g_alloc);
+  ContextConfig cfg;
+  GlApi source(g_alloc, group, cfg), target(g_alloc, group, cfg);
+  g_stream.used = 0;
+  g_api = &source;
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_GREATER);
+  glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+  glListBase(123);
+  glMatrixMode(GL_TEXTURE);
+  glLoadIdentity();
+  glScalef(2.0f, 3.0f, 4.0f);
+  glMatrixMode(GL_MODELVIEW);
+  glEnable(GL_VERTEX_PROGRAM_POINT_SIZE);
+  glEnable(GL_VERTEX_PROGRAM_TWO_SIDE);
+  glEnable(GL_MULTISAMPLE);
+  glEnable(GL_SAMPLE_ALPHA_TO_ONE);
+  glSampleCoverage(0.25f, GL_TRUE);
+  const GLfloat map_points[6] = {0, 0, 0, 1, 2, 3};
+  glMap1f(GL_MAP1_VERTEX_3, 0.0f, 1.0f, 3, 2, map_points);
+  glFinish();      // (submits the commands to the source context)
+  // only the enables: the target's depth test is on, its depth function is still its own
+  target.copy_state_from(source, GL_ENABLE_BIT);
+  g_api = &target;
+  CHECK(glIsEnabled(GL_DEPTH_TEST) == 1);
+  GLint func = 0;
+  glGetIntegerv(GL_DEPTH_FUNC, &func);
+  CHECK(func == GL_LESS);
+  // all the groups: the depth function and the clear colour come over
+  target.copy_state_from(source, 0x000FFFFF /* GL_ALL_ATTRIB_BITS */);
+  func = 0;
+  glGetIntegerv(GL_DEPTH_FUNC, &func);
+  CHECK(func == GL_GREATER);
+  GLfloat clear[4] = {};
+  glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+  CHECK(clear[0] == 0.25f && clear[1] == 0.5f && clear[2] == 0.75f && clear[3] == 1.0f);
+  // list base, texture matrix, evaluator map and the enable caps come over too
+  glGetIntegerv(GL_LIST_BASE, &func);
+  CHECK(func == 123);
+  glMatrixMode(GL_TEXTURE);
+  GLfloat texture_matrix[16] = {};
+  glGetFloatv(GL_TEXTURE_MATRIX, texture_matrix);
+  glMatrixMode(GL_MODELVIEW);
+  CHECK(texture_matrix[0] == 2.0f && texture_matrix[5] == 3.0f && texture_matrix[10] == 4.0f);
+  GLfloat map_coeff[6] = {};
+  glGetMapfv(GL_MAP1_VERTEX_3, GL_COEFF, map_coeff);
+  CHECK(map_coeff[0] == 0.0f && map_coeff[3] == 1.0f && map_coeff[4] == 2.0f && map_coeff[5] == 3.0f);
+  CHECK(glIsEnabled(GL_VERTEX_PROGRAM_POINT_SIZE) == 1 && glIsEnabled(GL_VERTEX_PROGRAM_TWO_SIDE) == 1 && glIsEnabled(GL_MULTISAMPLE) == 1 && glIsEnabled(GL_SAMPLE_ALPHA_TO_ONE) == 1);
+  // the source is unchanged, and a copy to itself or with no groups changes nothing
+  g_api = &source;
+  func = 0;
+  glGetIntegerv(GL_DEPTH_FUNC, &func);
+  CHECK(func == GL_GREATER && glIsEnabled(GL_DEPTH_TEST) == 1);
+  g_api = &target;
+  glDepthFunc(GL_LEQUAL);
+  target.copy_state_from(target, 0x000FFFFF /* GL_ALL_ATTRIB_BITS */);
+  target.copy_state_from(source, 0);
+  func = 0;
+  glGetIntegerv(GL_DEPTH_FUNC, &func);
+  CHECK(func == GL_LEQUAL);
+  target.copy_state_from(source, GL_DEPTH_BUFFER_BIT);
+  func = 0;
+  glGetIntegerv(GL_DEPTH_FUNC, &func);
+  CHECK(func == GL_GREATER);
+  g_api = nullptr;
+  g_stream.used = 0;
+}
+
 // A stream that makes no sense is stopped, not run off the end.
 static void test_bad_streams() {
   Fixture f;
@@ -4078,6 +4148,7 @@ int main(int argc, char** argv) {
   test_es_context();
   test_join_group();
   test_service();
+  test_copy_context_state();
   test_bad_streams();
   printf("opengl: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

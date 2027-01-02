@@ -801,6 +801,7 @@ void install_gdi() {
   gdi::register_path_services();
   gdi::register_blt_services();
   gdi::register_dib_services();
+  gdi::install_font_provider();
   gdi::register_text_services();
   gdi::register_misc_services();
 }

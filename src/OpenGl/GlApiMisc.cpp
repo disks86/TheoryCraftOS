@@ -313,6 +313,10 @@ struct GlApi::AttribFrame {
   FixedState fx;
   // the engine's part
   bool blend = false, cull = false, depth_test = false, stencil_test = false, scissor_test = false, offset_fill = false, dither = false;
+  bool rasterizer_discard = false, alpha_to_coverage = false, sample_coverage_en = false;
+  uint32_t other_enables = 0;
+  float sample_coverage_value = 1.0f;
+  bool sample_coverage_invert = false;
   float blend_color[4] = {};
   uint32_t eq_rgb = 0, eq_a = 0, sr = 0, dr = 0, sa = 0, da = 0;
   bool cmask[4] = {};
@@ -329,9 +333,25 @@ struct GlApi::AttribFrame {
   float depth_range[2] = {0, 1};
   uint32_t draw_buffer = 0, read_buffer = 0;
   uint32_t active_unit = 0;
+  uint32_t list_base = 0;
   webgl::TextureUnit units[webgl::kMaxTextureUnits];
+  MatrixStack texture_stack[kMaxTexUnits];
   webgl::DesktopState desktop;
+  UniquePointer<EvalStore> eval;
 };
+
+bool GlApi::copy_eval_store(const EvalStore& src, EvalStore* dst) {
+  const auto copy_map = [](const EvalStore::Map& from, EvalStore::Map* to) {
+    to->defined = from.defined;
+    to->u1 = from.u1; to->u2 = from.u2; to->v1 = from.v1; to->v2 = from.v2;
+    to->uorder = from.uorder; to->vorder = from.vorder;
+    to->points.clear();
+    return to->points.append(from.points.view());
+  };
+  for (int i = 0; i < 9; ++i)
+    if (!copy_map(src.one[i], &dst->one[i]) || !copy_map(src.two[i], &dst->two[i])) return false;
+  return true;
+}
 
 struct GlApi::ClientFrame {
   uint32_t mask = 0;
@@ -344,6 +364,9 @@ struct GlApi::ClientFrame {
 void GlApi::capture_attrib(AttribFrame* frame) const {
   frame->fx = fx_;
   frame->blend = gl_.blend_; frame->cull = gl_.cull_; frame->depth_test = gl_.depth_test_; frame->stencil_test = gl_.stencil_test_; frame->scissor_test = gl_.scissor_test_; frame->offset_fill = gl_.offset_fill_; frame->dither = gl_.dither_;
+  frame->rasterizer_discard = gl_.rasterizer_discard_; frame->alpha_to_coverage = gl_.alpha_to_coverage_; frame->sample_coverage_en = gl_.sample_coverage_en_;
+  frame->other_enables = other_enables_;
+  frame->sample_coverage_value = gl_.sc_value_; frame->sample_coverage_invert = gl_.sc_invert_;
   for (int i = 0; i < 4; ++i) { frame->blend_color[i] = gl_.blend_color_[i]; frame->cmask[i] = gl_.cmask_[i]; frame->clear_color[i] = gl_.clear_color_[i]; frame->vp[i] = gl_.vp_[i]; frame->sc[i] = gl_.sc_[i]; }
   frame->eq_rgb = gl_.blend_eq_rgb_; frame->eq_a = gl_.blend_eq_a_; frame->sr = gl_.blend_sr_; frame->dr = gl_.blend_dr_; frame->sa = gl_.blend_sa_; frame->da = gl_.blend_da_;
   frame->dmask = gl_.dmask_; frame->dfunc = gl_.dfunc_;
@@ -353,8 +376,14 @@ void GlApi::capture_attrib(AttribFrame* frame) const {
   frame->depth_range[0] = depth_range_values_[0]; frame->depth_range[1] = depth_range_values_[1];
   frame->draw_buffer = default_draw_buffer_; frame->read_buffer = default_read_buffer_;
   frame->active_unit = gl_.active_unit_;
+  frame->list_base = list_base_;
   for (uint32_t i = 0; i < webgl::kMaxTextureUnits; ++i) frame->units[i] = gl_.units_[i];
+  for (uint32_t i = 0; i < kMaxTexUnits; ++i) frame->texture_stack[i] = texture_stack_[i];
   frame->desktop = gl_.desktop;
+  if ((frame->mask & GL_EVAL_BIT) && eval_) {
+    frame->eval = UniquePointer<EvalStore>::make(a_, a_);
+    if (!frame->eval || !copy_eval_store(*eval_, frame->eval.get())) frame->eval.reset();
+  }
 }
 
 void GlApi::glPushAttrib(GLbitfield mask) {
@@ -436,7 +465,9 @@ void GlApi::apply_attrib_frame(const AttribFrame& f, uint32_t m) {
     for (uint32_t i = 0; i < kMaxTexUnits; ++i) x.units[i] = o.units[i];
     gl_.active_unit_ = f.active_unit;
     for (uint32_t i = 0; i < webgl::kMaxTextureUnits; ++i) gl_.units_[i] = f.units[i];
+    for (uint32_t i = 0; i < kMaxTexUnits; ++i) texture_stack_[i] = f.texture_stack[i];
   }
+  if (m & GL_LIST_BIT) list_base_ = f.list_base;
   if (m & GL_COLOR_BUFFER_BIT) {
     x.alpha_test = o.alpha_test; x.alpha_func = o.alpha_func; x.alpha_ref = o.alpha_ref; x.logic_op = o.logic_op; x.index_logic_op = o.index_logic_op; x.logic_mode = o.logic_mode; x.clear_index = o.clear_index; x.index_mask = o.index_mask;
     ds.alpha_test = os.alpha_test; ds.alpha_func = os.alpha_func; ds.alpha_ref = os.alpha_ref; ds.logic_op = os.logic_op; ds.logic_mode = os.logic_mode; ds.per_buffer_masks = os.per_buffer_masks; ds.per_buffer_blend = os.per_buffer_blend;
@@ -459,21 +490,36 @@ void GlApi::apply_attrib_frame(const AttribFrame& f, uint32_t m) {
   if (m & GL_ENABLE_BIT) {
     x.alpha_test = o.alpha_test; x.auto_normal = o.auto_normal; x.clip_enabled = o.clip_enabled; x.color_material = o.color_material; x.fog = o.fog; x.lighting = o.lighting; x.lights_enabled = o.lights_enabled; x.line_smooth = o.line_smooth; x.line_stipple = o.line_stipple; x.logic_op = o.logic_op; x.index_logic_op = o.index_logic_op;
     x.normalize = o.normalize; x.rescale_normal = o.rescale_normal; x.point_smooth = o.point_smooth; x.point_sprite = o.point_sprite; x.polygon_smooth = o.polygon_smooth; x.polygon_stipple = o.polygon_stipple; x.offset_point = o.offset_point; x.offset_line = o.offset_line; x.color_sum = o.color_sum;
+    x.program_point_size = o.program_point_size; x.vertex_program_two_side = o.vertex_program_two_side;
     for (uint32_t i = 0; i < 9; ++i) { x.map1[i] = o.map1[i]; x.map2[i] = o.map2[i]; }
     for (uint32_t i = 0; i < kMaxTexUnits; ++i) { x.units[i].enabled = o.units[i].enabled; x.units[i].texgen_enabled = o.units[i].texgen_enabled; }
     ds.alpha_test = os.alpha_test; ds.line_stipple = os.line_stipple; ds.logic_op = os.logic_op; ds.polygon_stipple = os.polygon_stipple; ds.point_sprite = os.point_sprite; ds.offset_line = os.offset_line; ds.offset_point = os.offset_point; ds.multisample = os.multisample; ds.depth_clamp = os.depth_clamp;
+    ds.point_size_from_program = os.point_size_from_program; ds.two_side_color = os.two_side_color;
     gl_.blend_ = f.blend; gl_.cull_ = f.cull; gl_.depth_test_ = f.depth_test; gl_.stencil_test_ = f.stencil_test; gl_.scissor_test_ = f.scissor_test; gl_.offset_fill_ = f.offset_fill; gl_.dither_ = f.dither;
+    gl_.rasterizer_discard_ = f.rasterizer_discard; gl_.alpha_to_coverage_ = f.alpha_to_coverage; gl_.sample_coverage_en_ = f.sample_coverage_en;
+    other_enables_ = f.other_enables;
   }
   if (m & GL_EVAL_BIT) {
     x.auto_normal = o.auto_normal; x.grid1_n = o.grid1_n; x.grid2_n = o.grid2_n; x.grid2_m = o.grid2_m;
     for (int i = 0; i < 2; ++i) { x.grid1_u[i] = o.grid1_u[i]; x.grid2_u[i] = o.grid2_u[i]; x.grid2_v[i] = o.grid2_v[i]; }
     for (uint32_t i = 0; i < 9; ++i) { x.map1[i] = o.map1[i]; x.map2[i] = o.map2[i]; }
+    if (!f.eval) eval_.reset();
+    else {
+      if (!eval_) eval_ = UniquePointer<EvalStore>::make(a_, a_);
+      if (eval_) copy_eval_store(*f.eval, eval_.get());
+    }
+  }
+  if (m & GL_MULTISAMPLE_BIT) {
+    ds.multisample = os.multisample;
+    other_enables_ = (other_enables_ & ~7u) | (f.other_enables & 7u);
+    gl_.sample_coverage(f.sample_coverage_value, f.sample_coverage_invert);
   }
   if (m & GL_HINT_BIT) for (int i = 0; i < 16; ++i) x.hints[i] = o.hints[i];
   if (m & GL_PIXEL_MODE_BIT) {
     for (int i = 0; i < 2; ++i) x.pixel_zoom[i] = o.pixel_zoom[i];
     for (int i = 0; i < 5; ++i) { x.pixel_scale[i] = o.pixel_scale[i]; x.pixel_bias[i] = o.pixel_bias[i]; }
     x.map_color = o.map_color; x.map_stencil = o.map_stencil; x.index_shift = o.index_shift; x.index_offset = o.index_offset;
+    x.clamp_read_color = o.clamp_read_color;
     if (f.read_buffer != default_read_buffer_) { default_read_buffer_ = f.read_buffer; surface_generation_ = 0; surface_changed(); }
   }
   if (m & GL_ACCUM_BUFFER_BIT) for (int i = 0; i < 4; ++i) x.accum_clear[i] = o.accum_clear[i];

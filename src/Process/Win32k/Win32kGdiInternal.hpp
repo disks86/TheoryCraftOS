@@ -65,6 +65,9 @@ double g_cos(double v);
 double g_atan2(double y, double x);
 inline int32_t round_i32(double v) { return clamp_i32(int64_t(g_floor(v + 0.5))); }
 
+// Installs the default TrueType font provider backed by src/Font (Win32kGdiTrueType.cpp); install_gdi() calls it once.
+void install_font_provider();
+
 // ---- Object kinds (the type in bits 16..22 of a handle) and the rest of the handle layout.
 constexpr uint8_t kObjDc = 0x01, kObjRegion = 0x04, kObjBitmap = 0x05, kObjPalette = 0x08, kObjColorSpace = 0x09, kObjFont = 0x0A, kObjBrush = 0x10, kObjClient = 0x20,
                   kObjPen = 0x30, kObjExtPen = 0x50;

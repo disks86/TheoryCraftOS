@@ -113,8 +113,12 @@ in the program, in the kernel, on the device - and the kernel could not make rin
 
 All of Windows' exports of the modern (10.0) `d3d9.dll` are implemented (none is a stub):
 
-- `Direct3DCreate9On12` / `Direct3DCreate9On12Ex` return this library's Direct3D 9 Ex factory (a Direct3D 9 device here is already a Direct3D 12 device;
-  the arguments' own device and queues are not used, as Wine ignores them, and `IDirect3DDevice9On12` is `E_NOINTERFACE`).
+- `Direct3DCreate9On12` / `Direct3DCreate9On12Ex` return this library's Direct3D 9 Ex factory (a Direct3D 9 device here is already a Direct3D 12 device).
+  As on Windows and Wine, 9On12 is enabled only when the argument array is not NULL, its count is not 0 and `args[0].Enable9On12` is true; the count and
+  `NodeMask` are not used, and the arguments' own device and queues are not used (a device this library did not make could not drive its allocations through
+  d3d12.dll's private calls). A device of a factory with 9On12 answers `IDirect3DDevice9On12`: `GetD3D12Device` gives its internal Direct3D 12 device, and
+  `UnwrapUnderlyingResource` and `ReturnUnderlyingResource` answer `E_NOTIMPL`. A factory without 9On12 and a device of it answer `E_NOINTERFACE` (with a NULL
+  output pointer) for `IID_IDirect3DDevice9On12`.
 - `D3DPERF_BeginEvent` / `EndEvent` / `GetStatus` / `QueryRepeatFrame` / `SetMarker` / `SetRegion` / `SetOptions`: the PIX profiling API. No profiler is
   attached here, so events answer 0, `GetStatus` 0, `QueryRepeatFrame` `FALSE`, and markers and regions go only to an attached profiler; the
   profiling-permission option is kept.

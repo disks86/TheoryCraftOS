@@ -29,6 +29,7 @@
 #include <string.h>
 #include <initguid.h>      /* (the interfaces' identifiers, defined here) */
 #include <d3d9.h>
+#include <d3d12.h>
 #include "d3d9test_shaders.h"
 
 static int g_passed, g_failed;
