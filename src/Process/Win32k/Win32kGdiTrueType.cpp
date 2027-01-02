@@ -353,15 +353,26 @@ class TrueTypeFontProvider final : public IGdiFontProvider {
 
 }  // namespace
 
+namespace {
+
+alignas(TrueTypeFontProvider) unsigned char g_font_provider_storage[sizeof(TrueTypeFontProvider)];
+TrueTypeFontProvider* g_font_provider_instance = nullptr;
+
+}  // namespace
+
 void install_font_provider() {
-  static bool installed = false;
-  if (installed) return;
+  if (g_font_provider_instance) return;
   allocators::IAllocator* a = alloc();
   if (!a) return;
-  alignas(TrueTypeFontProvider) static unsigned char storage[sizeof(TrueTypeFontProvider)];
-  TrueTypeFontProvider* provider = new (storage) TrueTypeFontProvider(*a);
-  set_font_provider(provider);
-  installed = true;
+  g_font_provider_instance = new (g_font_provider_storage) TrueTypeFontProvider(*a);
+  set_font_provider(g_font_provider_instance);
+}
+
+void shutdown_font_provider() {
+  if (!g_font_provider_instance) return;
+  set_font_provider(nullptr);
+  g_font_provider_instance->~TrueTypeFontProvider();
+  g_font_provider_instance = nullptr;
 }
 
 }  // namespace process::win32k::gdi

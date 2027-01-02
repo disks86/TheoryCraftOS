@@ -184,6 +184,7 @@ void on_process_exit(uint64_t pid) {
 allocators::IAllocator* alloc() { return system_allocator(); }
 
 void shutdown() {
+  shutdown_font_provider();
   if (!g_live) return;
   state_ptr()->~State();
   g_live = false;
