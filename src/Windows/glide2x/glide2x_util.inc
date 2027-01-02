@@ -15,7 +15,7 @@
 static IDirect3DSurface9 *glide_get_readback(UINT w, UINT h) {
   if (g.readback && g.width_readback == w && g.height_readback == h) return g.readback;
   if (g.readback) { IDirect3DSurface9_Release(g.readback); g.readback = NULL; }
-  if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(g.dev, w, h, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &g.readback, NULL))) return NULL;
+  if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(g.dev, w, h, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &g.readback, NULL))) return NULL;
   g.width_readback = w; g.height_readback = h;
   return g.readback;
 }

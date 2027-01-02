@@ -28,7 +28,7 @@ namespace media {
 class FlvFile final : public VideoContainerFile {
  public:
   explicit FlvFile(allocators::IAllocator& allocator) : VideoContainerFile(allocator), video_samples(allocator), video_config_(allocator) {}
-  ~FlvFile() override = default;
+  ~FlvFile() = default;
   FlvFile(const FlvFile&) = delete;
   FlvFile& operator=(const FlvFile&) = delete;
 

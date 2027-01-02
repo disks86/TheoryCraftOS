@@ -40,7 +40,7 @@ constexpr uint64_t kMaxUndoBytes = 16 * 1024 * 1024;
 // Where import_gltf() gets buffers that live in another file beside the model (buffer.uri in a .gltf file).
 class ResourceLoader {
  public:
-  virtual ~ResourceLoader() = default;
+  ~ResourceLoader() = default;   // (not virtual: the kernel has no operator delete; a loader is used through the reference given to import_model)
   // Loads the file named `uri` (as written in the model) into `out`. False if it is missing or unreadable.
   [[nodiscard]] virtual bool load(StringView uri, String* out) = 0;
 };

@@ -57,7 +57,7 @@ struct ContainerAudioTrack {
 class VideoContainerFile {
  public:
   explicit VideoContainerFile(allocators::IAllocator& allocator) : allocator_(allocator) {}
-  virtual ~VideoContainerFile() = default;
+  ~VideoContainerFile() = default;   // (not virtual: the kernel has no operator delete; UniquePointer destroys the concrete reader)
   VideoContainerFile(const VideoContainerFile&) = delete;
   VideoContainerFile& operator=(const VideoContainerFile&) = delete;
 

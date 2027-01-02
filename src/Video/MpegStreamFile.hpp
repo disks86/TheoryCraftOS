@@ -28,7 +28,7 @@ namespace media {
 class MpegStreamFile final : public VideoContainerFile {
  public:
   explicit MpegStreamFile(allocators::IAllocator& allocator);
-  ~MpegStreamFile() override;
+  ~MpegStreamFile();
 
   // Detects the kind of stream from the first bytes and opens it.
   bool open(IByteSource& source) override;

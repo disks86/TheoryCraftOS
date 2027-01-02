@@ -26,7 +26,7 @@ namespace media {
 class IvfFile final : public VideoContainerFile {
  public:
   explicit IvfFile(allocators::IAllocator& allocator) : VideoContainerFile(allocator), samples_(allocator) {}
-  ~IvfFile() override = default;
+  ~IvfFile() = default;
   IvfFile(const IvfFile&) = delete;
   IvfFile& operator=(const IvfFile&) = delete;
 
