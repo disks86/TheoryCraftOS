@@ -212,6 +212,7 @@ would be a trap stub). The pairs are in `src/Windows/tcos_dll_layering.h`, share
 | --- | --- | --- |
 | d3d8.dll | d3d9.dll | Direct3D 8 is wrappers over d3d9.dll's interfaces |
 | ddraw.dll | d3d9.dll | Direct3D 1-7 draw through a Direct3D 9 device (loaded at run time by its System32 path: docs/DirectDraw.md) |
+| glide2x.dll | d3d9.dll | Glide 2.x (3dfx Voodoo) runs on a Direct3D 9 device (loaded at run time by its System32 path: docs/Glide.md) |
 | d3d9.dll | d3d12.dll | Direct3D 9 is a layer on d3d12.dll |
 | d3d11.dll | d3d12.dll | Direct3D 11 is a layer on d3d12.dll |
 | d3d10core.dll | d3d11.dll | D3D10CoreCreateDevice and OpenAdapter10(_2) are d3d11.dll's |
