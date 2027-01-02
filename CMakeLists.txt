@@ -2154,7 +2154,7 @@ if(TCOS_ARCH STREQUAL "x86_64")
       dbghelp psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 d3d9 d3d8 ddraw glide2x d3d11 d3d10core d3d10 d3d10_1 d3d12 dxgi dwrite shcore
       vulkan-1 avrt winspool wevtapi pdh wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dsound dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib
       activeds normaliz sensapi authz rasapi32
-      bcryptprimitives combase mfplat mf mfreadwrite mfsrcsnk dcomp uiautomationcore dhcpcsvc esent mmdevapi ndfapi tbs winusb cryptui bthprops xaudio2_9 xaudio2_8 shfolder msxml3 msxml6 cabinet)
+      bcryptprimitives combase mfplat mf mfreadwrite mfsrcsnk dcomp uiautomationcore dhcpcsvc esent mmdevapi ndfapi tbs winusb cryptui bthprops xaudio2_9 xaudio2_8 shfolder msxml3 msxml6 cabinet opencl)
   # win32u.dll holds the system-call stubs of win32k (NtUser*, NtGdi*: src/Windows/win32u/services.inc).
   add_custom_command(OUTPUT ${WINDOWS_DIR}/win32u.dll
     COMMAND ${CMAKE_COMMAND} -E make_directory ${WINDOWS_DIR}
@@ -2202,6 +2202,7 @@ if(TCOS_ARCH STREQUAL "x86_64")
   set(WINDOWS_IMPORTS_opengl32 gdi32 user32 win32u)      # (pixel formats, SetDIBitsToDevice and glyphs of gdi32; WindowFromDC and the client size of user32; the D3DKMT services with the kernel's layout, src/Windows/dxcommon.h)
   set(WINDOWS_IMPORTS_glu32 opengl32 msvcrt)      # (GLU builds on OpenGL's commands and the current context; sin/cos/sqrt of its shared quadric vertices)
   set(WINDOWS_IMPORTS_vulkan-1 gdi32 user32)      # (the D3DKMT services of the kernel-mode Direct3D layer, the window size)
+  set(WINDOWS_IMPORTS_opencl vulkan-1)      # (OpenCL computes through vulkan-1.dll's compute pipelines: src/OpenCL, docs/OpenCL.md)
   set(WINDOWS_IMPORTS_crypt32 advapi32 bcrypt)      # (DPAPI: the per-user key in the registry, AES and HMAC of bcrypt)
   set(WINDOWS_IMPORTS_ncrypt bcrypt crypt32)      # (the software key storage provider: bcrypt's keys, DPAPI for the stored ones)
   set(WINDOWS_IMPORTS_wintrust crypt32)      # (certificates: wintrust.dll imports crypt32.dll, as on Windows)
@@ -2231,6 +2232,11 @@ if(TCOS_ARCH STREQUAL "x86_64")
     set(_own ${CMAKE_SOURCE_DIR}/src/Windows/${_library}/${_library}.c)
     set(_own_sources "")
     set(_own_depends "")
+    set(_opencl_code "")
+    set(_dll_name ${_library})
+    if(_library STREQUAL "opencl")
+      set(_dll_name "OpenCL")      # (the DLL's name on Windows, OpenCL.dll)
+    endif()
     if(EXISTS ${_own})
       file(GLOB _own_incs ${CMAKE_SOURCE_DIR}/src/Windows/${_library}/*.inc ${CMAKE_SOURCE_DIR}/src/Windows/${_library}/*.h)
       if(_library STREQUAL "xaudio2_8")
@@ -2243,7 +2249,14 @@ if(TCOS_ARCH STREQUAL "x86_64")
         file(GLOB _shared_incs ${CMAKE_SOURCE_DIR}/src/Vulkan/*.inc ${CMAKE_SOURCE_DIR}/src/Vulkan/*.h)
         list(APPEND _own_incs ${_shared_incs} ${CMAKE_SOURCE_DIR}/src/Process/DxgDevice.h)
       endif()
-      set(_own_sources ${_own} ${WINDOWS_DIR}/libntdll.a ${WINDOWS_DIR}/kernel32.dll)
+      if(_library STREQUAL "opencl")
+        # (the OpenCL 1.2 runtime and its OpenCL C to SPIR-V compiler: src/OpenCL, shared with the Linux libOpenCL)
+        file(GLOB _opencl_sources ${CMAKE_SOURCE_DIR}/src/OpenCL/clc.c ${CMAKE_SOURCE_DIR}/src/OpenCL/clc_emit.c)
+        file(GLOB _opencl_incs ${CMAKE_SOURCE_DIR}/src/OpenCL/*.h ${CMAKE_SOURCE_DIR}/src/OpenCL/CL/*.h)
+        list(APPEND _own_incs ${_opencl_incs})
+        set(_opencl_code ${_opencl_sources})
+      endif()
+      set(_own_sources ${_own} ${_opencl_code} ${WINDOWS_DIR}/libntdll.a ${WINDOWS_DIR}/kernel32.dll)
       set(_own_depends ${_own} ${_own_incs} ${WINDOWS_DIR}/libntdll.a ${WINDOWS_DIR}/kernel32.dll ${WINDOWS_HEADERS})
       if(_library STREQUAL "ole32")
         # ole32.dll reads the class registry through advapi32.dll and includes mingw's headers (its interface definitions).
@@ -2272,16 +2285,20 @@ if(TCOS_ARCH STREQUAL "x86_64")
     if(EXISTS ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${_library}.inc)
       set(_stub_dep ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${_library}.inc)
     endif()
-    add_custom_command(OUTPUT ${WINDOWS_DIR}/${_library}.dll
+    add_custom_command(OUTPUT ${WINDOWS_DIR}/${_dll_name}.dll
       COMMAND ${CMAKE_COMMAND} -E make_directory ${WINDOWS_DIR}
-      COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} ${_flags} -DSTUB_DLLMAIN -Wl,--image-base=${_stub_image_base} -o ${WINDOWS_DIR}/${_library}.dll ${_own_sources}
+      COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} ${_flags} -DSTUB_DLLMAIN -Wl,--image-base=${_stub_image_base} -o ${WINDOWS_DIR}/${_dll_name}.dll ${_own_sources}
       DEPENDS ${_stub_dep} ${WINDOWS_STUBS_C} ${_own_depends}
-      COMMENT "Building ${_library}.dll")
+      COMMENT "Building ${_dll_name}.dll")
     math(EXPR _stub_image_base "${_stub_image_base}+0x100000" OUTPUT_FORMAT HEXADECIMAL)
   endforeach()
   set(WINDOWS_DLL_FILES "")
   foreach(_library ${WINDOWS_LIBRARIES})
-    list(APPEND WINDOWS_DLL_FILES ${WINDOWS_DIR}/${_library}.dll)
+    if(_library STREQUAL "opencl")
+      list(APPEND WINDOWS_DLL_FILES ${WINDOWS_DIR}/OpenCL.dll)
+    else()
+      list(APPEND WINDOWS_DLL_FILES ${WINDOWS_DIR}/${_library}.dll)
+    endif()
   endforeach()
   # cmd.exe (src/Windows/cmd): batch files and command lines, what %ComSpec% names. A program, not a library: it is linked against kernel32.dll alone.
   set(WINDOWS_DLL_FLAGS_PROGRAM ${WINDOWS_DLL_FLAGS})
@@ -2330,6 +2347,20 @@ if(TCOS_LINUX_CC AND TCOS_LINUX_AR)
     DEPENDS ${CMAKE_SOURCE_DIR}/src/Linux/libvulkan/libvulkan.c ${CMAKE_SOURCE_DIR}/src/Linux/libvulkan/build.sh ${CMAKE_SOURCE_DIR}/src/Process/DxgDevice.h ${_linux_vulkan_sources}
     COMMENT "Building libvulkan.a for Linux programs")
   add_custom_target(linux_vulkan DEPENDS ${_linux_vulkan_outputs})
+
+  # libOpenCL.a and libOpenCL.so.1 for Linux programs: the OpenCL 1.2 runtime and compiler (src/OpenCL) over the Vulkan driver
+  # (src/Linux/libopencl, docs/OpenCL.md), one archive per CPU in linux/<cpu>/. Built with clang when there is one (`ninja linux_opencl`).
+  file(GLOB _linux_opencl_sources ${CMAKE_SOURCE_DIR}/src/OpenCL/*.c ${CMAKE_SOURCE_DIR}/src/OpenCL/*.h ${CMAKE_SOURCE_DIR}/src/OpenCL/CL/*.h)
+  set(_linux_opencl_cpus x86_64 aarch64 riscv64)
+  set(_linux_opencl_outputs "")
+  foreach(_cpu ${_linux_opencl_cpus})
+    list(APPEND _linux_opencl_outputs ${CMAKE_BINARY_DIR}/linux/${_cpu}/libOpenCL.a)
+  endforeach()
+  add_custom_command(OUTPUT ${_linux_opencl_outputs}
+    COMMAND ${CMAKE_COMMAND} -E env CC=${TCOS_LINUX_CC} AR=${TCOS_LINUX_AR} ${CMAKE_SOURCE_DIR}/src/Linux/libopencl/build.sh ${CMAKE_BINARY_DIR}/linux ${_linux_opencl_cpus}
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/Linux/libopencl/libopencl.c ${CMAKE_SOURCE_DIR}/src/Linux/libopencl/build.sh ${CMAKE_SOURCE_DIR}/src/OpenCL/clc.c ${CMAKE_SOURCE_DIR}/src/OpenCL/clc_emit.c ${CMAKE_SOURCE_DIR}/src/OpenCL/opencl_core.c ${_linux_opencl_sources}
+    COMMENT "Building libOpenCL for Linux programs")
+  add_custom_target(linux_opencl DEPENDS ${_linux_opencl_outputs})
 endif()
 
 # An extra program for the demo to run (a static Linux x86-64 ELF, say a C program built with `gcc -static -no-pie`); its output and exit code are logged.

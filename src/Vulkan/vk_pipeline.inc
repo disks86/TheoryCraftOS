@@ -135,7 +135,8 @@ static bool assign_resources(Pipe *p, Stage *stages, uint32_t nstages, const Cap
       }
       StorageSlot *ss = &p->storage[p->nstorage++];
       ss->set = skeys[k][0], ss->binding = skeys[k][1], ss->element = e;
-      ss->slot = skeys[k][3] ? nuav++ : UAV_SLOTS + nsrv++;
+      /* (the kernel's slots: u0..u3 are 0..3, the read-only views of buffers t0..t3 follow the 64 unordered access views, at 64..67) */
+      ss->slot = skeys[k][3] ? nuav++ : 64u + nsrv++;
     }
   for (uint32_t s = 0; s < nstages; ++s)
     for (uint32_t i = 0; i < spv_resource_count(stages[s].m); ++i) {
@@ -144,7 +145,7 @@ static bool assign_resources(Pipe *p, Stage *stages, uint32_t nstages, const Cap
       for (uint32_t k = 0; k < p->nstorage; ++k)
         if (p->storage[k].set == r->set && p->storage[k].binding == r->binding && p->storage[k].element == 0) {
           r->uav = p->storage[k].slot < UAV_SLOTS;
-          r->slot = r->uav ? p->storage[k].slot : p->storage[k].slot - UAV_SLOTS;
+          r->slot = r->uav ? p->storage[k].slot : p->storage[k].slot - 64u;
         }
       /* (in a draw: read-only views need the adapter's storage in draws, written buffers its stores of that stage) */
       if (stages[s].stage == SPV_STAGE_COMPUTE) continue;
